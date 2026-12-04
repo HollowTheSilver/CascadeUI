@@ -746,7 +746,7 @@ class TestSQLiteBackendPersistence:
 
         import cascadeui.persistence.backends.sqlite as sqlite_module
 
-        monkeypatch.setattr(sqlite_module, "_CLOSE_WAIT_SECONDS", 0.05, raising=False)
+        monkeypatch.setattr(sqlite_module, "_CLOSE_WAIT_SECONDS", 0.05)
         backend = SQLiteBackend(str(tmp_path / "running.db"))
         await backend.initialize()
         conn = backend._db()
@@ -778,6 +778,40 @@ class TestSQLiteBackendPersistence:
                     await close
                 else:
                     await backend.close()
+
+    @pytest.mark.parametrize("window", ["closing", "closed"])
+    @pytest.mark.parametrize("call", ["_reading", "_writing"])
+    async def test_a_call_cut_off_by_the_close_raises_its_own_error(
+        self, tmp_path, monkeypatch, call, window
+    ):
+        """A read's cleanup asked the connection the close had shut whether a transaction
+        was open, and the error that raised replaced the read's own: sqlite3's while the
+        close was still finishing, aiosqlite's once it had. A write's cleanup must keep
+        its own error the same way."""
+        import sqlite3
+
+        import cascadeui.persistence.backends.sqlite as sqlite_module
+
+        monkeypatch.setattr(sqlite_module, "_CLOSE_WAIT_SECONDS", 0.05)
+        backend = SQLiteBackend(str(tmp_path / "cut_off.db"))
+        await backend.initialize()
+        conn = backend._db()
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                async with getattr(backend, call)():
+                    if window == "closing":
+                        # close() claims the connection before its first await, and the
+                        # worker shuts sqlite3 while aiosqlite still holds the handle.
+                        backend._conn = None
+                        await conn._execute(conn._conn.close)
+                    else:
+                        # The call holds the lock, so the close waits it out, interrupts,
+                        # and finishes before the call's error reaches its cleanup.
+                        await backend.close()
+                    raise sqlite3.OperationalError("interrupted")
+        finally:
+            if window == "closing":
+                await conn.close()
 
     async def test_a_task_spawned_inside_a_transaction_writes_on_its_own_after_it(self, tmp_path):
         # The child copies the parent's context, transaction marker included.
