@@ -12,8 +12,8 @@ from typing import Any, Awaitable, Callable, Collection, Coroutine, Dict, List, 
 
 logger = logging.getLogger("cascadeui.tasks")
 
-# From 3.12, the bound is asyncio.timeout, as wait_for's own is there. Read at
-# each call, so a test can take the task path on any interpreter.
+# From Python 3.12, the bound is asyncio.timeout, as wait_for's own is there.
+# Read at each call, so a test can take the task path on any interpreter.
 _TIMEOUT_CONTEXT = sys.version_info >= (3, 12)
 
 # // ========================================( Classes )======================================== // #
@@ -59,7 +59,9 @@ def _teardown_scope():
     try:
         yield
     finally:
-        _TEARDOWN.reset(token)
+        _reset_var(_TEARDOWN, token)
+        if _destroyed():
+            raise
         for manager, owner_id in scope.owed:
             if manager._owners.get(task) == owner_id:
                 task.cancel()
@@ -77,10 +79,114 @@ def _in_teardown_scope(method):
     return wrapper
 
 
+# A task the library runs user code in for a caller awaiting it, mapped to that caller.
+_ACTS_FOR: "weakref.WeakKeyDictionary[asyncio.Future, asyncio.Task]" = weakref.WeakKeyDictionary()
+
+
+@contextlib.contextmanager
+def _acting_for_caller(task: asyncio.Future, caller: Optional[asyncio.Future] = None):
+    """Count ``task`` as ``caller``'s own (the running task by default) while it awaits ``task``.
+
+    A ``REGISTRY_PRUNED`` dispatch runs its hooks in a task of its own,
+    which the prune that sent it awaits. A hook that waits on a turn the
+    prune's caller holds (a reload, a send, a navigation, a close of the
+    view whose ``on_load`` pruned) would wait forever, so the waits that
+    refuse their own task refuse this one too (:func:`_is_own_task`). A task
+    already acting for another keeps that caller.
+    """
+    if caller is None:
+        caller = asyncio.current_task()
+    added = caller is not None and task is not caller and task not in _ACTS_FOR
+    if added:
+        _ACTS_FOR[task] = caller
+    try:
+        yield
+    finally:
+        if added and _ACTS_FOR.get(task) is caller:
+            del _ACTS_FOR[task]
+
+
+def _stop_acting_for(tasks, caller: Optional[asyncio.Future]) -> None:
+    """End each of ``tasks``' record of acting for ``caller``, before the block that made it ends."""
+    for task in tasks:
+        if _ACTS_FOR.get(task) is caller:
+            del _ACTS_FOR[task]
+
+
+def _is_own_task(task: Optional[asyncio.Future]) -> bool:
+    """Whether ``task`` is the running task, or a caller awaiting the running task.
+
+    The callers are those :func:`_acting_for_caller` records, followed
+    through a dispatch started from inside another one.
+    """
+    if task is None:
+        return False
+    current = asyncio.current_task()
+    seen = set()
+    while current is not None and current not in seen:
+        if current is task:
+            return True
+        seen.add(current)
+        current = _ACTS_FOR.get(current)
+    return False
+
+
+def _destroyed() -> bool:
+    """Whether the calling frame unwinds a ``GeneratorExit``: its coroutine is being destroyed.
+
+    A coroutine whose task was dropped unfinished (its loop closed without
+    cancelling it) is closed with ``GeneratorExit``, often with no loop
+    running and from another context, so cleanup that awaits, schedules,
+    or resets a context variable raises instead. A coroutine's ``finally``
+    opens with ``if _destroyed(): raise``, which re-raises that exception and
+    skips the cleanup. Only the frames the exception unwinds through count:
+    code awaited while it is handled further up, such as the cleanup of a
+    user's async generator closed on a live loop, runs as usual.
+    """
+    exc = sys.exc_info()[1]
+    if not isinstance(exc, GeneratorExit):
+        return False
+    caller = sys._getframe(1)
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame is caller:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _acquires_at_once(lock: asyncio.Lock) -> bool:
+    """Whether ``lock.acquire()`` would return without waiting, by asyncio's own test.
+
+    A lock released to a waiting task reads as unlocked until that task
+    runs, and a newcomer then queues behind it, so ``locked()`` alone does
+    not say whether a caller would wait. asyncio itself drops the waiter of
+    a cancelled or destroyed coroutine, so nothing is left to count.
+    """
+    waiters = lock._waiters
+    return not lock.locked() and (waiters is None or all(w.cancelled() for w in waiters))
+
+
+def _reset_var(var: contextvars.ContextVar, token: contextvars.Token) -> None:
+    """Reset ``var`` to before ``token``'s set, unless this runs in another context.
+
+    A context manager's exit runs in the context of whatever closes the
+    coroutine using it, and a coroutine whose task was dropped unfinished is
+    closed from another context, where the reset raises ``ValueError``. The
+    set was made in a context that is gone, so nothing is left to undo, and
+    the raise would replace the ``GeneratorExit`` that the coroutine's own
+    ``finally`` reads through :func:`_destroyed`.
+    """
+    try:
+        var.reset(token)
+    except ValueError:
+        pass
+
+
 async def _bounded_wait(awaitable: Awaitable[Any], timeout: Optional[float]) -> Any:
     """Await ``awaitable``, raising ``asyncio.TimeoutError`` after ``timeout`` seconds.
 
-    ``asyncio.wait_for`` on 3.10 and 3.11 returns the result when the caller
+    ``asyncio.wait_for`` on Python 3.10 and 3.11 returns the result when the caller
     is cancelled just as the work finishes, and the cancel is lost. This keeps
     it: from 3.12 through ``asyncio.timeout``, which ``wait_for`` itself uses
     there, and before 3.12 by running the work as a task, since on 3.11.0 to
@@ -151,23 +257,41 @@ class TaskManager:
             handle.cancel()
 
     def create_task(self, owner_id: str, coro: Coroutine) -> asyncio.Task:
-        """Create and track a background task under the given owner ID."""
-        task = asyncio.create_task(coro)
+        """Create and track a background task under the given owner ID.
+
+        A loop with a task factory may run the task's first step inside
+        ``create_task`` (asyncio's ``eager_task_factory``), before the caller
+        has recorded it: here, where a teardown or a navigation that moves it
+        finds it, and in the caller's own bookkeeping. Such a task starts its
+        body once the caller's code has run, as it does without a factory.
+        """
+        wrapped = asyncio.get_running_loop().get_task_factory() is not None
+        task = asyncio.create_task(self._recorded_first(coro) if wrapped else coro)
         self._tasks.setdefault(owner_id, set()).add(task)
         self._owners[task] = owner_id
         task.add_done_callback(self._on_task_done)
+        if wrapped:
+            # A task cancelled before its first step never awaits the body.
+            task.add_done_callback(lambda _: coro.close())
         return task
+
+    async def _recorded_first(self, coro: Coroutine) -> Any:
+        if asyncio.current_task() not in self._owners:
+            await asyncio.sleep(0)
+        return await coro
 
     def _on_task_done(self, task: asyncio.Task) -> None:
         """Drop a finished task from tracking and surface any error.
 
         Runs as a done-callback on the task itself, so cleanup lands one
-        event-loop tick after the task finishes. Scheduling the coroutine
-        directly (no wrapper) means a cancel-before-first-step closes the
-        coroutine through the task rather than orphaning it with a "coroutine
-        was never awaited" warning. ``task.exception()`` retrieves the error so
-        asyncio does not separately log it as never-retrieved; cancellation is
-        not an error and is skipped. The owner is read at completion, since a
+        event-loop tick after the task finishes. A cancel before the first
+        step closes the coroutine rather than orphaning it with a "coroutine
+        was never awaited" warning: the task closes it when it was scheduled
+        directly, and a second done-callback when it was wrapped for a task
+        factory. ``task.exception()`` retrieves the error so
+        asyncio does not separately log it as never-retrieved, and the error is
+        logged here with its traceback instead; cancellation is not an error
+        and is skipped. The owner is read at completion, since a
         task can change owners while it runs.
         """
         owner_id = self._owners.pop(task, None)
@@ -176,7 +300,7 @@ class TaskManager:
             return
         exc = task.exception()
         if exc is not None:
-            logger.error(f"Task error for owner {owner_id}: {exc}")
+            logger.error(f"Task error for owner {owner_id}: {exc}", exc_info=exc)
 
     def _discard(self, owner_id: Optional[str], task: asyncio.Task) -> None:
         owned = self._tasks.get(owner_id)

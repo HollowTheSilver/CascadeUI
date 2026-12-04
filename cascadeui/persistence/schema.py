@@ -47,6 +47,10 @@ ALL_TABLES: Final[tuple[str, ...]] = (
     TABLE_KV,
 )
 
+# The tables PersistenceManager.apply_migrations() walks to their current
+# version, one per namespace. A schema migrator for any other table never runs.
+MIGRATED_TABLES: Final[tuple[str, ...]] = (TABLE_PERSISTENT_VIEWS, TABLE_APPLICATION_SLOTS)
+
 # Index names carry their table's name, so a prefix has to reach them too:
 # two databases sharing a schema under different prefixes would otherwise
 # collide on the index while their tables stayed apart.
@@ -95,14 +99,17 @@ def apply_table_prefix(sql: str, prefix: str) -> str:
     Word-boundary matched, so ``idx_cascadeui_persistent_views_message`` is
     not caught by the ``cascadeui_persistent_views`` pass (an underscore is a
     word character, so no boundary sits before the table name there); the
-    index pass renames it on its own. An empty prefix returns ``sql``
-    unchanged, which is the default path and does no work.
+    index pass renames it on its own. The index pass runs first: run second,
+    it would prefix again every table name a prefix starting with ``idx_``
+    had just produced. An empty prefix returns ``sql`` unchanged, which is
+    the default path and does no work.
     """
     if not prefix:
         return sql
+    sql = re.sub(rf"\b{_INDEX_PREFIX}", f"{prefix}{_INDEX_PREFIX}", sql)
     for name in ALL_TABLES:
         sql = re.sub(rf"\b{re.escape(name)}\b", f"{prefix}{name}", sql)
-    return re.sub(rf"\b{_INDEX_PREFIX}", f"{prefix}{_INDEX_PREFIX}", sql)
+    return sql
 
 
 # // ========================================( DDL -- SQLite )======================================== // #

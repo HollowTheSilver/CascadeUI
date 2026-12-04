@@ -132,8 +132,8 @@ def vote_totals(poll_by_guild):
     ``guild_id`` key. Mirrors the per-guild ``@computed`` leaderboards
     in the TicTacToe and Battleship examples. Without ``@computed``,
     every view would recalculate this on every render; with it, the
-    totals are computed once per guild and cached until that guild's
-    votes dict changes.
+    totals for every guild are computed together and reused until any
+    guild's votes change.
     """
     return {
         guild_id: {lang: len(voters) for lang, voters in data.get("votes", {}).items()}
@@ -177,7 +177,7 @@ class PollView(StatefulLayoutView):
         - ``owner_only = False`` so any guild member can vote
     """
 
-    # // ----( Policy surface )---- // #
+    # // ----( Policies )---- // #
 
     # Anyone in the guild can vote, not just the command invoker
     owner_only = False
@@ -290,6 +290,7 @@ class ComputedCog(commands.Cog, name="v2_computed_example"):
         self.bot = bot
 
     @commands.hybrid_command(name="poll", description="Open a quick poll")
+    @commands.guild_only()
     async def poll(self, ctx: Context):
         """Open a quick poll for the server.
 
@@ -297,10 +298,6 @@ class ComputedCog(commands.Cog, name="v2_computed_example"):
         old one. The poll uses ``@computed`` to derive totals and
         leader from raw vote data.
         """
-        if not ctx.guild:
-            await ctx.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         view = PollView(context=ctx)
         await view.send()
 

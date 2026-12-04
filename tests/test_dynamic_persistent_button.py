@@ -17,7 +17,9 @@ Covers the primitive's contracts:
 
 
 import asyncio
+import logging
 import re
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -27,6 +29,7 @@ from cascadeui.components.base import (
     _SNOWFLAKE_CAPTURES,
     DynamicPersistentButton,
     _dynamic_button_classes,
+    _dynamic_clicks_in_flight,
 )
 from cascadeui.state.store import _CURRENT_INTERACTION
 
@@ -35,17 +38,35 @@ from cascadeui.state.store import _CURRENT_INTERACTION
 
 @pytest.fixture
 def clean_registry():
-    """Snapshot ``_dynamic_button_classes`` and restore after each test.
+    """Snapshot ``_dynamic_button_classes`` and the click hold, and restore both after each test.
 
     Test classes defined inside a test function accumulate into the
     module-level registry; without this snapshot, later tests would see
     classes defined by earlier tests and the registration assertions
-    would drift.
+    would drift. A click a test leaves held would otherwise drop the
+    next test's first click on the same button.
     """
     snapshot = dict(_dynamic_button_classes)
+    held = dict(_dynamic_clicks_in_flight)
     yield
     _dynamic_button_classes.clear()
     _dynamic_button_classes.update(snapshot)
+    _dynamic_clicks_in_flight.clear()
+    _dynamic_clicks_in_flight.update(held)
+
+
+@pytest.fixture
+def role_registries():
+    """Snapshot the roles panel's registries, which a panel class fills when defined."""
+    from cascadeui.views.patterns import roles
+
+    categories = dict(roles._role_category_registry)
+    classes = dict(roles._role_view_class_registry)
+    yield
+    roles._role_category_registry.clear()
+    roles._role_category_registry.update(categories)
+    roles._role_view_class_registry.clear()
+    roles._role_view_class_registry.update(classes)
 
 
 def _build_match(template: str, custom_id: str) -> re.Match:
@@ -346,6 +367,288 @@ class TestCallbackContextVar:
             _CURRENT_INTERACTION.reset(reset_token)
 
 
+# // ========================================( Timeout )======================================== // #
+
+
+class TestAClickPutsOffTheViewsTimeout:
+    """A dynamic button's click reaches its class, never the view that drew
+    it, so the view timed out counting from its last edit while its buttons
+    were in use."""
+
+    async def test_a_click_restarts_the_count_of_the_view_on_its_message(self, clean_registry):
+        from helpers import RenderableLayoutView, make_interaction
+
+        class _CountedButton(
+            DynamicPersistentButton,
+            template=r"counted:(?P<role_id>[0-9]+)",
+        ):
+            def __init__(self, *, role_id: int):
+                super().__init__(
+                    discord.ui.Button(
+                        label="c", custom_id=f"counted:{role_id}", style=discord.ButtonStyle.primary
+                    )
+                )
+                self.role_id = role_id
+
+            async def on_click(self, interaction):
+                pass
+
+        shown = RenderableLayoutView(interaction=make_interaction(), timeout=60)
+        other = RenderableLayoutView(interaction=make_interaction(), timeout=60)
+        for view, message_id in ((shown, 4001), (other, 4002)):
+            await view.send()
+            view._message = MagicMock(id=message_id)
+            view._BaseView__timeout_expiry = 0.0  # long past
+
+        before = time.monotonic()
+        await _CountedButton(role_id=1).callback(make_interaction(message=shown._message))
+
+        assert before + 60 <= shown._BaseView__timeout_expiry <= time.monotonic() + 60
+        assert other._BaseView__timeout_expiry == 0.0
+        await shown.exit()
+        await other.exit()
+
+    async def test_a_click_on_a_private_panel_becomes_its_token(self, clean_registry):
+        """The click is answered as an update, so its token reaches the panel's message."""
+        from helpers import RenderableLayoutView, make_interaction
+
+        class _HandedButton(
+            DynamicPersistentButton,
+            template=r"handed:(?P<role_id>[0-9]+)",
+        ):
+            def __init__(self, *, role_id: int):
+                super().__init__(
+                    discord.ui.Button(
+                        label="h", custom_id=f"handed:{role_id}", style=discord.ButtonStyle.primary
+                    )
+                )
+
+            async def on_click(self, interaction):
+                pass
+
+        panel = RenderableLayoutView(interaction=make_interaction())
+        await panel.send(ephemeral=True)
+        click = make_interaction(message=panel._message)
+
+        await _HandedButton(role_id=1).callback(click)
+
+        assert panel._handle is click
+        await panel.exit()
+
+
+class TestADynamicButtonDropsADoubleClick:
+    """A user's second click on a dynamic button while their first was still
+    handled ran ``on_click`` twice: a claim made twice, a toggle turned back."""
+
+    @staticmethod
+    def _button(allow=False, answer=None):
+        gate = asyncio.Event()
+        runs = []
+
+        class _Gated(DynamicPersistentButton, template=r"gated:(?P<role_id>[0-9]+)"):
+            allow_double_click = allow
+
+            def __init__(self, *, role_id: int):
+                super().__init__(
+                    discord.ui.Button(
+                        label="g", custom_id=f"gated:{role_id}", style=discord.ButtonStyle.primary
+                    )
+                )
+
+            async def on_click(self, interaction):
+                runs.append(interaction.user.id)
+                if answer is not None:
+                    await getattr(interaction.response, answer)()
+                await gate.wait()
+
+        return _Gated, gate, runs
+
+    async def _clicks(self, cls, gate, runs, first, second):
+        from helpers import until
+
+        running = asyncio.create_task(cls(role_id=1).callback(first))
+        await until(lambda: runs)
+        queued = asyncio.create_task(cls(role_id=1).callback(second))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(running, queued), 5)
+
+    async def test_the_second_click_is_dropped_and_acknowledged(self, clean_registry):
+        from helpers import make_interaction
+
+        cls, gate, runs = self._button()
+        second = make_interaction(user_id=5)
+
+        await self._clicks(cls, gate, runs, make_interaction(user_id=5), second)
+
+        assert runs == [5]
+        second.response.defer.assert_awaited()
+
+    async def test_another_users_click_runs(self, clean_registry):
+        from helpers import make_interaction
+
+        cls, gate, runs = self._button()
+
+        await self._clicks(
+            cls, gate, runs, make_interaction(user_id=5), make_interaction(user_id=6)
+        )
+
+        assert runs == [5, 6]
+
+    @pytest.mark.parametrize("second_message, expected", [(222, [5, 5]), (111, [5])])
+    async def test_the_same_button_on_another_message_takes_its_own_click(
+        self, clean_registry, second_message, expected
+    ):
+        """The hold was keyed by user and custom_id alone, so one user's click
+        on another post of the button (a second ticket's Close, the panel
+        posted in another channel) was dropped while their click on the first
+        post was still being handled, and its action never ran."""
+        from helpers import make_interaction
+
+        cls, gate, runs = self._button()
+
+        await self._clicks(
+            cls,
+            gate,
+            runs,
+            make_interaction(user_id=5, message=MagicMock(id=111)),
+            make_interaction(user_id=5, message=MagicMock(id=second_message)),
+        )
+
+        assert runs == expected
+
+    async def test_allow_double_click_runs_every_click(self, clean_registry):
+        from helpers import make_interaction
+
+        cls, gate, runs = self._button(allow=True)
+
+        await self._clicks(
+            cls, gate, runs, make_interaction(user_id=5), make_interaction(user_id=5)
+        )
+
+        assert runs == [5, 5]
+
+    @pytest.mark.parametrize(
+        "answer, runs_expected",
+        [
+            ("send_modal", [5, 5]),
+            ("send_message", [5, 5]),
+            ("edit_message", [5, 5]),
+            ("launch_activity", [5, 5]),
+            ("defer", [5]),
+        ],
+    )
+    async def test_a_click_after_the_first_showed_the_user_something_runs(
+        self, clean_registry, answer, runs_expected
+    ):
+        """An on_click that opens a modal and waits for it never ends when the
+        modal is dismissed (Discord reports nothing), so the hold kept that
+        user's clicks on the id dropped, on every post of the panel, until the
+        bot restarted. A deferral shows nothing."""
+        from helpers import make_interaction
+
+        cls, gate, runs = self._button(answer=answer)
+
+        await self._clicks(
+            cls, gate, runs, make_interaction(user_id=5), make_interaction(user_id=5)
+        )
+
+        assert runs == runs_expected
+
+    async def test_a_click_that_replied_after_its_ack_lets_the_next_run(self, clean_registry):
+        """A reply sent through respond_safe once the button's backstop had
+        deferred went out as a followup, which leaves the response type at the
+        defer, so that user's next click was dropped while the first still ran."""
+        from helpers import make_interaction, until
+
+        from cascadeui.utils.responses import respond_safe
+
+        gate = asyncio.Event()
+        replied = asyncio.Event()
+        runs = []
+
+        class _Asking(DynamicPersistentButton, template=r"asking:(?P<role_id>[0-9]+)"):
+            auto_defer_delay = 0.01
+
+            def __init__(self, *, role_id: int):
+                super().__init__(
+                    discord.ui.Button(
+                        label="a", custom_id=f"asking:{role_id}", style=discord.ButtonStyle.primary
+                    )
+                )
+
+            async def on_click(self, interaction):
+                runs.append(interaction.user.id)
+                await until(lambda: interaction.response.is_done())
+                await respond_safe(interaction, "Type your answer below.", ephemeral=True)
+                replied.set()
+                await gate.wait()
+
+        def click():
+            interaction = make_interaction(user_id=5)
+            interaction.followup.send = AsyncMock()
+            return interaction
+
+        running = asyncio.create_task(_Asking(role_id=1).callback(click()))
+        await asyncio.wait_for(replied.wait(), 5)
+        again = asyncio.create_task(_Asking(role_id=1).callback(click()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(running, again), 5)
+
+        assert runs == [5, 5]
+
+    def test_a_click_destroyed_with_its_loop_holds_nothing(self, clean_registry):
+        """A click whose loop closed without cancelling it runs no cleanup, so
+        its entry in the module-level hold stayed, and that user's clicks on
+        the id in the next loop (a restart in the same process) were dropped."""
+        from helpers import make_interaction
+
+        cls, _, _ = self._button()
+        loop = asyncio.new_event_loop()
+
+        async def start():
+            asyncio.get_running_loop().create_task(
+                cls(role_id=1).callback(make_interaction(user_id=5))
+            )
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+        loop.run_until_complete(start())
+        loop.close()
+        for task in asyncio.all_tasks(loop):
+            task._log_destroy_pending = False  # destroyed with its loop, by design here
+            task.get_coro().close()
+
+        again, gate, runs = self._button()
+
+        async def restart():
+            gate.set()
+            await again(role_id=1).callback(make_interaction(user_id=5))
+
+        asyncio.run(restart())
+        assert runs == [5]
+
+    async def test_a_click_after_the_first_finished_runs(self, clean_registry):
+        from helpers import make_interaction
+
+        cls, gate, runs = self._button()
+        gate.set()
+
+        await cls(role_id=1).callback(make_interaction(user_id=5))
+        await cls(role_id=1).callback(make_interaction(user_id=5))
+
+        assert runs == [5, 5]
+
+    def test_a_setting_that_is_not_a_bool_is_refused(self, clean_registry):
+        with pytest.raises(TypeError, match="allow_double_click must be a bool, got str"):
+
+            class _Wrong(DynamicPersistentButton, template=r"wrong:(?P<role_id>[0-9]+)"):
+                allow_double_click = "yes"
+
+
 # // ========================================( Bot Registration )======================================== // #
 
 
@@ -476,7 +779,11 @@ class TestDynamicButtonAckBackstop:
     def _mock_interaction(self):
         interaction = MagicMock()
         interaction.response.is_done = MagicMock(return_value=False)
-        interaction.response.defer = AsyncMock()
+
+        def answered(*args, **kwargs):
+            interaction.response.is_done.return_value = True
+
+        interaction.response.defer = AsyncMock(side_effect=answered)
         return interaction
 
     async def test_timer_fires_during_slow_on_click(self, clean_registry):
@@ -505,6 +812,8 @@ class TestDynamicButtonAckBackstop:
         await button.callback(interaction)
 
         assert deferred_during["value"] is True
+        # The trailing defer finds the click answered by the timer.
+        interaction.response.defer.assert_called_once()
 
     async def test_post_callback_defer_acks_fast_silent_handler(self, clean_registry):
         """A fast ``on_click`` that edits via the channel endpoint (never
@@ -598,3 +907,569 @@ class TestRespond:
         await button.callback(interaction)  # must not raise InteractionResponded
         # The timer acked mid-click, so respond routed via followup.
         interaction.followup.send.assert_awaited()
+
+
+# // ========================================( Clicks Through discord.py )======================================== // #
+
+
+async def _offline_bot():
+    from discord.ext import commands
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    await bot._async_setup_hook()
+    return bot
+
+
+def _posted(*custom_ids, message_id=701):
+    """A message carrying buttons with ``custom_ids``, built from a payload as ``fetch_message`` builds it."""
+    from discord.message import Message
+
+    data = {
+        "id": str(message_id),
+        "channel_id": "888",
+        "type": 0,
+        "content": "",
+        "author": {"id": "5", "username": "bot", "discriminator": "0", "avatar": None},
+        "attachments": [],
+        "embeds": [],
+        "mentions": [],
+        "mention_roles": [],
+        "pinned": False,
+        "mention_everyone": False,
+        "tts": False,
+        "timestamp": "2026-11-04T00:00:00+00:00",
+        "edited_timestamp": None,
+        "flags": 0,
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {"type": 2, "style": 1, "label": cid, "custom_id": cid} for cid in custom_ids
+                ],
+            }
+        ],
+    }
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 888
+    return Message(state=MagicMock(), channel=channel, data=data)
+
+
+async def _click(bot, custom_id, message=None):
+    """Deliver a click on ``custom_id`` as the gateway does, and wait for what it starts."""
+    from helpers import make_interaction
+
+    interaction = make_interaction(user_id=200, guild_id=22, message=message or _posted(custom_id))
+    interaction.data = {"component_type": 2, "custom_id": custom_id}
+    store = bot._connection._view_store
+    before = set(store._ViewStore__tasks)
+    store.dispatch_view(discord.ComponentType.button.value, custom_id, interaction)
+    started = [t for t in store._ViewStore__tasks if t not in before]
+    await asyncio.wait_for(asyncio.gather(*started, return_exceptions=True), 5)
+    return interaction
+
+
+def _replies(interaction):
+    calls = (
+        interaction.response.send_message.call_args_list + interaction.followup.send.call_args_list
+    )
+    return [c.args[0] if c.args else c.kwargs.get("content") for c in calls]
+
+
+# // ========================================( The Id and Its Template )======================================== // #
+
+
+class TestTheIdMatchesItsTemplateWhole:
+    """discord.py's own check at the build reads only the start of the id, while
+    its dispatch sends a click only to a template matching the whole id, so a
+    button built with a longer id posted and never answered a click."""
+
+    @staticmethod
+    def _part():
+        class _Part(DynamicPersistentButton, template=r"part:(?P<channel_id>[0-9]+)"):
+            def __init__(self, *, channel_id: int, tail: str = ""):
+                super().__init__(discord.ui.Button(label="p", custom_id=f"part:{channel_id}{tail}"))
+
+        return _Part
+
+    def test_a_build_whose_id_the_template_matches_only_the_start_of_raises(self, clean_registry):
+        cls = self._part()
+
+        with pytest.raises(ValueError, match=r"matches only the start of the custom_id 'part:5:x'"):
+            cls(channel_id=5, tail=":x")
+
+        assert cls(channel_id=5).custom_id == "part:5"
+
+    def test_the_setter_refuses_an_id_matched_only_at_the_start(self, clean_registry):
+        button = self._part()(channel_id=5)
+
+        with pytest.raises(ValueError, match="matches only the start"):
+            button.custom_id = "part:6:y"
+        assert button.custom_id == "part:5"
+        button.custom_id = "part:7"
+        assert button.custom_id == "part:7"
+
+    def test_ids_with_no_match_keep_discord_pys_own_errors(self, clean_registry):
+        button = self._part()(channel_id=5)
+
+        with pytest.raises(ValueError, match="must match the template"):
+            button.custom_id = "other"
+        with pytest.raises(TypeError, match="must be a str"):
+            button.custom_id = 5
+
+    async def test_a_button_from_custom_id_builds_for_a_click_is_not_checked(self, clean_registry):
+        # A build for a click stands for a button already posted; refusing it
+        # would fail every click on a button whose clicks work.
+        ran = []
+
+        class _Rebuilds(DynamicPersistentButton, template=r"rebuild:(?P<n>[0-9]+)"):
+            def __init__(self, custom_id):
+                super().__init__(discord.ui.Button(label="r", custom_id=custom_id))
+
+            @classmethod
+            async def from_custom_id(cls, interaction, item, match, /):
+                return cls(f"rebuild:{match['n']}:next")
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(_Rebuilds)
+        await _click(bot, "rebuild:3")
+
+        assert ran == ["rebuild:3:next"]
+        with pytest.raises(ValueError, match="matches only the start"):
+            _Rebuilds("rebuild:4:next")
+
+
+class TestAnotherClassMatchingTheId:
+    """discord.py sends a click to every class whose template matches the whole
+    id, so a button whose id another class's template also matched ran both
+    handlers on every click."""
+
+    @staticmethod
+    def _old_example():
+        ran = []
+
+        class _OldExample(
+            DynamicPersistentButton,
+            template=r"roles:(?P<category>[a-z_]+):(?P<role_id>[0-9]+)",
+        ):
+            def __init__(self, *, category: str, role_id: int):
+                super().__init__(
+                    discord.ui.Button(label="t", custom_id=f"roles:{category}:{role_id}")
+                )
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+                await self.respond(interaction, "Toggled!", ephemeral=True)
+
+        return _OldExample, ran
+
+    def test_a_build_another_template_matches_raises_naming_both(self, clean_registry):
+        cls, _ = self._old_example()
+
+        with pytest.raises(ValueError, match=r"_OldExample: .*roles\._RoleToggleButton"):
+            cls(category="mod", role_id=5)
+
+    def test_a_roles_panel_built_beside_such_a_class_names_it(
+        self, clean_registry, role_registries
+    ):
+        from cascadeui import RoleCategory, RolesLayoutView
+
+        self._old_example()
+
+        class _Panel(RolesLayoutView):
+            categories = [RoleCategory(name="Pings", roles={"News": 111})]
+
+        with pytest.raises(ValueError, match="_OldExample"):
+            _Panel()
+
+    def test_a_class_defined_again_under_its_name_is_not_another_class(self, clean_registry):
+        made = []
+        for _ in range(2):
+
+            class _Twice(DynamicPersistentButton, template=r"twice:(?P<n>[0-9]+)"):
+                def __init__(self, *, n: int):
+                    super().__init__(discord.ui.Button(label="t", custom_id=f"twice:{n}"))
+
+            made.append(_Twice)
+
+        assert made[0](n=1).custom_id == made[1](n=1).custom_id == "twice:1"
+
+    async def test_a_posted_button_still_gets_its_click(self, clean_registry):
+        cls, ran = self._old_example()
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+
+        interaction = await _click(bot, "roles:mod:5")
+
+        assert ran == ["roles:mod:5"]
+        assert _replies(interaction) == ["Toggled!"]
+
+    async def test_the_roles_button_leaves_an_unregistered_slug_to_the_other_class(
+        self, clean_registry, caplog
+    ):
+        from cascadeui.views.patterns.roles import _RoleToggleButton
+
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        cls, ran = self._old_example()
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls, _RoleToggleButton)
+
+        interaction = await _click(bot, "roles:mod:5")
+
+        assert ran == ["roles:mod:5"]
+        assert _replies(interaction) == ["Toggled!"]
+        ours = [r for r in caplog.records if r.name.startswith("cascadeui")]
+        assert not [r for r in ours if r.levelno >= logging.WARNING]
+        assert any("Left a click on 'roles:mod:5'" in r.getMessage() for r in ours)
+
+    async def test_the_roles_button_still_answers_an_unregistered_slug_nothing_else_matches(
+        self, clean_registry
+    ):
+        from cascadeui.views.patterns.roles import _RoleToggleButton
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(_RoleToggleButton)
+
+        interaction = await _click(bot, "roles:gone:5")
+
+        assert _replies(interaction) == [
+            "This role panel is out of date. An admin needs to re-post it."
+        ]
+
+    async def test_a_registered_slug_still_reaches_the_roles_panel(
+        self, clean_registry, role_registries, monkeypatch
+    ):
+        # A roles panel posted before the other class was defined keeps its
+        # clicks: the slug says the id is the panel's.
+        from cascadeui import RoleCategory, RolesLayoutView
+        from cascadeui.views.patterns.roles import _RoleToggleButton
+
+        class _Panel(RolesLayoutView):
+            categories = [RoleCategory(name="Pings", roles={"News": 111})]
+
+        _Panel()
+        cls, ran = self._old_example()
+        reached = []
+
+        async def on_click(self, interaction):
+            reached.append(self.custom_id)
+
+        monkeypatch.setattr(_RoleToggleButton, "on_click", on_click)
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls, _RoleToggleButton)
+
+        await _click(bot, "roles:pings:111")
+
+        assert reached == ["roles:pings:111"]
+        assert ran == ["roles:pings:111"]
+
+
+# // ========================================( Template Groups and __init__ )======================================== // #
+
+
+class TestTemplateGroupsMatchInit:
+    """Every click builds ``cls(**groups)``, while the developer's own build names
+    its keywords, so a group ``__init__`` did not take built fine and failed
+    every click."""
+
+    def test_a_group_init_does_not_take_raises_when_the_class_is_defined(self, clean_registry):
+        with pytest.raises(
+            TypeError, match=r"takes no keyword 'ticket'; no group supplies 'channel_id'"
+        ):
+
+            class _Wrong(DynamicPersistentButton, template=r"w:(?P<ticket>[0-9]+)"):
+                def __init__(self, *, channel_id: int):
+                    super().__init__(discord.ui.Button(label="w", custom_id=f"w:{channel_id}"))
+
+        assert not any(key.endswith("_Wrong") for key in _dynamic_button_classes)
+
+    def test_a_required_parameter_no_group_supplies_raises(self, clean_registry):
+        with pytest.raises(TypeError, match=r"no group supplies 'b'"):
+
+            class _Missing(DynamicPersistentButton, template=r"m:(?P<a>[0-9]+)"):
+                def __init__(self, *, a: int, b: int):
+                    super().__init__(discord.ui.Button(label="m", custom_id=f"m:{a}"))
+
+    def test_a_class_with_no_init_of_its_own_raises(self, clean_registry):
+        with pytest.raises(TypeError, match=r"takes no keyword 'a'; no group supplies 'item'"):
+
+            class _NoInit(DynamicPersistentButton, template=r"ni:(?P<a>[0-9]+)"):
+                pass
+
+    def test_keyword_catch_alls_and_defaults_pass(self, clean_registry):
+        class _Any(DynamicPersistentButton, template=r"any:(?P<a>[0-9]+)"):
+            def __init__(self, **kwargs):
+                super().__init__(discord.ui.Button(label="a", custom_id=f"any:{kwargs['a']}"))
+
+        class _Default(DynamicPersistentButton, template=r"dflt:(?P<a>[0-9]+)"):
+            def __init__(self, *, a: int, label: str = "x"):
+                super().__init__(discord.ui.Button(label=label, custom_id=f"dflt:{a}"))
+
+        assert _Any(a=1).custom_id == "any:1"
+        assert _Default(a=1).custom_id == "dflt:1"
+
+    def test_an_override_of_from_custom_id_is_not_checked(self, clean_registry):
+        class _Own(DynamicPersistentButton, template=r"own:(?P<poll>[0-9]+)"):
+            def __init__(self, poll_id: int):
+                super().__init__(discord.ui.Button(label="o", custom_id=f"own:{poll_id}"))
+
+            @classmethod
+            async def from_custom_id(cls, interaction, item, match, /):
+                return cls(int(match["poll"]))
+
+        class _Inherits(_Own, template=r"inherits:(?P<poll>[0-9]+)"):
+            pass
+
+        assert f"{_Inherits.__module__}.{_Inherits.__qualname__}" in _dynamic_button_classes
+
+
+# // ========================================( Refused Clicks )======================================== // #
+
+
+class TestARefusedClickIsAnswered:
+    """discord.py leaves a click its button's ``interaction_check`` refused
+    unanswered, and the person saw "This interaction failed"."""
+
+    @staticmethod
+    def _staff(**settings):
+        ran = []
+
+        class _Staff(DynamicPersistentButton, template=r"staff:(?P<channel_id>[0-9]+)"):
+            auto_defer_delay = 0.05
+            allow = False
+            reply_itself = False
+            broken = False
+            slow = 0.0
+
+            def __init__(self, *, channel_id: int):
+                super().__init__(discord.ui.Button(label="s", custom_id=f"staff:{channel_id}"))
+
+            async def interaction_check(self, interaction):
+                cls = type(self)
+                if cls.slow:
+                    await asyncio.sleep(cls.slow)
+                if cls.broken:
+                    raise RuntimeError("check broke")
+                if cls.reply_itself:
+                    await interaction.response.send_message("Staff only.", ephemeral=True)
+                return cls.allow
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+                await self.respond(interaction, "Closing.", ephemeral=True)
+
+        for name, value in settings.items():
+            setattr(_Staff, name, value)
+        return _Staff, ran
+
+    async def _clicked(self, cls):
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+        return await _click(bot, "staff:9")
+
+    async def test_a_refused_click_gets_unauthorized_message(self, clean_registry):
+        cls, ran = self._staff()
+
+        interaction = await self._clicked(cls)
+
+        assert _replies(interaction) == ["You cannot interact with this."]
+        assert interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+        assert ran == []
+
+    async def test_none_acknowledges_with_no_reply(self, clean_registry):
+        cls, _ = self._staff(unauthorized_message=None)
+
+        interaction = await self._clicked(cls)
+
+        assert _replies(interaction) == []
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_an_on_unauthorized_override_answers_the_refusal(self, clean_registry):
+        """It was never called; the refusal always sent unauthorized_message."""
+        seen = []
+
+        async def on_unauthorized(self, interaction):
+            seen.append(self.custom_id)
+            await self.respond(interaction, "Ask a moderator.", ephemeral=True)
+
+        cls, ran = self._staff(on_unauthorized=on_unauthorized)
+
+        interaction = await self._clicked(cls)
+
+        assert seen == ["staff:9"]
+        assert _replies(interaction) == ["Ask a moderator."]
+        assert ran == []
+
+    async def test_an_override_that_sends_nothing_leaves_the_click_acknowledged(
+        self, clean_registry
+    ):
+        async def on_unauthorized(self, interaction):
+            return None
+
+        cls, _ = self._staff(on_unauthorized=on_unauthorized)
+
+        interaction = await self._clicked(cls)
+
+        assert _replies(interaction) == []
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_an_override_that_raises_is_logged_and_the_click_acknowledged(
+        self, clean_registry, caplog
+    ):
+        async def on_unauthorized(self, interaction):
+            raise RuntimeError("hook broke")
+
+        cls, _ = self._staff(on_unauthorized=on_unauthorized)
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            interaction = await self._clicked(cls)
+
+        interaction.response.defer.assert_awaited_once()
+        record = next(r for r in caplog.records if "on_unauthorized() of" in r.getMessage())
+        assert isinstance(record.exc_info[1], RuntimeError)
+
+    async def test_a_check_that_answered_gets_no_second_reply(self, clean_registry):
+        cls, _ = self._staff(reply_itself=True)
+
+        interaction = await self._clicked(cls)
+
+        assert _replies(interaction) == ["Staff only."]
+
+    async def test_a_check_calling_super_answers_once(self, clean_registry):
+        base, _ = self._staff(unauthorized_message="Only staff.")
+
+        class _Senior(base, template=r"senior:(?P<channel_id>[0-9]+)"):
+            def __init__(self, *, channel_id: int):
+                DynamicPersistentButton.__init__(
+                    self, discord.ui.Button(label="s", custom_id=f"senior:{channel_id}")
+                )
+
+            async def interaction_check(self, interaction):
+                return await super().interaction_check(interaction)
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(_Senior)
+        interaction = await _click(bot, "senior:9")
+
+        assert _replies(interaction) == ["Only staff."]
+
+    async def test_a_check_chain_arms_one_timer(self, clean_registry):
+        # Each wrapper in a super() chain arming its own timer left the
+        # outer one's without a reference, running after the click ended.
+        base, _ = self._staff(allow=True)
+        armed = []
+
+        class _Senior(base, template=r"senior:(?P<channel_id>[0-9]+)"):
+            def __init__(self, *, channel_id: int):
+                DynamicPersistentButton.__init__(
+                    self, discord.ui.Button(label="s", custom_id=f"senior:{channel_id}")
+                )
+
+            async def interaction_check(self, interaction):
+                return await super().interaction_check(interaction)
+
+            def _auto_defer_timer(self, interaction):
+                armed.append(interaction)
+                return base._auto_defer_timer(self, interaction)
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(_Senior)
+        await _click(bot, "senior:9")
+
+        assert len(armed) == 1
+
+    async def test_a_check_that_raises_is_logged_and_acknowledged(self, clean_registry, caplog):
+        caplog.set_level(logging.ERROR, logger="cascadeui")
+        cls, ran = self._staff(broken=True)
+
+        interaction = await self._clicked(cls)
+
+        assert ran == []
+        assert _replies(interaction) == []
+        interaction.response.defer.assert_awaited_once()
+        assert any(
+            "interaction_check() of _Staff raised" in r.getMessage() and r.exc_info
+            for r in caplog.records
+        )
+
+    async def test_the_timer_counts_from_the_check(self, clean_registry):
+        # The 3 seconds count from the click; a timer armed only once the
+        # callback starts lands late behind a slow check.
+        cls, ran = self._staff(allow=True, slow=0.15)
+        seen = []
+        original = cls.interaction_check
+
+        async def watching(self, interaction):
+            allowed = await original(self, interaction)
+            seen.append(interaction.response.defer.await_count)
+            return allowed
+
+        cls.interaction_check = watching
+
+        interaction = await self._clicked(cls)
+
+        assert seen == [1]
+        assert ran == ["staff:9"]
+        assert _replies(interaction) == ["Closing."]
+
+    async def test_a_plain_def_check_and_build_work(self, clean_registry):
+        # discord.py awaits both, so a plain def refused every click (the
+        # check) or failed it (the build).
+        ran = []
+
+        class _Plain(DynamicPersistentButton, template=r"plain:(?P<n>[0-9]+)"):
+            allow = True
+
+            def __init__(self, n):
+                super().__init__(discord.ui.Button(label="p", custom_id=f"plain:{n}"))
+
+            @classmethod
+            def from_custom_id(cls, interaction, item, match, /):
+                return cls(int(match["n"]))
+
+            def interaction_check(self, interaction):
+                return type(self).allow
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(_Plain)
+        await _click(bot, "plain:4")
+        _Plain.allow = False
+        refused = await _click(bot, "plain:4")
+
+        assert ran == ["plain:4"]
+        assert _replies(refused) == ["You cannot interact with this."]
+
+    async def test_an_allowed_click_runs_once(self, clean_registry):
+        cls, ran = self._staff(allow=True)
+
+        interaction = await self._clicked(cls)
+
+        assert ran == ["staff:9"]
+        assert _replies(interaction) == ["Closing."]
+
+    async def test_an_allowed_click_arms_one_timer(self, clean_registry):
+        base, _ = self._staff(allow=True)
+        armed = []
+
+        class _Counted(base, template=r"counted:(?P<channel_id>[0-9]+)"):
+            def __init__(self, *, channel_id: int):
+                DynamicPersistentButton.__init__(
+                    self, discord.ui.Button(label="c", custom_id=f"counted:{channel_id}")
+                )
+
+            # Counted when the timer is made: one cancelled before its first
+            # step never runs its body.
+            def _auto_defer_timer(self, interaction):
+                armed.append(interaction)
+                return base._auto_defer_timer(self, interaction)
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(_Counted)
+        await _click(bot, "counted:9")
+
+        assert len(armed) == 1

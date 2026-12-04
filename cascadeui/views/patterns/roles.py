@@ -1,21 +1,31 @@
 # // ========================================( Modules )======================================== // #
 
 
+import asyncio
+import inspect
 import logging
 from typing import ClassVar, Dict, List, Optional, Union
 
 import discord
 from discord.ui import ActionRow, Container, TextDisplay
 
-from ...components.base import DynamicPersistentButton
+from ...components.base import (
+    DynamicPersistentButton,
+    _check_button_styles,
+    _other_class_matching,
+)
 from ...components.patterns.v2 import card, divider
-from ...components.types import EmojiInput
+from ...components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
+from ...state.singleton import get_store
+from ...utils.deprecation import REMOVED_IN, _in_library, warn_deprecated
+from ...utils.guards import _ACTION_ROW_MAX_ITEMS, _check_button_label, _check_emoji, _is_blank
 from ...utils.hooks import await_maybe, is_async_callable
 from ...utils.responses import DISCORD_CALL_ERRORS, describe_discord_error, respond_safe
-from ...utils.strings import slugify
-from ..layout import StatefulLayoutView
+from ...utils.tasks import _acquires_at_once, _destroyed
+from ..base import _library_load
+from ..layout import StatefulLayoutView, count_components
 from ..persistent import _PersistentMixin
-from .types import RoleCategory
+from .types import _ROLE_SLUG_PATTERN, RoleCategory
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +43,60 @@ _role_category_registry: Dict[str, RoleCategory] = {}
 # independently if the shape ever needs to diverge.
 _role_view_class_registry: Dict[str, type] = {}
 
-# (member id, role id) for each role click being handled.
-_role_clicks_in_flight: set = set()
+# (member id, role id) -> the task handling that member's click on that role.
+_role_clicks_in_flight: Dict[tuple, asyncio.Task] = {}
+
+# (member id, category slug) -> (loop, lock): a member's clicks in one category
+# take turns, the lock bound to the loop it was made on.
+_role_category_turns: Dict[tuple, tuple] = {}
+
+# The on_role_* hooks the click calls on the class, and the format hooks the
+# default card calls on the class.
+_ROLE_EVENT_HOOKS = (
+    "on_role_assigned",
+    "on_role_removed",
+    "on_role_swap",
+    "on_role_required_block",
+    "on_role_error",
+)
+_ROLE_FORMAT_HOOKS = (
+    "format_category_title",
+    "format_category_hint",
+    "format_button_label",
+    "format_button_style",
+    "format_button_emoji",
+)
 
 
-def _category_slug(name: str) -> str:
-    """Normalize a category name to a custom_id-safe slug."""
-    return slugify(name)
+def _still_running(task: Optional[asyncio.Task]) -> bool:
+    """Whether a recorded click is still being handled: a click destroyed with
+    its loop runs no cleanup, so its record would otherwise hold for good."""
+    return task is not None and not task.done() and not task.get_loop().is_closed()
+
+
+def _category_turn(key: tuple) -> asyncio.Lock:
+    """The lock a member's clicks in one category take turns on."""
+    loop = asyncio.get_running_loop()
+    held = _role_category_turns.get(key)
+    if held is None or held[0] is not loop:
+        held = _role_category_turns[key] = (loop, asyncio.Lock())
+    return held[1]
+
+
+def _panel_class(interaction: discord.Interaction, registered: type) -> type:
+    """The class of the live panel a click came from, when it is ``registered`` or a subclass.
+
+    A subclass inherits its parent's categories, which the registry files under
+    the parent, so a click on the subclass's panel would otherwise run the
+    parent's replies and hooks.
+    """
+    message_id = getattr(getattr(interaction, "message", None), "id", None)
+    if message_id is None:
+        return registered
+    for view in get_store()._views_showing((message_id,)):
+        if issubclass(type(view), registered):
+            return type(view)
+    return registered
 
 
 # // ========================================( Role Toggle Button )======================================== // #
@@ -47,7 +104,7 @@ def _category_slug(name: str) -> str:
 
 class _RoleToggleButton(
     DynamicPersistentButton,
-    template=r"roles:(?P<category_slug>[a-z0-9_\-]+):(?P<role_id>[0-9]+)",
+    template=rf"roles:(?P<category_slug>{_ROLE_SLUG_PATTERN}):(?P<role_id>[0-9]+)",
 ):
     """Internal dynamic button that routes role-toggle clicks.
 
@@ -72,7 +129,7 @@ class _RoleToggleButton(
     ):
         custom_id = f"roles:{category_slug}:{role_id}"
         button = discord.ui.Button(
-            label=label or category_slug,
+            label=label or None,
             custom_id=custom_id,
             style=style or discord.ButtonStyle.secondary,
             emoji=emoji,
@@ -81,15 +138,29 @@ class _RoleToggleButton(
         self.category_slug = category_slug
         self.role_id = role_id
 
+    async def callback(self, interaction: discord.Interaction) -> None:
+        # An id no roles panel registered that another class's template also
+        # matches is that class's: discord.py sends it the same click, and an
+        # answer here would take the reply it owes.
+        if self.category_slug not in _role_category_registry:
+            owner = _other_class_matching(type(self), self.custom_id)
+            if owner is not None:
+                logger.debug(
+                    f"Left a click on {self.custom_id!r} to {owner.__name__}: "
+                    f"no roles panel registered {self.category_slug!r}"
+                )
+                return
+        await super().callback(interaction)
+
     async def on_click(self, interaction: discord.Interaction) -> None:
         category = _role_category_registry.get(self.category_slug)
         view_class = _role_view_class_registry.get(self.category_slug)
 
         if category is None or view_class is None:
             # Stale button click against a slug that is no longer
-            # registered -- usually a code reload dropped the category.
+            # registered (usually a code reload dropped the category).
             # Log and ack the interaction so the user does not see a
-            # Discord "interaction failed" toast.
+            # Discord "didn't respond in time" error.
             logger.warning(
                 f"_RoleToggleButton click with unknown slug {self.category_slug!r}; "
                 f"panel state out of sync with code"
@@ -105,17 +176,32 @@ class _RoleToggleButton(
         # click sent before the first lands would repeat or undo that change. It
         # is dropped like a toggle's double-click; the trailing ack answers it.
         clicking = (interaction.user.id, self.role_id)
-        if clicking in _role_clicks_in_flight:
+        if _still_running(_role_clicks_in_flight.get(clicking)):
             logger.debug(
                 f"Dropped a click on {view_class.__name__} ({self.custom_id!r}): the same "
                 f"role is still being toggled for this member"
             )
             return
-        _role_clicks_in_flight.add(clicking)
+        _role_clicks_in_flight[clicking] = asyncio.current_task()
+        # Clicks on different roles of one category take turns, so the exclusive
+        # and required rules see each change; one that waited reads the member's
+        # roles again, since the ones its interaction carries are out of date.
+        turn_key = (interaction.user.id, self.category_slug)
+        turn = _category_turn(turn_key)
+        waited = not _acquires_at_once(turn)
         try:
-            await view_class._handle_role_click(interaction, category, self.role_id)
+            async with turn:
+                await _panel_class(interaction, view_class)._handle_role_click(
+                    interaction, category, self.role_id, read_member=waited
+                )
         finally:
-            _role_clicks_in_flight.discard(clicking)
+            if _destroyed():
+                raise
+            _role_clicks_in_flight.pop(clicking, None)
+            # A click still in line keeps the turn, or one arriving after this
+            # would make a turn of its own and run beside it.
+            if _acquires_at_once(turn):
+                _role_category_turns.pop(turn_key, None)
 
 
 # // ========================================( Shared Mixin )======================================== // #
@@ -143,9 +229,9 @@ class _BaseRolesMixin:
     normally.
     """
 
-    # Declared by concrete subclasses. Empty list on the base is the
-    # abstract default; the pattern validates at __init_subclass__ time
-    # that non-base subclasses have at least one category.
+    _SYNC_HOOKS: ClassVar[tuple] = ("build_category_card",)
+
+    # Declared by concrete subclasses; a panel built with none raises.
     categories: ClassVar[List[RoleCategory]] = []
 
     # === Heading ===
@@ -206,26 +292,23 @@ class _BaseRolesMixin:
 
     # === Registration ===
 
-    def __init_subclass__(cls, **kwargs):
-        """Register each category's slug against this view class.
+    @classmethod
+    def _validate_class_attributes(cls) -> None:
+        """Definition-time checks for the format hooks and ``categories``.
 
-        Collision policy: if the same slug is already registered under a
-        different class path (module + qualname), raise ``ValueError``.
-        Same path re-registration is a hot reload -- overwrite silently.
+        Collision policy: a slug already registered under a different class
+        path (module + qualname) raises ``ValueError``, as do two categories
+        of one class sharing a slug, since a role button finds its category
+        by slug. Same path re-registration is a hot reload and overwrites.
         """
-        super().__init_subclass__(**kwargs)
+        super()._validate_class_attributes()
 
         # build_ui is synchronous and runs from __init__, so an async hook would
         # put a coroutine in the card text or a label, pass the validator, and
         # fail at send as unserializable JSON naming neither hook nor class.
-        for name in (
-            "format_category_title",
-            "format_category_hint",
-            "format_button_label",
-            "format_button_style",
-            "format_button_emoji",
-        ):
-            hook = cls.__dict__.get(name)
+        declared = cls._declarations()
+        for name in _ROLE_FORMAT_HOOKS:
+            hook = declared.get(name)
             if hook is not None and is_async_callable(hook):
                 raise TypeError(
                     f"{cls.__name__}.{name} must be synchronous; the role card and "
@@ -235,42 +318,95 @@ class _BaseRolesMixin:
                     f"\n  Fix: keep it a plain def. Resolve anything that needs "
                     f"awaiting in on_load and read the result here."
                 )
+        # The click and the default card call these on the class (a role button
+        # has no panel instance), so a plain function would take its first
+        # argument as self. A format hook is called that way only while the
+        # card is the library's.
+        on_class = {
+            name: "a role button's click has no panel instance in hand"
+            for name in _ROLE_EVENT_HOOKS
+        }
+        if "build_category_card" not in declared:
+            on_class.update(
+                {name: "the role card is built on the class" for name in _ROLE_FORMAT_HOOKS}
+            )
+        for name, reason in on_class.items():
+            if inspect.isfunction(declared.get(name)):
+                raise TypeError(
+                    f"{cls.__name__}.{name} is a plain method, and the library calls it "
+                    f"as cls.{name}(...), since {reason}, so its first argument would "
+                    f"land in self."
+                    f"\n  Fix: put @classmethod above it, with cls as its first parameter."
+                )
 
-        own_categories = cls.__dict__.get("categories")
+        own_categories = declared.get("categories")
         if not own_categories:
-            # Intermediate mixin subclasses (RolesLayoutView itself,
-            # PersistentRolesLayoutView itself) inherit categories=[];
-            # only user subclasses declaring their own list register.
             return
 
         new_path = f"{cls.__module__}.{cls.__qualname__}"
+        own_slugs: Dict[str, RoleCategory] = {}
         for category in own_categories:
             if not isinstance(category, RoleCategory):
                 raise TypeError(
                     f"{cls.__name__}.categories entries must be RoleCategory "
                     f"instances (got {type(category).__name__})"
                 )
-            if len(category.roles) > 5:
+            if len(category.roles) > _ACTION_ROW_MAX_ITEMS:
                 raise ValueError(
                     f"{cls.__name__}.categories: RoleCategory {category.name!r} has "
                     f"{len(category.roles)} roles, but a category renders as one "
-                    f"ActionRow, which holds at most 5 buttons. Split it across "
+                    f"ActionRow, which holds at most {_ACTION_ROW_MAX_ITEMS} buttons. Split it across "
                     f"multiple categories."
                 )
-            slug = _category_slug(category.name)
+            slug = category._slug()
             existing_cls = _role_view_class_registry.get(slug)
             if existing_cls is not None and existing_cls is not cls:
                 existing_path = f"{existing_cls.__module__}.{existing_cls.__qualname__}"
                 if existing_path != new_path:
                     raise ValueError(
-                        f"RoleCategory name collision: {category.name!r} "
+                        f"RoleCategory slug collision: {category.name!r} "
                         f"(slug {slug!r}) is declared on both "
-                        f"{existing_path} and {new_path}. Category names "
-                        f"must be globally unique across every "
-                        f"RolesLayoutView subclass in the process."
+                        f"{existing_path} and {new_path}. A category's slug "
+                        f"must be unique across every RolesLayoutView subclass "
+                        f"in the process.\n"
+                        f"  Fix: give one of them a key= of its own, or rename it."
                     )
+            if slug in own_slugs:
+                raise ValueError(
+                    f"{cls.__name__}.categories: {own_slugs[slug].name!r} and "
+                    f"{category.name!r} share the slug {slug!r}, which a role button "
+                    f"names to find its category, so every click on the first one's "
+                    f"buttons would reach the second and be refused. The slug is the "
+                    f"category's key, or one made from its name that keeps only a-z "
+                    f"and 0-9, lowercased, with other runs as '_'."
+                    f"\n  Fix: give one a key= of its own, or rename one so the two "
+                    f"differ in letters or digits."
+                )
+            own_slugs[slug] = category
+
+    def __init_subclass__(cls, **kwargs):
+        """Register each category's slug against this view class.
+
+        The checks run in ``_validate_class_attributes``, before the base
+        class registers anything, so a refused class is never registered.
+        """
+        super().__init_subclass__(**kwargs)
+        # A plain subclass of this mixin is not a view and takes no clicks; its
+        # categories register with the view class that lists it as a mixin.
+        if not issubclass(cls, StatefulLayoutView):
+            return
+        for category in cls._declarations().get("categories") or ():
+            slug = category._slug()
             _role_category_registry[slug] = category
             _role_view_class_registry[slug] = cls
+        if not _in_library(cls.__module__):
+            base = next(k for k in cls.__mro__[1:] if _in_library(k.__module__))
+            warn_deprecated(
+                f"{cls.__qualname__} subclasses {base.__name__}, which is deprecated and will "
+                f"be removed in {REMOVED_IN}: build the panel from a PersistentLayoutView whose "
+                f"buttons add or remove the role in their callback (a DynamicPersistentButton "
+                f"keeps working after a restart)."
+            )
 
     # === Format hooks (all classmethods; override for custom rendering) ===
 
@@ -339,16 +475,35 @@ class _BaseRolesMixin:
 
         items.append(divider())
 
-        slug = _category_slug(category.name)
+        slug = category._slug()
         buttons = []
         for role_name, role_id in category.roles.items():
+            style = cls.format_button_style(role_name, role_id, category)
+            _check_button_styles(cls.__name__, **{"format_button_style()": style})
+            label = cls.format_button_label(role_name, role_id, category)
+            emoji = cls.format_button_emoji(role_name, role_id, category)
+            if (not label or _is_blank(label)) and (not emoji or _is_blank(emoji)):
+                raise ValueError(
+                    f"{cls.__name__}: the button for {role_name!r} in {category.name!r} has "
+                    f"neither a label nor an emoji, and Discord refuses a button that shows "
+                    f"nothing.\n  Fix: return text from format_button_label(), or an emoji "
+                    f"from format_button_emoji() for a button that shows only the emoji."
+                )
+            _check_emoji(
+                f"{cls.__name__}.format_button_emoji() for {role_name!r} in {category.name!r}",
+                emoji,
+            )
+            _check_button_label(
+                f"{cls.__name__}.format_button_label() for {role_name!r} in {category.name!r}",
+                label,
+            )
             buttons.append(
                 _RoleToggleButton(
                     category_slug=slug,
                     role_id=role_id,
-                    label=cls.format_button_label(role_name, role_id, category),
-                    style=cls.format_button_style(role_name, role_id, category),
-                    emoji=cls.format_button_emoji(role_name, role_id, category),
+                    label=label,
+                    style=style,
+                    emoji=emoji,
                 )
             )
         items.append(ActionRow(*buttons))
@@ -363,12 +518,15 @@ class _BaseRolesMixin:
         interaction: discord.Interaction,
         category: RoleCategory,
         role_id: int,
+        *,
+        read_member: bool = False,
     ) -> None:
         """Apply cardinality, mutate roles, dispatch the right hook.
 
         Internal entry point called by ``_RoleToggleButton.on_click``.
         Users override the individual ``on_role_*`` hooks rather than
-        this method.
+        this method. ``read_member`` fetches the member's roles from Discord
+        instead of trusting the ones the interaction carries.
         """
         guild = interaction.guild
         if guild is None:
@@ -376,6 +534,16 @@ class _BaseRolesMixin:
             return
 
         member = interaction.user
+        if read_member:
+            try:
+                member = await guild.fetch_member(member.id)
+            except DISCORD_CALL_ERRORS as exc:
+                logger.warning(
+                    f"Could not read {member}'s roles before a role click: "
+                    f"{describe_discord_error(exc)}"
+                )
+                await await_maybe(cls.on_role_error(interaction, exc))
+                return
         role = guild.get_role(role_id)
         if role is None:
             await await_maybe(
@@ -412,9 +580,11 @@ class _BaseRolesMixin:
                     roles_removed = [
                         r for r in member.roles if r.id in category_role_ids and r.id != role.id
                     ]
-                    if roles_removed:
-                        await member.remove_roles(*roles_removed, reason="Role panel swap")
+                # The new role goes on first: when Discord refuses it (a role
+                # above the bot's), the member keeps the one they had.
                 await member.add_roles(role, reason="Role panel toggle")
+                if roles_removed:
+                    await member.remove_roles(*roles_removed, reason="Role panel swap")
         except discord.Forbidden as exc:
             logger.warning(
                 f"Missing permission to toggle role {role.name!r} for " f"{member}: {exc}"
@@ -546,8 +716,8 @@ class RolesLayoutView(_BaseRolesMixin, StatefulLayoutView):
         view = MyRoles(context=ctx)
         await view.send()
 
-    See :doc:`/guide/patterns` for customization options (hint strings,
-    response messages, button emoji/style hooks).
+    The Roles guide page covers customization (hint strings, response
+    messages, button emoji and style hooks).
     """
 
     owner_only = False
@@ -555,11 +725,18 @@ class RolesLayoutView(_BaseRolesMixin, StatefulLayoutView):
     state_scope = None
 
     def __init__(self, *args, **kwargs):
+        if not self.categories:
+            raise ValueError(
+                f"{type(self).__name__} has no categories, so its panel would show a "
+                f"heading with nothing to click.\n  Fix: list at least one RoleCategory "
+                f"in the class body's categories."
+            )
         super().__init__(*args, **kwargs)
         self._build_ui_sync()
         # Stamped here as well as in build_ui(), which an override may replace.
         self._heading_built_for = (self.title, self.subtitle)
 
+    @_library_load
     async def on_load(self) -> None:
         """Rebuild before a render when ``title`` or ``subtitle`` was set on
         the instance after the panel was built, so the first message shows it."""
@@ -576,7 +753,19 @@ class RolesLayoutView(_BaseRolesMixin, StatefulLayoutView):
         self._heading_built_for = (self.title, self.subtitle)
 
         for category in self.categories:
-            self.add_item(self.build_category_card(category))
+            card = self.build_category_card(category)
+            needed = count_components(card)
+            if self.total_components + needed > MAX_MESSAGE_COMPONENTS:
+                raise ValueError(
+                    f"{type(self).__name__}: the {category.name!r} category does not fit in "
+                    f"one message. Discord takes at most {MAX_MESSAGE_COMPONENTS} components, "
+                    f"one for each card, text line, divider, button row, and button; the "
+                    f"panel holds {self.total_components} before this category and its card "
+                    f"needs {needed}.\n  Fix: move some categories to a second panel class, "
+                    f"or leave out descriptions or set the class's hint_* attributes to None; "
+                    f"each saves one component on every card that shows it."
+                )
+            self.add_item(card)
 
         # Restore the navigation back button if push() added one.
         self._restore_navigation_artifacts()

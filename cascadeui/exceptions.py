@@ -5,10 +5,12 @@ Public API. Canonical import paths::
     from cascadeui import InstanceLimitError
     from cascadeui import PersistenceError, PersistenceInitError
 
-Runtime conditions that callers branch on programmatically live here.
-Input-validation errors raise stdlib ``TypeError`` / ``ValueError`` and
-are not part of this module.
+Runtime conditions that callers branch on programmatically live here, with
+the warning category a suite filters. Input-validation errors raise stdlib
+``TypeError`` / ``ValueError`` and are not part of this module.
 """
+
+from typing import Optional
 
 # // ========================================( View Exceptions )======================================== // #
 
@@ -16,31 +18,32 @@ are not part of this module.
 class InstanceLimitError(Exception):
     """Raised when an instance limit blocks a view from opening.
 
-    Fires from ``send()`` under ``instance_policy="reject"`` and from
-    ``register_participant()`` when the joining user already occupies a
-    slot in another view of the same type.
+    ``send()`` builds one when the limit refuses the view (under
+    ``instance_policy="reject"``, or under ``"replace"`` when too few views
+    can be replaced), and ``register_participant()`` builds one when the
+    joining user already fills the limit in other views of the class. Both
+    hand it to ``on_instance_limit()``, whose default replies on the view's
+    interaction or command and raises it only when the view has neither.
 
-    The :attr:`default_message` property holds a pre-formatted rejection
-    string that omits internal class names::
+    The :attr:`default_message` property holds a rejection worded for the
+    person refused, naming no class::
 
-        try:
-            await view.send()
-        except InstanceLimitError as e:
-            await ctx.send(e.default_message, ephemeral=True)
+        async def on_instance_limit(self, error):
+            await self.respond(self.interaction, error.default_message, ephemeral=True)
     """
 
     def __init__(
         self,
         view_type: str,
         limit: int,
-        blocked_user_id: int = None,
-        scope: str = None,
+        blocked_user_id: Optional[int] = None,
+        scope: Optional[str] = None,
     ):
         self.view_type = view_type
         self.limit = limit
         self.blocked_user_id = blocked_user_id
         self.scope = scope
-        super().__init__(f"Session limit ({limit}) reached for {view_type}.")
+        super().__init__(f"Instance limit ({limit}) reached for {view_type}.")
 
     @property
     def default_message(self) -> str:
@@ -67,6 +70,39 @@ class InstanceLimitError(Exception):
             return "You already have one of these open. Close it first."
         return f"You can only have {self.limit} of these open at once."
 
+    def _about_another(self, reader_id: Optional[int]) -> Optional[str]:
+        """The rejection naming the refused player, for a reply ``reader_id`` reads.
+
+        ``None`` unless the refused player is someone other than the reader:
+        a ``send()`` registering the players it lists answers its sender, who
+        must not be told they are the one taking part.
+        """
+        blocked = self.blocked_user_id
+        if blocked is None or reader_id is None or reader_id == blocked:
+            return None
+        if self.limit == 1:
+            return f"<@{blocked}> is already taking part in one of these."
+        return f"<@{blocked}> can only take part in {self.limit} of these at once."
+
+
+# // ========================================( Class Definition Warnings )======================================== // #
+
+
+class PrivateNameWarning(UserWarning):
+    """Issued when a class defines a name its CascadeUI or discord.py base uses privately.
+
+    The class still works while the private method keeps the shape it has
+    today, which any 4.x release (or any discord.py release, for its own
+    names) can change. A replacement of a CascadeUI name the library could
+    never call, such as an ``async def`` where the library calls a plain
+    method, raises ``TypeError`` instead. A discord.py name in such a shape
+    still warns, and the message says the class does not work with the
+    discord.py installed. A suite that replaces one on purpose filters this
+    category::
+
+        warnings.filterwarnings("ignore", category=PrivateNameWarning)
+    """
+
 
 # // ========================================( Persistence Exceptions )======================================== // #
 
@@ -81,40 +117,44 @@ class PersistenceError(Exception):
 
 
 class PersistenceConfigError(PersistenceError):
-    """Raised when persistence configuration is invalid at setup time.
+    """Raised when persistence is configured against a backend that cannot serve it.
 
-    Fires when a namespace config requires a capability the chosen
-    backend does not declare (e.g. an ``ApplicationPersistence`` slot
-    policy carrying a TTL against a backend missing
-    ``Capability.TTL_INDEX``) or when incompatible options are
-    combined.
+    Fires when a namespace config (``RegistryPersistence``,
+    ``ApplicationPersistence``) or ``register_slot_policy()`` needs a
+    capability the backend does not declare, such as a persistent slot
+    policy with ``ttl_days`` against a backend without
+    ``Capability.TTL_INDEX``, and at setup when a pending schema migration
+    needs a backend declaring neither ``Capability.OPEN_ROWS`` nor
+    ``Capability.RAW_SQL``.
     """
 
 
 class PersistenceInitError(PersistenceError):
     """Raised when a backend fails to initialize during setup.
 
-    Wraps connection failures, table-creation errors, and permission
-    problems surfaced by ``backend.initialize()``. Prevents the bot
-    from starting against an unhealthy persistence layer.
+    Wraps the error ``backend.initialize()`` raised (a connection,
+    table-creation, or permission failure), which is its ``__cause__``.
+    Also raised when no backend is configured and the default
+    ``SQLiteBackend`` needs ``aiosqlite``, which is not installed.
     """
 
 
 class PersistenceSchemaError(PersistenceError):
-    """Raised when on-disk schema is incompatible with the library.
+    """Raised at setup when the stored schema cannot be brought up to date.
 
-    Fires in two situations: a migrator fails mid-run (leaving the
-    schema partially upgraded), or the on-disk schema version is
-    higher than the library's current version (the database was
-    written by a newer CascadeUI release).
+    Fires when the stored schema is newer than the library, when a
+    migration step has no migrator, when a migrator raises, and when
+    renaming a table from its unprefixed name fails. A failed migrator or
+    rename leaves the database as it was, and the step runs again on the
+    next start.
     """
 
 
 class PersistenceRehydrateError(PersistenceError):
-    """Raised when rehydrate cannot restore state from the backend.
+    """Raised at setup when stored state cannot be read back.
 
-    Fires when a persisted JSON blob is corrupted, a required row is
-    malformed, or the backend returns unexpected shape during the
-    rehydrate phase of ``PersistenceMiddleware.initialize``. Per-view
-    re-attachment failures do NOT raise this; they are logged and skipped.
+    Fires when reading the registry or the application slots fails, or
+    when a stored slot payload is not valid JSON. A registry row that
+    cannot be restored does not raise this: it is skipped and listed
+    under ``failed`` in the reattach summary.
     """

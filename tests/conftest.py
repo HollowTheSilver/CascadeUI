@@ -1,5 +1,6 @@
 """Shared fixtures for CascadeUI tests."""
 
+import asyncio
 import os
 
 import pytest
@@ -24,23 +25,119 @@ def reset_state_store():
     singleton._store_instance = None
 
 
+# Longer than the library's own holds on a cancel (5s), so a task that holds
+# one still stops inside the bound.
+_LEFTOVER_STOP_SECONDS = 10.0
+
+
+def _waiting_at(task):
+    """Where a task is suspended: each coroutine it is awaiting, outermost first."""
+    places = []
+    coro = task.get_coro()
+    while coro is not None:
+        frame = getattr(coro, "cr_frame", None) or getattr(coro, "gi_frame", None)
+        if frame is not None:
+            code = frame.f_code
+            places.append(f"{getattr(code, 'co_qualname', code.co_name)}:{frame.f_lineno}")
+        coro = getattr(coro, "cr_await", None) or getattr(coro, "gi_yieldfrom", None)
+    return " -> ".join(places) or repr(task)
+
+
+@pytest.fixture(autouse=True)
+async def cancel_leftover_tasks(monkeypatch):
+    """Cancel every task a test leaves running and wait for it to stop, as ``asyncio.run`` does.
+
+    Left pending, a task is destroyed with the test's event loop: asyncio
+    logs it, and one that never started also warns that its coroutine was
+    never awaited, from whichever later test the garbage collector reaches
+    it in. A task a cancel starts (a close the library resumes on a task of
+    its own) is work meant to finish, so it is waited for rather than
+    cancelled. A task that raises once cancelled, or does not stop within
+    the bound, fails the test that left it, as a bot's exit would report it.
+    ``monkeypatch`` is requested so that it tears down after this fixture:
+    the tasks stop under the patches their test applied.
+    """
+    yield
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    deadline = loop.time() + _LEFTOVER_STOP_SECONDS
+    seen = set()
+    pending = set()
+    cancelling = True
+    while True:
+        new = {task for task in asyncio.all_tasks() if task is not current and not task.done()}
+        new -= seen
+        if not new:
+            break
+        seen |= new
+        if cancelling:
+            for task in new:
+                task.cancel()
+            cancelling = False
+        _, pending = await asyncio.wait(new, timeout=max(0.0, deadline - loop.time()))
+        if pending:
+            break
+    stuck = [_waiting_at(task) for task in pending]
+    raised = [
+        task.exception()
+        for task in seen
+        if task.done() and not task.cancelled() and task.exception() is not None
+    ]
+    if stuck or raised:
+        pytest.fail(f"Tasks left running did not stop cleanly: stuck={stuck!r}, raised={raised!r}")
+
+
+# // ========================================( Eager tasks )======================================== // #
+
+
+# The CI eager job sets CASCADEUI_EAGER_TASKS: every event loop the run creates
+# starts a task's body inside create_task (asyncio.eager_task_factory), where
+# code that records a task after creating it reads the record before it exists.
+EAGER_TASKS = bool(os.environ.get("CASCADEUI_EAGER_TASKS"))
+
+if EAGER_TASKS and hasattr(asyncio, "eager_task_factory"):
+    import asyncio.base_events as _base_events
+
+    _plain_loop_init = _base_events.BaseEventLoop.__init__
+
+    def _eager_loop_init(self, *args, **kwargs):
+        _plain_loop_init(self, *args, **kwargs)
+        self.set_task_factory(asyncio.eager_task_factory)
+
+    _base_events.BaseEventLoop.__init__ = _eager_loop_init
+
+
+def pytest_configure(config):
+    if EAGER_TASKS and not hasattr(asyncio, "eager_task_factory"):
+        raise pytest.UsageError("CASCADEUI_EAGER_TASKS needs Python 3.12 or later.")
+
+
 # // ========================================( PostgresBackend fixtures )======================================== // #
 
 
 # Every Postgres test skips when its imports or Docker are missing, so a
 # broken probe would pass the CI postgres job with nothing run. That job
-# sets CASCADEUI_REQUIRE_POSTGRES, and a run with no Postgres test passed
-# then fails.
+# sets CASCADEUI_REQUIRE_POSTGRES, and a run in which no test that sets the
+# container up passed then fails. Counted by what a test reaches, not by its
+# name: about fifteen Postgres tests construct the backend without Docker.
 _postgres_tests_passed = 0
+_REACHES_POSTGRES = "cascadeui_reaches_postgres"
 
 
 def pytest_runtest_logreport(report):
     global _postgres_tests_passed
-    if report.when == "call" and report.passed and "postgres" in report.nodeid.lower():
+    if report.when != "call" or not report.passed:
+        return
+    # The property rides on the report, which is all the xdist controller sees.
+    if any(name == _REACHES_POSTGRES for name, _ in report.user_properties):
         _postgres_tests_passed += 1
 
 
 def pytest_sessionfinish(session, exitstatus):
+    # A pytest-xdist worker sees only its own tests; the controller, which
+    # receives every worker's reports, decides.
+    if hasattr(session.config, "workerinput"):
+        return
     if os.environ.get("CASCADEUI_REQUIRE_POSTGRES") and not _postgres_tests_passed:
         print("\nCASCADEUI_REQUIRE_POSTGRES is set and no Postgres test passed.")
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
@@ -60,8 +157,69 @@ except ImportError:
     PostgresContainer = None  # type: ignore[assignment,misc]
 
 
+_POSTGRES_GROUP = "postgres"
+
+# The test being set up, which the container fixture checks for the group.
+_running_test = None
+
+
+def _reaches_postgres(item):
+    """Whether a test names the container fixture or takes a PostgresBackend parameter."""
+    if "postgres_container" in getattr(item, "fixturenames", ()):
+        return True
+    callspec = getattr(item, "callspec", None)
+    return callspec is not None and "PostgresBackend" in callspec.params.values()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    # The container is session-scoped, so each pytest-xdist worker would start
+    # its own. One group puts every test that uses it on one worker under
+    # --dist loadgroup; without xdist the marker is not registered and not added.
+    # First, because xdist reads the group into each test's id in its own hook.
+    if not config.pluginmanager.hasplugin("xdist"):
+        return
+    for item in items:
+        if _reaches_postgres(item):
+            item.add_marker(pytest.mark.xdist_group(_POSTGRES_GROUP))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    global _running_test
+    _running_test = item
+    # A test that reaches the container skips when it cannot start, so one
+    # that passes with this property ran against Postgres.
+    if _reaches_postgres(item):
+        item.user_properties.append((_REACHES_POSTGRES, True))
+
+
+def _refuse_a_second_container(config):
+    """Fail a test outside the group that would start a container on its own worker.
+
+    A test reaching the container through a route ``_reaches_postgres`` does
+    not see would otherwise start one more container per worker, which slows
+    every Postgres setup and resets connections under load.
+    """
+    # A worker reads its own dist as "no"; xdist records the group mode apart.
+    if not hasattr(config, "workerinput") or not config.getoption("loadgroup", False):
+        return
+    test = _running_test
+    if test is None:
+        return
+    marker = test.get_closest_marker("xdist_group")
+    if marker is None or marker.args[:1] != (_POSTGRES_GROUP,):
+        pytest.fail(
+            f"{test.nodeid} reaches the Postgres container outside the "
+            f"{_POSTGRES_GROUP!r} xdist group, so its worker would start a second "
+            "container. Name postgres_container (or postgres_dsn) as one of its "
+            "arguments, or teach _reaches_postgres in tests/conftest.py its route.",
+            pytrace=False,
+        )
+
+
 @pytest.fixture(scope="session")
-def postgres_container():
+def postgres_container(request):
     """Session-scoped PostgreSQL container via testcontainers.
 
     Skips when asyncpg or testcontainers is unavailable, or when Docker
@@ -77,6 +235,7 @@ def postgres_container():
     """
     if not postgres_available:
         pytest.skip("asyncpg or testcontainers not installed")
+    _refuse_a_second_container(request.config)
 
     # Allow CI / dev environments to override the container image.
     image = os.environ.get("CASCADEUI_TEST_PG_IMAGE", "postgres:16-alpine")

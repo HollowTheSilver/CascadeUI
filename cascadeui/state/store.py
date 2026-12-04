@@ -2,23 +2,52 @@
 
 
 import asyncio
+import collections.abc
 import contextlib
 import contextvars
 import copy
+import difflib
+import functools
+import inspect
 import logging
 import time
 import weakref
 from datetime import datetime, timezone
-from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
+from types import MappingProxyType, MethodType
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 
-from ..utils.errors import with_error_boundary
-from ..utils.hooks import await_maybe
-from ..utils.tasks import _bounded_wait, get_task_manager
+from ..utils.coercion import _id_of
+from ..utils.guards import _called_too_soon
+from ..utils.hooks import await_maybe, can_accept_positional
+from ..utils.identity import _drop, _holds, _WeakIdentitySet
+from ..utils.overrides import check_private_names
+from ..utils.tasks import _bounded_wait, _destroyed, _reset_var, get_task_manager
 from ._batching import _ACTIVE_BATCHES, current_batch, next_commit_sequence
 from .actions import ActionCreators
 from .slots import access_slot, read_slot
-from .types import Action, HookFn, MiddlewareFn, ReducerFn, SelectorFn, StateData, SubscriberFn
+from .types import (
+    Action,
+    HookFn,
+    MiddlewareFn,
+    ReducerFn,
+    ScopedData,
+    SelectorFn,
+    StateData,
+    SubscriberFn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +56,9 @@ _STATE_TURN_WAIT_WARN_SECONDS = 30.0
 
 # How long an undo or redo waits for another task's batch holding steps for the view.
 _UNDO_BATCH_WAIT_SECONDS = 30.0
+
+# Owns the tasks answering a Continue button pressed after its view was gone.
+_ORPHANED_CONTINUE_TASK_OWNER = "orphaned_continue"
 
 
 # The edit counter of the dispatch (or batch) being profiled. A subscriber task
@@ -55,12 +87,30 @@ _CURRENT_REDUCER_MS: contextvars.ContextVar[Optional[List[float]]] = contextvars
 )
 
 # Called at the commit of the dispatch whose chain is running, before anything
-# else can run, with the store's state just before the commit and the state the
-# reducer committed. A middleware that records what its action changed
+# else can run, with the store's state just before the commit, the state the
+# reducer committed, and the action the reducer ran, which a middleware may have
+# replaced on its way. A middleware that records what its action changed
 # registers one, since another dispatch can commit while the middlewares around
 # it await (see UndoMiddleware).
-_ON_COMMIT: contextvars.ContextVar[Optional[List[Callable[[StateData, StateData], None]]]] = (
-    contextvars.ContextVar("_ON_COMMIT", default=None)
+_ON_COMMIT: contextvars.ContextVar[
+    Optional[List[Callable[[StateData, StateData, Action], None]]]
+] = contextvars.ContextVar("_ON_COMMIT", default=None)
+
+# The actions whose reducers keep the library's own records of views, sessions,
+# and persistent panels. A middleware that stops one leaves those records wrong
+# (a closed view keeping its instance slot, a panel missing from the registry),
+# so the chain refuses it.
+_RECORD_ACTIONS = frozenset(
+    {
+        "SESSION_CREATED",
+        "VIEW_CREATED",
+        "VIEW_UPDATED",
+        "VIEW_DESTROYED",
+        "PERSISTENT_VIEW_REGISTERED",
+        "PERSISTENT_VIEW_UNREGISTERED",
+        "REGISTRY_PRUNED",
+        "INSPECTOR_PURGED_STALE",
+    }
 )
 
 # The view that dispatched the action whose chain is running, looked up when the
@@ -76,29 +126,192 @@ _IN_REDUCER: contextvars.ContextVar[Optional[Tuple[Any, object]]] = contextvars.
     "_IN_REDUCER", default=None
 )
 
+# The ids each scope's key is built from.
+_SCOPE_IDS: Dict[str, Tuple[str, ...]] = {
+    "user": ("user_id",),
+    "guild": ("guild_id",),
+    "user_guild": ("user_id", "guild_id"),
+    "global": (),
+}
+
+
+def _unknown_scope(scope: Any) -> ValueError:
+    """The error every scoped call raises for a scope that is none of the four."""
+    return ValueError(f"Unknown scope: {scope!r}. Use 'user', 'guild', 'user_guild', or 'global'.")
+
+
+def _scope_id(name: str, value: Any) -> Any:
+    """``value`` as a scope key holds it, or ``None`` when it is absent.
+
+    A key is the id's text, so a value that is no Discord id would build a key
+    no other call reaches: a name, ``True``, or ``42.0`` beside ``42``. A string
+    of digits stands for its number, leading zeros included, so ``"042"`` and
+    ``42`` build one key.
+    """
+    value = _id_of(value)
+    if value is None:
+        return None
+    is_digits = isinstance(value, str) and value.isascii() and value.isdigit()
+    if isinstance(value, bool) or not (isinstance(value, int) or is_digits):
+        raise TypeError(
+            f"{name} must be a Discord id: an int, a string of digits, or an object with an "
+            f"int .id such as a Member, got {type(value).__name__}: {value!r}"
+        )
+    return str(int(value)) if is_digits else value
+
+
+class _CallersError(Exception):
+    """Carries an error from code the dispatching caller passed, past the reducer's log.
+
+    ``run_reducer`` raises the carried error out of the dispatch, so it
+    reaches the caller's own line, with nothing committed or announced.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+def _updated_slice(update: Any, current: Any, owner: str) -> Mapping:
+    """The keys a scoped write merges: ``update``, or what ``update(current)`` returns.
+
+    ``current`` is a copy, so a function that changes it in place changes no
+    committed state. The function is the dispatching caller's code, so inside
+    a reducer what it raises is carried out of the dispatch to the caller,
+    from the built-in scoped reducer and from ``merge_scoped()`` in any other.
+    """
+    if not callable(update) or isinstance(update, Mapping):
+        return update
+    try:
+        result = update(copy.deepcopy(current))
+        if inspect.iscoroutine(result):
+            result.close()
+        if not isinstance(result, Mapping):
+            raise TypeError(
+                f"The function given to {owner} must return a dict of the keys to change, "
+                f"got {type(result).__name__}: {result!r}"
+            )
+    except Exception as error:
+        if _IN_REDUCER.get() is None:
+            raise
+        raise _CallersError(error) from error
+    return result
+
 
 class _ChainRun:
     """What one pass through a dispatch's middleware chain did."""
 
-    __slots__ = ("reduced", "stamp", "error")
+    __slots__ = ("reduced", "action", "stamp", "error", "undone")
 
     def __init__(self) -> None:
         self.reduced = False
+        # The action the reducer step ran: the one dispatched, or the one a
+        # middleware handed on in its place. Announced in place of the dispatched one.
+        self.action: Optional[Action] = None
         self.stamp: Optional[int] = None
         self.error: Optional[Exception] = None
+        # For an UNDO or REDO, ``((view id, the step's action types),)`` read
+        # from the state its reducer was handed: who hears the announcement.
+        self.undone: Tuple[Tuple[Optional[str], FrozenSet[str]], ...] = ()
+
+
+def _undone_step(action: Action, state: StateData) -> Tuple[Optional[str], FrozenSet[str]]:
+    """The view whose history an UNDO or REDO takes a step from, and that step's types."""
+    payload = action.get("payload")
+    view_id = payload.get("view_id") if isinstance(payload, dict) else None
+    stack = "undo_stack" if action["type"] == "UNDO" else "redo_stack"
+    entries = state.get("views", {}).get(view_id, {}).get(stack) or ()
+    top = entries[-1] if entries else None
+    return view_id, frozenset(top.get("types", ()) if isinstance(top, dict) else ())
+
+
+def _middleware_kind(middleware: Any) -> Any:
+    """What a repeat install of ``middleware`` is matched by: its class, or a function's code."""
+    if isinstance(middleware, functools.partial):
+        return ("partial", _middleware_kind(middleware.func))
+    if inspect.isroutine(middleware):
+        code = getattr(getattr(middleware, "__func__", middleware), "__code__", None)
+        return code if code is not None else middleware
+    return type(middleware)
+
+
+def _unwrapped(middleware: Any) -> Any:
+    """What a ``functools.partial`` wraps, through any nesting; anything else as given."""
+    while isinstance(middleware, functools.partial):
+        middleware = middleware.func
+    return middleware
+
+
+def _same_kind(installed: Any, middleware: Any) -> bool:
+    """Whether two middlewares are of one kind (a closure built twice by one factory is)."""
+    if installed is middleware:
+        return True
+    first, second = _middleware_kind(installed), _middleware_kind(middleware)
+    return first is second or (isinstance(first, tuple) and first == second)
+
+
+class _WrittenInPlace(NamedTuple):
+    """The prior state of a write made in place: only the ``application`` slots it held."""
+
+    held: FrozenSet[str]
+
+
+def _onward_action(middleware: Any, received: Action, handed_on: Any) -> Action:
+    """The action a middleware passes on, given the dispatch's envelope where it left it out.
+
+    A middleware that builds a new action with only ``type`` and ``payload``
+    keeps the ``source`` (which view is acting) and ``timestamp`` the
+    dispatch gave; a missing ``payload`` is ``{}``, as ``dispatch()`` makes it.
+    """
+    if handed_on is received:
+        return handed_on
+    if not isinstance(handed_on, collections.abc.Mapping) or not isinstance(
+        handed_on.get("type"), str
+    ):
+        raise TypeError(
+            f"Middleware {_middleware_name(middleware)} passed {type(handed_on).__name__} "
+            f"on as the action; next_fn takes (action, state), and an action is a dict "
+            f"with a str 'type'.\n  Fix: return await next_fn(action, state)."
+        )
+    if received["type"] in _RECORD_ACTIONS and handed_on["type"] != received["type"]:
+        raise RuntimeError(
+            f"Middleware {_middleware_name(middleware)} passed {received['type']} on as "
+            f"{handed_on['type']!r}. {received['type']} keeps the library's own record of "
+            f"views, sessions, and persistent panels, and only its own reducer writes it.\n"
+            f"  Fix: pass the library's actions on under their own type: "
+            f"return await next_fn(action, state)."
+        )
+    missing = {
+        k: received[k] for k in ("source", "timestamp") if k not in handed_on and k in received
+    }
+    if "payload" not in handed_on:
+        missing["payload"] = {}
+    return {**handed_on, **missing} if missing else handed_on
+
+
+def _middleware_name(middleware: Any) -> str:
+    """How a message names a middleware: a function by its qualified name, an object by its class."""
+    if isinstance(middleware, functools.partial):
+        return f"partial({_middleware_name(middleware.func)})"
+    name = getattr(middleware, "__qualname__", None)
+    if isinstance(name, str) and inspect.isroutine(middleware):
+        return f"{name}()"
+    return type(middleware).__qualname__
 
 
 # // ========================================( Batch Context )======================================== // #
 
 
 class BatchContext:
-    """Async context manager for atomic multi-dispatch transactions.
+    """Async context manager that announces a block's dispatches as one action.
 
     Any ``store.dispatch()`` call made while a batch is active runs its
-    middleware and reducer inline (state flows sequentially) but defers
-    subscriber notification, hooks, and persistence until the outermost
-    batch exits. At that point a single synthetic ``BATCH_COMPLETE`` action
-    fires one notification cycle with the full action list.
+    middleware and reducer inline (state flows sequentially), and persistence
+    queues its writes at each commit, but subscribers and hooks hear nothing
+    until the outermost batch exits. At that point a single synthetic
+    ``BATCH_COMPLETE`` action fires one notification cycle with the full
+    action list. It groups announcements, not changes: the actions committed
+    before a raise stay.
 
     Transitive dispatches collapse into the batch automatically -- helper
     methods like ``_register_state()``, ``update_session()``, and the
@@ -118,11 +331,11 @@ class BatchContext:
         # This batch's own queued entries as ``(sequence, action)``. Per-batch
         # rather than per-store, so a concurrent batch's actions are
         # untouchable from here.
-        self._entries: List[Tuple[int, Action]] = []
+        self._entries: List[Tuple[int, Action, tuple]] = []
         # Per-action undo records, accumulated by UndoMiddleware while this is
         # the innermost open batch and merged into one diff per view at flush.
         self._undo_records: List[
-            Tuple[int, str, Dict[str, Any], Optional[str], Optional[dict], Dict[str, Any], Any]
+            Tuple[int, str, Dict[str, Any], Optional[str], Dict[str, Any], Any, str]
         ] = []
         self._token = None
         self._closed = False
@@ -150,7 +363,7 @@ class BatchContext:
         """Whether this batch has exited and stopped accepting entries."""
         return self._closed
 
-    def add_entry(self, action: Action, stamp: Optional[int] = None) -> bool:
+    def _add_entry(self, action: Action, stamp: Optional[int] = None, undone: tuple = ()) -> bool:
         """Queue an action, or report that this batch has already closed.
 
         A dispatch resolves its batch before running the middleware chain and
@@ -162,20 +375,21 @@ class BatchContext:
 
         ``stamp`` is the sequence taken when the action's reducer committed,
         so actions are announced in the order the store applied them.
+        ``undone`` is an UNDO or REDO's ``_ChainRun.undone``.
         """
         if self._closed:
             return False
-        self._entries.append((next_commit_sequence() if stamp is None else stamp, action))
+        self._entries.append((next_commit_sequence() if stamp is None else stamp, action, undone))
         return True
 
-    def add_undo_record(
+    def _add_undo_record(
         self,
         source_id: str,
         diff: Dict[str, Any],
         session_id: Optional[str],
-        shared: Optional[dict],
-        post_application: Dict[str, Any],
-        view: Any = None,
+        post: Dict[str, Any],
+        view: Any,
+        action_type: str,
     ) -> None:
         """Record one action's undo diff.
 
@@ -185,13 +399,13 @@ class BatchContext:
         The caller reads this batch from ``current_batch()`` and records with
         nothing awaited in between, so the batch is always still open here.
 
-        ``post_application`` is the state this action left behind, kept so
-        the merge can drop slots the batch wrote and then restored. ``view``
-        is the source view, kept so the entry can follow its panel when the
-        batch pushes or pops away from it.
+        ``post`` is what this action left behind (the slots, and the session's
+        data beside them), kept so the merge can drop keys the batch wrote and
+        then restored. ``view`` is the source view, kept so the entry can
+        follow its panel when the batch pushes or pops away from it.
         """
         self._undo_records.append(
-            (next_commit_sequence(), source_id, diff, session_id, shared, post_application, view)
+            (next_commit_sequence(), source_id, diff, session_id, post, view, action_type)
         )
         self._store._note_undo_batch(self)
 
@@ -226,14 +440,7 @@ class BatchContext:
         # inherit it and queue onto a buffer that is already being drained.
         self._closed = True
         if self._token is not None:
-            try:
-                _ACTIVE_BATCHES.reset(self._token)
-            except ValueError:
-                # Entered and exited under different contexts -- an async
-                # generator holding a batch across a yield and finalized from
-                # another task does this. The tuple is per-context, so the
-                # entry goes away with the context that created it.
-                pass
+            _reset_var(_ACTIVE_BATCHES, self._token)
             self._token = None
 
         # An abort takes the clean exit's path: an entry is queued only after its
@@ -248,7 +455,8 @@ class BatchContext:
 
         entries = sorted(self._entries, key=lambda entry: entry[0])
         self._entries = []
-        actions = [action for _, action in entries]
+        actions = [action for _, action, _ in entries]
+        undone = tuple(pair for _, _, pairs in entries for pair in pairs)
         batch_action = None
         if actions:
             batch_action = {
@@ -271,17 +479,20 @@ class BatchContext:
                     # Waits for a reducer running in another task, so the views
                     # the batch notifies render with the entry in place.
                     await self._store._write_in_turn(
-                        lambda: undo_mw.finalize_batch(records), "a batch's undo entry"
+                        lambda: undo_mw._finalize_batch(records), "a batch's undo entry"
                     )
                 except asyncio.CancelledError:
                     # The entry lands at that reducer's commit; the actions have
                     # committed, so subscribers are still told.
                     if batch_action is not None:
                         self._store.task_manager.create_task(
-                            "state_store_notify", self._store._notify_subscribers(batch_action)
+                            "state_store_notify",
+                            self._store._notify_subscribers(batch_action, undone),
                         )
                     raise
         finally:
+            if _destroyed():
+                raise
             # A cut-off write is queued ahead of the next reducer, so an undo
             # waiting on this batch still finds the entry in place.
             self._placing = []
@@ -304,19 +515,20 @@ class BatchContext:
             token = _CURRENT_EDIT_COUNTER.set(edit_counter)
             try:
                 t0 = time.perf_counter()
-                await store._notify_subscribers(batch_action)
+                announced = store.state
+                await store._notify_subscribers(batch_action, undone)
                 t1 = time.perf_counter()
-                await store._fire_hooks(*actions, batch_action)
+                await store._fire_hooks(*actions, batch_action, state=announced)
                 t2 = time.perf_counter()
             finally:
-                _CURRENT_EDIT_COUNTER.reset(token)
+                if _destroyed():
+                    raise
+                _reset_var(_CURRENT_EDIT_COUNTER, token)
                 # Removed by identity, not popped: two batches flushing
                 # concurrently interleave their awaits, and a positional pop
-                # would take the other one's frame.
-                try:
-                    store._perf_edit_stack.remove(edit_counter)
-                except ValueError:
-                    pass
+                # would take the other one's frame. Two frames holding equal
+                # counts are equal lists, so ``list.remove`` could take either.
+                _drop(store._perf_edit_stack, edit_counter)
             store._perf_samples.append(
                 {
                     "action": "BATCH_COMPLETE",
@@ -328,15 +540,16 @@ class BatchContext:
                     "subscribers": len(store.subscribers),
                     "edits": edit_counter,  # live ref, finalized in _flush_notifications
                     "timestamp": batch_action["timestamp"],
+                    "source": batch_action.get("source"),
                     "batch_size": len(actions),
                 }
             )
         else:
-            await store._announce(batch_action, *actions, batch_action)
+            await store._announce(batch_action, *actions, batch_action, undone=undone)
 
         # Persistence for the batch is driven entirely by
-        # PersistenceMiddleware (installed via setup_middleware). The store
-        # no longer carries a fallback writer.
+        # PersistenceMiddleware (installed via setup_middleware), and the
+        # store has no writer of its own.
         return False
 
 
@@ -353,6 +566,72 @@ def _in_channel(message: Any, channel_id: int) -> bool:
         getattr(channel, "id", None) == channel_id
         or getattr(channel, "parent_id", None) == channel_id
     )
+
+
+def _check_store_callable(owner: str, fn: Any, arity: int, call: str) -> None:
+    """Refuse a callable the store will call with ``call`` and that cannot take it.
+
+    The store calls subscribers, selectors, hooks, reducers, middlewares, and
+    computed values long after the call that registers them, so a wrong one
+    would fail at every dispatch or read, far from that call. A signature that
+    cannot be read passes.
+    """
+    if callable(fn) and can_accept_positional(fn, arity) is not False:
+        return
+    from ..components.base import _describe_callback
+
+    shown = _describe_callback(fn) if callable(fn) else f"{type(fn).__name__} {fn!r:.60}"
+    fix = _called_too_soon(fn) or f"\n  Fix: make it accept {call}."
+    raise TypeError(f"{owner} {shown} cannot be called with {call}.{fix}")
+
+
+def _checked_action_type(where: str, action_type: Any, fix: Optional[str] = None) -> str:
+    """Return ``action_type`` when it can name an action: a non-empty string.
+
+    Every place that takes an action type checks it here, so a registration
+    no dispatch could ever reach raises at its own call.
+    """
+    fix = fix or "\n  Fix: name the action with a string, e.g. 'SCORE_CHANGED'."
+    if not isinstance(action_type, str):
+        raise TypeError(
+            f"{where}: an action type must be a non-empty string, got "
+            f"{type(action_type).__name__}: {action_type!r}{fix}"
+        )
+    if not action_type:
+        raise ValueError(
+            f"{where}: an action type must be a non-empty string, got ''. Nothing "
+            f"routes to the empty string, so it would match no action.{fix}"
+        )
+    return action_type
+
+
+def _action_types(subscriber_id: str, action_filter: Any) -> AbstractSet[str]:
+    """Return a subscriber's ``action_filter`` as a set of action types.
+
+    The notifier tests an action's type with ``in`` and intersects the
+    filter with a batch's types. A str would match by substring outside a
+    batch, and a str or a list would raise ``TypeError`` from inside every
+    batch, which every view's send opens, so one such subscriber would stop
+    every send. A set or
+    frozenset is kept as given, so a caller that adds to its own set later
+    is heard, as a view's filter is; any other iterable is read once.
+    """
+    message = (
+        f"subscribe({subscriber_id!r}) action_filter= must be a set of action "
+        f"types, got {type(action_filter).__name__}: {action_filter!r:.60}"
+    )
+    if isinstance(action_filter, (str, bytes, Mapping)):
+        raise TypeError(message + '\n  Fix: wrap one type in a set, e.g. {"SETTINGS_UPDATED"}.')
+    if isinstance(action_filter, (set, frozenset)):
+        types = action_filter
+    else:
+        try:
+            types = frozenset(action_filter)
+        except TypeError:
+            raise TypeError(message) from None
+    for action_type in types:
+        _checked_action_type(f"subscribe({subscriber_id!r}) action_filter=", action_type)
+    return types
 
 
 # // ========================================( Class )======================================== // #
@@ -402,6 +681,10 @@ class StateStore:
             "persistent_views": {},
         }
 
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
+
     def __init__(self):
         if self._initialized:
             return
@@ -428,6 +711,9 @@ class StateStore:
         # The same, for a selected value that cannot be compared.
         self._selector_uncomparable: Set[str] = set()
         self._SENTINEL = object()  # Marker for "no previous value"
+        # Subscriber -> its background notifications not yet started (ticket ->
+        # task), so a view's close can let them render first.
+        self._queued_notifications: Dict[str, Dict[object, Optional[asyncio.Task]]] = {}
 
         # Core reducers
         self._core_reducers: Dict[str, ReducerFn] = {}
@@ -445,9 +731,18 @@ class StateStore:
         # Middleware pipeline (executed in order before reducers)
         self._middleware: List[MiddlewareFn] = []
         self._undo_middleware = None
+        # How many bots have closed, and the count each middleware was
+        # installed at (by id): setup_middleware() swaps in a middleware of
+        # an installed one's kind only when a close came between them.
+        self._bot_closes = 0
+        self._middleware_installed_at: Dict[int, int] = {}
+        # Set by PersistenceMiddleware.initialize().
+        self.persistence_manager = None
 
         # Event hooks registry: {hook_name: [callbacks]}
         self._hooks: Dict[str, List[_Registration]] = {}
+        # Types a listener has named and _check_listened_types has looked at.
+        self._types_checked: Set[str] = set()
 
         # Computed values registry: {name: ComputedValue}
         # Seeded from the module-level @computed registry so decorators that
@@ -479,16 +774,24 @@ class StateStore:
         # pushed from a panel holds instead of the key.
         self._views_by_key: Dict[str, list] = {}
         self._views_by_message: Dict[str, list] = {}
+        # Which registered views are on each message, by the message's id, and
+        # the id each view is filed under (see _refile_shown); the deletion
+        # cleanup and a dynamic button's click look a message's views up here.
+        self._views_by_shown: Dict[Any, list] = {}
+        self._shown_keys: Dict[str, Any] = {}
+        # The order views registered in, which the deletion cleanup keeps.
+        self._registration_order: Dict[str, int] = {}
+        self._registrations = 0
 
         # The bots the gateway listeners are installed on; a restart that
         # builds a new bot object adds one (see _install_message_cleanup).
-        self._cleanup_listener_bots: "weakref.WeakSet" = weakref.WeakSet()
-        # The discord.py view stores that answer a click from an earlier
-        # render (see _answer_stale_clicks); a bot's clear() replaces its store.
-        self._stale_click_stores: "weakref.WeakSet" = weakref.WeakSet()
+        self._cleanup_listener_bots = _WeakIdentitySet()
+        # The discord.py view stores the library has wrapped (see
+        # _wrap_view_store); a bot's clear() replaces its store.
+        self._wrapped_view_stores: "weakref.WeakSet" = weakref.WeakSet()
         # Views a bot's close released that code may still hold, for linking
         # to the panel restored in their place (see _release_views_of).
-        self._released_refs: "weakref.WeakSet" = weakref.WeakSet()
+        self._released_refs = _WeakIdentitySet()
         # Ids of every view a bot's close released (see _drop_released).
         self._released_ids: set = set()
         # Set when a release left persistent panels for a restart to restore.
@@ -505,6 +808,8 @@ class StateStore:
         # Writes outside a reducer held until the holder gives the turn back
         # (see _write_when_free).
         self._state_pending: List[Callable[[], None]] = []
+        # Called after each write made outside a dispatch (see _route_writes_to).
+        self._outside_writes: List[Callable[[Any, StateData], None]] = []
         # Open batches holding undo steps; an undo of a view whose history one
         # of them adds to waits for it (see _wait_for_undo_batches).
         self._undo_batches: List["BatchContext"] = []
@@ -538,11 +843,12 @@ class StateStore:
         """Start recording per-dispatch timing samples.
 
         Samples accumulate in ``_perf_samples`` (capped at 100 most
-        recent). Each sample is a dict with keys ``action``, ``total_ms``,
-        ``reducer_ms``, ``middleware_ms``, ``notify_ms``, ``hooks_ms``,
-        ``subscribers``, ``edits``, ``timestamp``.  Per-subscriber
+        recent). Each sample is a dict with keys ``action``, ``source``,
+        ``total_ms``, ``reducer_ms``, ``middleware_ms``, ``notify_ms``,
+        ``hooks_ms``, ``subscribers``, ``edits``, ``timestamp``.  Per-subscriber
         callback timings accumulate separately in ``_notify_samples``
-        (capped at 500), one entry per subscriber per dispatch.
+        (capped at 500), one entry per subscriber per dispatch, naming the
+        subscriber, its view class when it is a view, and the action's source.
         Overhead while enabled is a handful of ``time.perf_counter()``
         calls per dispatch: negligible relative to a REST round-trip
         but non-zero, so the default is off.
@@ -572,7 +878,6 @@ class StateStore:
             reduce_modal_submitted,
             reduce_navigation_pop,
             reduce_navigation_push,
-            reduce_navigation_replace,
             reduce_persistent_view_registered,
             reduce_persistent_view_unregistered,
             reduce_redo,
@@ -586,14 +891,12 @@ class StateStore:
             reduce_view_updated,
         )
 
-        # Register core reducers
         self._core_reducers = {
             "VIEW_CREATED": reduce_view_created,
             "VIEW_UPDATED": reduce_view_updated,
             "VIEW_DESTROYED": reduce_view_destroyed,
             "SESSION_CREATED": reduce_session_created,
             "SESSION_UPDATED": reduce_session_updated,
-            "NAVIGATION_REPLACE": reduce_navigation_replace,
             "COMPONENT_INTERACTION": reduce_component_interaction,
             "MODAL_SUBMITTED": reduce_modal_submitted,
             "PERSISTENT_VIEW_REGISTERED": reduce_persistent_view_registered,
@@ -607,7 +910,6 @@ class StateStore:
             "INSPECTOR_PURGED_STALE": reduce_inspector_purged_stale,
         }
 
-        # Update combined reducers
         self.reducers = {**self._core_reducers, **self._custom_reducers}
         logger.debug("Core reducers loaded")
 
@@ -626,7 +928,6 @@ class StateStore:
         """Remove a custom reducer. Internal plumbing."""
         if action_type in self._custom_reducers:
             del self._custom_reducers[action_type]
-            # Rebuild combined reducers
             self.reducers = {**self._core_reducers, **self._custom_reducers}
 
     def _add_middleware(self, middleware: MiddlewareFn) -> None:
@@ -643,32 +944,63 @@ class StateStore:
         next_fn(action, state) to continue the chain, or return state
         directly to short-circuit.
         """
+        _check_store_callable("setup_middleware()", middleware, 3, "(action, state, next_fn)")
         self._middleware.append(middleware)
+        self._stamp_installed(middleware)
         from .middleware.undo import UndoMiddleware
 
         if isinstance(middleware, UndoMiddleware):
             self._undo_middleware = middleware
 
-    def _remove_middleware(self, middleware: MiddlewareFn) -> None:
-        """Remove a middleware from the pipeline. Internal plumbing."""
-        if middleware in self._middleware:
-            self._middleware.remove(middleware)
-            if middleware is self._undo_middleware:
-                self._undo_middleware = None
+    def _stamp_installed(self, middleware: MiddlewareFn) -> None:
+        """Record ``middleware`` as installed in the current bot's run. Internal plumbing."""
+        self._middleware_installed_at[id(middleware)] = self._bot_closes
 
-    def has_middleware(self, middleware_cls: type) -> bool:
-        """Return ``True`` if any installed middleware is an instance of ``middleware_cls``.
+    def _installed_before_last_close(self, middleware: MiddlewareFn) -> bool:
+        """Whether a bot has closed since ``middleware`` was installed.
 
-        Public accessor that replaces ad-hoc reads of the private
-        ``_middleware`` list. Used by
-        :func:`~cascadeui.setup_middleware` to gate duplicate installs
-        and by user code checking middleware presence before conditional
-        behavior.
-
-        Subclasses of ``middleware_cls`` are matched as well, since
-        ``isinstance`` is used internally.
+        A restart in the same process runs ``setup_hook`` again for a new bot,
+        which installs its middleware again; within one bot's run, a second
+        middleware of a kind is another cog's, and runs beside the first. One
+        installed without ``_add_middleware()`` counts as installed before.
         """
-        return any(isinstance(m, middleware_cls) for m in self._middleware)
+        return self._middleware_installed_at.get(id(middleware), -1) < self._bot_closes
+
+    def _replace_middleware(self, installed: MiddlewareFn, middleware: MiddlewareFn) -> None:
+        """Put ``middleware`` in ``installed``'s place in the chain. Internal plumbing."""
+        _check_store_callable("setup_middleware()", middleware, 3, "(action, state, next_fn)")
+        index = next(i for i, m in enumerate(self._middleware) if m is installed)
+        self._middleware[index] = middleware
+        self._middleware_installed_at.pop(id(installed), None)
+        self._stamp_installed(middleware)
+        from .middleware.undo import UndoMiddleware
+
+        if installed is self._undo_middleware:
+            self._undo_middleware = None
+        if isinstance(middleware, UndoMiddleware):
+            self._undo_middleware = middleware
+
+    def _remove_middleware(self, middleware: MiddlewareFn) -> None:
+        """Remove ``middleware`` itself from the pipeline. Internal plumbing."""
+        _drop(self._middleware, middleware)
+        if not _holds(self._middleware, middleware):
+            self._middleware_installed_at.pop(id(middleware), None)
+        if middleware is self._undo_middleware:
+            self._undo_middleware = None
+
+    def has_middleware(self, middleware: Any) -> bool:
+        """Return ``True`` if a middleware of this kind is installed.
+
+        Given a class, any installed instance of it or of a subclass counts.
+        Given a function or a method, an installed one built from the same
+        code counts, so a closure a factory built again is found too. A
+        ``functools.partial`` counts as the function it wraps, on either
+        side.
+        """
+        if isinstance(middleware, type):
+            return any(isinstance(_unwrapped(m), middleware) for m in self._middleware)
+        wanted = _unwrapped(middleware)
+        return any(_same_kind(_unwrapped(m), wanted) for m in self._middleware)
 
     async def _take_state_turn(
         self, label: Optional[str] = None, action: Optional[str] = None
@@ -702,6 +1034,8 @@ class StateStore:
             try:
                 await lock.acquire()
             finally:
+                if _destroyed():
+                    raise
                 waiting[0] -= 1
                 watchdog.cancel()
         else:
@@ -714,8 +1048,9 @@ class StateStore:
     def _give_state_turn(self, lock: Optional[asyncio.Lock]) -> None:
         """Give back a turn :meth:`_take_state_turn` took, after the writes held for it."""
         if lock is None or self._state_lock is None or lock is not self._state_lock[1]:
-            # A turn taken on a loop that has since closed: the store has a new
-            # lock, and whoever holds that turn is not this caller.
+            # A turn taken on a loop that stopped and ran again after another
+            # loop took a turn: the store has a new lock, and whoever holds
+            # that turn is not this caller.
             return
         try:
             while self._state_pending:
@@ -749,7 +1084,7 @@ class StateStore:
         The rule UndoMiddleware places the step by: on the source view, or on
         the view it has since handed its panel on to.
         """
-        for _seq, source_id, *_record, view in records:
+        for _seq, source_id, _diff, _session, _post, view, _type in records:
             if source_id in self._released_ids:
                 continue
             if view is not None and view._successor is not None:
@@ -844,6 +1179,8 @@ class StateStore:
         try:
             write()
         finally:
+            if _destroyed():
+                raise
             self._give_state_turn(lock)
 
     @contextlib.asynccontextmanager
@@ -887,7 +1224,7 @@ class StateStore:
         # that would undo a commit made since, so the live state replaces it. A
         # mapping a middleware built is reduced as written.
         handed = [self.state]
-        on_commit: List[Callable[[StateData, StateData], None]] = []
+        on_commit: List[Callable[[StateData, StateData, Action], None]] = []
 
         async def run_reducer(act, state):
             if self._state_holder is not None and self._state_holder is asyncio.current_task():
@@ -954,6 +1291,11 @@ class StateStore:
                             break
                 if state is handed[0]:
                     state = self.state
+                if act["type"] in ("UNDO", "REDO") and not skipped:
+                    # Read here, holding the turn, from the state the reducer pops
+                    # the step from: who hears the announcement. Added to, since a
+                    # middleware calling next_fn twice takes two steps.
+                    run.undone += (_undone_step(act, state),)
                 # The reducer's own time goes to the slot this dispatch bound, so
                 # the dispatch can derive ``middleware_ms``. A contextvar, since a
                 # shared slot would take a concurrent dispatch's timing.
@@ -961,20 +1303,21 @@ class StateStore:
                 perf = self._perf_enabled and reducer_slot is not None
                 if perf:
                     r0 = time.perf_counter()
+                # The reducer of the action that reached this step, which a
+                # middleware may have handed on in place of the dispatched one.
+                fn = reducer_fn if act["type"] == action["type"] else self.reducers.get(act["type"])
                 if skipped:
                     pass
-                elif reducer_fn:
+                elif fn:
+                    caller_error = None
                     try:
                         reducing = _IN_REDUCER.set((self, self._state_token))
                         try:
-                            new_state = await reducer_fn(act, state)
+                            new_state = await fn(act, state)
                         finally:
-                            try:
-                                _IN_REDUCER.reset(reducing)
-                            except ValueError:
-                                # Closed from another context, as collecting a
-                                # reducer left on a closed loop does.
-                                pass
+                            if _destroyed():
+                                raise
+                            _IN_REDUCER.reset(reducing)
                             # The reducer alone: the commit callbacks below are
                             # middleware work.
                             if perf:
@@ -988,12 +1331,20 @@ class StateStore:
                             self.state = new_state
                             for callback in list(on_commit):
                                 try:
-                                    callback(prior, new_state)
+                                    callback(prior, new_state, act)
                                 except Exception:
                                     logger.exception(f"Commit callback failed for {act['type']}")
                         logger.debug(f"State updated by reducer for {act['type']}")
+                    except _CallersError as carried:
+                        # Raised before the reducer step completes, so nothing
+                        # committed and nothing is announced.
+                        caller_error = carried.error
                     except Exception as e:
                         logger.error(f"Error in reducer for {act['type']}: {e}", exc_info=True)
+                    if caller_error is not None:
+                        # Outside the except block, so the caller's own cause and
+                        # context reach it as the function raised them.
+                        raise caller_error
                 else:
                     # Lazy import, same cycle as _load_core_reducers: reducers.py
                     # reaches back into this module via the middleware package.
@@ -1024,10 +1375,13 @@ class StateStore:
                 # The stamp is taken whether or not the reducer committed, so a
                 # batch announces its actions in the order the store applied them.
                 run.reduced = True
+                run.action = act
                 if run.stamp is None:
                     run.stamp = next_commit_sequence()
                 return self.state
             finally:
+                if _destroyed():
+                    raise
                 self._give_state_turn(lock)
 
         # Build the chain from inside out: last middleware wraps the reducer,
@@ -1039,7 +1393,25 @@ class StateStore:
                 async def step(act, state):
                     if state is handed[0]:
                         state = handed[0] = self.state
-                    return await middleware(act, state, next_fn)
+                    passed = False
+
+                    async def onward(handed_on, state):
+                        nonlocal passed
+                        passed = True
+                        return await next_fn(_onward_action(middleware, act, handed_on), state)
+
+                    # A plain def passes the action on by returning onward()'s
+                    # coroutine, or stops it by returning the state.
+                    result = await await_maybe(middleware(act, state, onward))
+                    if not passed and act["type"] in _RECORD_ACTIONS:
+                        raise RuntimeError(
+                            f"Middleware {_middleware_name(middleware)} returned without "
+                            f"passing on {act['type']}, which keeps the library's own "
+                            f"record of views, sessions, and persistent panels.\n"
+                            f"  Fix: act on your own action types and pass every other "
+                            f"action on: return await next_fn(action, state)."
+                        )
+                    return result
 
                 return step
 
@@ -1060,7 +1432,7 @@ class StateStore:
             # so the action is still announced, by the batch collecting it or
             # from a task.
             if run.reduced:
-                self._announce_later(action, run)
+                self._announce_later(self._as_reduced(action, run), run)
             raise
         except Exception as exc:
             # Raised by a middleware after the reducer step: the action is
@@ -1069,8 +1441,21 @@ class StateStore:
                 raise
             run.error = exc
         finally:
+            if _destroyed():
+                raise
             _SOURCE_VIEW.reset(source)
             _ON_COMMIT.reset(token)
+
+    def _as_reduced(self, action: Action, run: "_ChainRun") -> Action:
+        """The action a dispatch announces: the one its reducer step ran, put in its place in history."""
+        reduced = run.action
+        if reduced is None or reduced is action:
+            return action
+        for i in range(len(self.history) - 1, -1, -1):
+            if self.history[i] is action:
+                self.history[i] = reduced
+                break
+        return reduced
 
     def _announce_later(self, action: Action, run: "_ChainRun") -> None:
         """Tell subscribers about an action whose dispatch was cancelled after its reducer step.
@@ -1080,18 +1465,23 @@ class StateStore:
         started, do not run.
         """
         batch = current_batch()
-        if batch is not None and batch.add_entry(action, run.stamp):
+        if batch is not None and batch._add_entry(action, run.stamp, run.undone):
             return
-        self.task_manager.create_task("state_store_notify", self._notify_subscribers(action))
+        self.task_manager.create_task(
+            "state_store_notify", self._notify_subscribers(action, run.undone)
+        )
 
-    async def _announce(self, action: Action, *hook_actions: Action) -> None:
+    async def _announce(self, action: Action, *hook_actions: Action, undone: tuple = ()) -> None:
         """Tell subscribers about ``action``, then fire the hooks of ``hook_actions``.
 
         ``hook_actions`` is ``action`` alone unless given; a batch passes its
-        actions followed by its ``BATCH_COMPLETE``.
+        actions followed by its ``BATCH_COMPLETE``. The hooks get the state the
+        subscribers got, not whatever another dispatch committed while the
+        acting view rendered. ``undone`` is passed on to ``_notify_subscribers``.
         """
-        await self._notify_subscribers(action)
-        await self._fire_hooks(*(hook_actions or (action,)))
+        announced = self.state
+        await self._notify_subscribers(action, undone)
+        await self._fire_hooks(*(hook_actions or (action,)), state=announced)
 
     @staticmethod
     def _log_held_error(run: "_ChainRun", action_type: str) -> None:
@@ -1105,32 +1495,31 @@ class StateStore:
     # // ========================================( Batching )======================================== // #
 
     def batch(self, source_id: Optional[str] = None) -> BatchContext:
-        """Start an atomic batch of dispatches.
+        """Announce the dispatches made in a block as one action.
 
-        All ``store.dispatch()`` calls made while the batch is active queue
-        into the batch, including transitive ones from view helpers like
-        ``update_session()``, ``push()``, and ``_register_state()``. One
-        ``BATCH_COMPLETE`` notification fires at the outermost exit.
+        Each dispatch inside ``async with store.batch():`` runs its reducer at
+        once, so the state is current at every line, but subscribers and hooks
+        hear nothing until the outermost batch exits. Then one
+        ``BATCH_COMPLETE`` carries every action in ``payload["actions"]``.
+        Dispatches made through ``update_session()``, ``dispatch_scoped()``,
+        ``push()``, or a view's ``dispatch()`` join it, and a batch opened
+        inside another in the same task joins the outer one.
 
-        Membership is per task. A batch opened inside another in the same
-        task absorbs into it, while two tasks batching at the same time
-        collect and flush separately, so concurrent work (restoring many
-        persistent panels, say) does not fold into one notification under
-        a single ``source_id``.
+        A batch belongs to the task that opened it, so two tasks batching at
+        once announce separately. It groups announcements, not changes: when
+        the block raises, the actions dispatched before the raise stay and
+        are announced.
 
-        ``source_id`` identifies the acting view whose refresh should ride
-        the interaction's own ack cycle. When supplied, ``BATCH_COMPLETE``
-        carries it as ``action["source"]`` and ``_notify_subscribers``
-        awaits the matching subscriber inline after the fan-out loop --
-        so nav transitions and send-pipeline batches restore the same
-        visual coherence single-dispatch paths already have.
-        ``source_id=None`` keeps pure fire-and-forget for all subscribers.
+        Args:
+            source_id: The acting view's id. That view redraws before the
+                block's exit returns, so its edit can answer the click it is
+                handling; every other listener redraws on a task of its own.
+                With ``None``, all of them do.
 
         Usage:
             async with store.batch():
-                await view.push(OtherView)           # transitively batched
-                await view.update_session(x=1)       # transitively batched
-                await store.dispatch("MY_ACTION")    # batched
+                await store.dispatch("ACTION_A", payload_a)
+                await store.dispatch("ACTION_B", payload_b)
         """
         return BatchContext(self, source_id=source_id)
 
@@ -1156,27 +1545,45 @@ class StateStore:
         "persistent_view_unregistered": "PERSISTENT_VIEW_UNREGISTERED",
         "inspector_purged_stale": "INSPECTOR_PURGED_STALE",
         "application_slots_pruned": "APPLICATION_SLOTS_PRUNED",
+        "application_slots_reloaded": "APPLICATION_SLOTS_RELOADED",
         "registry_pruned": "REGISTRY_PRUNED",
     }
 
     def on(self, hook_name: str, callback: HookFn) -> None:
-        """Register a hook that fires after reducers and subscribers.
+        """Register a hook that runs after each matching action is applied.
 
-        Hook names map to action types (e.g. "view_created" -> VIEW_CREATED).
-        You can also pass the raw action type directly.
+        The library's own actions also take a lower-case name
+        ("view_created" for VIEW_CREATED); any other action is named by its
+        type. The hook runs before ``dispatch()`` returns, after the view that
+        dispatched has redrawn and with the state its subscribers were handed;
+        other views redraw on tasks of their own. Inside a batch, every hook
+        runs when the outermost batch exits, with the state the batch left.
 
         Args:
-            hook_name: Friendly name (e.g. "view_created") or action type (e.g. "VIEW_CREATED").
-            callback: Async function receiving (action, state) -> None.
+            hook_name: A lower-case library name (e.g. "view_created") or an
+                action type (e.g. "VIEW_CREATED", "SCORE_CHANGED").
+            callback: A function, sync or async, receiving ``(action, state)``.
+
+        Raises:
+            TypeError: ``hook_name`` is not a string, or ``callback`` cannot be
+                called with ``(action, state)``.
+            ValueError: ``hook_name`` is empty.
         """
+        _checked_action_type("on()", hook_name)
+        _check_store_callable(f"on({hook_name!r})", callback, 2, "(action, state)")
         # Resolve friendly name to action type
         action_type = self._HOOK_ACTION_MAP.get(hook_name, hook_name)
+        self._check_listened_types(f"on({hook_name!r})", (action_type,))
         if action_type not in self._hooks:
             self._hooks[action_type] = []
         self._hooks[action_type].append(_Registration(callback))
 
     def off(self, hook_name: str, callback: HookFn) -> None:
-        """Remove a previously registered hook."""
+        """Remove one registration of ``callback`` for ``hook_name``.
+
+        A callback registered twice runs twice and takes two ``off()`` calls.
+        Removing a callback that is not registered does nothing.
+        """
         action_type = self._HOOK_ACTION_MAP.get(hook_name, hook_name)
         if action_type in self._hooks:
             registrations = self._hooks[action_type]
@@ -1187,10 +1594,11 @@ class StateStore:
             if not self._hooks[action_type]:
                 del self._hooks[action_type]
 
-    async def _fire_hooks(self, *actions: Action) -> None:
-        """Fire the hooks registered for each action, in order.
+    async def _fire_hooks(self, *actions: Action, state: StateData) -> None:
+        """Fire the hooks registered for each action, in order, with ``state``.
 
-        Each action's hooks are read when its turn comes, and a registration
+        ``state`` is the state the announcement's subscribers were handed. Each
+        action's hooks are read when its turn comes, and a registration
         ``off()`` removed before its call is skipped, so a batch calls the
         hooks its actions dispatched one by one would. A hook added during an
         action's turn is first called for the next action. A cancel ends the
@@ -1201,7 +1609,7 @@ class StateStore:
                 if not any(entry is hook for entry in self._hooks.get(action["type"], ())):
                     continue
                 try:
-                    await await_maybe(hook.callback(action, self.state))
+                    await await_maybe(hook.callback(action, state))
                 except Exception as e:
                     logger.error(f"Error in hook for {action['type']}: {e}", exc_info=True)
 
@@ -1230,7 +1638,7 @@ class StateStore:
 
     @property
     def computed(self) -> "_ComputedAccessor":
-        """Access computed values by name: store.computed["total_votes"]."""
+        """A read-only mapping of computed values by name: store.computed["total_votes"]."""
         return _ComputedAccessor(self)
 
     # // ========================================( State Scoping )======================================== // #
@@ -1268,6 +1676,13 @@ class StateStore:
             scope: "user", "guild", "user_guild", or "global".
             slot_name: Named bucket under ``state["application"]``.
             **identifiers: user_id=..., guild_id=..., as appropriate for scope.
+
+        Returns:
+            The slice itself (not a copy), or a new ``{}`` when it does not exist.
+
+        Raises:
+            ValueError: an unknown scope or a missing id.
+            TypeError: an id that is no Discord id (see :meth:`scope_key`).
         """
         scope_key = StateStore._build_scope_key(scope, **identifiers)
         return read_slot(state, slot_name, scope_key, default={})
@@ -1286,7 +1701,7 @@ class StateStore:
         identifiers supplied via ``filter_ids``. Unsupplied identifiers
         act as wildcards -- pass ``guild_id=`` only and the scan
         discovers every ``user_id`` in that guild. Keys that don't parse
-        (wrong segment count, non-integer id) are silently skipped.
+        (not text, wrong segment count, non-integer id) are silently skipped.
 
         Intended for leaderboards, bulk-scan reducers, and maintenance
         helpers that need to walk a scoped bucket without knowing every
@@ -1297,21 +1712,48 @@ class StateStore:
             state: State dict to read (``store.state`` or a reducer snapshot).
             scope: One of ``"user"``, ``"guild"``, ``"user_guild"``, ``"global"``.
             slot_name: Named bucket under ``state["application"]``.
-            **filter_ids: Identifiers to filter by (``user_id``, ``guild_id``).
+            **filter_ids: Identifiers to filter by, among those the scope's key
+                holds (``user_id``, ``guild_id``), taken as ``scope_key()``
+                takes them: an ``int``, a digit string, or an object with an
+                ``int`` ``.id`` such as a Member.
 
         Yields:
             Pairs of ``(identifiers_dict, value)``. The identifiers dict
             contains every id associated with the scope
             (``{"user_id": int, "guild_id": int}`` for ``user_guild``).
-        """
-        bucket = read_slot(state, slot_name)
-        filter_uid = filter_ids.get("user_id")
-        filter_gid = filter_ids.get("guild_id")
 
+        Raises:
+            ValueError: ``scope`` is none of the four.
+            TypeError: a filter the scope's key does not hold, or one that is
+                no Discord id. Both are checked at the call, not when the
+                result is first read.
+        """
+        if scope not in _SCOPE_IDS:
+            raise _unknown_scope(scope)
+        extra = sorted(set(filter_ids) - set(_SCOPE_IDS[scope]))
+        if extra:
+            held = " and ".join(_SCOPE_IDS[scope]) or "nothing"
+            raise TypeError(f"iter_scoped({scope!r}) filters by {held}, got {', '.join(extra)}")
+        # A filter matches a key's text as scope_key() formats it, so a Member,
+        # a Guild, or a digit string finds the keys get_scoped() finds.
+        filter_uid = _scope_id("user_id", filter_ids.get("user_id"))
+        filter_gid = _scope_id("guild_id", filter_ids.get("guild_id"))
+        return StateStore._iter_scoped(
+            read_slot(state, slot_name),
+            scope,
+            None if filter_uid is None else f"{filter_uid}",
+            None if filter_gid is None else f"{filter_gid}",
+        )
+
+    @staticmethod
+    def _iter_scoped(
+        bucket: Dict[str, Any], scope: str, filter_uid: Optional[str], filter_gid: Optional[str]
+    ) -> Iterator[Tuple[Dict[str, int], Any]]:
+        """The pairs :meth:`iter_scoped` yields, its arguments already checked."""
         if scope == "user":
             prefix = "user:"
             for key, value in bucket.items():
-                if not key.startswith(prefix):
+                if not isinstance(key, str) or not key.startswith(prefix):
                     continue
                 parts = key.split(":")
                 if len(parts) != 2:
@@ -1320,7 +1762,7 @@ class StateStore:
                     uid = int(parts[1])
                 except ValueError:
                     continue
-                if filter_uid is not None and uid != filter_uid:
+                if filter_uid is not None and parts[1] != filter_uid:
                     continue
                 yield ({"user_id": uid}, value)
             return
@@ -1328,7 +1770,7 @@ class StateStore:
         if scope == "guild":
             prefix = "guild:"
             for key, value in bucket.items():
-                if not key.startswith(prefix):
+                if not isinstance(key, str) or not key.startswith(prefix):
                     continue
                 parts = key.split(":")
                 if len(parts) != 2:
@@ -1337,7 +1779,7 @@ class StateStore:
                     gid = int(parts[1])
                 except ValueError:
                     continue
-                if filter_gid is not None and gid != filter_gid:
+                if filter_gid is not None and parts[1] != filter_gid:
                     continue
                 yield ({"guild_id": gid}, value)
             return
@@ -1345,7 +1787,7 @@ class StateStore:
         if scope == "user_guild":
             prefix = "user_guild:"
             for key, value in bucket.items():
-                if not key.startswith(prefix):
+                if not isinstance(key, str) or not key.startswith(prefix):
                     continue
                 parts = key.split(":")
                 if len(parts) != 3:
@@ -1355,46 +1797,95 @@ class StateStore:
                     gid = int(parts[2])
                 except ValueError:
                     continue
-                if filter_uid is not None and uid != filter_uid:
+                if filter_uid is not None and parts[1] != filter_uid:
                     continue
-                if filter_gid is not None and gid != filter_gid:
+                if filter_gid is not None and parts[2] != filter_gid:
                     continue
                 yield ({"user_id": uid, "guild_id": gid}, value)
             return
 
-        if scope == "global":
-            value = bucket.get("global")
-            if value is not None:
-                yield ({}, value)
-            return
-
-        raise ValueError(f"Unknown scope: {scope!r}")
+        value = bucket.get("global")
+        if value is not None:
+            yield ({}, value)
 
     def set_scoped(
         self,
         scope: str,
-        data: Dict[str, Any],
+        data: Mapping[str, Any],
         *,
         slot_name: str = "scoped",
         **identifiers,
     ) -> None:
-        """Set scoped state directly (prefer dispatch for tracked changes).
+        """Replace a scoped slice outside any action.
 
-        A reducer running in another task commits first, and this write lands
+        No subscriber hears the write and undo records nothing; a persistent
+        slot is saved as a dispatch's change is. ``data`` is copied, so the
+        caller's dict can change afterwards without changing the store. A
+        reducer running in another task commits first, and this write lands
         after it.
+
+        Raises:
+            TypeError: ``data`` is not a dict, or an id is no Discord id.
+            ValueError: an unknown scope or a missing id, as in :meth:`get_scoped`.
         """
+        if not isinstance(data, Mapping):
+            raise TypeError(
+                f"set_scoped() data must be a dict, got {type(data).__name__}: {data!r}"
+            )
         scope_key = self._build_scope_key(scope, **identifiers)
+        data = copy.deepcopy(dict(data))
 
         def write():
-            access_slot(self.state, slot_name)[scope_key] = data
+            prior = self.state
+            application = dict(prior.get("application") or {})
+            bucket = access_slot({"application": application}, slot_name)
+            # A new slot object rather than an edit in place: persistence finds
+            # a changed slot by its identity.
+            application[slot_name] = {**bucket, scope_key: data}
+            self.state = {**prior, "application": application}
+            for route in list(self._outside_writes):
+                try:
+                    route(prior, self.state)
+                except Exception:
+                    logger.exception("A route for a write made outside a dispatch failed")
 
         self._write_when_free(write)
+
+    def _route_writes_to(self, route: Callable[[Any, StateData], None]) -> None:
+        """Hand every write made outside a dispatch to ``route(prior, committed)``.
+
+        Persistence registers here, so a slot :meth:`set_scoped` changes is saved
+        as a dispatch's commit is. ``prior`` is a :class:`_WrittenInPlace` for a
+        write made in place (:meth:`_note_writes_in_place`). Registering the same
+        route again does nothing.
+        """
+        if route not in self._outside_writes:
+            self._outside_writes.append(route)
+
+    def _application_names(self) -> FrozenSet[str]:
+        """The names of the ``application`` slots the state holds now."""
+        return frozenset(self.state.get("application") or ())
+
+    def _note_writes_in_place(self, held: FrozenSet[str]) -> None:
+        """Hand the routes a write made in place on :attr:`state`.
+
+        A view's ``seed_initial_state()`` receives the store's state itself, so
+        ``access_slot(state, ..., persistent=True)`` there changes it in place and
+        no action announces the change. ``held`` names the ``application`` slots
+        the state held before the write, so a slot it removed is told apart from
+        one it never had.
+        """
+        for route in list(self._outside_writes):
+            try:
+                route(_WrittenInPlace(held), self.state)
+            except Exception:
+                logger.exception("A route for a write made in place failed")
 
     @staticmethod
     def merge_scoped(
         state: Dict[str, Any],
         scope: str,
-        data: Dict[str, Any],
+        data: ScopedData,
         *,
         slot_name: str = "scoped",
         subkey: Optional[str] = None,
@@ -1404,15 +1895,14 @@ class StateStore:
 
         Reducer-side writer paired with ``get_scoped_from`` / ``iter_scoped``.
         Decodes the canonical ``{"scope", "identifiers", "data"}`` payload shape
-        emitted by ``view.dispatch_scoped_as(...)`` without forcing callers to
-        reach ``_build_scope_key``. Falsy ``scope`` or missing-identifier cases
-        return ``state`` untouched, matching how the built-in ``SCOPED_UPDATE``
-        reducer degrades.
+        emitted by ``view.dispatch_scoped_as(...)``.
 
         Args:
             state: State dict to mutate (typically the deep-copied reducer state).
             scope: ``"user"``, ``"guild"``, ``"user_guild"``, or ``"global"``.
-            data: Dict merged into the target via ``update()``.
+            data: Dict merged into the target via ``update()``, or a function
+                that takes a copy of the target's current value and returns
+                that dict.
             slot_name: Named bucket under ``state["application"]``.
             subkey: When provided, ``data`` is merged into ``slot[key][subkey]``
                 (auto-vivified via ``setdefault``) instead of ``slot[key]`` itself.
@@ -1423,17 +1913,24 @@ class StateStore:
         Returns:
             The same ``state`` dict, with the merge applied. Returning state
             from the reducer is idiomatic; mutation happens in place.
+
+        Raises:
+            ValueError: an unknown scope or a missing id, as in :meth:`get_scoped`.
+                Inside a reducer the store logs it at ERROR, naming the action.
+            TypeError: an id is no Discord id, ``subkey`` holds something other
+                than a dict, or ``data``'s function returns something other
+                than a dict.
         """
-        if not scope:
-            return state
-        try:
-            scope_key = StateStore._build_scope_key(scope, **identifiers)
-        except ValueError:
-            return state
+        scope_key = StateStore._build_scope_key(scope, **identifiers)
         target = access_slot(state, slot_name, scope_key)
         if subkey is not None:
             target = target.setdefault(subkey, {})
-        target.update(data)
+            if not isinstance(target, dict):
+                raise TypeError(
+                    f"merge_scoped() cannot merge into {slot_name}[{scope_key!r}][{subkey!r}]: "
+                    f"it holds a {type(target).__name__}, not a dict"
+                )
+        target.update(_updated_slice(data, target, "merge_scoped()"))
         return state
 
     @staticmethod
@@ -1457,7 +1954,7 @@ class StateStore:
             raise ValueError("guild_id is required for 'guild' scope")
         if scope == "user_guild":
             raise ValueError("user_id and guild_id are both required for 'user_guild' scope")
-        raise ValueError(f"Unknown scope: {scope!r}")
+        raise _unknown_scope(scope)
 
     @staticmethod
     def scope_key(scope: str, *, user_id=None, guild_id=None) -> Optional[str]:
@@ -1467,7 +1964,8 @@ class StateStore:
         needs one (the strict :meth:`_build_scope_key`, the instance
         index, the sync availability pre-check) routes through here, so
         the format is defined once and a change cannot desync one caller
-        from the rest.
+        from the rest. The instance index adds one form of its own for a
+        view outside a server (:meth:`_instance_key`).
 
         Missing means ``None``, not falsy. ``0`` is a value a caller can
         legitimately hold (a sentinel account, a DM standing in for a
@@ -1480,7 +1978,12 @@ class StateStore:
             guild       -> "guild:{guild_id}"
             user_guild  -> "user_guild:{user_id}:{guild_id}"
             global      -> "global"
+
+        A ``Member``, ``Guild``, or other object with an ``int`` ``.id``
+        stands for that id. Any other value that is not an ``int`` or a string
+        of digits raises ``TypeError``.
         """
+        user_id, guild_id = _scope_id("user_id", user_id), _scope_id("guild_id", guild_id)
         if scope == "user":
             return None if user_id is None else f"user:{user_id}"
         if scope == "guild":
@@ -1492,6 +1995,20 @@ class StateStore:
         if scope == "global":
             return "global"
         return None
+
+    @staticmethod
+    def _instance_key(scope: str, *, user_id=None, guild_id=None) -> Optional[str]:
+        """The instance index's key: :meth:`scope_key`, plus one form of its own.
+
+        A view outside a server (a DM) has no guild id. Under ``"user_guild"`` it
+        is filed under ``user_guild:{user_id}:dm``, so a person's DMs count as one
+        more place for the limit rather than a place it never reaches. A
+        ``"guild"`` limit has no such place, since a group DM holds several
+        people, and stays unkeyed.
+        """
+        if scope == "user_guild" and guild_id is None and user_id is not None:
+            return f"user_guild:{_scope_id('user_id', user_id)}:dm"
+        return StateStore.scope_key(scope, user_id=user_id, guild_id=guild_id)
 
     # // ========================================( View Registry )======================================== // #
 
@@ -1529,12 +2046,19 @@ class StateStore:
                 del self._instance_keys[view_id]
 
     def _reindex_instance(self, view) -> None:
-        """File a registered view again under the keys its current scope gives."""
-        if view.id not in self._active_views:
+        """File a view again under the keys its current identity and scope give.
+
+        The owner's key is filed only for the registered view, since the send
+        files it; participants are filed either way, as
+        ``register_participant()`` files them before a send. Another object
+        registered under the id (a copy shares it) is left alone.
+        """
+        registered = self._active_views.get(view.id)
+        if registered is not None and registered is not view:
             return
         for view_type, scope_key in list(self._instance_keys.get(view.id, ())):
             self._remove_from_instance_index(view.id, view_type, scope_key)
-        scope_key = self._build_instance_scope_key(view)
+        scope_key = self._build_instance_scope_key(view) if registered is not None else None
         if scope_key is not None:
             view_type = (
                 getattr(view, "_instance_root_class", None) or view.__class__._class_session_key()
@@ -1548,14 +2072,43 @@ class StateStore:
 
         A send stamps the id after the view registers, and a navigation's
         commit or rollback clears it on a registered view, so the index is kept
-        current where the id is written rather than only at registration.
+        current where the id is written rather than only at registration. Only
+        the registered object moves: a copy of it shares its id.
         """
-        if view.id not in self._active_views:
+        if self._active_views.get(view.id) is not view:
             return
         if previous is not None:
             self._index_remove(self._views_by_message, previous, view.id)
         if current is not None:
             self._index_add(self._views_by_message, current, view.id)
+
+    def _refile_shown(self, view) -> None:
+        """File a registered view under the id of the message it is on now.
+
+        The view's ``_message`` setter calls this on every write, so the index
+        follows a send, a navigation's carry, and a deletion. Only
+        the object ``_register_view`` numbered is filed: a copy of it shares its
+        id, and a view written into ``_active_views`` directly has no number.
+        """
+        view_id = getattr(view, "id", None)
+        if self._active_views.get(view_id) is not view or view_id not in self._registration_order:
+            return
+        current = getattr(getattr(view, "_message", None), "id", None)
+        filed = self._shown_keys.get(view_id)
+        if filed == current:
+            return
+        if filed is not None:
+            self._index_remove(self._views_by_shown, filed, view_id)
+            del self._shown_keys[view_id]
+        if current is not None:
+            self._index_add(self._views_by_shown, current, view_id)
+            self._shown_keys[view_id] = current
+
+    def _views_showing(self, message_ids) -> list:
+        """The registered views on any of ``message_ids``, in the order they registered."""
+        index, order = self._views_by_shown, self._registration_order
+        found = {vid for message_id in message_ids for vid in index.get(message_id, ())}
+        return [self._active_views[vid] for vid in sorted(found, key=order.__getitem__)]
 
     def _register_view(self, view) -> None:
         """Register a live view instance. Internal plumbing. Idempotent.
@@ -1573,6 +2126,9 @@ class StateStore:
             message_id = getattr(view, "_registry_message_id", None)
             if message_id is not None:
                 self._index_add(self._views_by_message, message_id, view.id)
+            self._registrations += 1
+            self._registration_order[view.id] = self._registrations
+            self._refile_shown(view)
         scope_key = self._build_instance_scope_key(view)
         if scope_key is not None and not already_registered:
             view_type = (
@@ -1594,12 +2150,15 @@ class StateStore:
             message_id = getattr(view, "_registry_message_id", None)
             if message_id is not None:
                 self._index_remove(self._views_by_message, message_id, view_id)
+            self._registration_order.pop(view_id, None)
+            shown = self._shown_keys.pop(view_id, None)
+            if shown is not None:
+                self._index_remove(self._views_by_shown, shown, view_id)
 
             view_type = (
                 getattr(view, "_instance_root_class", None) or view.__class__._class_session_key()
             )
 
-            # Remove owner scope key
             scope_key = self._build_instance_scope_key(view)
             if scope_key is not None:
                 self._remove_from_instance_index(view_id, view_type, scope_key)
@@ -1660,6 +2219,8 @@ class StateStore:
                 f"checking whether the state entry was removed."
             )
         finally:
+            if _destroyed():
+                raise
             # The active entry clears only once state confirms the removal, and
             # in the finally, so a cancel landing after the reducer removed the
             # state entry still clears it.
@@ -1841,7 +2402,7 @@ class StateStore:
         uid = user_id if user_id is not None else view.user_id
         # A view pushed onto a chain is keyed by the root's scope, so the
         # root's limit finds it.
-        return StateStore.scope_key(
+        return StateStore._instance_key(
             getattr(view, "_instance_root_scope", None) or view.instance_scope,
             user_id=uid or None,
             guild_id=view.guild_id or None,
@@ -1849,39 +2410,82 @@ class StateStore:
 
     # // ========================================( Message Cleanup )======================================== // #
 
-    def _answer_stale_clicks(self, bot) -> None:
-        """Have the bot's view store answer a click sent from an earlier render.
+    def _wrap_view_store(self, bot) -> None:
+        """Wrap the bot's view store for the views the library renders.
 
         A click carries the ``custom_id`` of the render its user saw. When a
         re-render changes that id, as a generated id does when the button's
         label counts something, discord.py finds no item for it and drops the
-        click unanswered, so the user sees "This interaction failed". On a
+        click unanswered, so the user sees "didn't respond in time". On a
         message a live view owns, such a click is acknowledged and logged as
-        dropped instead; nothing runs. Clicks on other messages, and dynamic
-        items, route as discord.py routes them. Once per view store.
+        dropped instead; nothing runs. A click on a Continue button whose view
+        is gone (a restart, or a close that could not reach the message) is
+        answered by ``_answer_orphaned_continue``. Other clicks, and dynamic
+        items, route as discord.py routes them.
+
+        discord.py also copies each edit of a message it tracks back onto the
+        view's items. An older edit that Discord applies late would echo the
+        older state, so a control a library view has since disabled would read
+        as enabled and a queued click on it would run. A library view renders
+        its message from its own items, so the echo is not passed to it. Other
+        views get the echo as discord.py sends it.
+
+        discord.py files an open modal by its ``custom_id`` alone and removes
+        whatever modal holds that id. Two people with modals of one fixed
+        ``custom_id`` share the entry, so the modal the newer one displaced
+        removed the newer one when it timed out or stopped, and that person's
+        submission found nothing. A modal is removed only while it holds the
+        entry, and the entry then goes back to another person's open modal
+        it displaced. Once per view store.
         """
         from discord.ui.view import ViewStore
 
+        from ..utils.responses import _give_slot_back
+        from ..views.base import _StatefulMixin
+
         view_store = getattr(getattr(bot, "_connection", None), "_view_store", None)
-        if not isinstance(view_store, ViewStore) or view_store in self._stale_click_stores:
+        if not isinstance(view_store, ViewStore) or view_store in self._wrapped_view_stores:
             return
-        self._stale_click_stores.add(view_store)
+        self._wrapped_view_stores.add(view_store)
         store = self
+
+        def update_from_message(message_id, data):
+            if isinstance(view_store._synced_message_views.get(message_id), _StatefulMixin):
+                return
+            type(view_store).update_from_message(view_store, message_id, data)
+
+        view_store.update_from_message = update_from_message
 
         def dispatch_view(component_type, custom_id, interaction):
             try:
                 stale = store._stale_click_view(view_store, component_type, custom_id, interaction)
+                orphaned = stale is None and store._orphaned_continue(
+                    view_store, component_type, custom_id, interaction
+                )
             except Exception:
-                # The check reads discord.py's private tables; if a release
+                # The checks read discord.py's private tables; if a release
                 # changes them, clicks still route as discord.py routes them.
                 logger.exception("Could not check a click against the view on its message")
-                stale = None
+                stale, orphaned = None, False
             # Through the class, so ViewStore tracing, which patches it there, still runs.
             type(view_store).dispatch_view(view_store, component_type, custom_id, interaction)
             if stale is not None:
                 stale._answer_stale_click(custom_id, interaction)
+            elif orphaned:
+                store._answer_orphaned_continue(custom_id, interaction)
 
         view_store.dispatch_view = dispatch_view
+
+        def remove_view(target, view):
+            if not getattr(view, "__discord_ui_modal__", False):
+                type(target).remove_view(target, view)
+            elif target._modals.get(view.custom_id) is view:
+                type(target).remove_view(target, view)
+                _give_slot_back(target, view)
+
+        # Bound to the store, which is read back off a view's cancel
+        # callback (utils.responses._store_of).
+        view_store.remove_view = MethodType(remove_view, view_store)
 
     def _stale_click_view(self, view_store, component_type, custom_id, interaction):
         """The live view on a click's message when nothing there takes the click, else ``None``.
@@ -1910,6 +2514,107 @@ class StateStore:
                 return view
         return None
 
+    @staticmethod
+    def _orphaned_continue(view_store, component_type, custom_id, interaction) -> bool:
+        """Whether a click is a press on a Continue button that no view takes.
+
+        Read before discord.py dispatches, with its lookups, as
+        :meth:`_stale_click_view` reads them. The view behind the button is
+        gone when the bot restarted, or when it closed after its last token
+        ran out and the close could not reach its message.
+        """
+        import discord
+
+        from ..views._handoff import _CONTINUE_ID_PREFIX
+
+        button = discord.ComponentType.button.value
+        if component_type != button or not str(custom_id).startswith(_CONTINUE_ID_PREFIX):
+            return False
+        message = interaction.message
+        key = (component_type, custom_id)
+        items = view_store._views.get(message.id) if message is not None else None
+        item = (items or {}).get(key) or view_store._views.get(None, {}).get(key)
+        if item is not None and item.view is not None:
+            return False
+        return not any(pattern.fullmatch(custom_id) for pattern in view_store._dynamic_items)
+
+    def _answer_orphaned_continue(self, custom_id: str, interaction) -> None:
+        """Answer a press on a Continue button whose view is gone.
+
+        The button turns grey (the message's components frozen in place,
+        edited through the press's own token) and the person is told
+        privately with the view class's ``session_ended_message``; ``None``
+        greys the button and sends nothing. A class that overrides
+        ``on_session_ended()`` gets the grey button alone, since no view is
+        left to run the override (its ``with_confirmation`` prompt likewise
+        only loses its buttons). As with a stale click, it waits
+        ``auto_defer_delay`` first and answers only if nothing else has, so a
+        bot's own ``on_interaction`` handler keeps the response slot.
+        """
+        import discord
+
+        from ..utils.responses import (
+            ACK_DEADLINE_SECONDS,
+            DISCORD_CALL_ERRORS,
+            _refused_by_closed_session,
+            respond_safe,
+            trailing_ack,
+        )
+        from ..views._handoff import _continue_class, _HandoffMixin
+        from ..views._tree import _frozen_copy
+        from ..views.layout import StatefulLayoutView
+        from ..views.view import StatefulView
+
+        message = interaction.message
+        layout = bool(getattr(getattr(message, "flags", None), "components_v2", False))
+        view_class = _continue_class(custom_id) or (StatefulLayoutView if layout else StatefulView)
+        hook = view_class.on_session_ended
+        own_hook = getattr(hook, "__func__", hook) is not _HandoffMixin.on_session_ended
+        text = None if own_hook else view_class.session_ended_message
+        logger.debug(
+            f"A Continue button of {view_class.__name__} was pressed after its view was gone "
+            f"({custom_id!r}); greying it"
+            + ("" if text is None else " and sending session_ended_message")
+        )
+
+        async def answer():
+            await asyncio.sleep(view_class.auto_defer_delay)
+            if interaction.response.is_done():
+                return
+            components = list(getattr(message, "components", None) or ())
+            frozen = _frozen_copy(
+                view_class, components, validate=getattr(view_class, "validate_placement", False)
+            )
+            try:
+                if frozen is None:
+                    await trailing_ack(interaction, owner=view_class.__name__, log=logger)
+                else:
+                    await _bounded_wait(
+                        interaction.response.edit_message(view=frozen), ACK_DEADLINE_SECONDS
+                    )
+                if text is not None:
+                    await respond_safe(interaction, text, ephemeral=True)
+            except discord.InteractionResponded:
+                return
+            except DISCORD_CALL_ERRORS as e:
+                # 40060: the bot's own handler answered first; 10062: the press
+                # expired. Neither leaves anything to answer, so both log at DEBUG, as in
+                # trailing_ack.
+                quiet = getattr(e, "code", None) in (40060, 10062)
+                (logger.debug if quiet else logger.warning)(
+                    f"Could not answer a Continue button of {view_class.__name__} pressed after "
+                    f"its view was gone ({type(e).__name__}: {e})"
+                )
+            except RuntimeError as e:
+                if not _refused_by_closed_session(e):
+                    raise
+                logger.debug(
+                    f"A Continue button of {view_class.__name__} was pressed as the bot closed; "
+                    f"not answered"
+                )
+
+        self.task_manager.create_task(_ORPHANED_CONTINUE_TASK_OWNER, answer())
+
     def _install_message_cleanup(self, bot) -> None:
         """Register gateway listeners that clean up views when their message is deleted.
 
@@ -1926,11 +2631,11 @@ class StateStore:
         Once per bot object. Called automatically from ``send()`` and from
         :meth:`PersistenceMiddleware.initialize` when ``bot=`` is supplied.
         The bot's views are also released when it closes (see
-        :meth:`_release_views_of`), and its view store answers a click sent
-        from an earlier render (see :meth:`_answer_stale_clicks`).
+        :meth:`_release_views_of`), and its view store is wrapped (see
+        :meth:`_wrap_view_store`).
         """
         # Before the once-per-bot return: a bot's clear() replaces its store.
-        self._answer_stale_clicks(bot)
+        self._wrap_view_store(bot)
         if bot in self._cleanup_listener_bots:
             return
         self._cleanup_listener_bots.add(bot)
@@ -1944,12 +2649,14 @@ class StateStore:
 
         @bot.listen("on_raw_message_delete")
         async def _cascadeui_message_cleanup(payload):
-            await store._clean_up_deleted(lambda m: m.id == payload.message_id)
+            await store._clean_up_deleted(
+                lambda m: m.id == payload.message_id, message_ids=(payload.message_id,)
+            )
 
         @bot.listen("on_raw_bulk_message_delete")
         async def _cascadeui_bulk_message_cleanup(payload):
             deleted_ids = set(payload.message_ids)
-            await store._clean_up_deleted(lambda m: m.id in deleted_ids)
+            await store._clean_up_deleted(lambda m: m.id in deleted_ids, message_ids=deleted_ids)
 
         @bot.listen("on_guild_channel_delete")
         async def _cascadeui_channel_cleanup(channel):
@@ -1975,6 +2682,8 @@ class StateStore:
             try:
                 return await closes(*args, **kwargs)
             finally:
+                if _destroyed():
+                    raise
                 store._release_views_of(bot)
 
         # Another wrapper's marker stays readable through this one.
@@ -1997,6 +2706,9 @@ class StateStore:
         """
         if not bot.is_closed():
             return
+        # The next bot's setup_hook installs its middleware again, in the
+        # places of what this bot's run installed.
+        self._bot_closes += 1
         manager = getattr(self, "persistence_manager", None)
         keys_by_message: Dict[Any, List[str]] = {}
         for key, entry in self.state.get("persistent_views", {}).items():
@@ -2025,9 +2737,6 @@ class StateStore:
             self._released_refs.add(view)
             if keys:
                 self._restore_owed = True
-            if manager is not None:
-                # Reattach skips a key it restored before.
-                manager._restored_keys.difference_update(keys)
         if released:
             ids = {view.id for view in released}
             self._released_ids |= ids
@@ -2040,9 +2749,10 @@ class StateStore:
             sessions = {view.session_id for view in released} - named
             self._drop_released(ids, empty_sessions=sessions)
         if manager is not None:
-            # A restored key no view holds any more (a pushed screen that timed
-            # out without returning to its panel keeps the panel's row) is
-            # restored again too, as a process restart would restore it.
+            # Reattach skips a key it restored before, so a restored key no view
+            # holds any more is restored again, as a process restart would
+            # restore it: a panel released above, or one a pushed screen kept
+            # the row of by timing out without returning to it.
             stale = {k for k in manager._restored_keys if not self._holds_persistence_key(k)}
             if stale:
                 manager._restored_keys -= stale
@@ -2080,12 +2790,24 @@ class StateStore:
                     view._successor = restored
                     break
 
-    async def _clean_up_deleted(self, message_matches: Callable[[Any], bool]) -> None:
-        """Run ``on_message_delete`` for every live view whose message matches."""
+    async def _clean_up_deleted(
+        self, message_matches: Callable[[Any], bool], message_ids=None
+    ) -> None:
+        """Run ``on_message_delete`` for every live view whose message matches.
+
+        ``message_ids`` names the deleted messages when the event carries them,
+        so only the views on those messages are checked; without it (a deleted
+        channel or thread) every live view is.
+        """
+        candidates = (
+            list(self._active_views.values())
+            if message_ids is None
+            else self._views_showing(message_ids)
+        )
         views = [
             view
-            for view in list(self._active_views.values())
-            if view._message is not None and message_matches(view._message)
+            for view in candidates
+            if (message := view._message) is not None and message_matches(message)
         ]
         # Views being sent go last, so one slow send holds up no other view.
         views.sort(key=lambda view: view._lifecycle_sending)
@@ -2113,7 +2835,6 @@ class StateStore:
 
     # // ========================================( Dispatch )======================================== // #
 
-    @with_error_boundary("dispatch")
     async def dispatch(
         self, action_type: str, payload: Any = None, source_id: Optional[str] = None
     ) -> StateData:
@@ -2125,35 +2846,27 @@ class StateStore:
         (``PersistenceMiddleware`` queues its write at the commit). This is
         what makes ``batch()`` work transitively for view-level helpers that
         route through ``store.dispatch()``.
+
+        ``payload`` reaches reducers, subscribers, and hooks as given; only a
+        missing one (``None``) becomes ``{}``. Returns the store's state once
+        the action is applied.
         """
         # ``dispatch(action)`` is the Redux idiom callers arrive with; it would
         # fail in the reducer lookup naming neither the parameter nor the shape.
-        # Any other hashable non-string type raises nothing and matches nothing.
-        if not isinstance(action_type, str):
-            got = type(action_type).__name__
-            hint = (
+        _checked_action_type(
+            "dispatch()",
+            action_type,
+            fix=(
                 "\n  Fix: pass the type and payload separately, e.g. "
                 'dispatch(action["type"], action["payload"]).'
                 if isinstance(action_type, dict)
-                else "\n  Fix: pass the action's type as a non-empty string."
-            )
-            raise TypeError(
-                f"dispatch() expects an action type string, got {got}: {action_type!r}{hint}"
-            )
-        # A string carrying no name is the right type with a wrong value,
-        # which is where the two stdlib exceptions divide.
-        if not action_type:
-            raise ValueError(
-                "dispatch() received an empty action type. Nothing routes to the "
-                "empty string, so the action would sit in state and history under "
-                "a type no reducer or subscriber can match."
-                "\n  Fix: pass the action's type, e.g. dispatch('SCORE_CHANGED', ...)."
-            )
+                else None
+            ),
+        )
 
-        # Create the action object
         action = {
             "type": action_type,
-            "payload": payload or {},
+            "payload": {} if payload is None else payload,
             "source": source_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
@@ -2165,10 +2878,8 @@ class StateStore:
         if len(self.history) > self.history_limit:
             self.history.pop(0)
 
-        # Make sure reducers are loaded
         self._load_core_reducers()
 
-        # Find the appropriate reducer
         reducer = self.reducers.get(action_type)
 
         if reducer:
@@ -2193,6 +2904,8 @@ class StateStore:
             try:
                 await self._run_middleware_chain(action, reducer, run)
             finally:
+                if _destroyed():
+                    raise
                 _CURRENT_REDUCER_MS.reset(slot_token)
             if self._perf_enabled:
                 batched_chain_ms = (time.perf_counter() - c0) * 1000
@@ -2200,7 +2913,9 @@ class StateStore:
                 # A middleware returned without calling next_fn: the action is
                 # blocked, and nothing is told about it.
                 return self.state
-            if batch.add_entry(action, run.stamp):
+            action = self._as_reduced(action, run)
+            action_type = action["type"]
+            if batch._add_entry(action, run.stamp, run.undone):
                 if run.error is not None:
                     raise run.error
                 return self.state
@@ -2226,26 +2941,33 @@ class StateStore:
                 t0 = time.perf_counter()
                 if not chain_ran:
                     await self._run_middleware_chain(action, reducer, run)
+                    if run.reduced:
+                        action = self._as_reduced(action, run)
+                        action_type = action["type"]
                 t1 = time.perf_counter()
+                announced = self.state
                 if run.reduced:
                     logger.debug(f"Notifying subscribers about {action_type}")
-                    await self._notify_subscribers(action)
+                    await self._notify_subscribers(action, run.undone)
                 t2 = time.perf_counter()
                 if run.reduced:
-                    await self._fire_hooks(action)
+                    await self._fire_hooks(action, state=announced)
                 t3 = time.perf_counter()
+            except GeneratorExit:
+                raise
             except BaseException:
                 self._log_held_error(run, action_type)
                 raise
             finally:
+                if _destroyed():
+                    raise
                 _CURRENT_EDIT_COUNTER.reset(token)
                 _CURRENT_REDUCER_MS.reset(reducer_token)
                 # By identity: a batch flushing concurrently interleaves its
                 # awaits with this one, and a positional pop takes its frame.
-                try:
-                    self._perf_edit_stack.remove(edit_counter)
-                except ValueError:
-                    pass
+                # Two frames holding equal counts are equal lists, so
+                # ``list.remove`` could take either.
+                _drop(self._perf_edit_stack, edit_counter)
             if chain_ran:
                 reducer_ms = batched_slot[0] if batched_slot is not None else 0.0
                 chain_ms = batched_chain_ms
@@ -2271,15 +2993,21 @@ class StateStore:
                     # int once in-flight tasks drain.
                     "edits": edit_counter,
                     "timestamp": action["timestamp"],
+                    "source": action.get("source"),
                 }
             )
         else:
             if not chain_ran:
                 await self._run_middleware_chain(action, reducer, run)
+                if run.reduced:
+                    action = self._as_reduced(action, run)
+                    action_type = action["type"]
             if run.reduced:
                 logger.debug(f"Notifying subscribers about {action_type}")
                 try:
-                    await self._announce(action)
+                    await self._announce(action, undone=run.undone)
+                except GeneratorExit:
+                    raise
                 except BaseException:
                     self._log_held_error(run, action_type)
                     raise
@@ -2290,7 +3018,7 @@ class StateStore:
         # setup_middleware). The store has no fallback writer.
         return self.state
 
-    async def _notify_subscribers(self, action: Action) -> None:
+    async def _notify_subscribers(self, action: Action, undone: tuple = ()) -> None:
         """Notify all subscribers about a state change.
 
         The subscriber matching ``action["source"]`` (the acting view, set by
@@ -2302,6 +3030,11 @@ class StateStore:
         dispatch. Batched regimes (``BATCH_COMPLETE``
         with ``source=None``) fall through to pure fire-and-forget until
         ``BatchContext`` threads a source id through.
+
+        An UNDO or REDO, alone or in a batch, also reaches a subscriber whose
+        filter leaves it out when the subscriber is the view whose history it
+        is, or hears one of the action types the step takes back. ``undone``
+        holds ``(view id, those types)`` per step, as ``_ChainRun.undone``.
         """
         tasks = []
         acting_id = action.get("source")
@@ -2319,28 +3052,33 @@ class StateStore:
             if action["type"] == "BATCH_COMPLETE"
             else frozenset()
         )
+        history_views = {view_id for view_id, _ in undone}
+        undone_types = frozenset().union(*(types for _, types in undone))
+        skipped = 0
         try:
             for subscriber_id, (callback, action_filter, selector) in list(
                 self.subscribers.items()
             ):
                 # For BATCH_COMPLETE, check subscriber's filter against any batched
-                # action. A batched UNDO/REDO bypasses it as an unbatched one does.
+                # action. A batched UNDO/REDO is heard as an unbatched one is.
                 if action["type"] == "BATCH_COMPLETE":
                     if action_filter is not None:
                         if (
                             not (action_filter & batched_types)
                             and "BATCH_COMPLETE" not in action_filter
-                            and not (batched_types & {"UNDO", "REDO"})
+                            and subscriber_id not in history_views
+                            and not (action_filter & undone_types)
                         ):
                             continue
                 else:
                     # Normal action: skip if the subscriber has a filter and this
-                    # action isn't in it. UNDO/REDO bypass the filter so cross-view
-                    # subscribers see restored state.
+                    # action isn't in it. An UNDO/REDO also reaches the view whose
+                    # history it is and the views that heard what it takes back.
                     if (
                         action_filter is not None
                         and action["type"] not in action_filter
-                        and action["type"] not in ("UNDO", "REDO")
+                        and subscriber_id not in history_views
+                        and not (action_filter & undone_types)
                     ):
                         continue
 
@@ -2380,13 +3118,9 @@ class StateStore:
                                     f"action until it can."
                                 )
                     if unchanged:
-                        logger.debug(f"Skipping subscriber {subscriber_id}: selector unchanged")
+                        skipped += 1
                         continue
                     self._last_selected[subscriber_id] = new_value
-
-                # Skip notifying the source to avoid loops ONLY if explicitly configured
-                if action.get("source") == subscriber_id and action.get("skip_self_notify", False):
-                    continue
 
                 logger.debug(f"Notifying subscriber {subscriber_id} about action {action['type']}")
                 # Bind the state snapshot at scheduling time so subscriber tasks
@@ -2402,16 +3136,36 @@ class StateStore:
                     acting_coro = self._safe_notify(subscriber_id, callback, action, state_snapshot)
                     continue
 
+                # The ticket is filed before the task exists: a task factory can
+                # start the notification inside create_task().
+                ticket = object()
+                queued = self._queued_notifications.setdefault(subscriber_id, {})
+                queued[ticket] = None
                 task = self.task_manager.create_task(
                     "state_store_notify",
-                    self._safe_notify(subscriber_id, callback, action, state_snapshot),
+                    self._safe_notify(subscriber_id, callback, action, state_snapshot, ticket),
                 )
+                if ticket in queued:
+                    queued[ticket] = task
+                    # A task cancelled before it starts never runs _safe_notify.
+                    task.add_done_callback(
+                        lambda _task, sid=subscriber_id, t=ticket: self._notification_started(
+                            sid, t
+                        )
+                    )
                 tasks.append(task)
 
+            # One line per dispatch: a line per skipped subscriber cost a call per
+            # listener on every action, and at DEBUG a record per listener.
+            notified = len(tasks) + (acting_coro is not None)
+            unchanged_note = f" ({skipped} skipped: selector unchanged)" if skipped else ""
             logger.debug(
-                f"Notifying {len(tasks)}/{len(self.subscribers)} subscribers about action: {action['type']}"
+                f"Notifying {notified}/{len(self.subscribers)} subscribers about action: "
+                f"{action['type']}{unchanged_note}"
             )
         finally:
+            if _destroyed():
+                raise
             # Restore the live interaction before awaiting the acting coro
             # so ``refresh()`` in the acting subscriber sees the same value
             # that ``stateful_callback`` set. Cross-view tasks already
@@ -2421,9 +3175,32 @@ class StateStore:
         # Other subscribers run as "state_store_notify" tasks, not awaited, so a
         # slow one never stalls the store; the acting view is awaited so its
         # refresh lands with the click. A test asserting on the background ones
-        # drains them with ``await store._flush_notifications()``.
+        # drains them with ``cascadeui.testing.flush_notifications()``.
         if acting_coro is not None:
             await acting_coro
+
+    def _notification_started(self, subscriber_id: str, ticket: object) -> None:
+        """Take a background notification off its subscriber's queue."""
+        queued = self._queued_notifications.get(subscriber_id)
+        if queued is not None:
+            queued.pop(ticket, None)
+            if not queued:
+                del self._queued_notifications[subscriber_id]
+
+    def _queued_notification_tasks(self, subscriber_id: str) -> List[asyncio.Task]:
+        """The background notifications for ``subscriber_id`` that have not started yet.
+
+        One whose loop closed before it ran never starts, so its ticket is dropped.
+        """
+        tasks = []
+        for ticket, task in list(self._queued_notifications.get(subscriber_id, {}).items()):
+            if task is None or task.done():
+                continue
+            if task.get_loop().is_closed():
+                self._notification_started(subscriber_id, ticket)
+                continue
+            tasks.append(task)
+        return tasks
 
     async def _safe_notify(
         self,
@@ -2431,6 +3208,7 @@ class StateStore:
         callback: SubscriberFn,
         action: Action,
         state: StateData,
+        ticket: Optional[object] = None,
     ) -> None:
         """Safely call a subscriber callback with the dispatch-time state
         snapshot. Binding ``state`` at scheduling time keeps the subscriber
@@ -2438,6 +3216,8 @@ class StateStore:
         that this dispatch produced, not whatever later dispatch has since
         reassigned ``self.state``.
         """
+        if ticket is not None:
+            self._notification_started(subscriber_id, ticket)
         perf = self._perf_enabled
         if perf:
             t0 = time.perf_counter()
@@ -2445,26 +3225,72 @@ class StateStore:
             logger.debug(f"Executing notification callback for subscriber {subscriber_id}")
             await await_maybe(callback(state, action))
         except Exception as e:
-            logger.error(f"Error notifying subscriber {subscriber_id}: {e}", exc_info=True)
-
-            # Don't propagate the exception to avoid breaking notification chain
-            # but log detailed error information for debugging
-            import traceback
-
-            logger.debug(f"Detailed error for {subscriber_id}:\n{traceback.format_exc()}")
+            # Logged, never raised: the other subscribers still hear the action.
+            # A view's id says nothing to a reader, so its class is named.
+            view = getattr(callback, "__self__", None)
+            named = subscriber_id
+            if subscriber_id in self._view_subscriptions and view is not None:
+                named = f"{subscriber_id} ({type(view).__name__})"
+            logger.error(f"Error notifying subscriber {named}: {e}", exc_info=True)
         finally:
+            if _destroyed():
+                raise
             # Record per-subscriber wall time even on exception -- a
             # crashing subscriber is still a subscriber whose cost counts
             # against the fan-out. Captured here rather than around the
             # ``callback`` call so the accounting survives the error path.
             if perf:
+                view = self._active_views.get(subscriber_id)
                 self._notify_samples.append(
                     {
                         "subscriber_id": subscriber_id,
+                        "view_class": type(view).__name__ if view is not None else None,
                         "action": action["type"],
+                        "source": action.get("source"),
                         "ms": (time.perf_counter() - t0) * 1000,
                         "timestamp": action["timestamp"],
                     }
+                )
+
+    def _check_listened_types(self, owner: str, types: Optional[AbstractSet[str]]) -> None:
+        """Warn once per type when a type a listener names looks like a misspelling.
+
+        A listener whose type is never dispatched hears nothing and nothing
+        says so. A type that no reducer or hook handles, that is not one of
+        the library's, and that no dispatch in ``history`` has sent is warned
+        about when it is close to one of those or differs from one only in
+        case. A broadcast type dispatched by name before the listener
+        registers counts as known.
+        """
+        if not types:
+            return
+        fresh = [t for t in types if t not in self._types_checked]
+        if not fresh:
+            return
+        from .reducers import _BUILTIN_REDUCER_ACTIONS
+
+        known = set(self.reducers) | _BUILTIN_REDUCER_ACTIONS
+        known |= {t for t, registrations in self._hooks.items() if registrations}
+        known |= {a["type"] for a in self.history}
+        by_case = {k.casefold(): k for k in known}
+        for action_type in fresh:
+            self._types_checked.add(action_type)
+            if action_type in known:
+                continue
+            # difflib compares case-sensitively, so "vote_cast" scored nothing
+            # against "VOTE_CAST". 0.8 matched OTHER_ACTION to OVR_ACTION in the
+            # test suite.
+            same = by_case.get(action_type.casefold())
+            close = (
+                [same]
+                if same
+                else (difflib.get_close_matches(action_type, sorted(known), n=1, cutoff=0.85))
+            )
+            if close:
+                logger.warning(
+                    f"{owner} names {action_type!r}, which no reducer or hook handles "
+                    f"and nothing has dispatched. Did you mean {close[0]!r}? A listener "
+                    f"hears only the exact type it names."
                 )
 
     def subscribe(
@@ -2485,12 +3311,16 @@ class StateStore:
             action_filter: Optional set of action types to listen for.
                            If None, the subscriber receives all actions.
             selector: Optional synchronous function that extracts a slice
-                      of state. When set, the subscriber is only notified
-                      when the selected value changes between dispatches.
+                      of state. When set, its first value is taken when
+                      subscribing, and the subscriber is notified only when
+                      the selected value changes from the last one taken.
 
         Raises:
             ValueError: ``subscriber_id`` is a view's id. Replacing a view's
                 subscription stops it rendering on state changes.
+            TypeError: ``callback`` cannot be called with ``(state, action)``,
+                ``selector`` with ``(state)``, or ``action_filter`` is not a
+                collection of action type strings.
         """
         if subscriber_id in self._view_subscriptions:
             raise ValueError(
@@ -2499,7 +3329,21 @@ class StateStore:
                 f"of your own, or set the view's subscribed_actions to change what it "
                 f"renders on."
             )
+        _check_store_callable(
+            f"subscribe({subscriber_id!r}) callback", callback, 2, "(state, action)"
+        )
+        if action_filter is not None:
+            action_filter = _action_types(subscriber_id, action_filter)
+            self._check_listened_types(f"subscribe({subscriber_id!r}) action_filter", action_filter)
         self._add_subscriber(subscriber_id, callback, action_filter, selector)
+        # The first value is taken now, so the callback runs only once the
+        # selection changes from it. One that raises is left to the dispatch
+        # that reads it next, which reports it.
+        if selector is not None:
+            try:
+                self._last_selected[subscriber_id] = selector(self.state)
+            except Exception:
+                pass
 
     def unsubscribe(self, subscriber_id: str) -> None:
         """Stop sending state updates to a subscriber added with :meth:`subscribe`.
@@ -2542,7 +3386,7 @@ class StateStore:
                 raise TypeError(
                     f"subscribe({subscriber_id!r}) selector= must be a callable taking "
                     f"the state and returning the slice to watch; got "
-                    f"{type(selector).__name__}: {selector!r}"
+                    f"{type(selector).__name__}: {selector!r}{_called_too_soon(selector)}"
                 )
             # The change check runs inline and cannot await: an async selector
             # returns a new coroutine each time, never equal to the last, so the
@@ -2555,6 +3399,7 @@ class StateStore:
                     f"change check runs inline in dispatch and cannot await. Read the "
                     f"slice from the state argument, and do async work in the callback."
                 )
+            _check_store_callable(f"subscribe({subscriber_id!r}) selector=", selector, 1, "(state)")
         # A registration replacing another starts fresh: the old selector's
         # last value says nothing about the new one's.
         self._forget_selected(subscriber_id)
@@ -2590,8 +3435,9 @@ class StateStore:
         Safe to call at any time. Does not mutate the internal storage.
         If subscriber tasks are still in flight, late edits continue to
         mutate the internal list but will not appear in any snapshot
-        already returned by this property. Await ``_flush_notifications()``
-        first if exact totals matter.
+        already returned by this property. Await
+        ``cascadeui.testing.flush_notifications()`` first if exact totals
+        matter.
         """
         snapshot: List[Dict[str, Any]] = []
         for sample in self._perf_samples:
@@ -2656,8 +3502,14 @@ class StateStore:
 # // ========================================( Computed Accessor )======================================== // #
 
 
-class _ComputedAccessor:
-    """Dict-like accessor for computed values on the store."""
+class _ComputedAccessor(collections.abc.Mapping):
+    """Read-only mapping of computed value names to their current values.
+
+    Reading a value runs its selector against the store's state, and its
+    function when the selection changed. ``get()`` and ``in`` look the name
+    up without computing, so a ``KeyError`` raised inside a compute function
+    reaches the caller rather than reading as a missing name.
+    """
 
     def __init__(self, store: StateStore):
         self._store = store
@@ -2666,6 +3518,17 @@ class _ComputedAccessor:
         if name not in self._store._computed:
             raise KeyError(f"No computed value registered with name '{name}'")
         return self._store._computed[name].get(self._store.state)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(list(self._store._computed))
+
+    def __len__(self) -> int:
+        return len(self._store._computed)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        if name not in self._store._computed:
+            return default
+        return self[name]
 
     def __contains__(self, name: str) -> bool:
         return name in self._store._computed

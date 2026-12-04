@@ -6,11 +6,13 @@ collapse into each other. Any combination should work without side effects.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 import pytest
 from helpers import make_interaction as _make_interaction
 
 from cascadeui import InstanceLimitError
 from cascadeui.state.singleton import get_store
+from cascadeui.views.layout import StatefulLayoutView
 from cascadeui.views.view import StatefulView
 
 
@@ -379,11 +381,73 @@ class TestSessionContinuityPolarity:
         assert v1.session_id == "manual-x"
         assert v2.session_id == "manual-x"
 
+    async def test_a_view_with_no_owner_derives_a_session_too(self):
+        """A view built with no interaction had no session at all."""
+
+        class _Isolated(StatefulView):
+            pass
+
+        class _Continuous(StatefulView):
+            session_continuity = True
+
+        key = _Isolated._class_session_key()
+        lone = _Isolated()
+        assert lone.session_id.startswith(f"{key}:")
+        assert len(lone.session_id) == len(key) + 1 + 8
+
+        lone.user_id = 42
+        assert lone.session_id.startswith(f"{key}:user_42:")
+
+    async def test_a_panel_with_no_owner_continues_per_server(self):
+        """With no owner the key was the class alone, so every server's panel
+        of the class shared one session and read each other's data."""
+
+        class _Board(StatefulView):
+            session_continuity = True
+
+        key = _Board._class_session_key()
+        first, again = _Board(guild_id=111), _Board(guild_id=111)
+        other = _Board(guild_id=222)
+        assert first.session_id == again.session_id == f"{key}:guild_111"
+        assert other.session_id == f"{key}:guild_222"
+
+        # With neither an owner nor a server there is nothing to continue.
+        nowhere = _Board()
+        assert nowhere.session_id.startswith(f"{key}:")
+        assert nowhere.session_id != _Board().session_id
+
+        # A guild given after construction moves the key, as an owner does.
+        nowhere.guild_id = 333
+        assert nowhere.session_id == f"{key}:guild_333"
+
+    async def test_a_panel_with_no_owner_keeps_its_data_to_its_server(self):
+        class _Board(StatefulLayoutView):
+            session_continuity = True
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(discord.ui.TextDisplay("board"))
+
+        panels = []
+        for guild_id in (111, 222):
+            channel = MagicMock(spec=discord.TextChannel)
+            channel.guild = MagicMock(id=guild_id)
+            message = MagicMock(id=guild_id + 5)
+            message.channel, message.edit = channel, AsyncMock()
+            channel.send = AsyncMock(return_value=message)
+            panel = _Board(context=channel)
+            await panel.send()
+            panels.append(panel)
+
+        await panels[0].update_session(secret="guild 111 only")
+        assert panels[0].shared_data == {"secret": "guild 111 only"}
+        assert panels[1].shared_data == {}
+
     async def test_session_continuity_validated_as_bool(self):
         """Non-bool ``session_continuity`` values are rejected at class
         definition time via the ``_BOOL_ATTRS`` validator."""
 
-        with pytest.raises(ValueError, match="session_continuity"):
+        with pytest.raises(TypeError, match="session_continuity"):
 
             class _Bad(StatefulView):
                 session_continuity = "yes"

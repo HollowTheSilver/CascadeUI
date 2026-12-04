@@ -7,11 +7,13 @@ from typing import Callable, Optional
 import discord
 from discord import ButtonStyle, Interaction
 
+from ..utils.guards import _check_button_label, _check_emoji
 from ..utils.hooks import accepts_second_positional, await_maybe
 from ..utils.responses import trailing_ack
 from .base import (
     StatefulButton,
     _describe_callback,
+    _show_own_change,
     refuse_wrong_arity,
     require_url,
     run_unless_repeat,
@@ -67,6 +69,7 @@ class LinkButton(discord.ui.Button):
 
     def __init__(self, label: str, url: str, **kwargs):
         require_url(url, "LinkButton", label)
+        _check_emoji(f"LinkButton {label!r}", kwargs.get("emoji"))
         kwargs.setdefault("style", ButtonStyle.link)
         super().__init__(label=label, url=url, **kwargs)
 
@@ -84,6 +87,10 @@ class ToggleButton(StatefulButton):
     the two-parameter form receives the post-flip state, matching
     ``toggle_button`` and ``toggle_section``.
 
+    On a CascadeUI view, a click the callback leaves unanswered is answered
+    with the view's current render, so the new label shows without a
+    ``refresh()``; a reply through ``respond()`` sends that render first.
+
     Raises:
         TypeError: ``callback`` can accept neither ``(interaction)`` nor
             ``(interaction, toggled)``.
@@ -99,6 +106,13 @@ class ToggleButton(StatefulButton):
     ):
         self.original_label = label
         self.toggled_label = toggled_label or f"{label} ✓"
+        # Shown only once the button is clicked, so checked here rather than
+        # at the send, which sees the untoggled label.
+        _check_button_label(
+            "ToggleButton toggled_label"
+            + ("" if toggled_label else f" (the default, {label!r} with a check mark)"),
+            self.toggled_label,
+        )
         self.is_toggled = toggled
         self.user_callback = callback
         self._callback_wants_state = accepts_second_positional(callback)
@@ -115,9 +129,9 @@ class ToggleButton(StatefulButton):
                 f"  Fix: accept (interaction), or (interaction, toggled) to "
                 f"receive the new state -- a second declared parameter is what "
                 f"opts in.",
+                where="ToggleButton callback",
             )
 
-        # Set initial style
         if toggled:
             kwargs.setdefault("style", ButtonStyle.success)
             current_label = self.toggled_label
@@ -131,6 +145,8 @@ class ToggleButton(StatefulButton):
         # guard it carries.
         super().__init__(label=current_label, callback=self._toggle, **kwargs)
 
+    _cascadeui_flips_itself = True
+
     @property
     def value(self) -> bool:
         return self.is_toggled
@@ -142,6 +158,7 @@ class ToggleButton(StatefulButton):
         self.is_toggled = not self.is_toggled
         self.label = self.toggled_label if self.is_toggled else self.original_label
         self.style = ButtonStyle.success if self.is_toggled else ButtonStyle.secondary
+        answered = _show_own_change(self, interaction)
 
         if self.user_callback:
             # The two-parameter form receives the post-flip state, the same
@@ -150,5 +167,8 @@ class ToggleButton(StatefulButton):
                 await await_maybe(self.user_callback(interaction, self.is_toggled))
             else:
                 await await_maybe(self.user_callback(interaction))
-        else:
-            await trailing_ack(interaction, owner="ToggleButton", log=logger)
+        elif not answered:
+            # On a CascadeUI view, named the way the view's click log lines name a control.
+            click_owner = getattr(self.view, "_click_owner", None)
+            owner = click_owner(self) if callable(click_owner) else "ToggleButton"
+            await trailing_ack(interaction, owner=owner, log=logger)

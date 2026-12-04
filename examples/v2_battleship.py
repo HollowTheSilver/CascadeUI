@@ -17,10 +17,11 @@ CascadeUI patterns demonstrated
   created once, mutated incrementally on each shot/sink, and dropped
   straight into ``card()`` every rebuild. No render functions, no
   intermediate data structures for display.
-* Cross-view reactivity via named-action subscriptions -- a single
-  dispatch (``BATTLESHIP_SHOT``, ``BATTLESHIP_REROLL``) triggers
-  ``on_state_changed()`` on both the public board and private fleet
-  panels, so two views stay in sync without manual refresh plumbing.
+* Cross-view reactivity via named-action subscriptions: a shot
+  (``BATTLESHIP_SHOT``) redraws both private fleet panels, and a re-roll
+  (``BATTLESHIP_REROLL``) redraws the public board and the re-rolling
+  player's panel, each through its own ``on_state_changed()``. A panel
+  whose ``state_selector`` reads nothing the action changed is skipped.
 * ``check_instance_available()`` at the command level to reject a
   challenge before the opponent sees it, for either player.
 * Instance limiting (``instance_limit=1``, ``instance_scope="user_guild"``)
@@ -322,7 +323,7 @@ class BattleshipChallengeView(StatefulLayoutView):
     """Pre-game challenge prompt that the opponent must accept or decline.
 
     Only the opponent can interact (via allowed_users). No instance_limit
-    so challenges don't consume a session slot before the game starts.
+    so challenges don't take an instance slot before the game starts.
     """
 
     unauthorized_message = "Only the challenged player can respond."
@@ -474,7 +475,7 @@ class BattleshipView(StatefulLayoutView):
     auto_defer = True
     # allowed_users already fixes the roster at two, so this cap never fires;
     # it is set to show the capacity check beside the access check. See
-    # "Combining allowed_users and participant_limit" in docs/guide/views.md.
+    # "Choosing a Shape" in docs/guide/views/access.md.
     participant_limit = 2
     auto_register_participants = True
     # exit_policy is not set here -- the choice is phase-dependent, so
@@ -490,6 +491,10 @@ class BattleshipView(StatefulLayoutView):
     # move.
     allowed_mentions = discord.AllowedMentions.none()
 
+    def state_selector(self, state):
+        # A re-roll in another match leaves this board alone.
+        return read_slot(state, "battleship", self._match_key, "fleets")
+
     # Ship placements live in
     # ``state["application"]["battleship"][match_id]["fleets"]`` via the
     # BATTLESHIP_REROLL reducer. These properties are the canonical read
@@ -497,10 +502,6 @@ class BattleshipView(StatefulLayoutView):
     # _place_fresh_fleets helper below. Making them read-only @property enforces
     # that -- any stray ``self.ships_1 = ...`` raises AttributeError at the
     # call site instead of silently desynchronising state from local data.
-    def state_selector(self, state):
-        # A re-roll in another match leaves this board alone.
-        return read_slot(state, "battleship", self._match_key, "fleets")
-
     @property
     def ships_1(self) -> dict[str, list[int]]:
         return self._fleets().get(self.player_1, {})
@@ -590,9 +591,8 @@ class BattleshipView(StatefulLayoutView):
 
     async def send(self, *, ephemeral: bool = False):
         result = await super().send(ephemeral=ephemeral)
-        # send() returns None when instance limiting blocks the view.
-        # Starting background tasks on a rejected view would leave
-        # orphaned timers dispatching actions from a dead instance.
+        # send() returns None when instance limiting blocks the view, so the
+        # setup countdown starts only for a board that was posted.
         if result is not None:
             self._start_setup_timer()
         return result
@@ -850,12 +850,18 @@ class BattleshipView(StatefulLayoutView):
             await self.dispatch("BATTLESHIP_STARTED", {"match_id": self._match_key})
 
     async def _on_row_select(self, interaction: discord.Interaction, values: list[str]):
-        """Store the selected row. No UI rebuild needed."""
+        """Store the selected row and draw it as the select's default."""
         self._selected_row = int(values[0])
+        # A pick is answered with the screen the view holds, so one that is
+        # only stored would show the placeholder again.
+        self.build_ui()
+        await self.refresh()
 
     async def _on_col_select(self, interaction: discord.Interaction, values: list[str]):
-        """Store the selected column. No UI rebuild needed."""
+        """Store the selected column and draw it as the select's default."""
         self._selected_col = int(values[0])
+        self.build_ui()
+        await self.refresh()
 
     async def _fire(self, interaction: discord.Interaction):
         """Fire at the selected cell, marking both players' grids in place."""
@@ -1105,21 +1111,19 @@ class BattleshipView(StatefulLayoutView):
         """
         if self.guild_id is None:
             return
-        existing = self.state_store.get_scoped(
-            "user_guild",
-            slot_name="battleship_stats",
-            user_id=player_id,
-            guild_id=self.guild_id,
-        )
-        new_stats = {
-            "games": existing.get("games", 0) + 1,
-            "wins": existing.get("wins", 0) + (1 if won else 0),
-            "forfeits": existing.get("forfeits", 0) + (1 if forfeit else 0),
-        }
-        # SCOPED_UPDATE shallow-merges ``data`` into this player's entry in
-        # the view's ``scoped_slot`` bucket.
+
+        def bump(stats):
+            return {
+                "games": stats.get("games", 0) + 1,
+                "wins": stats.get("wins", 0) + (1 if won else 0),
+                "forfeits": stats.get("forfeits", 0) + (1 if forfeit else 0),
+            }
+
+        # Runs inside the reducer on this player's current totals in the
+        # view's ``scoped_slot`` bucket, so it adds to what is stored when the
+        # write lands.
         await self.dispatch_scoped(
-            new_stats,
+            bump,
             scope="user_guild",
             user_id=player_id,
             guild_id=self.guild_id,
@@ -1155,8 +1159,9 @@ class MyShipsView(StatefulLayoutView):
     | User dismisses ephemeral in UI | Library replace path on next View Fleet  |
     |                                | (instance_limit=1 evicts the stale entry)|
     +--------------------------------+------------------------------------------+
-    | Token nearing 15-min expiry    | auto_refresh_ephemeral hands off to a    |
-    |                                | fresh ephemeral via the Refresh button   |
+    | Token nearing 15-min expiry    | auto_refresh_ephemeral shows the Refresh |
+    |                                | button; a click brings the panel back on |
+    |                                | the same message                         |
     +--------------------------------+------------------------------------------+
     | Game cancelled or timed out    | exit() or timeout closes attached views  |
     +--------------------------------+------------------------------------------+
@@ -1187,14 +1192,13 @@ class MyShipsView(StatefulLayoutView):
     instance_policy = "replace"
     replace_policy = "delete"
     exit_policy = "delete"
-    # The panel is watched rather than clicked once play starts, so no
-    # click would extend a timeout. It lives as long as the game: the
-    # game's own exit and timeout close it.
+    # The panel lives as long as the game: the game's own exit and timeout
+    # close it.
     timeout = None
 
     # ``auto_refresh_ephemeral`` installs a Refresh button shortly before
-    # the 15-minute interaction token expires; clicking it reopens the
-    # panel as a fresh ephemeral.
+    # the 15-minute interaction token expires; clicking it brings the panel
+    # back on the same message, with another 15 minutes from the click.
     auto_refresh_ephemeral = True
     refresh_button_label = "Refresh"
 
@@ -1341,6 +1345,7 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         name="battleship",
         description="Play Battleship and view per-player stats.",
     )
+    @commands.guild_only()
     async def battleship(self, context: Context) -> None:
         """Parent group for /battleship subcommands."""
         # Subcommands do the work; the group itself is a routing stub.
@@ -1350,6 +1355,7 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         description="Challenge someone to a game of Battleship.",
     )
     @app_commands.describe(opponent="The player to challenge")
+    @commands.guild_only()
     async def battleship_play(self, context: Context, opponent: discord.Member) -> None:
         """Challenge another member to Battleship.
 
@@ -1357,10 +1363,6 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         Both players interact with the same message. Ships are placed
         randomly. Use the "My Ships" button to view your private board.
         """
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         if opponent.id == context.author.id:
             await context.send("You can't play against yourself!", ephemeral=True)
             return
@@ -1399,16 +1401,13 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         description="Show a player's lifetime Battleship record.",
     )
     @app_commands.describe(user="The player to look up (defaults to you)")
+    @commands.guild_only()
     async def battleship_stats(
         self,
         context: Context,
         user: discord.Member = None,
     ) -> None:
         """Display one player's lifetime record in this guild."""
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         target = user or context.author
         store = get_store()
         stats = store.get_scoped(
@@ -1447,12 +1446,9 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         name="leaderboard",
         description="Show this server's Battleship leaderboard.",
     )
+    @commands.guild_only()
     async def battleship_leaderboard(self, context: Context) -> None:
         """Display server-wide totals and the top 10 players by wins."""
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         store = get_store()
         entries = store.computed["battleship_leaderboards"].get(context.guild.id, [])
 
@@ -1512,7 +1508,8 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
 async def setup(bot) -> None:
     # persistent_slots = ("battleship_stats",) requires PersistenceMiddleware.
     # Without it, stats accumulate during a session and are lost on restart.
-    # Install it from your bot's setup_hook before loading this cog::
+    # Install it from your bot's setup_hook after loading the cogs, so the
+    # restore knows every persistent panel class::
     #
     #     from cascadeui import PersistenceMiddleware, SQLiteBackend, setup_middleware
     #     await setup_middleware(

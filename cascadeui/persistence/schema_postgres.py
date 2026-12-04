@@ -42,6 +42,10 @@ from .schema import (
 # // ========================================( DDL -- PostgreSQL )======================================== // #
 
 
+INDEX_PERSISTENT_VIEWS_MESSAGE: Final[str] = "idx_cascadeui_persistent_views_message"
+INDEX_APPLICATION_SLOTS_EXPIRES: Final[str] = "idx_cascadeui_application_slots_expires"
+
+
 DDL_SCHEMA_META_PG: Final[str] = f"""
 CREATE TABLE IF NOT EXISTS {TABLE_SCHEMA_META} (
     table_name TEXT PRIMARY KEY,
@@ -72,7 +76,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_PERSISTENT_VIEWS} (
 
 
 DDL_PERSISTENT_VIEWS_INDEX_PG: Final[str] = f"""
-CREATE INDEX IF NOT EXISTS idx_cascadeui_persistent_views_message
+CREATE INDEX IF NOT EXISTS {INDEX_PERSISTENT_VIEWS_MESSAGE}
     ON {TABLE_PERSISTENT_VIEWS}(channel_id, message_id)
 """
 
@@ -89,7 +93,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_APPLICATION_SLOTS} (
 
 
 DDL_APPLICATION_SLOTS_INDEX_PG: Final[str] = f"""
-CREATE INDEX IF NOT EXISTS idx_cascadeui_application_slots_expires
+CREATE INDEX IF NOT EXISTS {INDEX_APPLICATION_SLOTS_EXPIRES}
     ON {TABLE_APPLICATION_SLOTS}(expires_at)
 """
 
@@ -104,16 +108,20 @@ CREATE TABLE IF NOT EXISTS {TABLE_KV} (
 """
 
 
-# Ordered list mirroring schema.py's ALL_DDL. PostgresBackend iterates
-# this during initialize().
-ALL_DDL_PG: Final[tuple[str, ...]] = (
-    DDL_SCHEMA_META_PG,
-    DDL_PERSISTENT_VIEWS_PG,
-    DDL_PERSISTENT_VIEWS_INDEX_PG,
-    DDL_APPLICATION_SLOTS_PG,
-    DDL_APPLICATION_SLOTS_INDEX_PG,
-    DDL_KV_PG,
+# Each statement beside the object it creates, in schema.py's ALL_DDL order.
+# PostgresBackend.initialize() runs a statement only when its object is
+# missing: CREATE ... IF NOT EXISTS checks the schema's CREATE privilege (and
+# an index, ownership of its table) before it checks for the object.
+DDL_OBJECTS_PG: Final[tuple[tuple[str, str], ...]] = (
+    (TABLE_SCHEMA_META, DDL_SCHEMA_META_PG),
+    (TABLE_PERSISTENT_VIEWS, DDL_PERSISTENT_VIEWS_PG),
+    (INDEX_PERSISTENT_VIEWS_MESSAGE, DDL_PERSISTENT_VIEWS_INDEX_PG),
+    (TABLE_APPLICATION_SLOTS, DDL_APPLICATION_SLOTS_PG),
+    (INDEX_APPLICATION_SLOTS_EXPIRES, DDL_APPLICATION_SLOTS_INDEX_PG),
+    (TABLE_KV, DDL_KV_PG),
 )
+
+ALL_DDL_PG: Final[tuple[str, ...]] = tuple(ddl for _, ddl in DDL_OBJECTS_PG)
 
 
 # JSONB columns per table. PostgresBackend's row_upsert / row_select

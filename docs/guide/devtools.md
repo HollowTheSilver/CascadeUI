@@ -1,22 +1,12 @@
 # DevTools
 
-CascadeUI includes built-in developer tools for inspecting and managing
-state at runtime. Two entry points: a `/cascadeui` command group for
-quick CLI-style operations, and a visual `InspectorView` for interactive
-exploration.
+Two tools for seeing inside a running bot: the `/cascadeui` commands, which answer in one message, and the inspector, a panel of six tabs you click through. Both read the library's store, and only the bot's owner can run them.
 
-<p align="center">
-  <img src="../../assets/patterns/inspector.gif" alt="The visual inspector switching between its tabs" width="560">
-</p>
+![Animation: Kael opens /cascadeui inspect in a server where two of the bot's panels are up. The inspector opens on Overview, which counts 2 views and 2 sessions in this server. Kael clicks Views, which lists both panels with a green dot for live, then Sessions, then History, which lists the last actions newest first, then Config, whose Persistence card names the backend each namespace saves to. Each click redraws the inspector in one request.](../assets/guide/devtools/inspector.svg)
 
----
+## A Bot for Development { #recommended-dev-bot-setup }
 
-## Recommended dev-bot setup
-
-A minimal bot layout for local development. Enables debug logging, an
-in-memory persistence backend so views survive reloads within a session,
-and the `DevToolsCog` so `/cascadeui inspect` is available from the
-first run:
+A small bot for working on panels: debug logging, saved data kept in memory, and the commands loaded from the first run.
 
 ```python
 import discord
@@ -30,325 +20,222 @@ from cascadeui import (
     setup_middleware,
 )
 
+TEST_SERVER = discord.Object(id=123456789012345678)  # (1)!
+
 
 class DevBot(commands.Bot):
     def __init__(self):
-        super().__init__(
-            command_prefix="!",
-            intents=discord.Intents.all(),
-        )
+        intents = discord.Intents.default()
+        intents.message_content = True  # (2)!
+        super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
         setup_logging(level="DEBUG")
-        await setup_middleware(
-            PersistenceMiddleware(backend=InMemoryBackend(), bot=self),
-        )
+        await setup_middleware(PersistenceMiddleware(backend=InMemoryBackend(), bot=self))
         await self.add_cog(DevToolsCog(self))
+        self.tree.copy_global_to(guild=TEST_SERVER)  # (3)!
+        await self.tree.sync(guild=TEST_SERVER)
 
 
 DevBot().run("YOUR_BOT_TOKEN")
 ```
 
-Swap `InMemoryBackend` for `SQLiteBackend("cascadeui.db")` when you need
-persistence across restarts.
+1. The id of the server you test in.
+2. Only the `!cascadeui` prefix form needs it. It is a privileged intent: until Message Content is switched on for the bot in the Discord developer portal, discord.py stops the login with `PrivilegedIntentsRequired`. Leave the line out to use the slash form alone.
+3. Discord shows slash commands only once the command tree is synced. Copying them to the test server and syncing there makes them appear in that server at once.
 
-At `DEBUG`, a click the library answers without running its callback logs
-one line naming the view, the control's `custom_id`, and the reason: the view
-has closed, the control is disabled in the view's current render or is no longer on the message
-(the click came from an earlier render), the click repeats one still being
-handled (a double-click, a second Finish or Submit, a role button still
-toggling, a second Continue), or the view's access check or the control's own
-`owner_only` refused the user who clicked. That is the line to look for when a
-button seems to do nothing.
+[`InMemoryBackend`](../api/persistence.md#inmemorybackend) keeps what the library saves for as long as the process runs and writes nothing to disk, so every run starts clean. To try a restart, use [`SQLiteBackend()`](../api/persistence.md#sqlitebackend), which saves to `cascadeui.db`.
 
-### When to enable tracing
+At `DEBUG`, a click the library answers without running its callback logs one line naming the view, the control's `custom_id`, and the reason:
 
-`setup_logging()` accepts a `trace=True` flag that installs a wrapper
-around discord.py's `ViewStore`. It dumps the full dispatch table
-whenever a click resolves to a component whose view reference is already
-gone, the path discord.py otherwise discards silently, and adds
-per-rebuild lines for custom_id stabilization and item restoration.
-Successful routing produces no output. This is useful when a specific
-symptom appears:
+```text
+Dropped a click on FleetPanel ('fleet_place'): the view has closed
+```
 
-- A button click produces no response and no error in the normal logs.
-- A `PersistentView` fails to re-attach on restart and you want to see
-  which `custom_id`s the dispatcher is looking for.
-- A modal submission seems to be routed to the wrong view.
+The reasons are:
 
-The tracer is quiet while routing succeeds and loud on rebuilds and
-misses, so a view that rebuilds on every state change still produces
-enough volume to bury a typical debug session. Leave `trace=False`
-during general development and flip it on only when chasing a routing
-question. Turn it back off once the symptom is resolved.
+- a view that has closed
+- a control that is disabled or no longer on the message (the click came from an older render)
+- a repeat of a click still being handled (a double-click, a second Finish or Submit)
+- an access check or a control's [`owner_only`](../api/views.md#shared-class-attributes) refusing the person
 
-### Customizing log output
+It is the line to look for when a button seems to do nothing.
 
-`setup_logging()` accepts `colors=` and `template=` to control the console
-appearance. Pass a preset name (`"ocean"`, `"forest"`, `"minimal"`) or a
-`ColorScheme` / `FormatTemplate` instance for full control, and a
-`JSONFormatter` as `file_formatter=` for machine-readable file logs:
+## Logging { #customizing-log-output }
+
+[`setup_logging()`](../api/utilities.md#setup_logging) takes `colors=` and `template=`, each a preset name or an object of its own:
+
+| `colors=` | Lines drawn in |
+|---|---|
+| `"default"` | Red time, yellow function, green logger name |
+| `"ocean"` | Blues and cyan |
+| `"forest"` | Greens and yellow |
+| `"none"` | No color |
+
+| `template=` | Each line shows |
+|---|---|
+| `"default"` | The time, level, function, logger name, and message |
+| `"minimal"` | The level, logger name, and message |
+| `"detailed"` | What `"default"` shows, plus the file and line |
+| `"compact"` | The time, level, and message |
+
+A name that is no preset raises `ValueError` listing the presets, before the earlier setup is taken down. For anything else, pass a [`ColorScheme`](../api/utilities.md#colorscheme) or a [`FormatTemplate`](../api/utilities.md#formattemplate), and for one JSON object per line in the log file, a [`JSONFormatter`](../api/utilities.md#jsonformatter) as `file_formatter=`:
 
 ```python
-from cascadeui import setup_logging, ColorScheme, JSONFormatter
+from cascadeui import ColorScheme, JSONFormatter, setup_logging
 
 setup_logging(
-    colors=ColorScheme(info="\x1b[36;1m"),   # cyan info lines
-    template="minimal",                       # preset name, or a FormatTemplate instance
-    file_formatter=JSONFormatter(),           # structured JSON file output
+    colors=ColorScheme(info="\x1b[36;1m"),  # cyan INFO lines
+    template="minimal",
+    file_formatter=JSONFormatter(),
 )
 ```
 
-All four types import from the package root. Because logging runs through the
-async queue, a `JSONFormatter` used as `file_formatter=` folds a traceback into
-the `message` field rather than a separate `exception` key; its docstring notes
-the synchronous-handler workaround if you need the structured key.
+All four import from the package root, and [API: Utilities](../api/utilities.md#logging) lists every parameter. The file sink writes through a queue on another thread, which formats each record before the `JSONFormatter` sees it, so a traceback lands inside the `message` field. Pass `handler=` a handler of your own, with the `JSONFormatter` set on it, for a separate `exception` key.
 
----
+### Tracing Clicks { #when-to-enable-tracing }
 
-## DevToolsCog
+`setup_logging(trace=True)`, or `/cascadeui trace on` while the bot runs, wraps discord.py's view store so a click that reaches a control whose view is already gone logs a `WARNING` with the store's whole dispatch table. discord.py drops that click without a word. At `DEBUG`, it also logs a line for each id the library keeps stable and each item it puts back on a rebuild. A click that routes normally logs nothing.
 
-Add the cog in `setup_hook`:
+Turn it on when:
+
+- A click does nothing and the normal log is silent.
+- A persistent panel does not answer after a restart, and you want the `custom_id`s discord.py is looking for.
+- A modal submission seems to reach the wrong view.
+
+At `DEBUG` a panel that rebuilds on every state change logs often enough to bury the rest, so turn tracing off again once the question is answered.
+
+## The `/cascadeui` Commands { #cascadeui-commands }
+
+<a id="devtoolscog"></a>
+Load the cog in `setup_hook`, as the bot above does:
 
 ```python
-from cascadeui import DevToolsCog
-
-class MyBot(commands.Bot):
-    async def setup_hook(self):
-        await self.add_cog(DevToolsCog(self))
+await self.add_cog(DevToolsCog(self))
 ```
 
-This registers the `/cascadeui` hybrid command group. All subcommands
-are owner-only -- the `is_owner()` check on the group propagates to
-every subcommand automatically.
+Only the bot's owner can run the commands: the group carries discord.py's `is_owner()` check, which covers every subcommand. Discord has no owner-only setting for slash commands, so the group also sets no default permissions, which shows `/cascadeui` in the command picker only to server administrators. The `!cascadeui` prefix form works for the owner in any server.
 
-The group also sets `default_member_permissions` to none, so Discord hides
-the `/cascadeui` slash commands from non-admin members in the command picker.
-Discord has no owner-only visibility, so this restricts the picker to admins;
-`is_owner()` still blocks execution, and the prefix form (`!cascadeui ...`)
-stays available to the owner in a guild where they are not an admin.
+[`DevToolsCog.is_owner_tool`](../api/utilities.md#devtoolscog) is `True`. A bot that handles owner-only cogs apart from the rest, syncing them to a control server, say, reads `getattr(cog, "is_owner_tool", False)` rather than the class name, and an owner-only cog of your own can carry the same attribute.
 
-`DevToolsCog` carries `is_owner_tool = True`. A bot that routes owner-only
-cogs differently (syncing them to a control guild so they never reach a
-member's slash picker, for example) reads `getattr(cog, "is_owner_tool",
-False)` to detect the cog instead of matching its class name. Your own
-owner-gated cogs can carry the same marker so one check covers them all.
+`/cascadeui` with no subcommand lists them all. Every reply is visible only to you.
 
----
+### Views and Sessions { #core-lifecycle-visual-inspector }
 
-## `/cascadeui` Commands
+| Command | What it does |
+|---|---|
+| `/cascadeui inspect [scope]` | Opens the [inspector](#inspectorview) for this server, or for the server id `scope` names (`global` or `all` for every server) |
+| `/cascadeui views` | Lists the views in this server, a green dot for live and red for one left only in the store |
+| `/cascadeui exit <view_id>` | Closes the view whose id starts with `view_id`, or removes it from the store when only the store holds it |
+| `/cascadeui exitall` | Closes every view in this server and removes the ones left only in the store |
+| `/cascadeui sessions` | Lists the sessions in this server and how many views each holds |
+| `/cascadeui clear <session_id>` | Closes every view in the session and removes it |
+| `/cascadeui flush` | Writes what persistence is holding now, without waiting |
+| `/cascadeui purge` | Removes the store's records of past clicks and modal submissions |
+| `/cascadeui reset [confirm]` | Closes every view and empties the store, with `confirm:True` only |
 
-### Core (lifecycle + visual inspector)
+In a direct message, `views`, `sessions`, and `exitall` cover every server. `exit` takes any start of an id that names one view, and asks for more characters when it names two. `reset` covers every server, and also clears every [`@computed`](state/batching.md#computed-values) value and every subscriber's last selected value.
 
-| Command | Description |
-|---------|-------------|
-| `/cascadeui inspect [scope]` | Open the visual state inspector, scoped to the current guild; pass a guild id or `global` to widen it (see below) |
-| `/cascadeui views` | List active views in the current guild with live/ghost status indicators |
-| `/cascadeui exit <id>` | Exit a specific view by ID (partial match, 8+ chars) |
-| `/cascadeui exitall` | Exit live views in the current guild and clean their ghost state entries |
-| `/cascadeui sessions` | List active sessions in the current guild with view counts and nav depth |
-| `/cascadeui clear <id>` | Clear a session -- exits all views and removes the entry |
-| `/cascadeui flush` | Force an immediate persistence write to disk |
-| `/cascadeui purge` | Remove stale component and modal interaction entries |
-| `/cascadeui reset` | Reset the entire state store (requires `confirm:True`) |
+### Registries { #registry-introspection }
 
-### Registry introspection
+| Command | What it does |
+|---|---|
+| `/cascadeui persistent` | Lists the bot's persistent view classes by module and name, then counts the library's own |
+| `/cascadeui unreachable [prune_older_than_days]` | Lists saved panels whose message could not be reached, and for how long. With the number, it re-checks each against Discord and deletes those unreachable that many days |
+| `/cascadeui scoped [slot_name]` | Shows a [scoped state](state/scoped.md) slot (default `scoped`), its keys counted by scope |
+| `/cascadeui computed [name]` | Lists the `@computed` values and whether each has been read, or reads the one named |
+| `/cascadeui middleware` | Lists the installed middleware in the order an action passes through it |
 
-| Command | Description |
-|---------|-------------|
-| `/cascadeui persistent` | List registered `PersistentView` classes (`module.QualName` keys) |
-| `/cascadeui unreachable [prune_older_than_days]` | List registry rows that could not be reached and how long each has been that way; with the argument, prune the aged ones after re-checking each against Discord |
-| `/cascadeui scoped [slot]` | Inspect a scoped bucket under `state["application"]` (default slot: `scoped`); groups keys by scope kind |
-| `/cascadeui computed [name]` | List `@computed` registrations with cache-primed status; pass a name to force a read |
-| `/cascadeui middleware` | List installed middleware in dispatch order |
+`unreachable` is the command form of [`prune_unreachable()`](persistence/maintenance.md).
 
-### Diagnostics
+### Diagnostics { #diagnostics }
 
-| Command | Description |
-|---------|-------------|
-| `/cascadeui history [n]` | Show the most recent `n` dispatched actions (clamped to `store.history_limit`) |
-| `/cascadeui perf [action]` | Toggle perf sampling: `on`, `off`, `clear`, `status` |
-| `/cascadeui trace [action]` | Toggle ViewStore dispatch tracing: `on`, `off`, `status` |
-| `/cascadeui subscribers` | List active state subscribers with action-filter breakdown |
+| Command | What it does |
+|---|---|
+| `/cascadeui history [limit]` | The last `limit` actions (20 when left out, at most the store's `history_limit`, 100 by default), oldest first, with the view that sent each |
+| `/cascadeui perf [action]` | `on`, `off`, `clear`, or `status` (the default) for [profiling](performance.md) |
+| `/cascadeui trace [action]` | `on`, `off`, or `status` (the default) for [tracing](#when-to-enable-tracing) |
+| `/cascadeui subscribers` | Each subscriber and what it hears: the actions it lists, all actions, or its own undo only |
 
-`exit` supports partial ID matching -- pass the first 8+ characters of
-a view ID. If the view is live, it calls `exit()` for a clean shutdown.
-If only a ghost state entry remains (no live instance), the entry is
-cleaned up directly.
+## The Inspector { #inspectorview }
 
-`reset` is a destructive operation that exits all views, clears the
-state dict via `StateStore._build_initial_state()`, invalidates every
-`@computed` cache, and drops all subscriber selector memoization. It
-requires `confirm:True` as a parameter to prevent accidental use.
+`/cascadeui inspect` opens a [`TabLayoutView`](patterns/tabs.md) with six tabs. Each person has one inspector per server: opening a second one replaces the first. Every tab ends with a Close button.
 
----
+<a id="history-tab"></a>
+| Tab | Shows | Controls |
+|---|---|---|
+| **Overview** | The scope, the views, sessions, and component records in it, the top-level keys of application state, the store's size, and how full the history is | Refresh, and when they apply Purge Stale, Flush to Disk, and Clear History |
+| **Views** | Up to 8 views, each with a green dot for live or red for store-only, its owner, channel, and message, then a View Registry card | A select, Exit Selected, Exit All |
+| **Sessions** | Up to 6 sessions, each with its member count, when it was created, and up to five of its shared-data keys | A select, Clear Selected |
+| **History** | The last 20 actions, newest first, each with its time, type, and the view that sent it | Refresh |
+| **Performance** | Profiling status, sample counts, and timings | Enable or Disable, Export Report, Clear Samples, Refresh |
+| **Config** | The reducers, the middleware in order, how many hooks and `@computed` values there are, and persistence | None |
 
-## InspectorView
+A session's id is the view class and its owner, as `cogs.profile.ProfileView:user_1234:9f2c1a7b`. [Session](state/session.md) explains the parts. Times are Discord timestamps, so each person reads them in their own time zone. The Export Report writes them in UTC.
 
-The visual inspector is a `TabLayoutView` with six tabs. It uses
-CascadeUI's own V2 component system (`card()`, `key_value()`,
-`action_section()`, `alert()`, `divider()`) and stays within
-Discord's 40-component limit by rendering lists as markdown inside
-single `TextDisplay` components.
+### Overview { #overview-tab }
 
-### Overview Tab
+On a server-scoped inspector, Overview also counts the views and sessions in every server, and Modals appears when there are any. Purge Stale appears when there are click or modal records to remove, and drops every one but the inspector's own. Flush to Disk appears when persistence is set up, and Clear History when the history holds anything.
 
-A high-level summary of the state store:
+### Views and Sessions { #views-tab }
 
-- Active view count, session count, tracked component count
-- Application state top-level keys
-- Total state size in KB, history buffer usage
+A red dot marks a view the store still lists with nothing behind it, usually one whose close a middleware stopped. Exit Selected and Exit All close live views and remove red ones from the store. The View Registry card counts the live views, the instance-limit index, and the store's subscribers across every server, so on a server-scoped inspector its title says "(all guilds)". <a id="sessions-tab"></a>Clear Selected on the Sessions tab closes every view in the picked session.
 
-**Interactive controls:**
+### Performance { #performance-tab }
 
-| Button | Action |
-|--------|--------|
-| Purge Stale | Remove orphaned component/modal entries |
-| Flush to Disk | Force an immediate persistence write |
-| Clear History | Clear the action history buffer |
+Profiling is off until you click Enable. The tab then shows three cards:
 
-### Views Tab
+- **Dispatch**: reducer, middleware, notify, hooks, and total times, and the ten most recent actions
+- **Subscriber**: the ten slowest subscribers, each by its view's class and the start of its id, as `FleetPanel f3f5d7f0`
+- **Refresh**: each view class's edit times
 
-Lists every view currently registered with the store:
+It leaves out only the inspector's own work, so the bot's clicks are counted.
 
-- View type (class name), view ID (truncated)
-- User ID, channel ID, message ID
+Export Report sends every sample as a Markdown file with the raw JSON at the end, visible only to you. [Performance](performance.md) explains what the numbers mean.
 
-Up to 8 views per page. A registry stats card shows active instance
-count, instance index entries, and subscriber count.
+### Config { #config-tab }
 
-**Interactive controls:**
+The Persistence card is green and names the backend the Registry and Application namespaces each save to, or Opted out, beside the count of saved panels. Without persistence, it is red and reads Disabled. Config has no Refresh button: switch tabs and back to redraw it.
 
-| Control | Action |
-|---------|--------|
-| Select menu | Choose a view by type and ID |
-| Exit Selected | Exit the selected view (clean shutdown or ghost cleanup) |
-| Exit All | Exit all registered views at once |
+## Scope { #scope-and-filtering }
 
-### Sessions Tab
+The inspector shows the views and sessions of the server `/cascadeui inspect` ran in. `scope` widens or moves it: a server id for that server, `global` or `all` for every server.
 
-Lists active user sessions:
+Opened in a direct message, it shows every server. A view or session from a direct message has no server, so only the every-server scope shows it. A scope that is neither a server id nor a keyword falls back to this server, and Overview's Scope line says which scope you are seeing.
 
-- Session ID (e.g., `MyView:user_123`)
-- View count, navigation stack depth, creation timestamp (UTC)
+No inspector lists itself or another inspector: the Views and Sessions tabs leave out every inspector, History leaves out this inspector's own actions (those it sent and the two that opened it), and Performance its samples.
 
-Up to 6 sessions shown.
+## Live Updates { #live-auto-refresh }
 
-**Interactive controls:**
+The inspector redraws its open tab when a view is created, updated, or closed, when a panel pushes, pops, or replaces a screen, and when a session is created or its data changes. It lists those eight actions in [`subscribed_actions`](../api/views.md#shared-class-attributes) and hears nothing else. Its [`state_selector`](../api/views.md#state_selector) returns the ids of the views and sessions it shows, not how many there are: a push closes one view and opens another, so the count does not change while the tabs do. A dashboard of your own that watches views it does not own needs the same: select the ids, not a count.
 
-| Control | Action |
-|---------|--------|
-| Select menu | Choose a session by ID |
-| Clear Selected | Exit all views in the session and remove the entry |
+## Opening It From Code { #direct-use }
 
-### History Tab
-
-Shows the last 20 dispatched actions in reverse chronological order:
-
-- Timestamp (HH:MM:SS UTC), action type, source view ID (truncated)
-
-Click **Refresh** to see the latest actions during active debugging.
-
-### Config Tab
-
-Shows the current store configuration across three cards:
-
-- **Reducers** -- core (built-in) and custom (via `@cascade_reducer`)
-- **Middleware & Hooks** -- middleware pipeline names, hook count,
-  computed value count
-- **Persistence** -- enabled/disabled with backend type and persistent
-  view count. Card is green when active, red when disabled.
-
-### Performance Tab
-
-Opt-in profiling for dispatch, subscriber, and refresh timings.
-Disabled by default -- click **Enable** to begin recording samples,
-then interact with views in another channel.
-
-**Interactive controls:**
-
-| Button | Action |
-|--------|--------|
-| Enable / Disable | Toggle profiling on/off |
-| Export Report | Download full raw samples as a markdown file attachment |
-| Clear Samples | Drop every recorded sample |
-| Refresh | Re-render the tab with the latest samples |
-
-The tab itself shows aggregated percentiles and top-N subscribers to
-stay within Discord's component and message limits. **Export Report**
-produces a complete snapshot (every dispatch, every subscriber
-timing, and every refresh sample) as a markdown file with a trailing
-JSON appendix, delivered as an ephemeral attachment. Attach the file
-to a bug report or review comment when a screenshot's summary data is
-not enough.
-
-See [Performance](performance.md) for the full breakdown of what each
-metric means and how to use selectors to reduce subscriber fan-out.
-
----
-
-## Scope and Filtering
-
-By default the inspector shows only the views and sessions in the guild
-where `/cascadeui inspect` ran. Pass a `scope` argument to widen or
-retarget it: a guild id for a specific guild, or `global` (or `all`) for
-every guild. View and session state rows carry a `guild_id` field that
-drives this filtering. Run in a DM (no executing guild) and the default
-is global; under a guild scope, DM-originated rows (no `guild_id`) are
-excluded. The `views`, `sessions`, and `exitall` text commands share this
-executing-guild default.
-
-The inspector also excludes every inspector (its own and any others open
-in other guilds) from the displayed data, so opening one never adds an
-entry to the Views or Sessions tabs:
-
-| Displayed data | Excludes |
-|----------------|----------|
-| View rows | Every `InspectorView` row, and rows outside the guild scope |
-| Session rows | Inspector sessions, and sessions outside the guild scope |
-| History entries | Actions whose `source` is this inspector |
-| Active view registry | This inspector's live instance |
-
----
-
-## Live Auto-Refresh
-
-The inspector subscribes to the view, navigation, and session lifecycle
-actions. When another view is created, updated, navigated, or destroyed,
-the inspector automatically refreshes its active tab.
-
-Its `state_selector` returns the identity set of the filtered views and
-sessions, not their counts. A push or a pop births one view and destroys
-another, so the count is unchanged across an action that changed everything
-on screen. Copy the identity approach, not a
-count, for any dashboard that watches a set it does not own.
-
----
-
-## Direct Use
-
-`InspectorView` is a regular `TabLayoutView` subclass. Create it
-directly without the cog:
+[`InspectorView`](../api/utilities.md#inspectorview) is a view like any other:
 
 ```python
 from cascadeui import InspectorView
 
-view = InspectorView(context=ctx)
+view = InspectorView(context=ctx, scope_guild_id=ctx.guild.id)
 await view.send()
 ```
 
----
+Left out, `scope_guild_id` shows every server, where the command defaults to the server it ran in. It takes a server id or a `Guild`.
 
-## Debugging Tips
+## Where to Look { #debugging-tips }
 
-- **View not updating?** Check the History tab to confirm the action
-  was dispatched, then Config to verify the reducer is registered.
-- **Stale views accumulating?** The Views tab shows live vs ghost
-  status. Use Exit All or `/cascadeui exitall` to clean up.
-- **Session issues?** The Sessions tab shows view counts and nav stack
-  depth -- compare against expectations.
-- **Middleware not running?** The Config tab lists the middleware
-  pipeline in registration order. Verify your middleware appears and is
-  positioned correctly.
-- **Inspector shows stale data?** Views and Sessions tabs auto-refresh
-  on lifecycle events. History and Config have manual Refresh buttons.
+| What you see | Where to look |
+|---|---|
+| A button does nothing | The `DEBUG` line for a dropped click, then `/cascadeui trace on` |
+| A view does not update | History shows whether the action was sent, `/cascadeui subscribers` whether the view hears it |
+| A middleware seems not to run | `/cascadeui middleware`, for the order an action passes through |
+| Red dots on the Views tab | Exit All, or `/cascadeui exitall` |
+| A saved panel stopped answering after a restart | `/cascadeui unreachable` |
+| A click feels slow | The Performance tab |
+
+## Related
+
+- [Performance](performance.md): reading the Performance tab's numbers
+- [Session](state/session.md): what a session holds
+- [Migrations, Pruning, and Observability](persistence/maintenance.md): `prune_unreachable()` and the daily sweep
+- [API: Utilities](../api/utilities.md#logging): every `setup_logging()` parameter

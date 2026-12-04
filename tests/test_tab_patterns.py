@@ -12,7 +12,7 @@ from helpers import make_interaction as _make_interaction
 from helpers import owe_redraw
 from helpers import snapshot_edits as _snapshot_edits
 
-from cascadeui import RenderOutcome, StatefulButton
+from cascadeui import RenderOutcome, StatefulButton, StatefulView
 from cascadeui.state.singleton import get_store
 from cascadeui.views.patterns import TabLayoutView
 from cascadeui.views.patterns.tabs import TabView
@@ -22,6 +22,10 @@ async def _builder():
     return [Container(TextDisplay("content"))]
 
 
+async def _noop(interaction):
+    return None
+
+
 # // ========================================( Button style validation )======================================== // #
 
 
@@ -29,7 +33,7 @@ class TestTabStyleValidation:
     """Invalid tab button styles raise at class definition time."""
 
     def test_invalid_style_raises_at_definition(self):
-        with pytest.raises(ValueError, match="must be a discord.ButtonStyle"):
+        with pytest.raises(TypeError, match="must be a discord.ButtonStyle"):
 
             class BadTabs(TabLayoutView):
                 active_tab_style = "primary"  # str, not enum
@@ -40,6 +44,44 @@ class TestTabStyleValidation:
             inactive_tab_style = discord.ButtonStyle.danger
 
         assert GoodTabs.active_tab_style is discord.ButtonStyle.success
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView])
+    @pytest.mark.parametrize(
+        "builder", [5, "x", lambda interaction: []], ids=["int", "str", "takes-an-argument"]
+    )
+    def test_a_builder_that_cannot_be_called_with_nothing_is_refused(self, cls, builder):
+        """The builder runs only when its tab renders, so a wrong one raised
+        from inside the library on the send or the first click on that tab."""
+        store = get_store()
+        before = set(store._view_subscriptions)
+
+        with pytest.raises(TypeError, match=rf"{cls.__name__}: tab 'B' needs a builder callable"):
+            cls(interaction=_make_interaction(), tabs={"A": lambda: [], "B": builder})
+
+        assert set(store._view_subscriptions) == before
+
+    def test_the_refusal_shows_the_builder_and_the_fix(self):
+        """It printed the function's repr, an address, with no Fix line as the
+        other callable refusals give."""
+
+        def per_row(row):
+            return []
+
+        with pytest.raises(TypeError) as caught:
+            TabLayoutView(interaction=_make_interaction(), tabs={"A": per_row})
+
+        message = str(caught.value)
+        assert "per_row(row)" in message
+        assert "Fix: the builder is called with no arguments" in message
+        assert " at 0x" not in message
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView])
+    def test_sync_and_async_builders_are_both_accepted(self, cls):
+        async def later():
+            return []
+
+        view = cls(interaction=_make_interaction(), tabs={"A": lambda: [], "B": later})
+        assert list(view._tabs) == ["A", "B"]
 
 
 # // ========================================( Style application )======================================== // #
@@ -187,6 +229,33 @@ class TestOnTabSwitchedHook:
         assert view._active_tab == 1
         assert view._message.edit.called
 
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    async def test_a_click_on_the_open_tab_draws_it_again_without_the_hook(self, cls):
+        """Nothing moved, so the hook that reports a switch stays quiet; the tab
+        is still drawn again. It ran as a switch, so a visit count grew on
+        every click of the tab already open."""
+        calls, drawn = [], []
+
+        class Tracked(cls):
+            async def on_tab_switched(self, index):
+                calls.append(index)
+
+        def builder():
+            drawn.append(1)
+            return discord.Embed(title="t") if cls is TabView else [Container(TextDisplay("t"))]
+
+        view = Tracked(interaction=_make_interaction(), tabs={"A": builder, "B": builder})
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+
+        await view._make_switch_callback(0)(_make_interaction())
+        await view.switch_tab("A")
+        assert calls == []
+        assert len(drawn) == 2
+
+        await view.switch_tab("B")
+        assert calls == [1]
+
 
 # // ========================================( V2 button identity parity )======================================== // #
 
@@ -302,26 +371,34 @@ class TestTabOverflowValidation:
             class OverWide(TabLayoutView):
                 tab_overflow_policy = (6, 1)
 
-    def test_tuple_length_over_five_rejected(self):
-        with pytest.raises(ValueError, match="at most 5 component rows"):
+    def test_tuple_length_over_five_rejected_on_v1(self):
+        with pytest.raises(ValueError, match=r"has 6 rows; .*at most 5 component rows in a V1"):
 
-            class OverTall(TabLayoutView):
+            class OverTall(TabView):
                 tab_overflow_policy = (1, 1, 1, 1, 1, 1)
 
+    def test_tuple_length_over_five_accepted_on_v2(self):
+        """A V2 message has no row limit; the policy refused six rows anyway."""
+
+        class Tall(TabLayoutView):
+            tab_overflow_policy = (1, 1, 1, 1, 1, 1)
+
+        assert Tall.tab_overflow_policy == (1, 1, 1, 1, 1, 1)
+
     def test_non_int_tuple_entry_rejected(self):
-        with pytest.raises(ValueError, match="must be integers"):
+        with pytest.raises(TypeError, match="must be integers"):
 
             class FloatTuple(TabLayoutView):
                 tab_overflow_policy = (3.0, 2)
 
     def test_bool_tuple_entry_rejected(self):
-        with pytest.raises(ValueError, match="must be integers"):
+        with pytest.raises(TypeError, match="must be integers"):
 
             class BoolTuple(TabLayoutView):
                 tab_overflow_policy = (True, 2)
 
     def test_wrong_type_rejected(self):
-        with pytest.raises(ValueError, match="must be a preset string"):
+        with pytest.raises(TypeError, match="must be a preset string"):
 
             class ListPolicy(TabLayoutView):
                 tab_overflow_policy = [3, 3]
@@ -412,6 +489,19 @@ class TestTabOverflowPolicy:
         widths = [len(r.children) for r in view._tab_rows]
         assert widths == [1, 5]
 
+    async def test_a_v2_layout_of_more_than_five_rows_renders(self):
+        """The five-row limit is a V1 message's; a V2 message has only its
+        40-component cap."""
+
+        class SixRows(TabLayoutView):
+            tab_overflow_policy = (1, 1, 1, 1, 1, 1)
+
+        view = SixRows(interaction=_make_interaction(), tabs=self._tabs(6))
+        await view.on_load()
+
+        rows = [c for c in view.children if isinstance(c, discord.ui.ActionRow)]
+        assert [len(row.children) for row in rows] == [1] * 6
+
     def test_tuple_short_declaration_greedy_fills(self, caplog):
         class ShortTuple(TabLayoutView):
             tab_overflow_policy = (2, 2)
@@ -455,7 +545,7 @@ class TestTabOverflowParity:
 
     def test_v1_six_tabs_default_fill_spans_two_rows(self):
         """V1 previously hardcoded row=0 for every tab button; with
-        ``_build_tab_rows`` it now respects the ActionRow cap."""
+        ``build_tab_rows`` it now respects the ActionRow cap."""
         tabs = {f"tab{i}": _builder for i in range(6)}
         view = TabView(interaction=_make_interaction(), tabs=tabs)
         rows_by_index: dict[int, int] = {}
@@ -463,6 +553,138 @@ class TestTabOverflowParity:
             rows_by_index[button.row] = rows_by_index.get(button.row, 0) + 1
         widths = [rows_by_index[i] for i in sorted(rows_by_index)]
         assert widths == [5, 1]
+
+
+# // ========================================( The rows build_tab_rows() returns )======================================== // #
+
+
+def _row_widths(view):
+    if isinstance(view, TabLayoutView):
+        return [len(row.children) for row in view._tab_rows]
+    rows: dict[int, int] = {}
+    for button in view._tab_buttons:
+        rows[button.row] = rows.get(button.row, 0) + 1
+    return [rows[i] for i in sorted(rows)]
+
+
+class TestBuildTabRowsIsChecked:
+    """The rows are checked before any tab is laid out, naming the hook or the tabs.
+
+    A sixth button in a row or a sixth V1 row raised from inside discord.py
+    naming neither, a flat list failed while unpacking a button, a tab left
+    out of every row had no button to open it, and an empty V2 row reached
+    Discord as an empty action row. An empty V1 row leaves that row free, as
+    discord.py does.
+    """
+
+    SHAPES = [
+        ("six-in-a-row", lambda b: [b[:6], b[6:]], ValueError, r"put 6 tabs in row 0"),
+        ("flat-list", lambda b: b, TypeError, r"returned a button where row 0 belongs"),
+        ("tab-left-out", lambda b: [b[:2], b[3:]], ValueError, r"left out the tab\(s\) 'T2'"),
+        ("tab-twice", lambda b: [b[:3], b[2:5], b[5:]], ValueError, r"put the tab 'T2' in two"),
+        (
+            "not-a-tab-button",
+            lambda b: [b[:4] + [discord.ui.Button(label="x")], b[4:]],
+            ValueError,
+            r"put the Button 'x' in row 0",
+        ),
+        ("None", lambda b: None, TypeError, r"returned NoneType, where a list belongs"),
+    ]
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    @pytest.mark.parametrize(
+        "rows, error, match", [s[1:] for s in SHAPES], ids=[s[0] for s in SHAPES]
+    )
+    def test_a_return_that_cannot_show_every_tab_is_refused(self, cls, rows, error, match):
+        Custom = type("Custom", (cls,), {"build_tab_rows": lambda self, b: rows(b)})
+        with pytest.raises(error, match=rf"Custom\.build_tab_rows\(\) {match}"):
+            Custom(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(8)})
+
+    def test_an_empty_v2_row_is_refused(self):
+        Custom = type("Custom", (TabLayoutView,), {"build_tab_rows": lambda self, b: [[], b]})
+        with pytest.raises(ValueError, match=r"returned row 0 empty, and Discord refuses"):
+            Custom(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(4)})
+
+    def test_an_empty_v1_row_is_left_free(self):
+        Custom = type("Custom", (TabView,), {"build_tab_rows": lambda self, b: [[], b[:5], b[5:]]})
+        view = Custom(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(8)})
+        assert sorted({button.row for button in view._tab_buttons}) == [1, 2]
+
+        # The empty row still counts toward the five a V1 message holds.
+        Six = type("Six", (TabView,), {"build_tab_rows": lambda self, b: [[], *([x] for x in b)]})
+        with pytest.raises(ValueError, match=r"Six\.build_tab_rows\(\) returned 6 rows"):
+            Six(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(5)})
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    def test_rows_of_any_iterable_are_laid_out(self, cls):
+        def in_fours(self, buttons):
+            return (iter(buttons[i : i + 4]) for i in range(0, len(buttons), 4))
+
+        Custom = type("Custom", (cls,), {"build_tab_rows": in_fours})
+        view = Custom(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(8)})
+        assert _row_widths(view) == [4, 4]
+
+    def test_a_v1_view_that_needs_six_rows_is_refused_naming_the_tabs(self):
+        with pytest.raises(ValueError, match=r"'fill' lays the 26 tabs out in 6 rows"):
+            TabView(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(26)})
+
+        class PinFirst(TabView):
+            tab_overflow_policy = "pin_first"
+
+        with pytest.raises(ValueError, match=r"'pin_first' lays the 25 tabs out in 6 rows"):
+            PinFirst(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(25)})
+
+        view = TabView(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(25)})
+        assert _row_widths(view) == [5, 5, 5, 5, 5]
+
+    def test_a_v1_layout_set_later_that_needs_six_rows_keeps_the_old_one(self):
+        view = TabView(interaction=_make_interaction(), tabs={f"T{i}": _builder for i in range(7)})
+
+        with pytest.raises(ValueError, match=r"lays the 7 tabs out in 6 rows"):
+            view.set_class_attribute("tab_overflow_policy", (1, 1, 1, 1, 1))
+
+        assert view.tab_overflow_policy == "fill"
+        assert _row_widths(view) == [5, 2]
+
+    async def test_a_v1_layout_refused_when_set_is_not_set_again_by_pop(self):
+        """The refused value stayed in what pop() sets on the view it
+        rebuilds, so returning to the view raised the same error."""
+
+        class Tabs(TabView):
+            def build_extra_items(self):
+                for i in range(4):
+                    self.add_item(StatefulButton(label=f"X{i}", callback=_noop, row=1))
+
+        async def page():
+            return discord.Embed(description="tab")
+
+        view = Tabs(interaction=_make_interaction(), tabs={name: page for name in "ABCDEF"})
+        await view.send()
+
+        with pytest.raises(ValueError, match=r"tab_overflow_policy 'balance' puts a tab on a row"):
+            view.set_class_attribute("tab_overflow_policy", "balance")
+
+        assert "tab_overflow_policy" not in view._class_overrides
+        child = await view.push(StatefulView, interaction=_make_interaction())
+        back = await child.pop(interaction=_make_interaction())
+        assert type(back) is Tabs
+        assert back.tab_overflow_policy == "fill"
+
+    async def test_a_v1_layout_set_later_keeps_the_tabs_ahead_of_a_rowless_extra(self):
+        """Laid out again, the tabs went behind an item build_extra_items()
+        had put on their row, so the row read Help, A, B."""
+
+        class Tabs(TabView):
+            def build_extra_items(self):
+                self.add_item(StatefulButton(label="Help", callback=_noop))
+
+        view = Tabs(interaction=_make_interaction(), tabs={"A": _builder, "B": _builder})
+        before = [c.get("label") for c in view.to_components()[0]["components"]]
+
+        view.set_class_attribute("tab_overflow_policy", "balance")
+
+        after = [c.get("label") for c in view.to_components()[0]["components"]]
+        assert before == after == ["A", "B", "Help"]
 
 
 # // ========================================( Composites inside tabs )======================================== // #
@@ -580,6 +802,33 @@ class TestRefreshContent:
 
         assert await asyncio.wait_for(reload, 2) == ("closed" if delete else "rendered")
 
+    async def test_a_render_waiting_its_turn_when_the_view_exits_reports_closed(self):
+        """A render queued behind a reload that finds its view closed once it
+        holds the turn reported NO_MESSAGE, the outcome of a message deleted out
+        from under the view, though the view's own exit closed it."""
+        building, release = asyncio.Event(), asyncio.Event()
+        builds = []
+
+        async def tab_a():
+            builds.append(True)
+            if len(builds) > 1:
+                building.set()
+                await release.wait()
+            return discord.Embed(title="A")
+
+        view = TabView(interaction=_make_interaction(), tabs={"A": tab_a})
+        await view.send()
+        reload = asyncio.create_task(view.reload())
+        await asyncio.wait_for(building.wait(), 2)
+        queued = asyncio.create_task(view._refresh_tabs())
+        await asyncio.sleep(0)
+        await view.exit(delete_message=False)
+        release.set()
+        await asyncio.wait_for(reload, 2)
+
+        assert await asyncio.wait_for(queued, 2) == RenderOutcome.CLOSED
+        assert len(builds) == 2
+
     async def test_v1_ships_the_embed(self):
         async def embed_builder():
             return discord.Embed(title="V1 content")
@@ -638,7 +887,7 @@ class TestRefreshContent:
             return TextDisplay("B")
 
         class Tabs(TabLayoutView):
-            def _build_extra_items(self):
+            def build_extra_items(self):
                 self.add_item(
                     discord.ui.ActionRow(discord.ui.Button(label="extra", custom_id="extra_btn"))
                 )
@@ -914,6 +1163,28 @@ class TestTabCursorRewindsWhenTheEditNeverLanded:
         message.edit.assert_not_awaited()
         shown = [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
         assert "x" in shown
+
+    async def test_a_switch_that_raises_names_the_tab_switched_to(self):
+        """The rewind redraws the tab left, which fails too when every tab
+        does; its error replaced the first and named the tab left."""
+        broken = {"now": False}
+
+        def tab(name):
+            def build():
+                if broken["now"]:
+                    raise RuntimeError(f"cannot draw {name}")
+                return [TextDisplay(name)]
+
+            return build
+
+        view = TabLayoutView(tabs={"A": tab("A"), "C": tab("C")})
+        self._wire(view)
+        broken["now"] = True
+
+        with pytest.raises(RuntimeError, match="cannot draw C"):
+            await view._make_switch_callback(1)(_make_interaction())
+
+        assert view._active_tab == 0
 
 
 # // ========================================( A render that outlasts a close )======================================== // #
@@ -1388,3 +1659,295 @@ class TestATabRenderShowsTheTabItBuilt:
 
         assert shipped, "no edit was sent"
         assert all(active == [body[0][0]] for active, body in shipped), shipped
+
+
+# // ========================================( What a tab builder returns )======================================== // #
+
+
+def _texts(view):
+    """Every TextDisplay's text in the view's tree, in order."""
+    return [item.content for item in view.walk_children() if isinstance(item, TextDisplay)]
+
+
+class TestWhatATabBuilderReturns:
+    """A V2 tab builder may return one component, a list, a tuple or generator,
+    text, or None; a V1 one an Embed, a list of them, or None.
+
+    Anything else reached discord.py, which raised 'expected Item not tuple' or
+    "'str' object has no attribute 'to_dict'" from inside the send, naming
+    neither the tab nor its builder.
+    """
+
+    @pytest.mark.parametrize(
+        "builder, shown",
+        [
+            (lambda: (TextDisplay("a"), TextDisplay("b")), ["a", "b"]),
+            (lambda: (TextDisplay(c) for c in "ab"), ["a", "b"]),
+            (lambda: "plain text", ["plain text"]),
+            (lambda: [TextDisplay("a"), "loose text"], ["a", "loose text"]),
+            (lambda: None, []),
+        ],
+        ids=["tuple", "generator", "text", "mixed list", "none"],
+    )
+    async def test_v2_shapes_render(self, builder, shown):
+        view = TabLayoutView(interaction=_make_interaction(), tabs={"A": builder, "B": builder})
+        await view.send()
+        assert _texts(view) == shown
+
+    @pytest.mark.parametrize(
+        "returned, kind", [(42, "int"), ({"a": TextDisplay("x")}, "dict")], ids=["int", "mapping"]
+    )
+    async def test_v2_refuses_anything_else_naming_the_tab(self, returned, kind):
+        view = TabLayoutView(
+            interaction=_make_interaction(), tabs={"A": lambda: "a", "B": lambda: returned}
+        )
+        await view.send()
+        with pytest.raises(
+            TypeError,
+            match=rf"TabLayoutView tab 'B'\.builder\(\) must return V2 components or "
+            rf"strings, got {kind}",
+        ):
+            await view.switch_tab("B")
+
+    async def test_v1_a_list_of_embeds_ships_as_embeds(self):
+        interaction = _make_interaction()
+        view = TabView(
+            interaction=interaction,
+            tabs={"A": lambda: [discord.Embed(title="x"), discord.Embed(title="y")]},
+        )
+        await view.send()
+        embeds = interaction.response.send_message.call_args.kwargs.get("embeds")
+        assert [e.title for e in embeds] == ["x", "y"]
+
+    async def test_v1_none_still_removes_the_embed(self):
+        """Default parity: a builder returning None edited with embed=None."""
+        view = TabView(
+            interaction=_make_interaction(),
+            tabs={"A": lambda: discord.Embed(title="a"), "B": lambda: None},
+        )
+        view._active_tab = 1
+        assert await view._nav_edit_kwargs() == {"embed": None}
+
+    @pytest.mark.parametrize(
+        "returned",
+        ["plain text", {"embed": discord.Embed()}, [discord.Embed(), "x"]],
+        ids=["text", "dict", "mixed list"],
+    )
+    async def test_v1_refuses_what_is_not_an_embed_naming_the_tab(self, returned):
+        view = TabView(interaction=_make_interaction(), tabs={"A": lambda: returned})
+        with pytest.raises(
+            TypeError, match=r"TabView tab 'A'\.builder\(\) must return a discord\.Embed"
+        ):
+            await view.send()
+
+    async def test_v1_switching_to_a_tab_that_returns_text_names_it(self):
+        view = TabView(
+            interaction=_make_interaction(),
+            tabs={"A": lambda: discord.Embed(title="a"), "B": lambda: "plain text"},
+        )
+        await view.send()
+        with pytest.raises(
+            TypeError, match=r"TabView tab 'B'\.builder\(\) must return a discord\.Embed"
+        ):
+            await view.switch_tab("B")
+
+
+# // ========================================( A tab view with no tabs )======================================== // #
+
+
+class TestATabViewNeedsTabs:
+    """A tab view given no tabs is refused when it is built, naming ``tabs=``.
+
+    It raised ``IndexError`` from inside its first send, and a ``tabs``
+    mapping declared in the class body was never read.
+    """
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    def test_no_tabs_is_refused(self, cls):
+        with pytest.raises(TypeError, match=rf"{cls.__name__} needs tabs=\{{name: builder"):
+            cls(interaction=_make_interaction())
+        with pytest.raises(ValueError, match=rf"{cls.__name__} was given no tabs"):
+            cls(interaction=_make_interaction(), tabs={})
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    @pytest.mark.parametrize("tabs", ["", 0, "Stats"], ids=["empty-str", "zero", "str"])
+    def test_a_value_that_is_no_mapping_is_a_type_error_even_when_falsy(self, cls, tabs):
+        """Text and 0 are the wrong type, not an empty mapping: read as no tabs, they
+        got the "given no tabs" ValueError."""
+        with pytest.raises(TypeError, match=rf"{cls.__name__} tabs must be a mapping"):
+            cls(interaction=_make_interaction(), tabs=tabs)
+
+    def test_tabs_in_the_class_body_are_named(self):
+        class Declared(TabLayoutView):
+            tabs = {"A": lambda: "a"}
+
+        with pytest.raises(TypeError, match=r"Declared\.tabs is set in the class body"):
+            Declared(interaction=_make_interaction())
+
+    def test_a_refused_tab_view_leaves_nothing_registered(self):
+        """A refused construction leaves nothing subscribed, even while the
+        error is held: the init wrapper unsubscribes a view whose __init__
+        raised."""
+        store = get_store()
+        before = set(store.subscribers)
+        with pytest.raises(TypeError) as held:
+            TabLayoutView(interaction=_make_interaction())
+        assert set(store.subscribers) == before
+        assert held.value is not None
+
+
+# // ========================================( What tabs= takes )======================================== // #
+
+
+class TestWhatTabsTakes:
+    """Each name is its tab button's label, and the view keeps its own copy of ``tabs=``."""
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    @pytest.mark.parametrize("name", ["", None, "   "], ids=["empty", "None", "spaces"])
+    def test_a_name_that_gives_no_label_is_refused(self, cls, name):
+        """Discord refuses a button with neither a label nor an emoji, at the send, and reads
+        a label of spaces alone as none."""
+        with pytest.raises(ValueError, match=rf"{cls.__name__}: a tab is named {name!r}"):
+            cls(interaction=_make_interaction(), tabs={name: _builder, "B": _builder})
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    def test_a_name_past_the_label_cap_is_refused(self, cls):
+        with pytest.raises(ValueError, match=r"is 81 characters, over the 80"):
+            cls(interaction=_make_interaction(), tabs={"x" * 81: _builder})
+
+        view = cls(interaction=_make_interaction(), tabs={"x" * 80: _builder})
+        assert view.active_tab == "x" * 80
+
+    async def test_a_change_to_the_callers_mapping_does_not_reach_the_view(self):
+        """The view kept the caller's dict, so deleting a key afterwards made
+        the next render raise ``KeyError``."""
+        mine = {"A": _builder, "B": _builder}
+        view = TabLayoutView(interaction=_make_interaction(), tabs=mine)
+        del mine["A"]
+        mine["C"] = _builder
+
+        await view.on_load()
+
+        assert view.active_tab == "A"
+        assert list(view._tabs) == ["A", "B"]
+
+
+# // ========================================( A dispatched change redraws the open tab )======================================== // #
+
+
+class TestADispatchedChangeRedrawsTheOpenTab:
+    """A state change the tab view receives runs the open tab's builder again.
+
+    The default ``on_state_changed`` refreshed the tree as it stood, so a change
+    the view subscribed to reached the store and never the screen.
+    """
+
+    async def test_v2_builds_the_open_tab_again(self):
+        count = {"n": 0}
+        switched = []
+
+        class Tabs(TabLayoutView):
+            subscribed_actions = {"TAB_COUNT_CHANGED"}
+
+            async def on_tab_switched(self, index):
+                switched.append(index)
+
+        view = Tabs(
+            interaction=_make_interaction(),
+            tabs={"Board": lambda: f"count={count['n']}", "Other": lambda: "other"},
+        )
+        await view.send()
+        assert "count=0" in _texts(view)
+
+        count["n"] = 3
+        await get_store().dispatch("TAB_COUNT_CHANGED", {})
+        await get_store()._flush_notifications()
+
+        assert "count=3" in _texts(view)
+        assert view.active_tab == "Board"
+        assert switched == []
+
+    async def test_v1_builds_the_open_tab_again(self):
+        count = {"n": 0}
+
+        class Tabs(TabView):
+            subscribed_actions = {"TAB_COUNT_CHANGED"}
+
+        view = Tabs(
+            interaction=_make_interaction(),
+            tabs={
+                "Board": lambda: discord.Embed(title=f"count={count['n']}"),
+                "Other": lambda: discord.Embed(title="other"),
+            },
+        )
+        await view.send()
+
+        count["n"] = 3
+        await get_store().dispatch("TAB_COUNT_CHANGED", {})
+        await get_store()._flush_notifications()
+
+        assert view._message.edit.call_args.kwargs["embed"].title == "count=3"
+
+
+class TestATabsTextIsACard:
+    """A V2 tab builder that returns text shows it as ``card(text)``, in the
+    theme's accent, as a paginator's text page is; text inside a list stays a
+    plain ``TextDisplay``. 3.14.2 drew the text alone with no box."""
+
+    @staticmethod
+    def _gold():
+        from cascadeui.theming.core import Theme
+
+        return Theme("gold", {"accent_colour": discord.Color.gold()})
+
+    @staticmethod
+    def _holding(view, text):
+        return [
+            item
+            for item in view.children
+            if isinstance(item, Container)
+            and any(getattr(c, "content", None) == text for c in item.children)
+        ]
+
+    async def test_text_is_a_card_and_text_in_a_list_is_not(self):
+        cls = type("_Tabs", (TabLayoutView,), {"theme": self._gold()})
+        view = cls(
+            interaction=_make_interaction(),
+            tabs={"A": lambda: "alone", "B": lambda: ["listed"]},
+        )
+        await view.send()
+
+        [card] = self._holding(view, "alone")
+        assert card.accent_colour == discord.Color.gold()
+
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+        view._active_tab = 1
+        await view._refresh_tabs()
+
+        assert not self._holding(view, "listed")
+        assert any(
+            isinstance(item, TextDisplay) and item.content == "listed" for item in view.children
+        )
+
+
+# // ========================================( tabs= read once )======================================== // #
+
+
+class TestTabsGivenAsAGenerator:
+    """``tabs=`` from a generator of pairs is kept as a dict for the rebuild.
+
+    The kwargs snapshot held the spent generator, so ``pop()`` back to the
+    tab view rebuilt it with no tabs, which raises.
+    """
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    def test_the_rebuild_reads_the_same_tabs(self, cls):
+        view = cls(interaction=_make_interaction(), tabs=((n, _builder) for n in "AB"))
+        rebuilt = cls(interaction=_make_interaction(), **view._init_kwargs)
+        assert list(rebuilt._tabs) == ["A", "B"]
+
+    def test_a_mapping_is_kept_as_given(self):
+        tabs = {"A": _builder}
+        view = TabLayoutView(interaction=_make_interaction(), tabs=tabs)
+        assert view._init_kwargs["tabs"] is tabs

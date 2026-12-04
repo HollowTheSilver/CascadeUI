@@ -1,7 +1,7 @@
 # // ========================================( Modules )======================================== // #
 
 
-from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, TypeVar, Union
 
 # Public type aliases used across the state module.
 ViewId = str
@@ -16,6 +16,10 @@ Action = Dict[str, Any]
 
 # Simple state type
 StateData = Dict[str, Any]
+
+# A scoped write: the keys to merge into an entry, or a function that takes a copy
+# of the entry and returns them, run inside the reducer.
+ScopedData = Union[Mapping[str, Any], Callable[[Dict[str, Any]], Mapping[str, Any]]]
 
 # Callback types
 ReducerFn = Callable[[Action, StateData], Awaitable[StateData]]

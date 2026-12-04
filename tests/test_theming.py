@@ -17,14 +17,20 @@ from cascadeui.views.view import StatefulView
 
 @pytest.fixture(autouse=True)
 def reset_themes():
-    """Reset the global theme registry between tests."""
+    """Empty the global theme registry for each test, then put back what it held.
+
+    Clearing it afterwards left later tests on the worker without the built-in
+    themes registered at import.
+    """
     from cascadeui.theming import core
 
+    themes, default = dict(core._themes), core._default_theme
     core._themes.clear()
     core._default_theme = None
     yield
     core._themes.clear()
-    core._default_theme = None
+    core._themes.update(themes)
+    core._default_theme = default
 
 
 class TestTheme:
@@ -49,6 +55,85 @@ class TestTheme:
         t = Theme("test")
         assert t.get_style("nonexistent", "fallback") == "fallback"
 
+    def test_apply_to_embed_twice_prefixes_the_emoji_once(self):
+        """A view that keeps one embed and themes it on every render."""
+        t = Theme("night", {"header_emoji": "\N{CRESCENT MOON}"})
+        embed = discord.Embed(title="Dashboard")
+        t.apply_to_embed(embed)
+        t.apply_to_embed(embed)
+        assert embed.title == "\N{CRESCENT MOON} Dashboard"
+
+    def test_a_name_left_out_is_refused(self):
+        """Theme({...}) built a theme of default colours named by the dict."""
+        with pytest.raises(TypeError, match=r"Theme name must be a str; got dict"):
+            Theme({"primary_color": 0x123456})
+
+    @pytest.mark.parametrize("name", ["", "   "], ids=["empty", "spaces"])
+    def test_an_empty_name_is_refused(self, name):
+        with pytest.raises(ValueError, match="Theme name must not be empty"):
+            Theme(name)
+
+    def test_styles_that_are_not_a_mapping_are_refused_even_when_falsy(self):
+        """styles=0 read as no styles."""
+        with pytest.raises(TypeError, match=r"Theme 't' styles must be a mapping"):
+            Theme("t", 0)
+
+    @pytest.mark.parametrize("styles", ["", b""], ids=["str", "bytes"])
+    def test_empty_text_is_refused_as_styles(self, styles):
+        """An empty str iterated as zero pairs and built a theme of default colours."""
+        with pytest.raises(TypeError, match=r"Theme 't' styles must be a mapping"):
+            Theme("t", styles)
+
+    def test_empty_pairs_are_no_styles(self):
+        assert Theme("t", []).get_style("primary_color") == discord.Colour.blue()
+
+    def test_empty_styles_build_the_defaults(self):
+        assert Theme("t", {}).get_style("separator_spacing") == "small"
+        assert Theme("t", []).get_style("separator_spacing") == "small"
+
+    @pytest.mark.parametrize("value", ["Large", "big", ""], ids=["Large", "big", "empty"])
+    def test_a_separator_spacing_other_than_small_or_large_is_refused(self, value):
+        """divider() reads "large" exactly; "Large" rendered small."""
+        with pytest.raises(
+            ValueError, match=r"Theme 't' styles\['separator_spacing'\] must be 'small' or 'large'"
+        ):
+            Theme("t", {"separator_spacing": value})
+
+    def test_a_separator_spacing_that_is_not_text_is_refused(self):
+        with pytest.raises(TypeError, match=r"must be 'small' or 'large'; got bool"):
+            Theme("t", {"separator_spacing": True})
+
+    @pytest.mark.parametrize(
+        "key, meant",
+        [
+            ("accent_color", "accent_colour"),
+            ("primary_colour", "primary_color"),
+            ("header_emojis", "header_emoji"),
+            ("seperator_spacing", "separator_spacing"),
+        ],
+    )
+    def test_a_style_key_a_letter_or_two_off_a_read_key_is_refused(self, key, meant):
+        """accent_color was kept as a key of the caller's own, and cards took the default accent."""
+        with pytest.raises(
+            TypeError,
+            match=rf"Theme 't' styles has the key '{key}', which is not read\. "
+            rf"Did you mean '{meant}'\?",
+        ):
+            Theme("t", {key: "x"})
+
+    def test_a_misspelled_key_in_pairs_is_refused(self):
+        with pytest.raises(TypeError, match=r"Did you mean 'accent_colour'\?"):
+            Theme("t", [("accent_color", 0xFF0000)])
+
+    @pytest.mark.parametrize(
+        "key", ["primary_color_dark", "accent_colour_hover", "warning_color", "border_color"]
+    )
+    def test_a_key_of_your_own_is_kept(self, key):
+        """A variant of a read key scores as close as a typo, and is the caller's own."""
+        t = Theme("t", {key: 0x123456})
+        assert t.get_style(key) == 0x123456
+        assert t.get_style("accent_colour") == discord.Colour.blue()
+
 
 class TestThemeRegistry:
     """Global theme registry: register, retrieve, and set default theme."""
@@ -67,9 +152,41 @@ class TestThemeRegistry:
         assert set_default_theme("default") is True
         assert get_default_theme() is t
 
-    def test_set_default_unknown_returns_false(self):
-        assert set_default_theme("nonexistent") is False
+    def test_set_default_unknown_name_raises_naming_the_registered_ones(self):
+        """A typo at startup stops the start instead of leaving every panel on
+        the default."""
+        register_theme(Theme("dark"))
+        with pytest.raises(
+            ValueError, match=r"no theme named 'drak' is registered \(registered: 'dark'\)"
+        ):
+            set_default_theme("drak")
         assert get_default_theme() is None
+
+    def test_set_default_takes_a_theme_and_registers_it(self):
+        brand = Theme("brand")
+        assert set_default_theme(brand) is True
+        assert get_default_theme() is brand
+        assert get_theme("brand") is brand
+
+    def test_set_default_refuses_what_is_neither_a_name_nor_a_theme(self):
+        with pytest.raises(TypeError, match=r"takes a theme's name or a Theme; got int"):
+            set_default_theme(5)
+
+    def test_register_theme_refuses_a_name(self):
+        with pytest.raises(TypeError, match=r"register_theme\(\) takes a Theme; got str"):
+            register_theme("dark")
+
+    def test_registering_the_defaults_name_moves_the_default(self):
+        set_default_theme(Theme("default"))
+        replacement = Theme("default", {"primary_color": discord.Color.red()})
+        register_theme(replacement)
+        assert get_default_theme() is replacement
+
+    def test_registering_another_name_leaves_the_default(self):
+        default = Theme("default")
+        set_default_theme(default)
+        register_theme(Theme("dark"))
+        assert get_default_theme() is default
 
 
 class TestThemeContext:
@@ -209,6 +326,14 @@ class TestThemeValidation:
         class GoodView(StatefulLayoutView):
             theme = t
 
+    @pytest.mark.parametrize("base", [StatefulLayoutView, StatefulView], ids=["V2", "V1"])
+    def test_a_theme_kwarg_that_is_not_a_theme_is_refused_at_construction(self, base):
+        """theme="dark" failed the first send with an AttributeError on get_style."""
+        with pytest.raises(
+            TypeError, match=r"\(theme=\) must be a Theme instance or None, got str"
+        ):
+            base(theme="dark")
+
 
 class TestThemeColourCoercion:
     """Colour styles are coerced at construction so every reader sees one type.
@@ -239,8 +364,8 @@ class TestThemeColourCoercion:
         assert theme.get_style("footer_text") == "hi"
         assert theme.get_style("separator_spacing") == "large"
 
-    def test_a_string_colour_is_rejected(self):
-        with pytest.raises(TypeError, match="Theme styles"):
+    def test_a_string_colour_is_rejected_naming_the_theme(self):
+        with pytest.raises(TypeError, match=r"Theme 'brand' styles\['primary_color'\]"):
             Theme("brand", styles={"primary_color": "#D4AF37"})
 
 
@@ -315,22 +440,35 @@ class TestThemeResolutionSeams:
     """theme_context() provider seams + the late-resolution backstop."""
 
     def test_theme_context_sets_and_resets(self):
-        from cascadeui.theming.context import theme_context
+        from cascadeui.theming.context import _rendering_view, theme_context
 
         red = Theme("red", {"accent_colour": discord.Color.red()})
+        view = object()
         assert get_current_theme() is None
-        with theme_context(red):
+        with theme_context(red, view=view):
             assert get_current_theme() is red
+            assert _rendering_view() is view
         assert get_current_theme() is None
+        assert _rendering_view() is None
 
     def test_theme_context_resets_on_exception(self):
-        from cascadeui.theming.context import theme_context
+        from cascadeui.theming.context import _rendering_view, theme_context
 
         red = Theme("red")
         with pytest.raises(RuntimeError):
-            with theme_context(red):
+            with theme_context(red, view=object()):
                 raise RuntimeError("boom")
         assert get_current_theme() is None
+        assert _rendering_view() is None
+
+    def test_theme_context_names_no_view_unless_given_one(self):
+        """Code outside a view's render enters it with the theme alone, as it always could."""
+        from cascadeui.theming.context import _rendering_view, theme_context
+
+        red = Theme("red")
+        with theme_context(red):
+            assert get_current_theme() is red
+            assert _rendering_view() is None
 
     async def test_on_load_runs_inside_theme_context(self):
         """on_load builds get the ambient theme, matching build_ui."""
@@ -413,13 +551,233 @@ class TestThemeResolutionSeams:
         from cascadeui.theming.context import theme_context
 
         roomy = Theme("roomy", {"separator_spacing": "large"})
-        with theme_context(roomy):
+        with theme_context(roomy, view=None):
             assert divider().spacing == SeparatorSpacing.large
             assert gap().spacing == SeparatorSpacing.large
             # Explicit values win over the theme.
             assert divider(large=False).spacing == SeparatorSpacing.small
         # Outside a theme context the default stays small.
         assert divider().spacing == SeparatorSpacing.small
+
+    async def test_separators_built_anywhere_follow_the_view_at_send(self):
+        """Only cards had the backstop: a divider built outside any view stayed
+        small under a large theme."""
+        from discord import SeparatorSpacing
+        from helpers import make_interaction
+
+        from cascadeui.components.patterns.v2 import card, divider, gap
+
+        loose, pinned, hidden = divider(), divider(large=False), gap()
+        nested = card("in a card", loose)
+
+        class Roomy(StatefulLayoutView):
+            theme = Theme("roomy", {"separator_spacing": "large"})
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(nested)
+                self.add_item(pinned)
+                self.add_item(hidden)
+
+        view = Roomy(interaction=make_interaction(user_id=1))
+        await view.send()
+        assert loose.spacing == SeparatorSpacing.large
+        assert hidden.spacing == SeparatorSpacing.large
+        assert pinned.spacing == SeparatorSpacing.small
+
+    async def test_separators_follow_a_runtime_theme_change(self):
+        from discord import SeparatorSpacing
+        from helpers import make_interaction
+
+        from cascadeui.components.patterns.v2 import divider
+
+        class Host(StatefulLayoutView):
+            theme = Theme("roomy", {"separator_spacing": "large"})
+
+            def build_ui(self):
+                self.clear_items()
+                self.line = divider()
+                self.add_item(self.line)
+
+        view = Host(interaction=make_interaction(user_id=1))
+        await view.send()
+        assert view.line.spacing == SeparatorSpacing.large
+        view.theme = Theme("tight")
+        await view.refresh()
+        assert view.line.spacing == SeparatorSpacing.small
+
+
+class TestFormattersRunInTheTheme:
+    """Every paginator formatter runs inside the view's theme, as builders do."""
+
+    @staticmethod
+    def _recorder():
+        seen = []
+
+        def formatter(chunk):
+            seen.append(getattr(get_current_theme(), "name", None))
+            return f"{chunk}"
+
+        return seen, formatter
+
+    @pytest.mark.parametrize("pattern", ["PaginatedLayoutView", "PaginatedView"])
+    async def test_from_data_formats_inside_the_class_theme(self, pattern):
+        import cascadeui
+
+        seen, formatter = self._recorder()
+        night = Theme("night")
+        cls = type("Pages", (getattr(cascadeui, pattern),), {"theme": night})
+        await cls.from_data(list(range(4)), per_page=2, formatter=formatter)
+        assert seen == ["night", "night"]
+
+    async def test_from_data_formats_inside_a_theme_passed_to_it(self):
+        from cascadeui import PaginatedLayoutView
+
+        seen, formatter = self._recorder()
+        await PaginatedLayoutView.from_data(
+            [1], per_page=1, formatter=formatter, theme=Theme("passed")
+        )
+        assert seen == ["passed"]
+
+    async def test_from_data_formats_inside_the_global_default(self):
+        from cascadeui import PaginatedLayoutView
+
+        set_default_theme(Theme("house"))
+        seen, formatter = self._recorder()
+        await PaginatedLayoutView.from_data([1], per_page=1, formatter=formatter)
+        assert seen == ["house"]
+
+    async def test_from_data_leaves_an_overridden_get_theme_unread(self):
+        """The override may read what the view holds, and the view does not exist yet."""
+        from cascadeui import PaginatedLayoutView
+
+        class Dynamic(PaginatedLayoutView):
+            def get_theme(self):
+                return Theme("from_state")
+
+        seen, formatter = self._recorder()
+        await Dynamic.from_data([1], per_page=1, formatter=formatter)
+        assert seen == [None]
+
+    async def test_refresh_data_formats_inside_the_views_own_get_theme(self):
+        from helpers import make_interaction
+
+        from cascadeui import PaginatedLayoutView
+
+        class Dynamic(PaginatedLayoutView):
+            def get_theme(self):
+                return Theme("from_state")
+
+        seen, formatter = self._recorder()
+        view = await Dynamic.from_data(
+            [1], per_page=1, formatter=formatter, interaction=make_interaction(user_id=1)
+        )
+        await view.send()
+        seen.clear()
+        await view.refresh_data([1, 2])
+        assert seen == ["from_state", "from_state"]
+
+    async def test_a_cursor_page_turn_formats_inside_the_theme(self):
+        """The first page formatted inside on_load()'s theme; a turned page did not."""
+        from helpers import make_interaction
+
+        from cascadeui import PaginatedLayoutView
+
+        class Pages(PaginatedLayoutView):
+            theme = Theme("night")
+
+        async def fetch(offset, limit):
+            return list(range(offset, offset + limit))
+
+        seen, formatter = self._recorder()
+        view = Pages.from_cursor(
+            fetch, total=6, per_page=3, formatter=formatter, interaction=make_interaction(user_id=1)
+        )
+        await view.send()
+        await view._go_to_page(1)
+        assert seen == ["night", "night"]
+
+
+class TestAConstructorDrawsInTheClassTheme:
+    """The paginator with pages, the form, and the menu draw in ``__init__``.
+
+    They read ``get_theme()`` there, so an override reading a field set after
+    ``super().__init__()`` raised from the constructor. They now draw in the
+    class's theme, and the cards take the view's own at the send.
+    """
+
+    GOLD = discord.Color.gold()
+
+    @staticmethod
+    def _built(name):
+        import cascadeui
+
+        class Sub(StatefulLayoutView):
+            pass
+
+        kwargs = {
+            "PaginatedLayoutView": {"pages": ["a", "b"]},
+            "FormLayoutView": {"fields": [{"id": "a", "type": "boolean", "label": "A"}]},
+            "MenuLayoutView": {"categories": [{"label": "A", "view": Sub}]},
+        }[name]
+        return getattr(cascadeui, name), kwargs
+
+    @pytest.mark.parametrize("name", ["PaginatedLayoutView", "FormLayoutView", "MenuLayoutView"])
+    async def test_a_get_theme_reading_a_late_field_constructs_and_sends_in_it(self, name):
+        from discord.ui import Container
+        from helpers import make_interaction
+
+        base, kwargs = self._built(name)
+        gold = self.GOLD
+
+        class Late(base):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.palette = Theme("late", {"accent_colour": gold})
+
+            def get_theme(self):
+                return self.palette
+
+        view = Late(interaction=make_interaction(user_id=1), **kwargs)
+        await view.send()
+        cards = [item for item in view.children if isinstance(item, Container)]
+        assert cards and all(card.accent_colour == gold for card in cards)
+
+    @pytest.mark.parametrize("name", ["PaginatedLayoutView", "FormLayoutView", "MenuLayoutView"])
+    def test_a_class_theme_still_draws_at_construction(self, name):
+        from discord.ui import Container
+        from helpers import make_interaction
+
+        base, kwargs = self._built(name)
+        cls = type("Themed", (base,), {"theme": Theme("gold", {"accent_colour": self.GOLD})})
+        view = cls(interaction=make_interaction(user_id=1), **kwargs)
+        cards = [item for item in view.children if isinstance(item, Container)]
+        assert cards and all(card.accent_colour == self.GOLD for card in cards)
+
+    async def test_a_render_after_construction_reads_get_theme(self):
+        from helpers import make_interaction
+
+        from cascadeui import PaginatedLayoutView
+
+        seen = []
+
+        def page():
+            seen.append(getattr(get_current_theme(), "name", None))
+            return "a"
+
+        class Late(PaginatedLayoutView):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.palette = Theme("late")
+
+            def get_theme(self):
+                return self.palette
+
+        view = Late(pages=[page, page], interaction=make_interaction(user_id=1))
+        await view.send()
+        seen.clear()
+        await view._go_to_page(1)
+        assert seen == ["late"]
 
 
 # // ========================================( Selector theme key )======================================== // #
@@ -451,10 +809,10 @@ class TestSelectorCarriesTheme:
     def test_theme_key_reflects_the_resolved_theme(self):
         name = ["dusk"]
         view = self._view("static", name)
-        assert view._theme_key() == "dusk"
+        assert view._theme_key()[0] == "dusk"
 
         name[0] = "dawn"
-        assert view._theme_key() == "dawn"
+        assert view._theme_key()[0] == "dawn"
 
     def test_selector_value_changes_when_only_the_theme_changes(self):
         """The content half is constant; the theme half carries the change."""
@@ -468,7 +826,34 @@ class TestSelectorCarriesTheme:
 
         assert before != after
         assert before[0] == after[0]  # content half unchanged
-        assert (before[1], after[1]) == ("dusk", "dawn")
+        assert (before[1][0], after[1][0]) == ("dusk", "dawn")
+
+    def test_two_themes_sharing_a_name_still_change_the_key(self):
+        """A per-user custom theme built as Theme("custom", colours) each time."""
+        colour = [discord.Color.red()]
+
+        class _Custom(StatefulView):
+            def state_selector(self, state):
+                return "static"
+
+            def get_theme(self):
+                return Theme("custom", {"accent_colour": colour[0]})
+
+        selector = _Custom()._build_selector()
+        before = selector({})
+        colour[0] = discord.Color.blue()
+        assert selector({}) != before
+
+    def test_the_fallback_theme_keys_the_same_on_every_call(self):
+        """get_theme() builds a fresh Theme("fallback") each call; it must not
+        read as a change on every dispatch."""
+
+        class _Bare(StatefulView):
+            def state_selector(self, state):
+                return "static"
+
+        selector = _Bare()._build_selector()
+        assert selector({}) == selector({})
 
     def test_fixed_theme_view_selector_is_stable(self):
         """A view with no dynamic theme selects the same value as before."""

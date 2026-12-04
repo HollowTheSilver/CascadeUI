@@ -8,6 +8,7 @@ import pytest
 from discord.ui import TextDisplay
 from helpers import make_interaction as _make_interaction
 
+from cascadeui import RenderOutcome
 from cascadeui.state.singleton import get_store
 from cascadeui.views.patterns import PaginatedLayoutView, PaginatedView
 
@@ -77,26 +78,249 @@ class TestBasicPages:
         pages = [{"embed": embed, "content": "Text content"}]
         view = PaginatedView(pages=pages, interaction=_make_interaction())
 
-        result = view._extract_page(pages[0])
+        result = view.page_kwargs(pages[0])
         assert result["embed"] is embed
         assert result["content"] == "Text content"
 
-    async def test_extract_page_embed(self):
-        """_extract_page handles plain Embeds: only includes 'embed' key."""
+    async def test_page_kwargs_embed(self):
+        """page_kwargs handles plain Embeds: only includes 'embed' key."""
         embed = discord.Embed(title="Test")
         view = PaginatedView(pages=[embed], interaction=_make_interaction())
 
-        result = view._extract_page(embed)
+        result = view.page_kwargs(embed)
         assert result["embed"] is embed
         assert "content" not in result
 
-    async def test_extract_page_string(self):
-        """_extract_page handles strings: only includes 'content' key."""
+    async def test_page_kwargs_string(self):
+        """page_kwargs handles strings: only includes 'content' key."""
         view = PaginatedView(pages=["text"], interaction=_make_interaction())
 
-        result = view._extract_page("text")
+        result = view.page_kwargs("text")
         assert result["content"] == "text"
         assert "embed" not in result
+
+    @pytest.mark.parametrize(
+        "page, shown",
+        [
+            (lambda: "two", "function"),
+            (2, "int"),
+            ([TextDisplay("two")], "list"),
+            (None, "None"),
+        ],
+        ids=["callable", "int", "v2-items", "none"],
+    )
+    def test_a_page_of_another_type_is_refused_when_the_view_is_built(self, page, shown):
+        """It extracted nothing, so page one's content stayed on screen under
+        "Page 2/2", first found on the click that turned to it. A formatter
+        that forgets its return makes the None page."""
+        with pytest.raises(TypeError, match=rf"PaginatedView: pages\[1\] is {shown}"):
+            PaginatedView(pages=["one", page], interaction=_make_interaction())
+
+    @pytest.mark.parametrize(
+        "page, refusal",
+        [(None, r"formatter returned None for page 1"), (2, r"pages\[0\] is int")],
+        ids=["none", "int"],
+    )
+    async def test_a_page_set_by_refresh_data_is_checked_and_the_old_pages_kept(
+        self, page, refusal
+    ):
+        """``None`` is refused as the formatter returns it; a page of another
+        type the formatter returns is refused by the page check after it."""
+        view = await PaginatedView.from_data(
+            ["a", "b"],
+            per_page=1,
+            formatter=lambda chunk: chunk[0],
+            interaction=_make_interaction(),
+        )
+        view._formatter = lambda chunk: page
+
+        with pytest.raises(TypeError, match=refusal):
+            await view.refresh_data(["c"])
+
+        assert view.pages == ["a", "b"]
+
+    def test_a_page_dict_with_keys_of_its_own_still_renders_its_embed(self):
+        """A dict carrying keys of the caller's own beside its embed rendered
+        before and must still render; only the embed reaches the edit."""
+        embed = discord.Embed(title="Page two")
+        view = PaginatedView(
+            pages=["one", {"embed": embed, "title": "two"}], interaction=_make_interaction()
+        )
+
+        assert view.page_kwargs(view.pages[1]) == {"embed": embed}
+
+    async def test_a_page_dict_shows_its_embeds(self):
+        """``{"embeds": [...]}`` showed nothing, since only ``embed`` and
+        ``content`` were read."""
+        embeds = [discord.Embed(title="a"), discord.Embed(title="b")]
+        view = PaginatedView(pages=[{"embeds": embeds}], interaction=_make_interaction())
+
+        kwargs = {}
+        await view._preload_send_content(kwargs)
+
+        assert kwargs == {"embeds": embeds}
+
+    @pytest.mark.parametrize(
+        "page, error, refusal",
+        [
+            ({"title": "x"}, TypeError, "giving none of"),
+            ({"embed": None}, TypeError, "giving none of"),
+            (
+                {"embed": discord.Embed(), "embeds": [discord.Embed()]},
+                TypeError,
+                "both 'embed' and 'embeds'",
+            ),
+            ({"embed": "text"}, TypeError, "gives 'embed' as str"),
+            ({"embeds": discord.Embed()}, TypeError, "gives 'embeds' as Embed"),
+            ({"embeds": [discord.Embed(), "x"]}, TypeError, "gives 'embeds' as list"),
+            ({"embeds": [discord.Embed()] * 11}, ValueError, "gives 11 embeds"),
+            (
+                {"embed": discord.Embed(), "contnet": "header"},
+                TypeError,
+                r"has the key 'contnet', which is not read\. Did you mean 'content'\?",
+            ),
+        ],
+        ids=[
+            "no-field",
+            "none-field",
+            "embed-and-embeds",
+            "embed-not-an-embed",
+            "embeds-not-a-list",
+            "embeds-holding-a-str",
+            "embeds-past-the-cap",
+            "misspelled-key",
+        ],
+    )
+    def test_a_page_dict_that_cannot_be_shown_is_refused(self, page, error, refusal):
+        """discord.py read the last four only when the page was shown, from
+        its own code, naming no page; a misspelled key was dropped on every render."""
+        with pytest.raises(error, match=rf"PaginatedView: pages\[0\] .*{refusal}"):
+            PaginatedView(pages=[page], interaction=_make_interaction())
+
+    @pytest.mark.parametrize(
+        "page", ["x" * 2001, {"content": "x" * 2001}], ids=["str", "dict-content"]
+    )
+    def test_a_page_whose_text_is_past_the_message_cap_is_refused(self, page):
+        """discord.py sent it, and Discord refused the edit in front of the person
+        who turned to the page."""
+        with pytest.raises(ValueError, match=r"pages\[1\].* is 2001 characters"):
+            PaginatedView(pages=["first", page], interaction=_make_interaction())
+
+    def test_a_page_of_exactly_the_message_cap_is_built(self):
+        PaginatedView(pages=["x" * 2000], interaction=_make_interaction())
+
+    @pytest.mark.parametrize(
+        "pages, where",
+        [
+            (["first", "x" * 4001], r"pages\[1\]"),
+            (["first", ["ok", "x" * 4001]], r"pages\[1\]\[1\]"),
+        ],
+        ids=["str", "list-entry"],
+    )
+    def test_a_v2_page_whose_text_is_past_the_display_cap_is_refused(self, pages, where):
+        """A text display holds 4000 characters; discord.py sent more, and
+        Discord refused the edit on the click that turned to the page."""
+        with pytest.raises(ValueError, match=rf"{where} is 4001 characters"):
+            PaginatedLayoutView(pages=pages, interaction=_make_interaction())
+
+    def test_a_v2_page_of_exactly_the_display_cap_is_built(self):
+        PaginatedLayoutView(pages=["x" * 4000, ["y" * 4000]], interaction=_make_interaction())
+
+    def test_a_page_dict_keeps_keys_of_its_own(self):
+        embed = discord.Embed(title="a")
+        view = PaginatedView(pages=[{"embed": embed, "season": 4}], interaction=_make_interaction())
+        assert view.page_kwargs(view.pages[0]) == {"embed": embed}
+
+    def test_a_page_dict_at_the_embed_cap_is_accepted(self):
+        embeds = [discord.Embed()] * 10
+        view = PaginatedView(pages=[{"embeds": embeds}], interaction=_make_interaction())
+
+        assert view.page_kwargs(view.pages[0]) == {"embeds": embeds}
+
+    def test_a_cursor_views_unloaded_pages_are_not_refused(self):
+        async def fetch(offset, limit):
+            return ["x"]
+
+        view = PaginatedView.from_cursor(
+            fetch,
+            total=3,
+            per_page=1,
+            formatter=lambda chunk: chunk[0],
+            interaction=_make_interaction(),
+        )
+
+        assert view.page_kwargs(view.pages[1]) == {}
+
+    async def test_a_cursor_formatter_that_returns_nothing_is_refused_when_the_page_loads(self):
+        """None is the unloaded placeholder, so the page was cached as unloaded,
+        sent nothing, and was fetched again on every turn."""
+
+        async def fetch(offset, limit):
+            return ["x"]
+
+        view = PaginatedView.from_cursor(
+            fetch,
+            total=2,
+            per_page=1,
+            formatter=lambda chunk: None,
+            interaction=_make_interaction(),
+        )
+
+        with pytest.raises(TypeError, match=r"formatter returned None for page 1"):
+            await view._preload_send_content({})
+        assert view.pages[0] is None
+
+    async def test_a_subclass_with_its_own_page_type_overrides_page_kwargs(self):
+        class Scores(PaginatedView):
+            def page_kwargs(self, page):
+                return {"content": f"score {page}"}
+
+        view = Scores(pages=[10, 20], interaction=_make_interaction())
+        kwargs = {}
+        await view._preload_send_content(kwargs)
+
+        assert kwargs["content"] == "score 10"
+
+    async def test_a_page_kwargs_returning_a_coroutine_raises_naming_itself(self, recwarn):
+        """It failed in the render as ``'coroutine' object has no attribute 'items'``.
+
+        A plain def is what reaches the render: an ``async def`` is refused
+        when the class is defined.
+        """
+
+        class Scores(PaginatedView):
+            def page_kwargs(self, page):
+                return self.fetch(page)
+
+            async def fetch(self, page):
+                return {"content": f"score {page}"}
+
+        view = Scores(pages=[10, 20], interaction=_make_interaction())
+        with pytest.raises(TypeError, match=r"Scores\.page_kwargs\(\) returned a coroutine"):
+            await view._preload_send_content({})
+        assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+    async def test_a_page_kwargs_returning_no_mapping_raises_naming_itself(self):
+        class Scores(PaginatedView):
+            def page_kwargs(self, page):
+                return f"score {page}"
+
+        view = Scores(pages=[10, 20], interaction=_make_interaction())
+        with pytest.raises(TypeError, match=r"Scores\.page_kwargs\(\) must return a dict"):
+            await view._preload_send_content({})
+
+    async def test_an_override_under_the_old_name_is_still_called(self):
+        with pytest.warns(DeprecationWarning, match=r"_extract_page\(\).*page_kwargs\(\)"):
+
+            class Scores(PaginatedView):
+                def _extract_page(self, page):
+                    return {"content": f"score {page}"}
+
+        view = Scores(pages=[10, 20], interaction=_make_interaction())
+        kwargs = {}
+        await view._preload_send_content(kwargs)
+
+        assert kwargs["content"] == "score 10"
 
 
 # // ========================================( Button Visibility )======================================== // #
@@ -162,6 +386,31 @@ class TestButtonVisibility:
 
         assert "paginated_first" in ids
         assert "paginated_goto" in ids
+
+    @pytest.mark.parametrize("cls", [PaginatedView, PaginatedLayoutView])
+    def test_a_threshold_of_none_never_shows_them(self, cls):
+        """``None`` turns them off; a large number only moved the cliff further away."""
+
+        class NoJumps(cls):
+            jump_threshold = None
+
+        pages = _make_embeds(40) if cls is PaginatedView else [f"Page {i}" for i in range(40)]
+        view = NoJumps(pages=pages, interaction=_make_interaction())
+        ids = {getattr(item, "custom_id", None) for item in view.walk_children()}
+
+        assert {"paginated_prev", "paginated_next", "paginated_indicator"} <= ids
+        assert not ids & {"paginated_first", "paginated_last", "paginated_goto"}
+
+    async def test_an_instance_override_of_none_removes_them(self):
+        """The render seam rebuilds the nav set when the override crosses the threshold."""
+        view = PaginatedView(pages=_make_embeds(10), interaction=_make_interaction())
+        view.refresh = AsyncMock()
+        assert "paginated_goto" in _get_custom_ids(view)
+
+        view.set_class_attribute("jump_threshold", None)
+        await view.set_page(1)
+
+        assert not _get_custom_ids(view) & {"paginated_first", "paginated_last", "paginated_goto"}
 
 
 # // ========================================( Button States )======================================== // #
@@ -584,6 +833,64 @@ class TestGotoModal:
 class TestFromData:
     """from_data classmethod chunks items and applies sync/async formatters."""
 
+    async def test_refresh_data_past_the_jump_threshold_names_a_rowless_extra(self):
+        # A button given no row takes a slot on row 0 beside the page buttons;
+        # crossing jump_threshold left the buttons half built and the new pages in.
+        class Pages(PaginatedView):
+            def build_extra_items(self):
+                self.add_item(discord.ui.Button(label="Export", custom_id="export"))
+
+        view = await Pages.from_data(
+            list(range(3)), per_page=1, formatter=lambda chunk: discord.Embed(), user_id=1
+        )
+        view._message = MagicMock(id=5, edit=AsyncMock())
+        before = [child.label for child in view.children]
+        with pytest.raises(ValueError, match=r"(?s)no room on row 0 for its 5 page buttons.*row="):
+            await view.refresh_data(list(range(6)))
+        assert len(view.pages) == 3
+        assert [child.label for child in view.children] == before
+
+    async def test_a_refused_refresh_data_leaves_the_buttons_following_the_page(self):
+        """The refusal put back the list of buttons but not the handles the page
+        sync writes through, so the buttons on the message stopped moving."""
+
+        class Pages(PaginatedView):
+            def build_extra_items(self):
+                self.add_item(discord.ui.Button(label="Export", custom_id="export"))
+
+        view = await Pages.from_data(
+            list(range(3)), per_page=1, formatter=lambda chunk: discord.Embed(), user_id=1
+        )
+        view._message = MagicMock(id=5, edit=AsyncMock())
+        with pytest.raises(ValueError, match=r"no room on row 0"):
+            await view.refresh_data(list(range(6)))
+
+        await view._go_to_page(1)
+
+        assert [child.label for child in view.children][:3] == ["◀", "Page 2/3", "▶"]
+
+    async def test_refresh_pages_past_the_jump_threshold_keeps_the_pages_and_total(self):
+        """It swapped the pages and the saved total before the buttons were
+        tried, so every later page turn raised the same refusal."""
+
+        class Pages(PaginatedView):
+            def build_extra_items(self):
+                self.add_item(discord.ui.Button(label="Export", custom_id="export"))
+
+        async def fetch(offset, limit):
+            return [offset]
+
+        view = Pages.from_cursor(
+            fetch, total=3, per_page=1, formatter=lambda chunk: discord.Embed(), user_id=1
+        )
+        view._message = MagicMock(id=5, edit=AsyncMock())
+        with pytest.raises(ValueError, match=r"no room on row 0"):
+            await view.refresh_pages(new_total=6)
+
+        assert len(view.pages) == view._cursor_total == view._init_kwargs["_cursor_total"] == 3
+        await view._go_to_page(1)
+        assert [child.label for child in view.children][:3] == ["◀", "Page 2/3", "▶"]
+
     async def test_sync_formatter(self):
         """from_data works with a sync formatter."""
         items = list(range(9))
@@ -752,6 +1059,185 @@ class TestUpdatePage:
 
         indicator = _get_item(view, "paginated_indicator")
         assert indicator.label == "Page 2/3"
+
+
+class TestPageFieldsOfTheLastPage:
+    """A page edit names only its own fields and Discord keeps the rest, so a
+    text page after an embed page showed above that embed, and an embed page
+    kept the previous page's text above it."""
+
+    @staticmethod
+    async def _sent(pages, send_kwargs=None):
+        view = PaginatedView(pages=pages, interaction=_make_interaction())
+        await view._preload_send_content(send_kwargs if send_kwargs is not None else {})
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+        return view
+
+    async def test_a_failed_send_again_keeps_the_record_of_the_message(self):
+        """The send reset the record before its post, so after a failed re-send
+        page one no longer named the text page two had left above its embed."""
+        view = PaginatedView(
+            pages=[discord.Embed(title="One"), "Two"], interaction=_make_interaction()
+        )
+        await view.send(content="Header")
+        message = view._message
+        await view.set_page(1)
+
+        failing = _make_interaction()
+        failing.response.send_message.side_effect = discord.HTTPException(
+            MagicMock(status=500, reason="x"), "boom"
+        )
+        view.interaction = failing
+        with pytest.raises(discord.HTTPException):
+            await view.send(content="Other")
+        assert view._message is message
+
+        await view.set_page(0)
+        assert message.edit.call_args.kwargs["content"] == "Header"
+
+    async def test_a_text_page_after_an_embed_page_clears_the_embed(self):
+        view = await self._sent([discord.Embed(title="One"), "Two"])
+
+        await view.set_page(1)
+
+        sent = view._message.edit.call_args.kwargs
+        assert sent["content"] == "Two"
+        assert sent["embeds"] == []
+
+    async def test_an_embed_page_after_a_text_page_clears_the_text(self):
+        embed = discord.Embed(title="Two")
+        view = await self._sent(["One", embed])
+
+        await view.set_page(1)
+
+        sent = view._message.edit.call_args.kwargs
+        assert sent["embed"] is embed
+        assert sent["content"] is None
+
+    async def test_pages_of_one_kind_send_only_their_own_field(self):
+        pages = _make_embeds(3)
+        view = await self._sent(pages)
+
+        await view.set_page(1)
+
+        sent = view._message.edit.call_args.kwargs
+        assert sent["embed"] is pages[1]
+        assert "content" not in sent and "embeds" not in sent
+
+    async def test_content_passed_to_send_stays_under_the_pages(self):
+        """Only fields the pages set are cleared; a header the caller sent
+        with the panel is the caller's own."""
+        view = await self._sent(_make_embeds(3), {"content": "Header"})
+
+        await view.set_page(1)
+
+        assert "content" not in view._message.edit.call_args.kwargs
+
+    async def test_content_passed_to_send_goes_out_with_the_first_page(self):
+        """Text passed to send() took the place of the first page, which did
+        not show until a page turn."""
+        pages = _make_embeds(2)
+        sent = {"content": "Header"}
+
+        await self._sent(pages, sent)
+
+        assert sent["content"] == "Header" and sent["embed"] is pages[0]
+
+    async def test_content_passed_to_send_wins_over_a_text_page(self):
+        sent = {"content": "Header"}
+
+        await self._sent(["One", discord.Embed(title="Two")], sent)
+
+        assert sent == {"content": "Header"}
+
+    async def test_content_passed_to_send_comes_back_after_a_text_page(self):
+        embed = discord.Embed(title="Three")
+        view = await self._sent([discord.Embed(title="One"), "Two", embed], {"content": "Header"})
+        await view.set_page(1)
+        shown_between = view._message.edit.call_args.kwargs["content"]
+
+        await view.set_page(2)
+
+        sent = view._message.edit.call_args.kwargs
+        assert shown_between == "Two"
+        assert sent["content"] == "Header" and sent["embed"] is embed
+
+    async def test_an_embed_passed_to_send_comes_back_on_a_text_page(self):
+        mine = discord.Embed(title="Mine")
+        sent_with = {"embed": mine}
+        view = await self._sent(
+            [discord.Embed(title="One"), discord.Embed(title="Two"), "Three"], sent_with
+        )
+        await view.set_page(1)
+
+        await view.set_page(2)
+
+        sent = view._message.edit.call_args.kwargs
+        assert sent_with == {"embed": mine}
+        assert sent["content"] == "Three" and sent["embeds"] == [mine]
+
+    async def test_an_edit_that_did_not_land_keeps_the_old_fields_to_clear(self):
+        """The message still shows the old page's embed, so the next edit
+        clears it even though the page it carried set only text."""
+        view = await self._sent([discord.Embed(title="One"), "Two"])
+        view.current_page = 1
+        view.refresh = AsyncMock(return_value=RenderOutcome.DROPPED)
+        await view._render_page()
+        del view.refresh
+
+        await view._render_page()
+
+        assert view._message.edit.call_args.kwargs["embeds"] == []
+
+
+class TestNoPagesV1:
+    """An empty V1 paginator sent three greyed buttons reading "Page 1/1" and
+    no content, and emptying the list left the last page on screen."""
+
+    async def test_an_empty_paginator_says_so_when_sent(self):
+        view = PaginatedView(pages=[], interaction=_make_interaction())
+        kwargs = {}
+
+        await view._preload_send_content(kwargs)
+
+        assert kwargs == {"content": "No pages."}
+        assert _get_item(view, "paginated_indicator").label == "Page 0/0"
+
+    async def test_refresh_data_to_nothing_says_so_and_clears_the_embed(self):
+        view = await PaginatedView.from_data(
+            ["a", "b"],
+            per_page=1,
+            formatter=lambda chunk: discord.Embed(title=chunk[0]),
+            interaction=_make_interaction(),
+        )
+        await view._preload_send_content({})
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+
+        await view.refresh_data([])
+
+        sent = view._message.edit.call_args.kwargs
+        assert sent["content"] == "No pages."
+        assert sent["embeds"] == []
+
+    async def test_pages_coming_back_clear_the_no_pages_text(self):
+        view = await PaginatedView.from_data(
+            ["a"],
+            per_page=1,
+            formatter=lambda chunk: discord.Embed(title=chunk[0]),
+            interaction=_make_interaction(),
+        )
+        await view._preload_send_content({})
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+        await view.refresh_data([])
+
+        await view.refresh_data(["b"])
+
+        sent = view._message.edit.call_args.kwargs
+        assert sent["embed"].title == "b"
+        assert sent["content"] is None
 
 
 # // ========================================( From Cursor )======================================== // #
@@ -962,7 +1448,7 @@ class TestFromCursor:
 
     async def test_bool_rejected_on_numerics(self):
         """Booleans are rejected even though bool is a subclass of int."""
-        with pytest.raises(ValueError, match="total must be a non-negative int"):
+        with pytest.raises(TypeError, match="total must be a non-negative int"):
             PaginatedView.from_cursor(
                 self._make_fetch(10),
                 total=True,  # noqa -- deliberately wrong
@@ -1040,7 +1526,9 @@ class TestFromCursor:
         assert view.current_page == 2
         assert view.pages[2] is not None
 
-    async def test_an_explicit_content_is_sent_in_place_of_page_zero(self):
+    async def test_content_passed_to_send_goes_out_above_the_fetched_page_zero(self):
+        """Text passed to send() took the place of the page, so a cursor
+        paginator sent with a heading posted the heading alone."""
         fetch = self._make_fetch(15)
         interaction = _make_interaction()
         view = PaginatedView.from_cursor(
@@ -1055,7 +1543,7 @@ class TestFromCursor:
 
         sent = interaction.response.send_message.call_args.kwargs
         assert sent["content"] == "custom"
-        assert "embed" not in sent
+        assert sent["embed"].title == view.pages[0].title
 
     async def test_a_page_turn_leaves_an_armed_view_on_its_refresh_button(self):
         """A programmatic page turn rebuilt the tree over the refresh button,

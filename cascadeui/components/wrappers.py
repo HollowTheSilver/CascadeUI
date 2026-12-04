@@ -1,15 +1,28 @@
 # // ========================================( Modules )======================================== // #
 
 
+import contextlib
+import contextvars
 import logging
+import math
 import time
-from typing import Any, Callable, Dict, Optional
+from decimal import Decimal
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import discord
 from discord import ButtonStyle, Interaction
 
+from ..utils.guards import _check_button_label, _check_emoji, _checked_timeout
 from ..utils.hooks import await_maybe
 from ..utils.responses import DISCORD_CALL_ERRORS, describe_discord_error, trailing_ack
+from ..utils.tasks import _acquires_at_once, _destroyed, _reset_var
+from .base import (
+    _check_button_styles,
+    _describe_callback,
+    _refused_by_component,
+    refuse_wrong_arity,
+)
+from .patterns.v2 import _as_written
 from .types import EmojiInput
 
 logger = logging.getLogger(__name__)
@@ -23,6 +36,13 @@ _VALID_COOLDOWN_SCOPES = frozenset({"user", "guild", "user_guild", "global"})
 # deadline is a property of the class's build, not of the click that exposed
 # it, so one line per shape says everything a repeat would.
 _shared_cooldown_warned: set = set()
+
+# The cooldowns a with_confirmation Yes has already checked and started for the
+# callback it is running, so each one lets that call through instead of
+# finding its own fresh deadline.
+_STARTED: contextvars.ContextVar = contextvars.ContextVar(
+    "_cascadeui_cooldowns_started", default=frozenset()
+)
 
 
 # // ========================================( Helpers )======================================== // #
@@ -60,11 +80,120 @@ def _claim_wrap(component: Any, wrapper: str) -> bool:
     return False
 
 
+class _CooldownGate(NamedTuple):
+    """One with_cooldown's check and start, for a confirmation wrapped around it.
+
+    ``refusal(interaction)`` returns the notice for a click inside the
+    cooldown, or None; ``start(interaction)`` begins the cooldown.
+    """
+
+    refusal: Callable[[Interaction], Optional[str]]
+    start: Callable[[Interaction], None]
+
+
+def _wait_text(seconds: float) -> str:
+    """*seconds* as a cooldown notice shows it: rounded up to a tenth, never shorter than the wait.
+
+    Rounded on the number the float prints as, with exact arithmetic, so 0.1
+    reads "0.1" and 2.41 reads "2.5"; multiplying by ten as a float can land a
+    hair under a whole tenth. An infinite cooldown (``seconds=float("inf")``)
+    shows "inf".
+    """
+    if not math.isfinite(seconds):
+        return f"{seconds:.1f}"
+    return f"{Decimal(math.ceil(_as_written(seconds) * 10)) / 10:.1f}"
+
+
+def _gates_of(component: Any) -> Tuple[_CooldownGate, ...]:
+    """The cooldowns already wrapped around *component*, innermost first."""
+    gates = getattr(component, "_cascadeui_cooldown_gates", ())
+    return gates if isinstance(gates, tuple) else ()
+
+
+def _first_refusal(gates: Tuple[_CooldownGate, ...], interaction: Interaction) -> Optional[str]:
+    started = _STARTED.get()
+    for gate in gates:
+        if gate in started:
+            continue
+        notice = gate.refusal(interaction)
+        if notice is not None:
+            return notice
+    return None
+
+
+async def _send_notice(component: Any, interaction: Interaction, text: str) -> None:
+    """Answer *interaction* privately with *text*, through the view's respond() when it has one."""
+    from ..views.base import _StatefulMixin
+
+    view = component.view
+    if isinstance(view, _StatefulMixin):
+        await view.respond(interaction, text, ephemeral=True)
+    elif not interaction.response.is_done():
+        await interaction.response.send_message(text, ephemeral=True)
+    else:
+        await interaction.followup.send(text, ephemeral=True)
+
+
+def _panel_turn(panel: Any, interaction: Interaction):
+    """The panel's click turn for ``interaction``, or None when the panel runs clicks side by side."""
+    from ..views.base import _StatefulMixin
+
+    if isinstance(panel, _StatefulMixin) and panel.serialize_interactions is True:
+        return panel._interaction_turn(interaction)
+    return None
+
+
+def _panel_closed(panel: Any) -> bool:
+    """Whether the panel a prompt was opened from has closed or handed its message on."""
+    from ..views.base import _StatefulMixin
+
+    if isinstance(panel, _StatefulMixin):
+        return panel._closed() is True
+    return panel is not None and panel.is_finished() is True
+
+
+def _panel_moved_on(panel: Any) -> bool:
+    """Whether the panel handed its message to a screen still open, where its session goes on."""
+    from ..views.base import _StatefulMixin
+
+    if not isinstance(panel, _StatefulMixin):
+        return False
+    successor = panel._last_successor()
+    return successor is not panel and successor._closed() is not True
+
+
+def _ended_text(panel: Any) -> Optional[str]:
+    """What a prompt shows when its panel has closed: the panel's ``session_ended_message``."""
+    from ..views.base import _StatefulMixin
+
+    if isinstance(panel, _StatefulMixin):
+        return panel.session_ended_message
+    return _StatefulMixin.session_ended_message
+
+
+def _ended_hook(panel: Any) -> Optional[Callable]:
+    """The panel's ``on_session_ended()`` when its class overrides it, else None.
+
+    An override answers the person itself (a localized reply, an embed), so
+    the prompt only loses its buttons; the library's own hook would send the
+    text the prompt already shows.
+    """
+    from ..views._handoff import _HandoffMixin
+    from ..views.base import _StatefulMixin
+
+    if not isinstance(panel, _StatefulMixin):
+        return None
+    hook = panel.on_session_ended
+    if getattr(hook, "__func__", None) is _HandoffMixin.on_session_ended:
+        return None
+    return hook
+
+
 class _ConfirmationView(discord.ui.View):
     """Inner view for ``with_confirmation``.
 
     Disables its buttons on timeout so a late click reflects expiry instead of
-    erroring with "This interaction failed". ``message`` is captured after the
+    erroring with "didn't respond in time". ``message`` is captured after the
     prompt is sent so the disabled state can be edited onto it.
     """
 
@@ -96,36 +225,42 @@ def with_loading_state(
     """Add loading state to a component.
 
     While the original callback runs, the component is disabled and its label
-    is replaced with ``loading_label``. Loading UX requires consuming the
-    interaction response slot to ship the disabled state immediately, which
-    is mutually exclusive with the acting-view fast path in ``refresh()`` --
-    opting into loading feedback opts out of the one-HTTP-call refresh for
-    this click. The subsequent state-driven refresh falls through to the
-    channel endpoint, which is the correct trade for callbacks expected to
-    take long enough to warrant a spinner.
+    is replaced with ``loading_label``; both are put back when it returns or
+    raises. A click the component itself refuses (its ``owner_only``) shows
+    no loading state, and neither does a click inside a ``with_cooldown``
+    applied before this wrapper: it gets the cooldown's notice.
 
-    For ``_StatefulMixin`` views, the pre-edit and restore route through
-    ``view.refresh()`` so rate-limit backoff, render-hash skipping, and
-    cooldown stamping all participate in the wrapper's edits.
-
-    The original callback receives an interaction whose response may already
-    be consumed. Use ``self.respond(interaction, ...)`` for any replies --
-    it routes through ``interaction.response`` or ``interaction.followup``
-    automatically.
+    On a CascadeUI view the loading state and the restore each ship through
+    ``view.refresh()`` as an edit of the message, under its rate-limit
+    backoff, render-hash skip, and cooldown, and the click's response is left
+    to the callback, so ``self.respond()`` and ``self.open_modal()`` work as
+    without the wrapper. On a plain discord.py view the loading state answers
+    the click while it is open, so the callback finds the interaction already
+    answered and replies through ``interaction.followup.send()``.
 
     Args:
         component: The component to wrap.
         loading_label: Text shown on the button while loading.
         loading_emoji: Optional emoji shown on the button while loading.
     """
+    # Shown only once the button is clicked, so checked here and not at the send.
+    _check_button_label("with_loading_state: loading_label", loading_label)
+    _check_emoji("with_loading_state: loading_emoji", loading_emoji)
     if _claim_wrap(component, "with_loading_state"):
         return component
 
     original_callback = component.callback
     original_label = component.label if hasattr(component, "label") else None
     original_emoji = component.emoji if hasattr(component, "emoji") else None
+    gates = _gates_of(component)
 
     async def loading_callback(interaction: Interaction) -> None:
+        if await _refused_by_component(component, interaction):
+            return
+        notice = _first_refusal(gates, interaction)
+        if notice is not None:
+            await _send_notice(component, interaction, notice)
+            return
         view = component.view
 
         component.disabled = True
@@ -159,13 +294,15 @@ def with_loading_state(
 
         try:
             await await_maybe(original_callback(interaction))
-        except discord.InteractionResponded:
+        except discord.InteractionResponded as exc:
             raise RuntimeError(
                 f"The callback wrapped by with_loading_state tried to use "
                 f"interaction.response, which was already consumed to show "
                 f"the loading state. Use interaction.followup.send() instead."
-            )
+            ) from exc
         finally:
+            if _destroyed():
+                raise
             component.disabled = False
             if hasattr(component, "label") and original_label is not None:
                 component.label = original_label
@@ -217,6 +354,24 @@ def with_confirmation(
     the natural expiry. The prompt takes one answer: a click on either
     button sent before the first answer landed is acknowledged and dropped.
 
+    A ``with_cooldown`` applied before this wrapper is checked at the click,
+    so a click inside its cooldown gets the cooldown's notice and no prompt,
+    and again at Yes, which starts it: a No leaves the button free, and a Yes
+    the cooldown turns away changes the prompt to the notice instead of
+    ``confirmed_message``.
+
+    On a CascadeUI view that takes clicks one at a time
+    (``serialize_interactions``), a Yes runs in the view's click turn: a Yes
+    sent while a click on the view is still running is acknowledged at once
+    and answered when that click ends. A Yes on a view that has closed runs
+    nothing, and the prompt shows the view's ``session_ended_message`` (when
+    that is None, the prompt keeps its question and loses its buttons). A Yes
+    on a view that moved to another screen runs nothing, and the prompt only
+    loses its buttons. A view whose class overrides
+    ``on_session_ended()`` answers with its override instead, and the prompt
+    loses its buttons. On a plain discord.py view, a Yes after ``stop()``
+    runs nothing and the prompt shows "This session has ended."
+
     The original callback (and ``on_cancel``) receive the confirmation
     button's interaction with the response already consumed.
     Use ``self.respond(interaction, ...)`` for any replies.
@@ -229,19 +384,54 @@ def with_confirmation(
         confirm_label: Label for the confirm button.
         cancel_label: Label for the cancel button.
         confirm_style: Style for the confirm button.
-        cancel_style: Style for the cancel button.
+        cancel_style: Style for the cancel button. Either style raises
+            ``TypeError`` when it is not a ``discord.ButtonStyle``, and
+            ``ValueError`` when it is link or premium, which sends no click.
         confirmed_message: Text shown after confirming.
         cancelled_message: Text shown after cancelling.
-        on_cancel: Optional async callback invoked on cancel.
-        timeout: Seconds before the confirmation prompt expires.
+        on_cancel: Optional callback invoked on cancel, after the prompt changes.
+            It waits for a click still running on an open panel, as a Yes
+            does, and runs on a closed panel too.
+        timeout: Seconds before the confirmation prompt expires. A value that
+            is not a number raises ``TypeError``, and NaN or a negative
+            number ``ValueError``.
     """
+    _checked_timeout(with_confirmation, timeout, subject="with_confirmation: timeout")
+    _check_button_styles(
+        "with_confirmation", confirm_style=confirm_style, cancel_style=cancel_style
+    )
+    # The prompt is sent on the click, so its labels are checked here.
+    _check_button_label("with_confirmation: confirm_label", confirm_label)
+    _check_button_label("with_confirmation: cancel_label", cancel_label)
+    # Called with the No click, long after this call, as confirm_section's and
+    # ConfirmationButtons' on_cancel are.
+    if on_cancel is not None:
+        refuse_wrong_arity(
+            on_cancel,
+            1,
+            f"with_confirmation: on_cancel {_describe_callback(on_cancel)} cannot be called "
+            f"with (interaction).\n  Fix: accept the interaction the No click passes.",
+            where="with_confirmation: on_cancel",
+        )
     if _claim_wrap(component, "with_confirmation"):
         return component
 
     original_callback = component.callback
+    # Only the cooldowns wrapped before this call sit inside it; one wrapped
+    # after it runs first and starts at the click, as it always has.
+    gates = _gates_of(component)
 
     async def confirmation_callback(interaction: Interaction) -> None:
+        if await _refused_by_component(component, interaction):
+            return
+        notice = _first_refusal(gates, interaction)
+        if notice is not None:
+            await _send_notice(component, interaction, notice)
+            return
         confirmation_view = _ConfirmationView(timeout=timeout)
+        # The panel the click came through, read now: removing the control from
+        # the panel (remove_item(), clear_row()) clears component.view.
+        opener = component.view
         # The prompt takes one answer. Its view has no click lock and stops
         # only after the answer runs, so a click sent before the first
         # answer landed (a double-click, or Cancel right after Confirm)
@@ -254,24 +444,77 @@ def with_confirmation(
                 answered = True
                 return True
             logger.debug("with_confirmation dropped a click on a prompt already answered")
-            await trailing_ack(click, owner="with_confirmation", log=logger)
+            wrapped = getattr(component, "label", None) or getattr(component, "custom_id", None)
+            await trailing_ack(click, owner=f"with_confirmation ({wrapped!r})", log=logger)
             return False
 
         async def _on_confirm(confirm_interaction: Interaction) -> None:
             if not await _first_answer(confirm_interaction):
                 return
+            panel = opener
+            turn = _panel_turn(panel, confirm_interaction)
             try:
-                try:
-                    await confirm_interaction.response.edit_message(
-                        content=confirmed_message, embed=None, view=None
-                    )
-                except (*DISCORD_CALL_ERRORS, discord.InteractionResponded):
-                    # A failed prompt edit must not cancel the confirmed action;
-                    # the callback acks the slot if it is still open.
-                    pass
+                if turn is not None and not _acquires_at_once(panel._interaction_lock):
+                    # A click on the panel is running: acknowledged now, inside
+                    # the three seconds, and answered once that click ends.
+                    try:
+                        await confirm_interaction.response.defer()
+                    except (*DISCORD_CALL_ERRORS, discord.InteractionResponded):
+                        pass
+                async with turn if turn is not None else contextlib.nullcontext():
+                    hook = await _answer_confirm(confirm_interaction, panel)
+                if hook is not None:
+                    await panel._call_hook_safe(hook, confirm_interaction)
+            finally:
+                if _destroyed():
+                    raise
+                confirmation_view.stop()
+
+        async def _answer_confirm(
+            confirm_interaction: Interaction, panel: Any
+        ) -> Optional[Callable]:
+            """Answer a Yes; returns the panel's ``on_session_ended()`` override to run after."""
+            closed = _panel_closed(panel)
+            # A panel that moved to another screen has not ended its session:
+            # the prompt only loses its buttons, as a modal submitted to it
+            # draws no notice.
+            moved = closed and _panel_moved_on(panel)
+            hook = _ended_hook(panel) if closed and not moved else None
+            # Checked and started with nothing awaited between, so a Yes on
+            # another prompt open for the same cooldown cannot slip in while
+            # this one's edit is on the wire.
+            notice = None if closed else _first_refusal(gates, confirm_interaction)
+            if not closed and notice is None:
+                for gate in gates:
+                    gate.start(confirm_interaction)
+            if closed:
+                ended = None if hook is not None or moved else _ended_text(panel)
+                shown = (
+                    {"view": None}
+                    if ended is None
+                    else {"content": ended, "embed": None, "view": None}
+                )
+            else:
+                text = confirmed_message if notice is None else notice
+                shown = {"content": text, "embed": None, "view": None}
+            try:
+                if confirm_interaction.response.is_done():
+                    await confirm_interaction.edit_original_response(**shown)
+                else:
+                    await confirm_interaction.response.edit_message(**shown)
+            except (*DISCORD_CALL_ERRORS, discord.InteractionResponded):
+                # A failed prompt edit must not cancel the confirmed action;
+                # the callback acks the slot if it is still open.
+                pass
+            if closed or notice is not None:
+                return hook
+            token = _STARTED.set(_STARTED.get() | frozenset(gates))
+            try:
                 await await_maybe(original_callback(confirm_interaction))
             finally:
-                confirmation_view.stop()
+                if _destroyed():
+                    raise
+                _reset_var(_STARTED, token)
 
         async def _on_cancel(cancel_interaction: Interaction) -> None:
             if not await _first_answer(cancel_interaction):
@@ -286,8 +529,15 @@ def with_confirmation(
                     # not skip the on_cancel hook.
                     pass
                 if on_cancel is not None:
-                    await await_maybe(on_cancel(cancel_interaction))
+                    # In the panel's click turn while it is open, as a Yes runs. A
+                    # closed panel still gets it: the cleanup it does may be owed.
+                    panel = opener
+                    turn = None if _panel_closed(panel) else _panel_turn(panel, cancel_interaction)
+                    async with turn if turn is not None else contextlib.nullcontext():
+                        await await_maybe(on_cancel(cancel_interaction))
             finally:
+                if _destroyed():
+                    raise
                 confirmation_view.stop()
 
         confirm_button = discord.ui.Button(label=confirm_label, style=confirm_style)
@@ -309,19 +559,26 @@ def with_confirmation(
         view = component.view
         prompt_message = None
         if isinstance(view, _StatefulMixin):
-            await view.respond(interaction, embed=embed, view=confirmation_view, ephemeral=True)
+            prompt_message = await view.respond(
+                interaction, embed=embed, view=confirmation_view, ephemeral=True
+            )
         elif not interaction.response.is_done():
             await interaction.response.send_message(
                 embed=embed, view=confirmation_view, ephemeral=True
             )
         else:
             prompt_message = await interaction.followup.send(
-                embed=embed, view=confirmation_view, ephemeral=True
+                embed=embed, view=confirmation_view, ephemeral=True, wait=True
             )
 
         # Captured so on_timeout can disable the prompt's buttons on screen;
         # best effort, since on_timeout disables them in memory regardless.
-        if prompt_message is None:
+        # original_response() is the prompt only when the prompt answered the
+        # interaction; after an update or a deferral it is the clicked message.
+        if (
+            prompt_message is None
+            and interaction.response.type is discord.InteractionResponseType.channel_message
+        ):
             try:
                 prompt_message = await interaction.original_response()
             except DISCORD_CALL_ERRORS as e:
@@ -361,16 +618,21 @@ def with_cooldown(
     open, or a pop that reconstructs the view, starts clean. A component with
     no view falls back to per-call storage.
 
+    Applied before ``with_confirmation``, the cooldown is checked when the
+    button is clicked and starts at Yes; applied after it, the cooldown runs
+    first and starts at the click, so a No spends it.
+
     Args:
         component: The component to wrap.
         seconds: Duration of the cooldown in seconds. Fractional values
-            work: the rejection notice reports the remainder to one
-            decimal, so a sub-second guard reads as "0.2s" rather than
-            rounding away to nothing.
+            work: the rejection notice reports the time left rounded up
+            to a tenth of a second, so it never shows a wait shorter than
+            the real one, and a sub-second guard reads as "0.2s" rather
+            than "0.0s".
         message: Custom cooldown message. Use ``{remaining}`` as a
             placeholder for the time left (e.g. ``"Wait {remaining}s"``).
-            The value arrives already rounded to one decimal, so the
-            placeholder takes no format spec. The template is rendered
+            The value arrives as text, already rounded up to one decimal,
+            so the placeholder takes no format spec. The template is rendered
             once at wrap time, so a typo fails at the call that supplied
             it rather than on a click refused inside the cooldown window.
         scope: Cooldown scope -- ``"user"`` (per-user), ``"guild"``
@@ -389,14 +651,34 @@ def with_cooldown(
             that share a name share a deadline and throttle each other.
 
     Raises:
+        TypeError: If ``scope`` or ``message`` is not a string, or
+            ``seconds`` is not a number.
         ValueError: If ``scope`` is not one of the valid cooldown scopes,
-            or if ``message`` cannot render with the ``{remaining}``
-            placeholder.
+            ``seconds`` is NaN or negative, or ``message`` cannot render
+            with the ``{remaining}`` placeholder.
     """
+    if not isinstance(scope, str):
+        raise TypeError(
+            f"with_cooldown(scope=...) must be one of {sorted(_VALID_COOLDOWN_SCOPES)}, "
+            f"got {type(scope).__name__}: {scope!r}"
+        )
     if scope not in _VALID_COOLDOWN_SCOPES:
         raise ValueError(
             f"with_cooldown(scope={scope!r}) is not a valid cooldown scope. "
             f"Valid scopes: {sorted(_VALID_COOLDOWN_SCOPES)}"
+        )
+    # Added to the clock at every click: a str would raise there naming neither
+    # the parameter nor this wrapper, and a NaN or negative duration would
+    # hold nothing.
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise TypeError(
+            f"with_cooldown(seconds=...) must be a number of seconds, "
+            f"got {type(seconds).__name__}: {seconds!r}"
+        )
+    if seconds != seconds or seconds < 0:
+        raise ValueError(
+            f"with_cooldown(seconds=...) must be a non-negative number of seconds, "
+            f"got {seconds!r}"
         )
 
     if _claim_wrap(component, "with_cooldown"):
@@ -409,18 +691,23 @@ def with_cooldown(
     orphan_cooldowns: Dict[Any, float] = {}
     default_message = "This action is on cooldown. Try again in {remaining} seconds."
     if message is not None:
+        if not isinstance(message, str):
+            raise TypeError(
+                f"with_cooldown(message=...) must be a str or None, "
+                f"got {type(message).__name__}: {message!r}"
+            )
         # Rendered with the value the refusal branch really passes (a
         # pre-formatted string, not the float it reads like), so a format
         # spec such as {remaining:.0f} is refused here too, not only a
         # typo'd placeholder.
         try:
-            message.format(remaining=f"{0.0:.1f}")
+            message.format(remaining=_wait_text(0.0))
         except Exception as exc:
             raise ValueError(
                 f"with_cooldown(message=...) cannot be rendered: "
                 f"{type(exc).__name__}: {exc}\n"
                 f"  Fix: the only placeholder is {{remaining}}, and it arrives "
-                f"already rounded to one decimal, so it takes no format spec."
+                f"as text already rounded to one decimal, so it takes no format spec."
             ) from exc
     # Resolved once, from something a rebuild keeps. A generated custom_id is
     # not one: it is random hex at wrap time and later follows the label, so a
@@ -509,35 +796,35 @@ def with_cooldown(
             view._cascadeui_cooldowns = store
         return store.setdefault(cooldown_key, {})
 
-    async def cooldown_callback(interaction: Interaction) -> None:
+    def _refusal(interaction: Interaction) -> Optional[str]:
+        """The notice for a click inside the cooldown, or None when it may go ahead."""
         cooldowns = _deadlines()
-        key = _get_key(interaction)
         now = time.monotonic()
+        for expired in [k for k, v in cooldowns.items() if now >= v]:
+            del cooldowns[expired]
+        deadline = cooldowns.get(_get_key(interaction))
+        if deadline is None or now >= deadline:
+            return None
+        view = component.view
+        if view is not None:
+            _warn_if_key_is_shared(view)
+        return (message or default_message).format(remaining=_wait_text(deadline - now))
 
-        expired = [k for k, v in cooldowns.items() if now >= v]
-        for k in expired:
-            del cooldowns[k]
+    def _start(interaction: Interaction) -> None:
+        _deadlines()[_get_key(interaction)] = time.monotonic() + seconds
 
-        deadline = cooldowns.get(key)
+    gate = _CooldownGate(_refusal, _start)
+    component._cascadeui_cooldown_gates = _gates_of(component) + (gate,)
 
-        if deadline is not None and now < deadline:
-            remaining = deadline - now
-            text = (message or default_message).format(remaining=f"{remaining:.1f}")
-
-            from ..views.base import _StatefulMixin
-
-            view = component.view
-            if view is not None:
-                _warn_if_key_is_shared(view)
-            if isinstance(view, _StatefulMixin):
-                await view.respond(interaction, text, ephemeral=True)
-            elif not interaction.response.is_done():
-                await interaction.response.send_message(text, ephemeral=True)
-            else:
-                await interaction.followup.send(text, ephemeral=True)
+    async def cooldown_callback(interaction: Interaction) -> None:
+        if await _refused_by_component(component, interaction):
             return
-
-        cooldowns[key] = now + seconds
+        if gate not in _STARTED.get():
+            notice = _refusal(interaction)
+            if notice is not None:
+                await _send_notice(component, interaction, notice)
+                return
+            _start(interaction)
         await await_maybe(original_callback(interaction))
 
     component.callback = cooldown_callback

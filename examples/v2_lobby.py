@@ -39,19 +39,17 @@ Usage:
 # // ========================================( Modules )======================================== // #
 
 
-import logging
-
 import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import Context
-from discord.ui import ActionRow
 
 from cascadeui import (
-    StatefulButton,
+    RowButton,
     StatefulLayoutView,
     access_slot,
     alert,
+    button_row,
     card,
     cascade_reducer,
     divider,
@@ -59,9 +57,6 @@ from cascadeui import (
     key_value,
     progress_bar,
 )
-
-logger = logging.getLogger(__name__)
-
 
 # // ========================================( Constants )======================================== // #
 
@@ -119,6 +114,9 @@ class LobbyView(StatefulLayoutView):
 
     # No allowed_users -- open join. interaction_check passes everyone.
     owner_only = False
+    # Sent when someone other than the host presses Start Game or Disband,
+    # the two buttons that set owner_only=True.
+    unauthorized_message = "Only the host can start or disband the lobby."
     participant_limit = DEFAULT_MAX_PLAYERS
     auto_register_participants = False  # Manual Join button instead
     # Read by on_participant_limit below, which adds the joiner's mention.
@@ -242,33 +240,31 @@ class LobbyView(StatefulLayoutView):
                 divider(),
                 roster_text,
                 divider(),
-                ActionRow(
-                    StatefulButton(
-                        label="Join",
-                        style=discord.ButtonStyle.success,
-                        emoji="\N{HEAVY PLUS SIGN}",
-                        callback=self._join,
-                    ),
-                    StatefulButton(
-                        label="Leave",
-                        style=discord.ButtonStyle.secondary,
-                        emoji="\N{HEAVY MINUS SIGN}",
-                        callback=self._leave,
-                    ),
-                    StatefulButton(
-                        label="Start Game",
-                        style=discord.ButtonStyle.primary,
-                        emoji="\N{BLACK RIGHT-POINTING TRIANGLE}\N{VARIATION SELECTOR-16}",
-                        callback=self._start,
-                        owner_only=True,
-                    ),
-                    StatefulButton(
-                        label="Disband",
-                        style=discord.ButtonStyle.danger,
-                        emoji="\N{CROSS MARK}",
-                        callback=self._disband,
-                        owner_only=True,
-                    ),
+                button_row(
+                    [
+                        RowButton(
+                            "Join",
+                            self._join,
+                            emoji="\N{HEAVY PLUS SIGN}",
+                            style=discord.ButtonStyle.success,
+                        ),
+                        RowButton("Leave", self._leave, emoji="\N{HEAVY MINUS SIGN}"),
+                        # Join and Leave are open to everyone; these two stay with the host.
+                        RowButton(
+                            "Start Game",
+                            self._start,
+                            emoji="\N{BLACK RIGHT-POINTING TRIANGLE}\N{VARIATION SELECTOR-16}",
+                            style=discord.ButtonStyle.primary,
+                            owner_only=True,
+                        ),
+                        RowButton(
+                            "Disband",
+                            self._disband,
+                            emoji="\N{CROSS MARK}",
+                            style=discord.ButtonStyle.danger,
+                            owner_only=True,
+                        ),
+                    ]
                 ),
                 f"-# Anyone can join or leave \N{MIDDLE DOT} "
                 f"only the host can start or disband",
@@ -283,14 +279,14 @@ class LobbyView(StatefulLayoutView):
         requires a channel. Returning False aborts cleanly (no message, no
         state registered) while the response slot is still open, so the
         override can explain via respond(). interaction is None for a
-        prefix-command open; the None guard prevents a respond() call there."""
+        prefix-command open, which is answered through the command's
+        context instead."""
         if self.guild_id is None:
+            message = "Lobbies can only be opened in a server, not a DM."
             if interaction is not None:
-                await self.respond(
-                    interaction,
-                    "Lobbies can only be opened in a server, not a DM.",
-                    ephemeral=True,
-                )
+                await self.respond(interaction, message, ephemeral=True)
+            else:
+                await self.context.send(message)
             return False
         return True
 

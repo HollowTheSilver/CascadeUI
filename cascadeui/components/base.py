@@ -2,26 +2,44 @@
 
 
 import asyncio
+import contextvars
+import functools
 import inspect
 import logging
 import math
+import time
 from typing import Dict, FrozenSet, Iterable, List, Optional, Union
 
 import discord
 
 from ..state.actions import ActionCreators
+from ..state.singleton import get_store
 from ..state.store import _CURRENT_INTERACTION
 from ..utils.coercion import coerce_snowflake_match
-from ..utils.hooks import accepts_second_positional, await_maybe, can_accept_positional
+from ..utils.deprecation import refuse_removed
+from ..utils.guards import _check_emoji, _check_select_values, _require_callable
+from ..utils.hooks import (
+    _read_signature,
+    accepts_second_positional,
+    await_maybe,
+    can_accept_positional,
+)
+from ..utils.overrides import check_private_names
 from ..utils.responses import (
+    _DROPPED,
+    DISCORD_CALL_ERRORS,
+    _answered_on_screen,
+    _collect_replies,
     _collect_stalled_renders,
     ack_backstop,
+    describe_discord_error,
     open_modal_safe,
     respond_safe,
     ship_stalled_renders,
     trailing_ack,
     validate_ack_delay,
 )
+from ..utils.tasks import _destroyed, _reset_var
 from .types import MAX_SELECT_OPTIONS
 
 logger = logging.getLogger(__name__)
@@ -40,7 +58,7 @@ def _describe_callback(fn) -> str:
     """
     name = getattr(fn, "__name__", None) or repr(fn)
     try:
-        return f"{name}{inspect.signature(fn, follow_wrapped=False)}"
+        return f"{name}{_read_signature(fn, follow_wrapped=False)}"
     except (ValueError, TypeError):
         return name
 
@@ -78,8 +96,12 @@ def require_url(url, owner: str, label: str = "") -> None:
     )
 
 
-def refuse_wrong_arity(fn, arity: int, message: str) -> None:
+def refuse_wrong_arity(fn, arity: int, message: str, *, where: str) -> None:
     """Refuse a callback that cannot take the argument list it will be given.
+
+    A value that cannot be called at all is refused first, naming ``where``:
+    its signature cannot be read, so the arity check alone lets it through
+    (a coroutine from ``callback=self.on_click()`` among them).
 
     Takes the arity the caller has ALREADY decided to use, rather than
     deciding again. A seam that chooses the call shape from one reading of
@@ -92,6 +114,7 @@ def refuse_wrong_arity(fn, arity: int, message: str) -> None:
     An unreadable signature reports ``None`` and is allowed through,
     matching every other introspection seam here.
     """
+    _require_callable(where, fn)
     if can_accept_positional(fn, arity) is False:
         raise TypeError(message)
 
@@ -104,16 +127,20 @@ async def run_unless_repeat(item, run, *, key: Optional[str] = None) -> bool:
     asks for what the first already set, and running it would flip the
     control back. The view numbers clicks as they arrive, before its lock;
     one numbered at or below the count taken when this control's
-    previous click finished was sent before that result was on screen.
-    Returns whether ``run()`` ran.
+    previous click finished was sent before that click finished, by any
+    user, and is dropped. Returns whether ``run()`` ran.
 
     The count is kept on the view under ``key``, the item's ``custom_id``
     by default, which is how Discord routes a click: a control rebuilt
     under the same id is a new object, and the second click of a
     double-click reaches it. Controls that pass one ``key`` share a count.
+    A button whose ``allow_double_click`` is ``True`` runs every click.
     """
     view = item.view
-    if getattr(view, "_arrived_after", None) is None:
+    if (
+        getattr(view, "_arrived_after", None) is None
+        or getattr(item, "allow_double_click", False) is True
+    ):
         await run()
         return True
     if view._click_marks is None:
@@ -122,22 +149,120 @@ async def run_unless_repeat(item, run, *, key: Optional[str] = None) -> bool:
     if key is None:
         key = item.custom_id
     if not view._arrived_after(marks.get(key, 0)):
-        view._log_dropped_click(item, "the second click of a double-click")
+        view._log_dropped_click(
+            item,
+            "the control's previous click had not finished when it was sent",
+            _CURRENT_INTERACTION.get(),
+        )
         return False
     marks[key] = math.inf
     try:
         await run()
     finally:
+        if _destroyed():
+            raise
         marks[key] = view._clicks_received
     return True
+
+
+def _show_own_change(item, interaction) -> bool:
+    """Record that ``item`` changed its own label or style for ``interaction``'s click.
+
+    Such a control is marked ``_cascadeui_flips_itself``, and on a CascadeUI
+    view its click is owed a redraw, answered with the panel when the
+    callback leaves the click unanswered, as a select pick is. Called after
+    the change and before the user's callback, so an answer the callback
+    makes compares the tree with the one the change left. Returns whether
+    the view answers the click, so a control on a plain discord.py view
+    acknowledges it itself.
+    """
+    note = getattr(type(item.view), "_note_own_change", None)
+    if note is None:
+        return False
+    note(item.view, interaction)
+    return True
+
+
+async def _drop_refused_choice(component, view, interaction, reason: str) -> None:
+    """Answer a ``choice_row`` pick or toggle its control refuses, applying nothing.
+
+    The refused click came from a copy of the message drawn before the
+    control changed (a persistent view keeps its ids while its options or
+    its minimum change), or from a render another click on the same
+    control has since moved past. A CascadeUI view answers it with its
+    current render, as it answers a click on a control it holds disabled.
+    Any other view gets a bare acknowledgement, since no callback answers.
+    """
+    drop = getattr(view, "_drop_click", None)
+    if drop is None:
+        owner = f"{type(view).__name__} ({component.custom_id!r})"
+        logger.debug(f"Dropped a pick on {owner}: {reason}")
+        await trailing_ack(interaction, owner=owner, log=logger)
+        return
+    await drop(component, interaction, reason)
+
+
+async def _refused_by_component(component, interaction) -> bool:
+    """Run a component's own refusals; True when the click was refused and answered.
+
+    The stateful callback asks first, and so does every wrapper that takes
+    the callback's place (``with_cooldown``, ``with_confirmation``,
+    ``with_loading_state``), so a click the component refuses starts no
+    cooldown, shows no prompt, and edits nothing.
+    """
+    view = component.view
+    if not view:
+        return False
+    component_id = getattr(component, "custom_id", None) or str(id(component))
+
+    # The per-component owner_only gate (see StatefulButton). ``is True``: the
+    # kwarg stores exactly True or False, so anything else here is not a
+    # caller opting in.
+    if (
+        getattr(component, "_button_owner_only", False) is True
+        and getattr(view, "user_id", None) is not None
+        and interaction.user.id != view.user_id
+    ):
+        refuse = getattr(view, "on_unauthorized", None)
+        if refuse is None:
+            # A plain discord.py view: refused as its interaction_check
+            # refuses, with the click left unanswered.
+            logger.debug(
+                f"Dropped a click on {component_id}: the control's owner_only "
+                f"refused user {interaction.user.id}"
+            )
+            return True
+        view._log_dropped_click(
+            component,
+            f"the control's owner_only refused user {interaction.user.id}",
+            interaction,
+        )
+        await await_maybe(refuse(interaction))
+        return True
+
+    # A choice_row dropdown refuses a pick it cannot apply (one naming an
+    # option it no longer has, or fewer options than its minimum) before the
+    # callback and the COMPONENT_INTERACTION record, as a click on a control
+    # the view holds disabled reaches neither. Only a select carries picks.
+    refusal_of = (
+        getattr(component, "_cascadeui_pick_refusal", None)
+        if isinstance(component, discord.ui.Select)
+        else None
+    )
+    if refusal_of is not None:
+        reason = refusal_of(component.values or [])
+        if reason:
+            await _drop_refused_choice(component, view, interaction, reason)
+            return True
+    return False
 
 
 def _answer_buttons(owner: str, *answers: tuple) -> List["StatefulButton"]:
     """Build the buttons that answer one prompt, which takes one answer.
 
     Each entry is ``(param, callback, button_kwargs)``. Once one button's
-    callback runs, a click on any of them sent before its result was on
-    screen is dropped through :func:`run_unless_repeat`, under the first
+    callback runs, a click on any of them sent before that callback
+    finishes is dropped through :func:`run_unless_repeat`, under the first
     button's ``custom_id``. ``callback`` takes ``(interaction)`` and is
     checked here, because the button is handed a wrapper whose one-argument
     signature would pass any callback. A button with no callback is a
@@ -154,6 +279,7 @@ def _answer_buttons(owner: str, *answers: tuple) -> List["StatefulButton"]:
             f"{owner}: {param} {_describe_callback(callback)} cannot be called with "
             f"(interaction); these buttons pass no second value.\n"
             f"  Fix: accept a single positional argument and close over any extra data.",
+            where=f"{owner}: {param}",
         )
         buttons.append(_answer_button(callback, button_kwargs))
     # Read at click time rather than captured: generated ids compare what a
@@ -179,7 +305,9 @@ def _answer_button(callback, button_kwargs: dict) -> "StatefulButton":
     return button
 
 
-def require_value_callback(fn, owner: str, param: str, value_name: str) -> None:
+def require_value_callback(
+    fn, owner: str, param: str, value_name: str, *, optional: bool = False
+) -> None:
     """Refuse a callback that cannot receive the value its control delivers.
 
     The mirror of the button-side refusal. A control that reports what was
@@ -190,21 +318,77 @@ def require_value_callback(fn, owner: str, param: str, value_name: str) -> None:
     know what was chosen, which is silent wrong behavior rather than a
     loud failure.
 
+    ``None`` is refused unless ``optional``: a control whose click always
+    calls the callback would change its own label and then fail.
+
     An unreadable signature is allowed through, matching every other
     introspection seam here.
     """
-    if fn is None:
+    if fn is None and optional:
         return
+    # The parameter is sometimes itself named "callback", so the word is
+    # added only when it does not already read as one.
+    label = param if "callback" in param else f"{param} callback"
+    _require_callable(f"{owner}: {label}", fn)
     if can_accept_positional(fn, 2) is False:
-        # The parameter is sometimes itself named "callback", so the word is
-        # added only when it does not already read as one.
-        label = param if "callback" in param else f"{param} callback"
         raise TypeError(
             f"{owner}: {label} {_describe_callback(fn)} cannot be called "
             f"with (interaction, {value_name}).\n"
             f"  Fix: accept (interaction, {value_name}) -- this control reports "
             f"{value_name} to its callback on every click."
         )
+
+
+def _require_bool(owner: str, name: str, value) -> None:
+    """Refuse a non-bool keyword the component reads with ``is True``, where it would mean off."""
+    if not isinstance(value, bool):
+        raise TypeError(f"{owner}: {name} must be a bool, got {type(value).__name__}")
+
+
+def _arrow_label(label: Optional[str], emoji, glyph: str) -> Optional[str]:
+    """A pager arrow's label: its own, else ``glyph``, unless an emoji stands in for the glyph.
+
+    ``glyph`` is also the label attribute's default, so a label equal to it
+    counts as left unset.
+    """
+    if label and label != glyph:
+        return label
+    return None if emoji else glyph
+
+
+# Discord takes these styles only on a button carrying a url or a sku_id, never
+# with a custom_id. Each value is the fix the refusal names.
+_TARGET_STYLES = {
+    discord.ButtonStyle.link: "a link is LinkButton(label, url)",
+    discord.ButtonStyle.premium: "a premium button is discord.ui.Button(sku_id=...)",
+}
+
+
+def _check_button_styles(owner: str, **styles) -> None:
+    """Refuse a button style that is not a ``discord.ButtonStyle``, or one that sends no click.
+
+    discord.py stores whatever it is handed and reads ``.value`` only when
+    the payload is built, so a bare string like ``"danger"`` constructs
+    cleanly and fails at send with an attribute error naming neither the
+    owner nor the parameter. A link or premium style constructs too, with a
+    generated custom_id, and Discord refuses that send with an HTTP 400:
+    those buttons take a url or a sku_id instead, and send no click a
+    callback could answer.
+    """
+    for name, value in styles.items():
+        if not isinstance(value, discord.ButtonStyle):
+            raise TypeError(
+                f"{owner}: {name} must be a discord.ButtonStyle, got "
+                f"{type(value).__name__}: {value!r}\n"
+                f"  Fix: pass a member, e.g. discord.ButtonStyle.danger."
+            )
+        build = _TARGET_STYLES.get(value)
+        if build is not None:
+            raise ValueError(
+                f"{owner}: {name} is {value}, which Discord takes only on a button with no "
+                f"custom_id, and which sends the bot no click.\n"
+                f"  Fix: use another style for a button with a callback; {build}."
+            )
 
 
 def _callback_arity_message(component, fn, is_select: bool) -> str:
@@ -232,6 +416,18 @@ def _callback_arity_message(component, fn, is_select: bool) -> str:
 class StatefulComponent:
     """Base mixin for components that interact with state."""
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        refuse_removed(
+            cls,
+            "create_discord_component",
+            "4.0.0",
+            instead="Modal builds each input itself",
+            fix="remove it; for an input of your own, pass a discord.ui.Label around it to "
+            "Modal(inputs=[...]).",
+        )
+        check_private_names(cls)
+
     def create_stateful_callback(self, component, original_callback=None):
         """Create a callback that updates state.
 
@@ -242,12 +438,10 @@ class StatefulComponent:
 
         Raises:
             TypeError: ``original_callback`` cannot accept the arguments
-                the component will call it with -- ``(interaction)`` for a
+                the component will call it with: ``(interaction)`` for a
                 button, ``(interaction)`` or ``(interaction, values)`` for
                 a select. An unreadable signature is allowed through.
         """
-        component_id = getattr(component, "custom_id", None) or str(id(component))
-
         # Every stateful component's ``callback`` is the wrapper below, so code
         # that tells components apart by what they do reads this instead.
         component._cascadeui_user_callback = original_callback
@@ -264,46 +458,37 @@ class StatefulComponent:
                 original_callback,
                 2 if _pass_values else 1,
                 _callback_arity_message(component, original_callback, is_select),
+                where=f"{type(component).__name__} callback",
             )
 
         async def stateful_callback(interaction):
+            # Read at click time: a view replaces a generated id after the
+            # component is built, and the record names the id Discord holds.
+            component_id = getattr(component, "custom_id", None) or str(id(component))
             # Get view from the component itself
             view = component.view
 
             if not view:
-                logger.error(f"Could not find view for component {component_id}")
-
-                # Call original callback if provided
+                # A CascadeUI view drops a click routed to a control no view
+                # holds, or hands it to the control in its place, so this is a
+                # plain discord.py view's click or a direct call, which runs as
+                # a plain call would.
+                logger.warning(
+                    f"Ran the callback of {component_id}, which no view holds, without "
+                    "the view's checks or the component's own (owner_only)"
+                )
                 if original_callback:
                     return await await_maybe(original_callback(interaction))
                 return
 
-            # The per-component owner_only gate (see StatefulButton). ``is
-            # True``: the kwarg stores exactly True or False, so anything else
-            # here is not a caller opting in.
-            if (
-                getattr(component, "_button_owner_only", False) is True
-                and getattr(view, "user_id", None) is not None
-                and interaction.user.id != view.user_id
-            ):
-                refuse = getattr(view, "on_unauthorized", None)
-                if refuse is None:
-                    # A plain discord.py view: refused as its interaction_check
-                    # refuses, with the click left unanswered.
-                    logger.debug(
-                        f"Dropped a click on {component_id}: the control's owner_only "
-                        f"refused user {interaction.user.id}"
-                    )
-                    return
-                view._log_dropped_click(
-                    component, f"the control's owner_only refused user {interaction.user.id}"
-                )
-                await await_maybe(refuse(interaction))
+            if await _refused_by_component(component, interaction):
                 return
 
             # Read by refresh()'s acting-view fast path; the finally resets it
             # so no later interaction in this task sees it.
             token = _CURRENT_INTERACTION.set(interaction)
+            dropped = [False]
+            dropped_token = _DROPPED.set(dropped)
             try:
                 # Call original callback FIRST so it can respond to the interaction
                 # before state dispatch triggers on_state_changed notifications
@@ -313,8 +498,10 @@ class StatefulComponent:
                     else:
                         await await_maybe(original_callback(interaction))
 
-                # Skip dispatch if the callback destroyed the view (exit, push, etc.)
-                if view.is_finished():
+                # A click the callback dropped applied nothing, as one dropped
+                # before it did. Skip dispatch, too, if the callback destroyed
+                # the view (exit, push, etc.)
+                if dropped[0] or view.is_finished():
                     return
                 # A plain discord.py view has no store to report the click to.
                 dispatch = getattr(view, "dispatch", None)
@@ -342,6 +529,9 @@ class StatefulComponent:
                 )
                 await dispatch("COMPONENT_INTERACTION", payload)
             finally:
+                if _destroyed():
+                    raise
+                _DROPPED.reset(dropped_token)
                 _CURRENT_INTERACTION.reset(token)
 
         return stateful_callback
@@ -366,14 +556,37 @@ class StatefulButton(discord.ui.Button, StatefulComponent):
     would let the participants of an open view through. A view with no
     ``user_id`` skips the gate.
 
+    On a CascadeUI view, a user's second click on the button, sent while
+    their first click on it is still running and has had no reply, edit,
+    modal, or activity yet, is dropped and answered with the view's current
+    render, since it asks for what the first click is already doing. Set
+    ``allow_double_click=True`` on a button where every click is a request
+    of its own (a counter, a next-page step). The view reads the attribute
+    when a click arrives, so it can be set on a plain ``discord.ui.Button``
+    too.
+
     Raises:
-        TypeError: ``callback`` cannot be called with ``(interaction)``.
+        TypeError: ``callback`` cannot be called with ``(interaction)``, or
+            ``owner_only`` or ``allow_double_click`` is not a bool.
     """
 
-    def __init__(self, *args, callback=None, owner_only: bool = False, **kwargs):
+    def __init__(
+        self,
+        *args,
+        callback=None,
+        owner_only: bool = False,
+        allow_double_click: bool = False,
+        **kwargs,
+    ):
+        _require_bool(type(self).__name__, "owner_only", owner_only)
+        _require_bool(type(self).__name__, "allow_double_click", allow_double_click)
         super().__init__(*args, **kwargs)
+        # A url or a sku_id sets the style itself, and that button needs no check.
+        if self.url is None and self.sku_id is None:
+            _check_button_styles(f"{type(self).__name__} {self.label!r}", style=self.style)
+        _check_emoji(f"{type(self).__name__} {self.label!r}", self.emoji)
+        self.allow_double_click = allow_double_click
 
-        # Store original callback
         self.original_callback = callback
 
         # Per-component owner-only flag read by stateful_callback. Stored
@@ -381,7 +594,6 @@ class StatefulButton(discord.ui.Button, StatefulComponent):
         # underlying discord.py Button attribute namespace.
         self._button_owner_only = owner_only
 
-        # Create stateful callback
         if callback:
             self.callback = self.create_stateful_callback(self, callback)
 
@@ -393,6 +605,13 @@ _EMPTY_SELECT_VALUE = "__cascadeui_empty__"
 _EMPTY_SELECT_OPTION = discord.SelectOption(label="\u2014", value=_EMPTY_SELECT_VALUE)
 
 
+def _select_owner(select: discord.ui.Item, kwargs: dict) -> str:
+    """The name a select's construction errors carry: its class, and its custom_id if given."""
+    custom_id = kwargs.get("custom_id")
+    owner = type(select).__name__
+    return owner if custom_id is None else f"{owner} {custom_id!r}"
+
+
 class StatefulSelect(discord.ui.Select, StatefulComponent):
     """A select menu that interacts with state.
 
@@ -402,20 +621,28 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
     construction.
 
     When ``options=[]`` is passed, a disabled placeholder option is
-    substituted automatically and the select is forced to ``disabled=True``.
-    This absorbs the Discord error 50035 that otherwise fires for
-    dynamically-filtered selects whose filter produces an empty list --
+    substituted automatically and the select is forced to ``disabled=True``,
+    with ``max_values`` set to 1 and ``min_values`` to at most 1 to fit the
+    one option. This absorbs the Discord error 50035 that otherwise fires for
+    dynamically-filtered selects whose filter produces an empty list, so
     callers can pass the filtered list directly without a bespoke
     "render a disabled fallback" branch at every usage site.
 
     Raises:
         TypeError: ``callback`` can accept neither ``(interaction)`` nor
-            ``(interaction, values)``; or ``options`` is a mapping or
-            holds a non-``SelectOption`` entry.
-        ValueError: More than 25 options.
+            ``(interaction, values)``; ``options`` is a mapping or holds a
+            non-``SelectOption`` entry; ``owner_only`` is not a bool; or
+            ``min_values`` / ``max_values`` is not an int.
+        ValueError: More than 25 options; two options with the same value;
+            ``min_values`` outside 0-25 or ``max_values`` outside 1-25; or
+            ``min_values`` above ``max_values``.
     """
 
     def __init__(self, *args, callback=None, owner_only: bool = False, **kwargs):
+        _require_bool(type(self).__name__, "owner_only", owner_only)
+        owner = _select_owner(self, kwargs)
+        low = kwargs.get("min_values", 1)
+        _check_select_values(owner, low, kwargs.get("max_values", 1))
         # Dynamic filters (e.g. "abilities still below the cap") may leave
         # ``options`` empty. Discord rejects zero-option selects; swap in
         # a single disabled placeholder so the select still renders and
@@ -426,41 +653,55 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
             # so it is refused before len() reads it.
             if hasattr(options, "items"):
                 raise TypeError(
-                    "StatefulSelect options must be a list of SelectOption, not a "
+                    f"{owner} options must be a list of SelectOption, not a "
                     "single mapping. Iterating a mapping yields its keys.\n"
                     "  Fix: wrap it in a list, or use Dropdown for dict shorthand."
                 )
             for index, opt in enumerate(options):
                 if not isinstance(opt, discord.SelectOption):
                     raise TypeError(
-                        f"StatefulSelect options[{index}] must be a SelectOption, got "
+                        f"{owner} options[{index}] must be a SelectOption, got "
                         f"{type(opt).__name__}: {opt!r}\n"
                         f"  Fix: pass discord.SelectOption(label=..., value=...), or use "
                         f"Dropdown for {{'label': ..., 'value': ...}} shorthand."
                     )
+                _check_emoji(f"{owner} option {opt.label!r}", opt.emoji)
 
             if len(options) == 0:
                 kwargs["options"] = [_EMPTY_SELECT_OPTION]
                 kwargs["disabled"] = True
+                kwargs["min_values"] = min(low, 1)
+                kwargs["max_values"] = 1
             elif len(options) > MAX_SELECT_OPTIONS:
                 # Discord 400s a select with more than 25 options at send. Raise
                 # here so the mistake surfaces at construction, matching the cap
                 # choice_row already enforces for the same limit.
                 raise ValueError(
-                    f"StatefulSelect has {len(options)} options; Discord accepts at most "
+                    f"{owner} has {len(options)} options; Discord accepts at most "
                     f"{MAX_SELECT_OPTIONS}. Trim the list or split the choices across selects."
                 )
+            # Discord 400s a select whose options share a value (50035, "the
+            # specified option value is already used"), a rule its reference
+            # does not state.
+            labels = {}
+            for opt in options:
+                if opt.value in labels:
+                    raise ValueError(
+                        f"{owner} options {labels[opt.value]!r} and {opt.label!r} share "
+                        f"the value {opt.value!r}; Discord refuses a select whose options "
+                        f"share a value.\n"
+                        f"  Fix: give each option its own value."
+                    )
+                labels[opt.value] = opt.label
 
         super().__init__(*args, **kwargs)
 
-        # Store original callback
         self.original_callback = callback
 
         # Per-component owner-only flag (mirrors StatefulButton). Routes
         # through the view's ``on_unauthorized`` hook on mismatch.
         self._button_owner_only = owner_only
 
-        # Create stateful callback
         if callback:
             self.callback = self.create_stateful_callback(self, callback)
 
@@ -545,6 +786,236 @@ _SNOWFLAKE_CAPTURES: FrozenSet[str] = frozenset(
 _NEVER_MATCH_TEMPLATE = r"(?!)"
 
 
+# True while from_custom_id() builds a button for a click. That build stands for
+# a button already posted, so the checks a new button's id gets are left out:
+# raising there would fail the click on a button that worked.
+_BUILDING_FOR_CLICK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cascadeui_building_for_click", default=False
+)
+
+
+def _class_key(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _other_class_matching(cls: type, custom_id: str) -> Optional[type]:
+    """A registered dynamic button class other than ``cls`` whose template matches ``custom_id`` whole.
+
+    Read by key, so a class a reload defined again under the same module and
+    name is the same class.
+    """
+    own = _class_key(cls)
+    for key, other in _dynamic_button_classes.items():
+        if key != own and other.__discord_ui_compiled_template__.fullmatch(custom_id):
+            return other
+    return None
+
+
+def _check_dynamic_id(cls: type, custom_id: str) -> None:
+    """Refuse an id discord.py would never route to ``cls`` alone.
+
+    discord.py sends a click to every class whose template matches the
+    whole id, while its own check at the build reads only the start.
+    """
+    if _BUILDING_FOR_CLICK.get():
+        return
+    template = cls.__discord_ui_compiled_template__
+    if not template.fullmatch(custom_id):
+        raise ValueError(
+            f"{cls.__name__}: the template {template.pattern!r} matches only the start of "
+            f"the custom_id {custom_id!r}, and discord.py sends a click only to a template "
+            f"that matches the whole id, so this button would never answer.\n"
+            f"  Fix: build the id the template describes, or end the template where the id ends."
+        )
+    other = _other_class_matching(cls, custom_id)
+    if other is not None:
+        pattern = other.__discord_ui_compiled_template__.pattern
+        raise ValueError(
+            f"{cls.__name__}: the custom_id {custom_id!r} also matches the template of "
+            f"{_class_key(other)} ({pattern!r}), "
+            f"and discord.py sends a click to every class whose template matches it.\n"
+            f"  Fix: give each template a prefix of its own (the roles panel's buttons use roles:)."
+        )
+
+
+def _built_for_click(build):
+    """Run ``build()`` as the build of a button already posted."""
+    token = _BUILDING_FOR_CLICK.set(True)
+    try:
+        return build()
+    finally:
+        _reset_var(_BUILDING_FOR_CLICK, token)
+
+
+def _for_click(from_custom_id):
+    """Wrap a subclass's own ``from_custom_id`` so the button it builds counts as posted."""
+
+    @functools.wraps(from_custom_id)
+    async def wrapper(*args, **kwargs):
+        token = _BUILDING_FOR_CLICK.set(True)
+        try:
+            return await await_maybe(from_custom_id(*args, **kwargs))
+        finally:
+            if _destroyed():
+                raise
+            _reset_var(_BUILDING_FOR_CLICK, token)
+
+    wrapper._cascadeui_for_click = True
+    return wrapper
+
+
+def _check_template_groups(cls: type) -> None:
+    """Refuse a template whose named groups the default ``from_custom_id()`` cannot build from.
+
+    Every click builds ``cls(**groups)``, so a group ``__init__`` does not
+    take, or a required parameter no group supplies, fails every click
+    while the developer's own build, which names its keywords, works.
+    """
+    init = cls.__init__
+    if init is DynamicPersistentButton.__init__:
+        init = discord.ui.DynamicItem.__init__
+    try:
+        signature = _read_signature(init, follow_wrapped=False)
+    except (ValueError, TypeError):
+        return
+    groups = list(cls.__discord_ui_compiled_template__.groupindex)
+    try:
+        signature.bind(None, **dict.fromkeys(groups))
+        return
+    except TypeError:
+        pass
+    params = list(signature.parameters.values())[1:]
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    named = {
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    problems = [
+        f"it takes no keyword {group!r}" for group in groups if group not in named and not takes_any
+    ]
+    problems += [
+        f"no group supplies {p.name!r}"
+        for p in params
+        if p.default is inspect.Parameter.empty
+        and p.kind is not inspect.Parameter.VAR_POSITIONAL
+        and p.kind is not inspect.Parameter.VAR_KEYWORD
+        and p.name not in groups
+    ]
+    captures = ", ".join(groups) if groups else "no named groups"
+    shown = signature.replace(return_annotation=inspect.Signature.empty)
+    raise TypeError(
+        f"{cls.__name__}: every click builds {cls.__name__}(**groups) from the template's "
+        f"named groups ({captures}), but {cls.__name__}.__init__{shown} cannot take them: "
+        f"{'; '.join(problems)}. Every click on the button would fail.\n"
+        f"  Fix: name the groups after __init__'s keyword parameters, or override "
+        f"from_custom_id()."
+    )
+
+
+def _answering_refusal(check):
+    """Wrap a subclass's ``interaction_check`` so a refused click is answered.
+
+    discord.py leaves a refused click unanswered. The outermost check of a
+    click arms the acknowledgement timer, since the 3 seconds count from the
+    click, and the callback takes the timer over when the check allows it.
+    """
+
+    @functools.wraps(check)
+    async def interaction_check(self, interaction, /):
+        if self.__dict__.get("_checking_access"):
+            return await await_maybe(check(self, interaction))
+        self._checking_access = True
+        self._ack_timer = asyncio.create_task(self._auto_defer_timer(interaction))
+        replied: set = set()
+        allowed = False
+        try:
+            with _collect_replies(replied):
+                allowed = await await_maybe(check(self, interaction))
+        except Exception:
+            self._ack_timer.cancel()
+            logger.exception(
+                f"interaction_check() of {type(self).__name__} raised; the click was refused"
+            )
+            await trailing_ack(interaction, owner=type(self).__name__, log=logger)
+            raise
+        finally:
+            if _destroyed():
+                raise
+            self._checking_access = False
+            if not allowed:
+                self._ack_timer.cancel()
+        if not allowed:
+            await self._answer_refusal(interaction, replied)
+        return allowed
+
+    interaction_check._cascadeui_answers_refusal = True
+    return interaction_check
+
+
+# (user id, message id, custom_id) -> that user's DynamicPersistentButton clicks on
+# that button still being handled, oldest first, each as (interaction, the task
+# handling it, the record of what the library showed its user). The message is in
+# the key because one custom_id can sit on many messages, each its own button.
+_dynamic_clicks_in_flight: Dict[tuple, List[tuple]] = {}
+
+
+def _clicks_in_flight(pressed: tuple) -> List[tuple]:
+    """The clicks held under ``pressed``, leaving out any whose task can no longer run.
+
+    A coroutine destroyed with its loop runs no cleanup, so its entry is
+    left behind; the hold is module-level and would outlive that loop.
+    """
+    held = _dynamic_clicks_in_flight.get(pressed)
+    if not held:
+        return []
+    held[:] = [
+        entry
+        for entry in held
+        if entry[1] is None or not (entry[1].done() or entry[1].get_loop().is_closed())
+    ]
+    if not held:
+        del _dynamic_clicks_in_flight[pressed]
+    return held
+
+
+def _release_click(pressed: tuple, clicking: tuple) -> None:
+    held = _dynamic_clicks_in_flight.get(pressed)
+    if held is None:
+        return
+    held[:] = [entry for entry in held if entry is not clicking]
+    if not held:
+        del _dynamic_clicks_in_flight[pressed]
+
+
+def _put_off_timeouts(message) -> None:
+    """Restart the timeout count of every live view on ``message``, as a click does.
+
+    A dynamic button's click reaches its class, never the view that drew it,
+    so that view would otherwise time out counting from its last edit while
+    the button is in use.
+    """
+    for view in get_store()._views_showing((message.id,)):
+        if view.is_finished():
+            continue
+        if view.timeout:
+            view._BaseView__timeout_expiry = time.monotonic() + view.timeout
+
+
+def _adopt_on_views_showing(interaction) -> None:
+    """Let every live view on the clicked message reach it through the click's token.
+
+    A dynamic button's click answered as an update makes the message that
+    click's original response, as a click routed through a view does.
+    """
+    message = getattr(interaction, "message", None)
+    if message is None:
+        return
+    for view in get_store()._views_showing((message.id,)):
+        if not view.is_finished():
+            view._adopt_handle(interaction)
+
+
 class DynamicPersistentButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=_NEVER_MATCH_TEMPLATE,
@@ -584,25 +1055,34 @@ class DynamicPersistentButton(
     supported by the upstream API. Subclass this class directly with
     a concrete template.
 
+    discord.py sends a click to every class whose template matches the
+    whole id, so a build raises ``ValueError`` when the template matches
+    only the start of the button's id, or another class's template matches
+    it too: a template needs a prefix of its own (the roles panel's buttons
+    use ``roles:``). A subclass's ``interaction_check`` returning False
+    refuses the click, which ``on_unauthorized()`` answers (by default with
+    ``unauthorized_message``).
+
     Example::
 
-        class RoleToggleButton(
+        class CloseTicket(
             DynamicPersistentButton,
-            template=r"roles:(?P<category>[a-z_]+):(?P<role_id>[0-9]+)",
+            template=r"ticket:close:(?P<channel_id>[0-9]+)",
         ):
-            def __init__(self, *, category: str, role_id: int):
-                button = discord.ui.Button(
-                    label=f"Toggle {category}",
-                    custom_id=f"roles:{category}:{role_id}",
-                    style=discord.ButtonStyle.primary,
+            def __init__(self, *, channel_id: int):
+                super().__init__(
+                    discord.ui.Button(
+                        label="Close Ticket",
+                        style=discord.ButtonStyle.danger,
+                        custom_id=f"ticket:close:{channel_id}",
+                    )
                 )
-                super().__init__(button)
-                self.category = category
-                self.role_id = role_id
+                self.channel_id = channel_id
 
             async def on_click(self, interaction):
-                # self.category and self.role_id set by __init__
-                await self.respond(interaction, "Toggled!", ephemeral=True)
+                await self.respond(
+                    interaction, f"Closing ticket {self.channel_id}.", ephemeral=True
+                )
     """
 
     _persistent: bool = True
@@ -611,11 +1091,32 @@ class DynamicPersistentButton(
     # ``_scheduled_task`` timer. Mirrors ``_StatefulMixin.auto_defer_delay``.
     auto_defer_delay: float = 2.5
 
+    # A user's second click, while their first is running and has had no
+    # reply, edit, modal, or activity, is dropped; True runs every click
+    # (see StatefulButton).
+    allow_double_click: bool = False
+
+    # The ephemeral reply to a click the subclass's interaction_check refused;
+    # None acknowledges the click with no reply.
+    unauthorized_message: Optional[str] = "You cannot interact with this."
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        _check_dynamic_id(type(self), self.custom_id)
         # The id is template-matched and fixed, so with_cooldown keys a
         # cooldown on it, as on any id the caller provided.
         self._provided_custom_id = True
+
+    @property
+    def custom_id(self) -> str:
+        """The id the button carries, which its template matches whole."""
+        return self.item.custom_id
+
+    @custom_id.setter
+    def custom_id(self, value: str) -> None:
+        if isinstance(value, str) and self.template.match(value):
+            _check_dynamic_id(type(self), value)
+        discord.ui.DynamicItem.custom_id.fset(self, value)
 
     def __init_subclass__(cls, **kwargs):
         """Auto-register every concrete subclass for bot-level dispatch.
@@ -627,11 +1128,38 @@ class DynamicPersistentButton(
         ``__init_subclass__`` runs on its subclasses, not on itself.
 
         Also validates ``auto_defer_delay`` (a positive number under Discord's
-        3s ack deadline) at definition time, sharing the check ``Modal`` uses.
+        3s ack deadline) at definition time, sharing the check ``Modal`` uses,
+        and ``allow_double_click`` (a bool). With the default
+        :meth:`from_custom_id`, a template group ``__init__`` cannot take, or
+        a required parameter of ``__init__`` no group supplies, raises
+        ``TypeError``.
         """
         super().__init_subclass__(**kwargs)
+        check_private_names(cls)
         validate_ack_delay(cls.__name__, "auto_defer_delay", cls.auto_defer_delay)
-        _dynamic_button_classes[f"{cls.__module__}.{cls.__qualname__}"] = cls
+        if not isinstance(cls.allow_double_click, bool):
+            raise TypeError(
+                f"{cls.__name__}.allow_double_click must be a bool, "
+                f"got {type(cls.allow_double_click).__name__}"
+            )
+        own = cls.__dict__.get("from_custom_id")
+        if isinstance(own, classmethod) and not getattr(
+            own.__func__, "_cascadeui_for_click", False
+        ):
+            cls.from_custom_id = classmethod(_for_click(own.__func__))
+        elif isinstance(own, staticmethod) and not getattr(
+            own.__func__, "_cascadeui_for_click", False
+        ):
+            cls.from_custom_id = staticmethod(_for_click(own.__func__))
+        if (
+            getattr(cls.from_custom_id, "__func__", None)
+            is DynamicPersistentButton.from_custom_id.__func__
+        ):
+            _check_template_groups(cls)
+        check = cls.__dict__.get("interaction_check")
+        if inspect.isfunction(check) and not getattr(check, "_cascadeui_answers_refusal", False):
+            cls.interaction_check = _answering_refusal(check)
+        _dynamic_button_classes[_class_key(cls)] = cls
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match, /):
@@ -646,9 +1174,11 @@ class DynamicPersistentButton(
 
         Override when the subclass needs custom extraction (non-
         snowflake coercion, combined keys, lookup-based restoration).
+        A button built here, by the default or an override, stands for
+        one already posted, so its id is not checked again.
         """
         captures = coerce_snowflake_match(match.groupdict(), _SNOWFLAKE_CAPTURES)
-        return cls(**captures)
+        return _built_for_click(lambda: cls(**captures))
 
     async def _auto_defer_timer(self, interaction) -> None:
         """Defer the interaction if ``on_click`` has not responded in time.
@@ -678,18 +1208,50 @@ class DynamicPersistentButton(
         dispatch path has no ``_scheduled_task`` backstop), and a
         post-callback defer acks a fast handler that edited via the
         channel endpoint without touching the interaction response.
+
+        A user's second click on the button, on the same message, sent while
+        their first is still running and has had no reply, edit, modal, or
+        activity (the library's own followups included), is
+        acknowledged and dropped, since it asks for what the first click is
+        doing. A class that sets ``allow_double_click`` runs every click.
         """
         token = _CURRENT_INTERACTION.set(interaction)
-        defer_task = asyncio.create_task(self._auto_defer_timer(interaction))
+        defer_task = self.__dict__.pop("_ack_timer", None) or asyncio.create_task(
+            self._auto_defer_timer(interaction)
+        )
+        if interaction.message is not None:
+            _put_off_timeouts(interaction.message)
         stalled: dict = {}
+        replied: set = set()
+        clicking = None
         try:
-            with _collect_stalled_renders() as stalled:
+            if not self.allow_double_click:
+                pressed = (
+                    getattr(interaction.user, "id", None),
+                    getattr(interaction.message, "id", None),
+                    self.custom_id,
+                )
+                held = _clicks_in_flight(pressed)
+                if held and not _answered_on_screen(held[-1][0], held[-1][2]):
+                    logger.debug(
+                        f"Dropped a click on {type(self).__name__} ({self.custom_id!r}): "
+                        f"the second click of a double-click"
+                    )
+                    return
+                clicking = (interaction, asyncio.current_task(), replied)
+                _dynamic_clicks_in_flight.setdefault(pressed, []).append(clicking)
+            with _collect_replies(replied), _collect_stalled_renders() as stalled:
                 await await_maybe(self.on_click(interaction))
         finally:
+            if _destroyed():
+                raise
+            if clicking is not None:
+                _release_click(pressed, clicking)
             _CURRENT_INTERACTION.reset(token)
             if not defer_task.done():
                 defer_task.cancel()
             await trailing_ack(interaction, owner=self.__class__.__name__, log=logger)
+            _adopt_on_views_showing(interaction)
             await ship_stalled_renders(stalled)
 
     async def respond(
@@ -699,7 +1261,7 @@ class DynamicPersistentButton(
         *,
         ephemeral: bool = False,
         **kwargs,
-    ) -> None:
+    ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already acked.
 
         ``callback`` arms an auto-defer timer before ``on_click`` runs, so a
@@ -708,9 +1270,10 @@ class DynamicPersistentButton(
         ``interaction.response.is_done()`` and routes to
         ``interaction.followup.send`` when the slot is already consumed.
         The dynamic-item path has no view instance, so this mirrors
-        ``_StatefulMixin.respond`` on the button itself.
+        ``_StatefulMixin.respond`` on the button itself, returning the message
+        the reply posted, or None when Discord returned none.
         """
-        await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
+        return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
     async def open_modal(
         self,
@@ -725,9 +1288,41 @@ class DynamicPersistentButton(
         follow a defer. ``callback`` arms an auto-defer timer before
         ``on_click`` runs, so a bare ``interaction.response.send_modal``
         raises once that timer has acked; this routes to an ephemeral
-        fallback instead. Returns ``True`` when the modal opened.
+        fallback instead. Returns ``True`` when the modal opened. A modal
+        that already took a submission raises ``RuntimeError``, since
+        discord.py never takes it back; build a new one for each open.
         """
         return await open_modal_safe(interaction, modal, fallback_message=fallback_message)
+
+    async def _answer_refusal(self, interaction, replied) -> None:
+        """Answer a click the subclass's ``interaction_check`` refused, unless the check did."""
+        if _answered_on_screen(interaction, replied):
+            return
+        try:
+            await await_maybe(self.on_unauthorized(interaction))
+        except Exception:
+            logger.exception(f"on_unauthorized() of {type(self).__name__} raised")
+        # Whatever the hook left unanswered is acknowledged, so the click does not fail.
+        await trailing_ack(interaction, owner=type(self).__name__, log=logger)
+
+    async def on_unauthorized(self, interaction) -> None:
+        """Called when the subclass's ``interaction_check`` refuses a click.
+
+        The default sends ``unauthorized_message`` as an ephemeral reply, or
+        nothing when it is ``None``. Override for a reply of your own
+        (``self.respond(interaction, ...)``), logging, or a mention; the click
+        is acknowledged after it when the override sends nothing. It is not
+        called when the check answered the click itself.
+        """
+        if self.unauthorized_message is None:
+            return
+        try:
+            await respond_safe(interaction, self.unauthorized_message, ephemeral=True)
+        except DISCORD_CALL_ERRORS as e:
+            logger.debug(
+                f"Could not send unauthorized response in {type(self).__name__}: "
+                f"{describe_discord_error(e)}"
+            )
 
     async def on_click(self, interaction) -> None:
         """Handle the click. Default: no-op.

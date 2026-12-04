@@ -2,11 +2,13 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 import pytest
 from helpers import make_interaction as _make_interaction
 
 from cascadeui import InstanceLimitError
 from cascadeui.state.singleton import get_store
+from cascadeui.views.layout import StatefulLayoutView
 from cascadeui.views.persistent import PersistentView
 from cascadeui.views.view import StatefulView
 
@@ -17,7 +19,7 @@ class _RaiseOnLimit:
     The library's default ``on_instance_limit`` sends an ephemeral and
     returns ``None`` from ``send()``.  These legacy tests assert the
     raise behavior of the underlying enforcement, so they mix in this
-    class to restore the pre-v2.2.0 propagation semantics.
+    class to let the error reach the caller.
     """
 
     async def on_instance_limit(self, error):
@@ -166,6 +168,56 @@ class TestRejectPolicy:
         view.context.send.assert_awaited_once()
         assert "Could not send instance limit response" in caplog.text
 
+    @staticmethod
+    def _channel(channel_id):
+        """A text channel whose send() takes what discord.py's takes."""
+        from unittest.mock import create_autospec
+
+        channel = create_autospec(discord.TextChannel, instance=True)
+        channel.id = channel_id
+        channel.guild.id = 200
+        message = MagicMock(id=7000 + channel_id, channel=channel)
+        message.edit = AsyncMock(return_value=message)
+        channel.send.return_value = message
+        return channel
+
+    async def test_a_view_sent_to_a_channel_raises_the_limit_error(self):
+        """The refusal was sent with ephemeral=True through the channel, whose
+        send() takes no such argument, so send() raised a TypeError naming
+        neither the limit nor the view."""
+
+        class _Board(StatefulLayoutView):
+            instance_limit = 1
+            instance_scope = "guild"
+            instance_policy = "reject"
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(discord.ui.TextDisplay("board"))
+
+        first = _Board(context=self._channel(1))
+        assert await first.send() is not None
+        second_channel = self._channel(2)
+        second = _Board(context=second_channel)
+
+        with pytest.raises(InstanceLimitError, match="Instance limit"):
+            await second.send()
+
+        second_channel.send.assert_not_called()
+        assert second.id not in get_store().get_active_views()
+
+    async def test_a_command_context_still_gets_the_reply(self):
+        view = StatefulView(interaction=_make_interaction())
+        view.interaction = None
+        view.context = MagicMock(spec=["author", "send"])
+        view.context.send = AsyncMock()
+
+        await view.on_instance_limit(InstanceLimitError("StatefulView", 1))
+
+        view.context.send.assert_awaited_once_with(
+            "You already have one of these open. Close it first.", ephemeral=True
+        )
+
 
 # // ========================================( Scope Isolation )======================================== // #
 
@@ -242,6 +294,39 @@ class TestScopeIsolation:
         with pytest.raises(InstanceLimitError) as info:
             await view_b.send()
         assert info.value.default_message == "One of these is already open."
+
+    async def test_a_sent_view_given_another_owner_counts_for_the_new_owner(self):
+        """The view stayed filed under the owner it was sent for, so that
+        owner was refused a panel they no longer had, and the new owner
+        could open a second."""
+
+        class _Lobby(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+
+        handed = _Lobby(interaction=_make_interaction(user_id=1, guild_id=100))
+        await handed.send()
+        handed.user_id = 2
+
+        assert await _Lobby(interaction=_make_interaction(user_id=1, guild_id=100)).send()
+        assert not handed.is_finished()
+
+        # Under the default replace policy the new owner's next panel
+        # replaces the one now theirs.
+        assert await _Lobby(interaction=_make_interaction(user_id=2, guild_id=100)).send()
+        assert handed.is_finished()
+
+    async def test_a_sent_view_given_another_guild_counts_there(self):
+        class _GuildView(StatefulView):
+            instance_limit = 1
+            instance_scope = "guild"
+
+        view = _GuildView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await view.send()
+        view.guild_id = 200
+
+        assert _GuildView.check_instance_available(guild_id=100)
+        assert not _GuildView.check_instance_available(guild_id=200)
 
 
 # // ========================================( Persistent View Protection )======================================== // #
@@ -381,39 +466,80 @@ class TestCleanupPaths:
 # // ========================================( Missing Identity )======================================== // #
 
 
-class TestMissingIdentity:
-    """Enforcement is skipped when scope identifiers are unavailable (e.g. DMs)."""
+def _dm_interaction(user_id):
+    interaction = _make_interaction(user_id=user_id)
+    interaction.guild = None
+    interaction.guild_id = None
+    return interaction
 
-    async def test_dm_with_user_guild_scope_skips_enforcement(self):
-        """DM (no guild_id) with instance_scope='user_guild' should skip enforcement."""
 
+class TestOutsideAServer:
+    """A view sent in a DM has no guild id; each scope decides what that counts as."""
+
+    async def test_a_user_guild_limit_counts_a_persons_dms_as_one_place(self):
         class _DmView(StatefulView):
             instance_limit = 1
             instance_scope = "user_guild"
             instance_policy = "reject"
 
-        # Simulate DM: no guild
-        interaction = _make_interaction(user_id=1)
-        interaction.guild = None
-        interaction.guild_id = None
+        first = _DmView(interaction=_dm_interaction(1))
+        assert await first.send() is not None
+        assert not _DmView.check_instance_available(user_id=1)
 
-        # Should succeed even though limit=1 and policy=reject, because scope can't resolve
-        view1 = _DmView(interaction=interaction)
-        await view1.send()
+        assert await _DmView(interaction=_dm_interaction(1)).send() is None
+        # Another person's DM, and the same person in a server, are other places.
+        assert await _DmView(interaction=_dm_interaction(2)).send() is not None
+        assert _DmView.check_instance_available(user_id=1, guild_id=100)
+        assert await _DmView(interaction=_make_interaction(user_id=1)).send() is not None
 
-        interaction2 = _make_interaction(user_id=1)
-        interaction2.guild = None
-        interaction2.guild_id = None
+    async def test_a_replace_limit_replaces_the_panel_in_a_dm(self):
+        class _DmHub(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+            instance_policy = "replace"
 
-        view2 = _DmView(interaction=interaction2)
-        await view2.send()  # No error: enforcement skipped
+        first = _DmHub(interaction=_dm_interaction(1))
+        await first.send()
+        second = _DmHub(interaction=_dm_interaction(1))
+        assert await second.send() is not None
+        assert first.is_finished()
+        assert not second.is_finished()
+
+    async def test_a_guild_limit_outside_a_server_sends_and_warns_once(self, caplog):
+        class _GuildOnly(StatefulView):
+            instance_limit = 1
+            instance_scope = "guild"
+            instance_policy = "reject"
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            for _ in range(3):
+                assert await _GuildOnly(interaction=_dm_interaction(1)).send() is not None
+
+        warned = [
+            r
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and "instance_scope='guild'" in r.getMessage()
+        ]
+        assert len(warned) == 1
+        assert "_GuildOnly" in warned[0].getMessage()
+        assert "@commands.guild_only()" in warned[0].getMessage()
+
+    async def test_a_guild_limit_in_a_server_does_not_warn(self, caplog):
+        class _GuildPanel(StatefulView):
+            instance_limit = 1
+            instance_scope = "guild"
+            instance_policy = "reject"
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            assert await _GuildPanel(interaction=_make_interaction(user_id=1)).send() is not None
+        assert not [r for r in caplog.records if "instance_scope='guild'" in r.getMessage()]
 
 
 # // ========================================( Navigation Chain Tracking )======================================== // #
 
 
 class TestNavigationChainTracking:
-    """Session limiting must track the entire push/pop navigation chain under
+    """The instance limit must track the entire push/pop navigation chain under
     the root view's class name so that sub-views count against the root's limit."""
 
     async def test_push_registers_subview_under_root(self):
@@ -860,6 +986,131 @@ class TestParticipantSessions:
             len(store._get_active_views(_GameView._class_session_key(), "user_guild:400:200")) == 0
         )
 
+    async def test_unregister_participant_takes_a_member(self):
+        """register_participant() took a Member and unregister_participant()
+        compared it with the ids it held, so it removed nothing: the person
+        kept their place, and the instance limit kept counting them."""
+
+        class _GameView(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.send()
+        member = MagicMock(id=300)
+        await view.register_participant(member)
+
+        view.unregister_participant(member)
+
+        assert view.participants == frozenset()
+        assert _GameView.check_instance_available(user_id=300, guild_id=200)
+        with pytest.raises(TypeError, match="got str"):
+            view.unregister_participant("300")
+
+    async def test_a_participant_made_owner_leaves_the_participants(self):
+        """The new owner stayed a participant as well, so participant_limit
+        counted them twice and refused a seat that was free."""
+
+        class _GameView(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+            participant_limit = 2
+
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.send()
+        await view.register_participant(300)
+
+        view.user_id = 300
+
+        assert view.participants == frozenset()
+        assert await view.register_participant(400)
+
+    async def test_a_participant_made_owner_before_the_send_is_counted_once(self):
+        """The participant's entry outlived the change, and the send filed
+        the owner under the same key, so the new owner's limit counted the
+        one view twice."""
+
+        class _GameView(StatefulView):
+            instance_limit = 2
+            instance_scope = "user_guild"
+
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.register_participant(300)
+        view.user_id = 300
+        await view.send()
+
+        assert _GameView.check_instance_available(user_id=300, guild_id=200)
+
+    async def test_an_unsent_views_participants_follow_a_guild_change(self):
+        """The participant stayed filed under the old guild: the view did not
+        count for them in its own guild, held their seat in the one it had
+        left, and kept that entry after it closed."""
+
+        class _GameView(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+
+        store = get_store()
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.register_participant(300)
+        view.guild_id = 201
+        await view.send()
+
+        assert not _GameView.check_instance_available(user_id=300, guild_id=201)
+        assert _GameView.check_instance_available(user_id=300, guild_id=200)
+
+        await view.exit()
+
+        assert not any(view.id in ids for ids in store._instance_index.values())
+
+    async def test_an_unsent_views_participants_follow_an_instance_scope_change(self):
+        """The same stale entry, reached through an instance_scope override."""
+
+        class _GameView(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+
+        store = get_store()
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.register_participant(300)
+        view.set_class_attribute("instance_scope", "user")
+        await view.send()
+
+        filed = sorted(key for (_, key), ids in store._instance_index.items() if view.id in ids)
+        assert filed == ["user:100", "user:300"]
+
+    async def test_a_closed_views_guild_change_files_nothing(self):
+        """A view torn down holds no index entries, whatever its fields say afterwards."""
+
+        class _GameView(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+
+        store = get_store()
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.send()
+        await view.register_participant(300)
+        await view.exit()
+
+        view.guild_id = 201
+
+        assert not any(view.id in ids for ids in store._instance_index.values())
+
+    async def test_check_instance_available_takes_a_member(self):
+        """The key was built from the Member's text, which no view is filed
+        under, so a full limit read as free."""
+
+        class _GameView(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+
+        view = _GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+        await view.send()
+
+        assert not _GameView.check_instance_available(
+            user_id=MagicMock(id=100), guild_id=MagicMock(id=200)
+        )
+
     async def test_unregister_participant_individual(self):
         """Removing one participant should leave others intact."""
 
@@ -1232,7 +1483,7 @@ class TestRejectionCleanup:
         assert v2.id not in store.state.get("views", {})
 
     async def test_v2_auto_register_rollback_cleans_state_tree(self):
-        """V2 layout.py rollback must dispatch VIEW_DESTROYED (mirrors base.py fix)."""
+        """V2 layout.py rollback must dispatch VIEW_DESTROYED (mirrors the _rollback_send fix)."""
         from helpers import RenderableLayoutView
 
         class _V2Game(RenderableLayoutView):
@@ -1437,7 +1688,7 @@ class TestProtectAttached:
 
     async def test_protect_attached_validated_as_bool(self):
         """protect_attached must be a bool at class definition time."""
-        with pytest.raises(ValueError, match="protect_attached"):
+        with pytest.raises(TypeError, match="protect_attached"):
 
             class _BadProtect(StatefulView):
                 protect_attached = "yes"

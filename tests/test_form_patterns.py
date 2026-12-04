@@ -10,7 +10,8 @@ on V2.
 
 import asyncio
 import logging
-from unittest.mock import AsyncMock
+import re
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -44,6 +45,43 @@ def _modal_text_inputs(modal):
         if isinstance(inner, discord.ui.TextInput):
             out.append(inner)
     return out
+
+
+def _option_button(view, field_id, label):
+    """The button a V2 form draws for one option of a select shown as buttons."""
+    for item in view.walk_children():
+        custom_id = getattr(item, "custom_id", None) or ""
+        if (
+            isinstance(item, discord.ui.Button)
+            and custom_id.startswith(f"form:pick_{field_id}:")
+            and item.label == label
+        ):
+            return item
+    raise AssertionError(f"no {label!r} button for field {field_id!r}")
+
+
+def _toggle(view, field_id):
+    """A V2 form's On/Off toggle for a boolean field."""
+    for item in view.walk_children():
+        if isinstance(item, discord.ui.Button) and item.custom_id == f"form:toggle:{field_id}":
+            return item
+    raise AssertionError(f"no toggle for field {field_id!r}")
+
+
+def _is_edit_id(custom_id):
+    """Whether ``custom_id`` is a form Edit button's: the published one, or a later group's."""
+    return custom_id == "form_edit_text" or (custom_id or "").startswith("form:edit:")
+
+
+def _card_texts(view):
+    """Every TextDisplay's content in each top-level card, sections included."""
+    from discord.ui import Container, TextDisplay
+
+    return [
+        [c.content for c in item.walk_children() if isinstance(c, TextDisplay)]
+        for item in view.children
+        if isinstance(item, Container)
+    ]
 
 
 # // ========================================( _resolve_modal_edit_label )======================================== // #
@@ -106,6 +144,55 @@ class TestTextFieldCeiling:
         with pytest.raises(ValueError, match=str(MAX_TEXT_FIELDS)):
             FormView(interaction=interaction, fields=self._make_text_fields(7))
 
+    def _two_groups(self, per_group, label=None):
+        return [
+            {"id": f"{g}{i}", "type": "text", "label": label or f"{g}{i}", "group": g}
+            for g in ("A", "B")
+            for i in range(per_group)
+        ]
+
+    async def test_formlayoutview_counts_five_per_group(self):
+        """Each group's Edit opens only that group's fields, so six across two groups fit."""
+        view = FormLayoutView(interaction=_make_interaction(), fields=self._two_groups(3))
+        edits = [
+            b
+            for b in view.walk_children()
+            if isinstance(b, discord.ui.Button) and b.label == "Edit"
+        ]
+        assert len(edits) == 2
+        for edit in edits:
+            interaction = _make_interaction(user_id=view.user_id)
+            await edit.callback(interaction)
+            modal = interaction.response.send_modal.call_args.args[0]
+            assert len(_modal_text_inputs(modal)) == 3
+
+    def test_formview_counts_every_typed_field(self):
+        """A FormView opens one dialog, so the same six fields raise there."""
+        with pytest.raises(ValueError, match="6 modal fields"):
+            FormView(interaction=_make_interaction(), fields=self._two_groups(3))
+
+    def test_formlayoutview_refuses_six_in_one_group_naming_it(self):
+        fields = self._two_groups(3) + [
+            {"id": f"C{i}", "type": "text", "label": f"C{i}", "group": "C"} for i in range(6)
+        ]
+        with pytest.raises(ValueError, match="6 modal fields .* in group 'C'"):
+            FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+    def test_one_label_in_two_groups_is_two_dialogs(self):
+        """The one-label rule holds per dialog: a label repeated in another group builds."""
+        fields = [
+            {"id": "a", "type": "text", "label": "Name", "group": "Player"},
+            {"id": "b", "type": "text", "label": "Name", "group": "Coach"},
+        ]
+        FormLayoutView(interaction=_make_interaction(), fields=fields)
+        with pytest.raises(ValueError, match="two modal fields with the label 'Name'"):
+            FormView(interaction=_make_interaction(), fields=fields)
+
+    def test_fields_in_modal_still_counts_the_whole_form(self):
+        InModal = type("InModal", (FormLayoutView,), {"fields_in_modal": True})
+        with pytest.raises(ValueError, match="fields_in_modal"):
+            InModal(interaction=_make_interaction(), fields=self._two_groups(3))
+
     def test_v1_non_modal_fields_past_the_row_budget_raise(self):
         # Four selects plus two booleans need six action rows; a V1 form has
         # five. The overflow field used to vanish silently; it now raises.
@@ -145,10 +232,10 @@ class TestTextFieldCeiling:
 
     @pytest.mark.parametrize("form_cls", [FormView, FormLayoutView], ids=lambda c: c.__name__)
     def test_duplicate_modal_labels_rejected_at_construction(self, form_cls):
-        # Modal input ids derive from the label, so two fields labelled the
-        # same collided at modal-open (the Edit button's first click). The
-        # clash now raises at construction, naming both fields.
-        with pytest.raises(ValueError, match="collide"):
+        # The edit modal refuses two inputs with one label at modal-open (the
+        # Edit button's first click), so the form refuses them at
+        # construction, naming both fields.
+        with pytest.raises(ValueError, match="with the label 'Address': 'home' and 'work'"):
             form_cls(
                 interaction=_make_interaction(),
                 fields=[
@@ -156,6 +243,21 @@ class TestTextFieldCeiling:
                     {"id": "work", "type": "text", "label": "Address"},
                 ],
             )
+
+    @pytest.mark.parametrize("form_cls", [FormView, FormLayoutView], ids=lambda c: c.__name__)
+    async def test_modal_fields_labelled_in_another_script_are_edited(self, form_cls):
+        # Both labels keep no ASCII letters, so both derived the same input id
+        # and the form refused them at construction.
+        view = form_cls(
+            interaction=_make_interaction(),
+            fields=[
+                {"id": "name", "type": "text", "label": "名前"},
+                {"id": "age", "type": "integer", "label": "年齢"},
+            ],
+        )
+        modal = _build_form_modal(view, "Edit")
+        assert await modal.submit(_make_interaction(), {"名前": "Aiko", "年齢": "30"}) is True
+        assert view.values == {"name": "Aiko", "age": 30}
 
 
 # // ========================================( FormView text button rendering )======================================== // #
@@ -232,23 +334,24 @@ class TestFormLayoutViewTextButton:
 
     def _find_text_button(self, view):
         for item in view.walk_children():
-            if (
-                isinstance(item, StatefulButton)
-                and getattr(item, "custom_id", None) == "form_edit_text"
-            ):
+            if isinstance(item, StatefulButton) and _is_edit_id(getattr(item, "custom_id", None)):
                 return item
         return None
 
-    def test_text_field_emits_grouped_button_in_action_row(self):
+    def test_text_field_emits_an_edit_button_beside_its_answers(self):
+        from discord.ui import Section
+
         view = FormLayoutView(
             interaction=_make_interaction(),
             fields=[{"id": "u", "type": "text", "label": "Username"}],
         )
         button = self._find_text_button(view)
         assert button is not None
-        # Button must live inside an ActionRow (V2 constraint)
-        parents = [c for c in view.children if isinstance(c, ActionRow)]
-        assert any(button in row.children for row in parents)
+        assert button.label == "Edit"
+        # The button is the accessory of the section showing the answers.
+        sections = [c for c in view.walk_children() if isinstance(c, Section)]
+        assert any(s.accessory is button for s in sections)
+        assert "**Username:** Not set" in _card_texts(view)[0]
 
     def test_no_text_fields_no_button(self):
         view = FormLayoutView(
@@ -427,7 +530,9 @@ class TestBuildTextModal:
                     "type": "select",
                     "label": "Color",
                     "required": False,
-                    "options": [{"label": "Red", "value": "red"}],
+                    # A description keeps the dropdown on V2, which shows a few
+                    # undescribed options as buttons.
+                    "options": [{"label": "Red", "value": "red", "description": "Warm"}],
                 }
             ],
         )
@@ -546,6 +651,55 @@ class TestBuildTextModal:
         assert "age" in view._field_errors  # still out of range
 
 
+class TestTheEditDialogReopensOnWhatWasTyped:
+    """A parse can change an answer's text ("0042" stores 42), and Discord refuses a dialog
+    prefilled with text outside the input's length bounds, so every later Edit click failed."""
+
+    PIN = {"id": "pin", "label": "PIN", "type": "integer", "min_length": 4, "max_length": 4}
+
+    @staticmethod
+    def _prefill(view):
+        return next(iter(_build_form_modal(view, "Edit").inputs.values())).default
+
+    @pytest.mark.parametrize("form_cls", [FormView, FormLayoutView], ids=lambda c: c.__name__)
+    async def test_the_dialog_reopens_on_the_text_typed(self, form_cls):
+        view = form_cls(interaction=_make_interaction(), fields=[dict(self.PIN)])
+        assert await _build_form_modal(view, "Edit").submit(_make_interaction(), {"PIN": "0042"})
+        assert view.values["pin"] == 42
+        assert self._prefill(view) == "0042"
+
+    def test_a_stored_value_that_no_longer_fits_opens_the_box_empty(self):
+        """A value set from code has no typed text; its own text "42" is under min_length."""
+        view = FormLayoutView(interaction=_make_interaction(), fields=[dict(self.PIN)])
+        view.values["pin"] = 42
+        assert self._prefill(view) is None
+
+    async def test_typed_text_is_dropped_once_the_value_changes_elsewhere(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=[dict(self.PIN)])
+        assert await _build_form_modal(view, "Edit").submit(_make_interaction(), {"PIN": "0042"})
+        view.values["pin"] = 1234
+        assert self._prefill(view) == "1234"
+
+    async def test_the_typed_text_travels_across_a_pop(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=[dict(self.PIN)])
+        assert await _build_form_modal(view, "Edit").submit(_make_interaction(), {"PIN": "0042"})
+        restored = FormLayoutView(interaction=_make_interaction(), fields=[dict(self.PIN)])
+        restored.restore_nav_state(view.get_nav_state())
+        assert self._prefill(restored) == "0042"
+
+    def test_a_value_past_discords_cap_opens_the_box_empty(self):
+        """A field with no max_length of its own still has Discord's 4,000 characters."""
+        bio = {"id": "bio", "label": "Bio", "type": "text"}
+        view = FormLayoutView(interaction=_make_interaction(), fields=[bio])
+        view.values["bio"] = "x" * 4001
+        assert self._prefill(view) is None
+
+    def test_a_value_that_fits_reopens_as_its_own_text(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=[dict(self.PIN)])
+        view.values["pin"] = 1234
+        assert self._prefill(view) == "1234"
+
+
 # // ========================================( _open_text_modal wiring )======================================== // #
 
 
@@ -615,12 +769,8 @@ class TestOnFieldChangedHook:
         )
         view._update_form_display = AsyncMock()
 
-        # Locate the select and simulate a user picking "blue"
-        select = next(
-            c for c in view.walk_children() if getattr(c, "custom_id", None) == "form_color"
-        )
-        select._values = ["blue"]
-        await select.callback(_make_interaction())
+        # The user picks "Blue" from the row of option buttons.
+        await _option_button(view, "color", "Blue").callback(_make_interaction())
 
         assert changes == [("color", None, "blue")]
 
@@ -639,20 +789,48 @@ class TestOnFieldChangedHook:
                     "id": "color",
                     "type": "select",
                     "label": "Color",
+                    "required": True,
                     "options": [{"label": "Red", "value": "red"}],
                 }
             ],
         )
-        view._update_form_display = AsyncMock()
         view.values["color"] = "red"
+        view._rebuild_display()
+        view._update_form_display = AsyncMock()
 
-        select = next(
-            c for c in view.walk_children() if getattr(c, "custom_id", None) == "form_color"
-        )
-        select._values = ["red"]
-        await select.callback(_make_interaction())
+        await _option_button(view, "color", "Red").callback(_make_interaction())
 
         assert changes == []
+        assert view.values["color"] == "red"
+
+    async def test_picking_the_picked_option_again_clears_an_optional_select(self):
+        """As in Discord's own dropdown, where an optional select's pick can be
+        taken back; a required one keeps it (the test above)."""
+        changes = []
+
+        class TrackedForm(FormLayoutView):
+            async def on_field_changed(self, field_name, old, new):
+                changes.append((field_name, old, new))
+
+        view = TrackedForm(
+            interaction=_make_interaction(),
+            fields=[
+                {
+                    "id": "color",
+                    "type": "select",
+                    "label": "Color",
+                    "options": [{"label": "Red", "value": "red"}],
+                }
+            ],
+        )
+        view.values["color"] = "red"
+        view._rebuild_display()
+        view._update_form_display = AsyncMock()
+
+        await _option_button(view, "color", "Red").callback(_make_interaction())
+
+        assert changes == [("color", "red", None)]
+        assert view.values["color"] is None
 
     async def test_boolean_change_fires_hook(self):
         changes = []
@@ -667,12 +845,8 @@ class TestOnFieldChangedHook:
         )
         view._update_form_display = AsyncMock()
 
-        yes_btn = next(
-            c
-            for c in view.walk_children()
-            if isinstance(c, StatefulButton) and c.custom_id == "form_subscribe_yes"
-        )
-        await yes_btn.callback(_make_interaction())
+        # An unanswered boolean shows its toggle off; a press turns it on.
+        await _toggle(view, "subscribe").callback(_make_interaction())
 
         assert changes == [("subscribe", None, True)]
 
@@ -909,11 +1083,7 @@ class TestInlineValidationErrors:
         view._form_error = "stale form error"
         view._update_form_display = AsyncMock()
 
-        select = next(
-            c for c in view.walk_children() if getattr(c, "custom_id", None) == "form_color"
-        )
-        select._values = ["red"]
-        await select.callback(_make_interaction())
+        await _option_button(view, "color", "Red").callback(_make_interaction())
 
         assert view._field_errors == {}
         assert view._form_error is None
@@ -942,11 +1112,7 @@ class TestInlineValidationErrors:
         }
         view._update_form_display = AsyncMock()
 
-        select = next(
-            c for c in view.walk_children() if getattr(c, "custom_id", None) == "form_country"
-        )
-        select._values = ["us"]
-        await select.callback(_make_interaction())
+        await _option_button(view, "country", "US").callback(_make_interaction())
 
         assert "age" in view._field_errors  # unrelated errors survive the country change
         assert "email" in view._field_errors
@@ -1064,9 +1230,7 @@ class TestFieldGroups:
         names = [name for name, _ in runs]
         assert names == [None, "Prefs", None]
 
-    def test_v2_rebuild_emits_group_card_per_run(self):
-        from discord.ui import Container
-
+    def test_v2_rebuild_heads_each_group_run_in_one_card(self):
         view = FormLayoutView(
             interaction=_make_interaction(),
             fields=[
@@ -1075,10 +1239,10 @@ class TestFieldGroups:
                 {"id": "c", "type": "boolean", "label": "C", "group": "Notifications"},
             ],
         )
-        # One title card + one card per group run = 3 Containers before the
-        # ActionRow-wrapped controls.
-        containers = [c for c in view.children if isinstance(c, Container)]
-        assert len(containers) == 3
+        cards = _card_texts(view)
+        assert len(cards) == 1
+        headings = [text for text in cards[0] if text.startswith("### ")]
+        assert headings == ["### Account", "### Notifications"]
 
     async def test_v1_display_renders_group_headings(self):
         view = FormView(
@@ -1244,21 +1408,24 @@ class TestModalParseErrors:
         assert next(iter(modal2.inputs.values())).default == "abc"
 
     async def test_parse_error_skips_field_validators(self):
-        """Parse errors must not trigger field validators, which would raise
-        TypeError against the raw string. The submit pipeline short-circuits
-        after the parse-error branch."""
+        """A field that failed to parse keeps its last valid value, so its
+        validators would judge a value the user did not just submit; the
+        submit shows its parse error and skips them."""
         call_count = {"n": 0}
 
-        def tracking_validator(value):
+        def tracking_validator(value, field, all_values):
             call_count["n"] += 1
-            return None
+            return ValidationResult(True)
 
+        # Required, since an optional field left empty skips its validators
+        # anyway, so the count could not tell the short-circuit from that.
         view = FormView(
             interaction=_make_interaction(),
             fields=[
                 {
                     "id": "age",
                     "type": "integer",
+                    "required": True,
                     "validators": [tracking_validator],
                 }
             ],
@@ -1434,19 +1601,47 @@ class TestSubmitAlwaysRevalidates:
         validate_spy.assert_called_once()
 
 
-class TestFormDoubleSubmit:
-    """A second Submit from one double-click does not run ``on_submit`` again.
+def _on_a_message(view):
+    """Give a form a message and a stubbed render, as a sent form has.
 
-    A form that ``on_submit`` refuses stays open, so the second click of a
-    double-click re-ran the refusal, and anything ``on_submit`` did first.
+    ``clear_items()`` keeps an old item's view only once the view has a
+    message; without one, a click on an item from before a rebuild reaches
+    no view and runs through the wrapper's fallback, which logs an ERROR.
+    """
+    message = MagicMock(id=999)
+    message.edit = AsyncMock(return_value=message)
+    view._message = message
+    view.refresh = AsyncMock()
+    return view
+
+
+class TestFormDoubleSubmit:
+    """A second Submit sent while the first runs does not run ``on_submit`` again.
+
+    A form that ``on_submit`` refuses stays open, so the second click re-ran
+    the refusal, and anything ``on_submit`` did first. The view drops one
+    user's double-click on its own, so the tests of the form's hold send the
+    two clicks from two users.
     """
 
+    @pytest.fixture(autouse=True)
+    def _no_library_errors(self, caplog):
+        # A click that reached its form through the no-view fallback logs one.
+        yield
+        assert not [
+            r.getMessage()
+            for r in caplog.get_records("call")
+            if r.name.startswith("cascadeui") and r.levelno >= logging.ERROR
+        ]
+
     @staticmethod
-    def _form(cls, *, serialize=True, validators=None):
+    def _form(cls, *, serialize=True, validators=None, owner_only=True):
         calls = []
+        owner_only_ = owner_only
 
         class _Form(cls):
             serialize_interactions = serialize
+            owner_only = owner_only_
 
             async def on_submit(self, interaction, values):
                 calls.append(1)
@@ -1457,9 +1652,8 @@ class TestFormDoubleSubmit:
         field = {"id": "n", "type": "text", "label": "Name"}
         if validators is not None:
             field["validators"] = validators
-        view = _Form(interaction=_make_interaction(), fields=[field])
+        view = _on_a_message(_Form(interaction=_make_interaction(), fields=[field]))
         view.values["n"] = "Kael"
-        view.refresh = AsyncMock()
         submit = next(
             c
             for c in view.walk_children()
@@ -1468,13 +1662,15 @@ class TestFormDoubleSubmit:
         return view, submit, calls
 
     @pytest.mark.parametrize("cls", [FormLayoutView, FormView])
-    async def test_a_double_click_runs_on_submit_once(self, cls, caplog):
+    async def test_two_submits_at_once_run_on_submit_once(self, cls, caplog):
+        """Two users: the view drops only one user's double-click, so the
+        form's own hold is what keeps the second Submit out."""
         caplog.set_level(logging.DEBUG, logger="cascadeui")
-        view, submit, calls = self._form(cls)
+        view, submit, calls = self._form(cls, owner_only=False)
 
         await asyncio.gather(
-            view._scheduled_task(submit, _make_interaction()),
-            view._scheduled_task(submit, _make_interaction()),
+            view._scheduled_task(submit, _make_interaction(user_id=100)),
+            view._scheduled_task(submit, _make_interaction(user_id=101)),
         )
 
         assert len(calls) == 1
@@ -1486,9 +1682,9 @@ class TestFormDoubleSubmit:
 
     async def test_the_dropped_submit_is_answered_without_auto_defer(self):
         # No callback of the user's ran for it, so nothing else could answer it.
-        view, submit, calls = self._form(FormLayoutView)
+        view, submit, calls = self._form(FormLayoutView, owner_only=False)
         view.auto_defer = False
-        first, second = _make_interaction(), _make_interaction()
+        first, second = _make_interaction(user_id=100), _make_interaction(user_id=101)
 
         await asyncio.gather(
             view._scheduled_task(submit, first),
@@ -1514,11 +1710,13 @@ class TestFormDoubleSubmit:
             await asyncio.sleep(0)
             return ValidationResult(True)
 
-        view, submit, calls = self._form(FormLayoutView, serialize=False, validators=[slow_valid])
+        view, submit, calls = self._form(
+            FormLayoutView, serialize=False, validators=[slow_valid], owner_only=False
+        )
 
         await asyncio.gather(
-            view._scheduled_task(submit, _make_interaction()),
-            view._scheduled_task(submit, _make_interaction()),
+            view._scheduled_task(submit, _make_interaction(user_id=100)),
+            view._scheduled_task(submit, _make_interaction(user_id=101)),
         )
 
         assert len(calls) == 1
@@ -1528,18 +1726,29 @@ class TestFormDoubleSubmit:
         fixed while the first check ran, and the Submit after it was dropped
         as a double-click."""
 
-        async def long_enough(value, field, values):
+        calls = []
+
+        async def agreed(value, field, values):
             await asyncio.sleep(0)
-            return ValidationResult(len(value or "") >= 4, "Too short.")
+            return ValidationResult(value is True, "Agree to continue.")
 
-        view, submit, calls = self._form(FormLayoutView, validators=[long_enough])
-        view.values["n"] = "Kae"
+        class _Form(FormLayoutView):
+            async def on_submit(self, interaction, values):
+                calls.append(1)
 
-        async def fix(interaction):
-            view.values["n"] = "Kaelen"
-
-        fixer = StatefulButton(label="Fix", callback=fix)
-        view.add_item(ActionRow(fixer))
+        view = _on_a_message(
+            _Form(
+                interaction=_make_interaction(),
+                fields=[{"id": "ok", "type": "boolean", "label": "Agree", "validators": [agreed]}],
+            )
+        )
+        # A value, so the validator runs: an empty optional field skips it.
+        view.values["ok"] = False
+        view._rebuild_display()
+        submit = self._button(view, "form_submit")
+        # The form's own toggle, which every rebuild puts back under its id; it
+        # shows Off, so a press turns the answer to True.
+        fixer = self._button(view, "form:toggle:ok")
 
         await asyncio.gather(
             view._scheduled_task(submit, _make_interaction()),
@@ -1548,6 +1757,14 @@ class TestFormDoubleSubmit:
         )
 
         assert len(calls) == 1
+
+    @staticmethod
+    def _button(view, custom_id):
+        return next(
+            c
+            for c in view.walk_children()
+            if isinstance(c, StatefulButton) and c.custom_id == custom_id
+        )
 
     async def test_a_submit_after_a_failed_validation_runs(self):
         answers = [ValidationResult(False, "Too short."), ValidationResult(True)]
@@ -1562,12 +1779,12 @@ class TestFormDoubleSubmit:
 
         assert len(calls) == 1
 
-    async def test_a_double_click_of_an_invalid_submit_shows_the_errors_once(self):
+    async def test_two_invalid_submits_at_once_show_the_errors_once(self):
         async def long_enough(value, field, values):
             await asyncio.sleep(0)
             return ValidationResult(len(value or "") >= 4, "Too short.")
 
-        view, submit, _ = self._form(FormLayoutView, validators=[long_enough])
+        view, submit, _ = self._form(FormLayoutView, validators=[long_enough], owner_only=False)
         view.values["n"] = "Kae"
         shown = []
         update = view._update_form_display
@@ -1579,8 +1796,8 @@ class TestFormDoubleSubmit:
         view._update_form_display = counted
 
         await asyncio.gather(
-            view._scheduled_task(submit, _make_interaction()),
-            view._scheduled_task(submit, _make_interaction()),
+            view._scheduled_task(submit, _make_interaction(user_id=100)),
+            view._scheduled_task(submit, _make_interaction(user_id=101)),
         )
 
         assert len(shown) == 1
@@ -1588,32 +1805,27 @@ class TestFormDoubleSubmit:
     async def test_a_submit_queued_after_fixing_what_on_submit_refused_runs(self):
         """A refusal from on_submit is a refusal too: the Submit after the
         fixing click was dropped as a double-click."""
-        taken = {"Kael"}
         calls = []
 
         class _Form(FormLayoutView):
             async def on_submit(self, interaction, values):
-                calls.append(values["n"])
+                calls.append(values["ok"])
                 await asyncio.sleep(0)
-                if values["n"] in taken:
-                    await self.set_form_error("That name is taken.")
+                if not values["ok"]:
+                    await self.set_form_error("Agree to continue.")
 
-        view = _Form(
-            interaction=_make_interaction(), fields=[{"id": "n", "type": "text", "label": "Name"}]
+        view = _on_a_message(
+            _Form(
+                interaction=_make_interaction(),
+                fields=[{"id": "ok", "type": "boolean", "label": "Agree"}],
+            )
         )
-        view.values["n"] = "Kael"
-        view.refresh = AsyncMock()
-        submit = next(
-            c
-            for c in view.walk_children()
-            if isinstance(c, StatefulButton) and c.custom_id == "form_submit"
-        )
-
-        async def fix(interaction):
-            view.values["n"] = "Kaelen"
-
-        fixer = StatefulButton(label="Fix", callback=fix)
-        view.add_item(ActionRow(fixer))
+        view.values["ok"] = False
+        view._rebuild_display()
+        submit = self._button(view, "form_submit")
+        # The form's own toggle, which every rebuild puts back under its id; it
+        # shows Off, so a press turns the answer to True.
+        fixer = self._button(view, "form:toggle:ok")
 
         await asyncio.gather(
             view._scheduled_task(submit, _make_interaction()),
@@ -1621,7 +1833,7 @@ class TestFormDoubleSubmit:
             view._scheduled_task(submit, _make_interaction()),
         )
 
-        assert calls == ["Kael", "Kaelen"]
+        assert calls == [False, True]
 
     async def test_a_refused_call_from_code_beside_a_click_leaves_submit_working(self):
         """Each put back the mark it found, and the call from code found the
@@ -1814,6 +2026,33 @@ class TestMultiSelect:
         )
         assert [opt.value for opt in select.options if opt.default] == ["red"]
 
+    def test_a_single_value_set_in_code_marks_its_option(self):
+        """A default is made a list when the form is built, but code (an
+        ``on_field_changed`` override) can set one value straight into
+        ``values``; the redraw marks its option rather than reading it letter
+        by letter."""
+        view = FormView(
+            interaction=_make_interaction(),
+            fields=[
+                {
+                    "id": "tags",
+                    "type": "multi_select",
+                    "options": [
+                        {"label": "Red", "value": "red"},
+                        {"label": "Blue", "value": "blue"},
+                    ],
+                }
+            ],
+        )
+        view.values["tags"] = "red"
+        view.clear_items()
+        view._create_form_controls()
+
+        select = next(
+            c for c in view.children if isinstance(c, StatefulSelect) and c.custom_id == "form_tags"
+        )
+        assert [opt.value for opt in select.options if opt.default] == ["red"]
+
     async def test_multi_select_callback_writes_list(self):
         view = FormView(
             interaction=_make_interaction(),
@@ -1833,11 +2072,10 @@ class TestMultiSelect:
         select = next(
             c for c in view.children if isinstance(c, StatefulSelect) and c.custom_id == "form_tags"
         )
-        # Stamp the select with fake user selection
+        # Outside a click, discord.py's Select.values reads the instance's own
+        # _values. Patching the property on the class instead gave every
+        # StatefulSelect in the process this selection.
         select._values = ["a", "b"]
-        # discord.ui.Select.values reads from _selected_values in newer versions;
-        # fall back to monkey-patching the property:
-        type(select).values = property(lambda self: ["a", "b"])
 
         await select.callback(_make_interaction())
         assert view.values["tags"] == ["a", "b"]
@@ -1854,7 +2092,7 @@ class TestMultiSelect:
             ],
         )
         rendered = view._format_field_value(view.fields[0], ["a", "b"])
-        assert rendered == "a, b"
+        assert rendered == "A, b"
 
     def test_format_multi_select_empty(self):
         view = FormView(
@@ -1937,6 +2175,68 @@ class TestMultiSelect:
 
 class TestFormFieldDataclass:
     """FormField construction validates required fields and type values."""
+
+    @pytest.mark.parametrize("bad", [5, ["text"]], ids=["int", "list"])
+    def test_a_type_that_is_not_a_string_raises_type_error(self, bad):
+        from cascadeui import FormField
+
+        with pytest.raises(TypeError, match=r"FormField\.type=.* is not a valid type"):
+            FormField(id="name", label="Name", type=bad)
+
+    @pytest.mark.parametrize(
+        "field, error",
+        [
+            ({"id": 5}, TypeError),
+            ({"label": "Name"}, TypeError),
+            ({"id": ""}, ValueError),
+            ({"id": "name", "label": 5}, TypeError),
+            ({"id": "name", "type": ["text"]}, TypeError),
+        ],
+        ids=["int_id", "no_id", "empty_id", "int_label", "list_type"],
+    )
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView], ids=["v1", "v2"])
+    def test_a_dict_field_takes_the_checks_a_form_field_does(self, field, error, cls):
+        """The dict form skipped the id and label checks; two fields with no
+        id both keyed their values under None, and one overwrote the other."""
+        with pytest.raises(error, match=r"fields\[0\]"):
+            cls(interaction=_make_interaction(), fields=[field])
+
+    def test_a_dict_field_with_no_label_takes_its_id(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=[{"id": "name"}])
+
+        shown = [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+        assert any("**name:** Not set" in text for text in shown)
+
+    @pytest.mark.parametrize(
+        "options, match",
+        [
+            (["Red", "Blue"], r"options\[0\] must be a dict"),
+            ([("Red", "red")], r"options\[0\] must be a dict"),
+            ([{"label": "Red"}, None], r"options\[1\] must be a dict"),
+            ("Red", r"options must be a list of dicts"),
+            ({"Red": "red"}, r"options must be a list of dicts"),
+        ],
+        ids=["str-entries", "pairs", "none-entry", "str", "dict"],
+    )
+    @pytest.mark.parametrize("field_type", ["select", "multi_select"])
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView], ids=["v1", "v2"])
+    def test_select_options_of_the_wrong_shape_are_refused(self, options, match, field_type, cls):
+        """The form reads each option with .get, so these raised AttributeError
+        naming neither the field nor the option."""
+        from cascadeui import FormField
+
+        with pytest.raises(TypeError, match=rf"FormField\.{match}"):
+            FormField(id="color", label="Color", type=field_type, options=options)
+        field = {"id": "color", "label": "Color", "type": field_type, "options": options}
+        with pytest.raises(TypeError, match=rf"fields\[0\]\.{match}"):
+            cls(interaction=_make_interaction(), fields=[field])
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView], ids=["v1", "v2"])
+    def test_a_select_given_options_none_builds(self, cls):
+        """An explicit None reads as no options, as a FormField leaves them."""
+        field = {"id": "color", "label": "Color", "type": "select", "options": None}
+
+        assert cls(interaction=_make_interaction(), fields=[field]).fields[0]["id"] == "color"
 
     def test_minimal_construction(self):
         from cascadeui import FormField
@@ -2297,6 +2597,26 @@ class TestOnSubmitCrossFieldReject:
         assert view._field_errors.get("age") == ["too young"]
 
     @pytest.mark.parametrize("view_cls", [FormView, FormLayoutView])
+    async def test_an_empty_form_error_keeps_the_form_open_as_it_shows(self, view_cls):
+        """The error drew for anything but None and kept the form open only
+        when it was not empty, so the form closed behind its own warning."""
+
+        class _EmptyError(view_cls):
+            async def on_submit(self, interaction, values):
+                await self.set_form_error("")
+
+        view = _EmptyError(
+            interaction=_make_interaction(),
+            fields=[{"id": "age", "type": "integer", "label": "Age", "default": 5}],
+        )
+        view.refresh = AsyncMock()
+        view.exit = AsyncMock()
+
+        await self._submit_button(view).original_callback(_make_interaction())
+
+        view.exit.assert_not_called()
+
+    @pytest.mark.parametrize("view_cls", [FormView, FormLayoutView])
     async def test_clean_on_submit_still_auto_exits(self, view_cls):
         class _CleanForm(view_cls):
             async def on_submit(self, interaction, values):
@@ -2362,8 +2682,10 @@ class TestStatefulCallbackWiring:
     async def test_boolean_button_binds_the_interaction(self, view_cls):
         view, seen = self._probe(view_cls, [{"id": "ok", "type": "boolean", "label": "Ready"}])
         interaction = _make_interaction()
+        # V1 answers with a Yes and a No button, V2 with one On/Off toggle.
+        custom_id = "form_ok_yes" if view_cls is FormView else "form:toggle:ok"
 
-        await self._find(view, "form_ok_yes").callback(interaction)
+        await self._find(view, custom_id).callback(interaction)
 
         assert seen["interaction"] is interaction
 
@@ -2376,7 +2698,8 @@ class TestStatefulCallbackWiring:
                     "id": "color",
                     "type": "select",
                     "label": "Color",
-                    "options": [{"label": "Red", "value": "red"}],
+                    # A description keeps the dropdown on V2.
+                    "options": [{"label": "Red", "value": "red", "description": "Warm"}],
                 }
             ],
         )
@@ -2388,6 +2711,53 @@ class TestStatefulCallbackWiring:
         await select.callback(_make_interaction())
 
         assert view.values["color"] == "red"
+
+
+class TestFormExtraItems:
+    """``build_extra_items()`` adds controls a form keeps. A form had no such
+    hook, and a V2 form rebuilds its tree on every field change, so a control
+    a subclass added in ``__init__`` was gone after the first one."""
+
+    @staticmethod
+    def _form(view_cls):
+        class _WithHelp(view_cls):
+            def build_extra_items(self):
+                help_button = StatefulButton(label="Help", custom_id="help", callback=AsyncMock())
+                self.add_item(ActionRow(help_button) if view_cls is FormLayoutView else help_button)
+
+        view = _WithHelp(
+            interaction=_make_interaction(),
+            fields=[{"id": "ok", "type": "boolean", "label": "Ready"}],
+        )
+        view.refresh = AsyncMock()
+        return view
+
+    @staticmethod
+    def _ids(view):
+        walker = getattr(view, "walk_children", None)
+        return [
+            getattr(item, "custom_id", None) for item in (walker() if walker else view.children)
+        ]
+
+    @pytest.mark.parametrize("view_cls", [FormView, FormLayoutView])
+    async def test_an_extra_control_stays_through_a_field_change(self, view_cls):
+        view = self._form(view_cls)
+        assert "help" in self._ids(view)
+        answer = "form_ok_yes" if view_cls is FormView else "form:toggle:ok"
+
+        await TestStatefulCallbackWiring._find(view, answer).callback(_make_interaction())
+
+        assert view.values["ok"] is True
+        assert "help" in self._ids(view)
+
+    @pytest.mark.parametrize("view_cls", [FormView, FormLayoutView])
+    async def test_an_extra_control_stays_through_a_controls_rebuild(self, view_cls):
+        view = self._form(view_cls)
+
+        view.set_class_attribute("text_edit_button_label", "Type it")
+        await view._update_form_display()
+
+        assert "help" in self._ids(view)
 
 
 class TestV1SelectReflectsValues:
@@ -2448,3 +2818,1465 @@ class TestV1SelectReflectsValues:
         view.values["tags"] = []
         await view._update_form_display()
         assert self._marks(view) == {"x": False, "y": False}
+
+
+class TestSelectOptionValues:
+    """A form's select options read like Dropdown's: an option without a
+    ``value`` takes its label, where the form sent it with no value at all."""
+
+    @staticmethod
+    def _fields(kind, options):
+        return [{"id": "color", "label": "Colour", "type": kind, "options": options}]
+
+    @staticmethod
+    def _select(view):
+        return next(c for c in view.walk_children() if isinstance(c, discord.ui.Select))
+
+    # A description keeps a V2 select a dropdown; with none, a few options are buttons.
+
+    @pytest.mark.parametrize("form", [FormView, FormLayoutView])
+    @pytest.mark.parametrize("kind", ["select", "multi_select"])
+    def test_an_option_without_a_value_takes_its_label(self, form, kind):
+        options = [{"label": "Red", "description": "Warm"}, {"label": "Blue", "value": "b"}]
+        view = form(fields=self._fields(kind, options), interaction=_make_interaction())
+
+        assert [o.value for o in self._select(view).options] == ["Red", "b"]
+
+    async def test_an_option_button_without_a_value_picks_its_label(self):
+        view = FormLayoutView(
+            fields=self._fields("select", [{"label": "Red"}, {"label": "Blue", "value": "b"}]),
+            interaction=_make_interaction(),
+        )
+        view._update_form_display = AsyncMock()
+
+        await _option_button(view, "color", "Red").callback(_make_interaction())
+
+        assert view.values["color"] == "Red"
+
+    @pytest.mark.parametrize("form", [FormView, FormLayoutView])
+    async def test_the_current_value_marks_an_option_named_by_its_label(self, form):
+        view = form(
+            fields=self._fields(
+                "select", [{"label": "Red", "description": "Warm"}, {"label": "Blue"}]
+            ),
+            interaction=_make_interaction(),
+        )
+        view.values["color"] = "Blue"
+        await view._update_form_display()
+
+        assert {o.value: o.default for o in self._select(view).options} == {
+            "Red": False,
+            "Blue": True,
+        }
+
+    def test_a_repeated_value_names_the_field(self):
+        options = [{"label": "Red", "value": "r"}, {"label": "Rose", "value": "r"}]
+
+        # Refused where the field is read, before any control is built: a V2
+        # form shows a few options as buttons, which no select would check.
+        with pytest.raises(
+            ValueError,
+            match=r"^FormLayoutView fields\[0\] options 'Red' and 'Rose' share the value 'r' "
+            r"\(field id='color'\)",
+        ):
+            FormLayoutView(fields=self._fields("select", options), interaction=_make_interaction())
+
+
+class TestAFormRefusesWhatItCannotShow:
+    """A form refuses, where it is built, a field it would store, show, or
+    open wrong: each of these constructed and failed later, quietly or in
+    front of the person who clicked."""
+
+    @staticmethod
+    def _form(fields, form=FormLayoutView):
+        return form(fields=fields, interaction=_make_interaction())
+
+    @pytest.mark.parametrize(
+        "second",
+        [{"id": "name", "label": "Last"}, {"id": "name", "type": "boolean"}],
+        ids=["text_field", "boolean_field"],
+    )
+    def test_two_fields_with_one_id_are_refused(self, second):
+        """The second field's value overwrote the first's under the shared id."""
+        with pytest.raises(ValueError, match=r"fields\[0\] and fields\[1\] share the id 'name'"):
+            self._form([{"id": "name", "label": "First"}, second])
+
+    def test_more_multi_select_defaults_than_max_values_are_refused(self):
+        """Discord refuses a select with more options marked default than it takes."""
+        options = [{"label": c, "value": c} for c in "abc"]
+        field = {"id": "t", "type": "multi_select", "options": options, "max_values": 2}
+        with pytest.raises(ValueError, match="3 default values and max_values=2"):
+            self._form([{**field, "default": ["a", "b", "c"]}])
+        self._form([{**field, "default": ["a", "b"]}])
+
+    def test_a_default_given_twice_marks_its_option_once(self):
+        """Discord counts the options marked default, and a value listed twice marks one."""
+        options = [{"label": c, "value": c} for c in "ab"]
+        field = {"id": "t", "type": "multi_select", "options": options, "max_values": 1}
+        self._form([{**field, "default": ["a", "a"]}])
+
+    def test_a_default_is_measured_as_the_dialog_shows_it(self):
+        """The edit dialog shows the parsed value, so "007" shows as "7" and fits
+        max_length=2, while 5 shows as "5.0" and does not; the refusal names the
+        field, not the dialog's input."""
+        self._form(
+            [{"id": "n", "label": "N", "type": "integer", "default": "007", "max_length": 2}]
+        )
+        shown = r"field 'n' \(its default shows as '5\.0'\): default is 3 characters, longer"
+        with pytest.raises(ValueError, match=shown):
+            self._form([{"id": "n", "label": "N", "type": "float", "default": 5, "max_length": 2}])
+
+    @pytest.mark.parametrize(
+        "bounds, match",
+        [({"max_length": 3}, "longer than max_length=3"), ({"min_length": 5}, "shorter")],
+        ids=["over_max", "under_min"],
+    )
+    def test_a_text_default_outside_its_bounds_is_refused(self, bounds, match):
+        """The edit dialog shows the default as typed text, which Discord refuses there."""
+        with pytest.raises(ValueError, match=f"field 'n'.*{match}"):
+            self._form([{"id": "n", "label": "Name", "default": "abcd", **bounds}])
+
+    def test_two_form_fields_with_one_id_are_refused(self):
+        from cascadeui import FormField
+
+        with pytest.raises(ValueError, match="share the id 'name'"):
+            self._form([FormField(id="name", label="First"), FormField(id="name", label="Last")])
+
+    @pytest.mark.parametrize(
+        "option, error, shown",
+        [
+            ({"value": "x"}, TypeError, "label must be a non-empty string"),
+            ({"label": ""}, ValueError, "label must be a non-empty string"),
+            ({"label": "   "}, ValueError, "label must be a non-empty string"),
+            ({"label": "Five", "value": 5}, TypeError, "value must be a non-empty string"),
+        ],
+        ids=["no_label", "empty_label", "label_of_spaces", "number_value"],
+    )
+    def test_an_option_without_a_text_label_or_value_is_refused(self, option, error, shown):
+        """Discord refused a label-less option at send, and sends a pick back
+        as text, so a number value never matched what the form compared."""
+        field = {"id": "c", "label": "C", "type": "select", "options": [option]}
+        with pytest.raises(error, match=rf"options\[0\] {shown}"):
+            self._form([field])
+
+    @pytest.mark.parametrize("key, meant", [("valeu", "value"), ("descripton", "description")])
+    def test_an_option_key_a_letter_off_one_the_form_reads_is_refused(self, key, meant):
+        """ "valeu" stored the label, which the value defaults to."""
+        option = {"label": "Red", key: "r"}
+        field = {"id": "c", "label": "C", "type": "select", "options": [option]}
+        with pytest.raises(
+            TypeError,
+            match=rf"options\[0\] has the key '{key}', which is not read\. "
+            rf"Did you mean '{meant}'\?",
+        ):
+            self._form([field])
+
+    @pytest.mark.parametrize(
+        "field, error, shown",
+        [
+            (
+                {"type": "select", "default": "zz", "options": [{"label": "US", "value": "us"}]},
+                ValueError,
+                "'zz' is not the value of any of its options",
+            ),
+            (
+                {"type": "multi_select", "default": ["a", "q"], "options": [{"label": "a"}]},
+                ValueError,
+                "'q' is not the value of any of its options",
+            ),
+            ({"type": "boolean", "default": "yes"}, TypeError, "must be True or False"),
+            ({"type": "integer", "default": "abc"}, ValueError, "Must be a whole number"),
+            ({"type": "integer", "default": 5, "min_value": 10}, ValueError, "at least 10"),
+            ({"type": "date", "default": "tomorrow"}, ValueError, "Must be YYYY-MM-DD"),
+            ({"type": "float", "default": float("nan")}, ValueError, "finite number"),
+        ],
+        ids=[
+            "select",
+            "multi_select",
+            "boolean",
+            "integer_text",
+            "integer_range",
+            "date",
+            "float_nan",
+        ],
+    )
+    def test_a_default_the_field_cannot_hold_is_refused(self, field, error, shown):
+        """Each showed as set, passed required, and reached on_submit."""
+        with pytest.raises(error, match=shown):
+            self._form([{"id": "f", "label": "F", **field}])
+
+    def test_a_default_is_seeded_in_the_shape_input_gives(self):
+        import datetime
+
+        view = self._form(
+            [
+                {"id": "n", "label": "N", "type": "integer", "default": "7"},
+                {"id": "d", "label": "D", "type": "date", "default": datetime.date(2026, 1, 2)},
+                {"id": "t", "label": "T", "default": 5},
+                {
+                    "id": "one",
+                    "label": "One",
+                    "type": "multi_select",
+                    "default": "b",
+                    "options": [{"label": "a"}, {"label": "b"}],
+                },
+                {
+                    "id": "set",
+                    "label": "Set",
+                    "type": "multi_select",
+                    "default": {"b", "a"},
+                    "options": [{"label": "a"}, {"label": "b"}],
+                },
+                {"id": "ok", "label": "Ok", "type": "boolean", "default": False},
+            ]
+        )
+
+        assert view.values == {
+            "n": 7,
+            "d": "2026-01-02",
+            "t": "5",
+            "one": ["b"],
+            "set": ["a", "b"],
+            "ok": False,
+        }
+
+    @pytest.mark.parametrize(
+        "extra, shown",
+        [
+            ({"placeholder": "p" * 150}, "placeholder is 150 characters"),
+            ({"min_length": 10, "max_length": 5}, "min_length=10 is above max_length=5"),
+            ({"default": "d" * 5000}, "default is 5000 characters"),
+            ({"style": "long"}, "style must be a discord.TextStyle"),
+        ],
+        ids=["placeholder", "min_above_max", "long_default", "style"],
+    )
+    @pytest.mark.parametrize("form", [FormView, FormLayoutView])
+    def test_an_input_the_edit_modal_refuses_is_refused_when_the_form_is_built(
+        self, form, extra, shown
+    ):
+        """The modal is built when Edit is clicked, so these raised there and
+        the person got the error reply instead of the modal."""
+        with pytest.raises((TypeError, ValueError), match=shown):
+            self._form([{"id": "n", "label": "N", **extra}], form=form)
+
+    def test_an_edit_label_longer_than_a_modal_title_is_refused_with_the_class(self):
+        with pytest.raises(
+            ValueError, match="also the edit modal's title, which Discord caps at 45"
+        ):
+
+            class TooLong(FormLayoutView):
+                text_edit_button_label = "Edit every one of the profile fields in one go!"
+
+    def test_an_edit_label_set_on_one_form_is_checked_too(self):
+        view = self._form([{"id": "n", "label": "N"}])
+
+        with pytest.raises(ValueError, match="caps at 45"):
+            view.set_class_attribute("text_edit_button_label", "x" * 46)
+        view.set_class_attribute("text_edit_button_label", "x" * 45)
+
+    def test_an_edit_label_past_any_button_label_names_the_modal_title(self):
+        """The button cap (80) is checked after the title cap (45), so a long label
+        is told the limit it actually has to meet."""
+        with pytest.raises(ValueError, match="caps at 45"):
+            type("_Long", (FormLayoutView,), {"text_edit_button_label": "x" * 81})
+
+    def test_an_empty_edit_label_is_refused_with_the_class(self):
+        """It reached the edit modal, which raised naming its own title."""
+        with pytest.raises(ValueError, match=r"text_edit_button_label is empty"):
+            type("_Blank", (FormLayoutView,), {"text_edit_button_label": ""})
+
+    async def test_set_field_error_refuses_a_field_the_form_does_not_have(self):
+        """The error showed nowhere and kept the form open after Submit."""
+        view = self._form([{"id": "email", "label": "Email"}])
+
+        with pytest.raises(ValueError, match=r"no field has the id 'emial'.*\['email'\]"):
+            await view.set_field_error("emial", "Taken")
+        assert view._field_errors == {}
+
+    @pytest.mark.parametrize("message", [404, None])
+    async def test_set_field_error_refuses_a_message_that_is_not_text(self, message):
+        """It stored the message and raised from the render, naming neither the
+        method nor the argument, and every later render of the form raised
+        the same way until the error was cleared."""
+        view = self._form([{"id": "email", "label": "Email"}])
+
+        with pytest.raises(TypeError, match=r"set_field_error: each message must be a str"):
+            await view.set_field_error("email", message)
+        assert view._field_errors == {}
+        await view.set_form_error("Fix the email")  # the form still renders
+
+    async def test_the_default_submit_reply_masks_a_secret_field(self):
+        view = self._form(
+            [{"id": "user", "label": "User"}, {"id": "pw", "label": "Pw", "secret": True}]
+        )
+        interaction = _make_interaction()
+
+        await view.on_submit(interaction, {"user": "ada", "pw": "hunter2"})
+
+        sent = interaction.response.send_message.call_args.args[0]
+        assert "hunter2" not in sent and "ada" in sent and "\N{BULLET}" * 8 in sent
+
+
+class TestWhatTheFormShows:
+    """The form's lines and its default reply read as the person sees the
+    form: a picked option by its label, the answers in the form's own lines,
+    and a form-level message under the title."""
+
+    _OPTIONS = [{"label": "Player", "value": "p1"}, {"label": "Coach", "value": "c1"}]
+
+    _cards = staticmethod(_card_texts)
+
+    def _fields(self):
+        return [
+            {"id": "role", "label": "Role", "type": "select", "options": self._OPTIONS},
+            {"id": "tags", "label": "Tags", "type": "multi_select", "options": self._OPTIONS},
+        ]
+
+    def test_a_picked_option_shows_by_its_label_on_v2(self):
+        """The line read 'Role: c1', the option's value, not what was picked."""
+
+        class _InDialog(FormLayoutView):
+            fields_in_modal = True
+
+        view = _InDialog(interaction=_make_interaction(), title="Sign up", fields=self._fields())
+        view.values.update(role="c1", tags=["p1", "c1"])
+        view._rebuild_display()
+
+        assert self._cards(view) == [["## Sign up", "**Role:** Coach\n**Tags:** Player, Coach"]]
+        assert view.values == {"role": "c1", "tags": ["p1", "c1"]}
+
+    def test_a_picked_option_button_is_the_one_highlighted(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), title="Sign up", fields=self._fields()
+        )
+        view.values.update(role="c1", tags=["p1", "c1"])
+        view._rebuild_display()
+
+        styles = {label: _option_button(view, "role", label).style for label in ("Player", "Coach")}
+        assert styles == {
+            "Player": discord.ButtonStyle.secondary,
+            "Coach": discord.ButtonStyle.primary,
+        }
+        tags = next(c for c in view.walk_children() if isinstance(c, StatefulSelect))
+        assert {o.label: o.default for o in tags.options} == {"Player": True, "Coach": True}
+        assert self._cards(view) == [["## Sign up", "**Role**", "**Tags**"]]
+
+    def test_a_picked_option_shows_by_its_label_on_v1(self):
+        view = FormView(
+            interaction=_make_interaction(),
+            fields=[{"id": "role", "label": "Role", "type": "select", "options": self._OPTIONS}],
+        )
+        view.values["role"] = "p1"
+
+        embed = view._build_form_embed()
+
+        assert [field.value for field in embed.fields] == ["Player"]
+
+    async def test_the_default_reply_lists_the_answers_as_the_form_shows_them(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[
+                {"id": "name", "label": "Name"},
+                {"id": "role", "label": "Role", "type": "select", "options": self._OPTIONS},
+                {"id": "news", "label": "Newsletter", "type": "boolean"},
+                {"id": "pw", "label": "Password", "secret": True},
+                {"id": "bio", "label": "Bio"},
+            ],
+        )
+        interaction = _make_interaction()
+
+        await view.on_submit(
+            interaction, {"name": "Ada", "role": "c1", "news": False, "pw": "hunter2", "bio": None}
+        )
+
+        call = interaction.response.send_message.call_args
+        assert call.args[0] == (
+            "Submitted.\n\nName: Ada\nRole: Coach\nNewsletter: No\n"
+            f"Password: {chr(0x2022) * 8}\nBio: Not set"
+        )
+        assert call.kwargs["ephemeral"] is True
+
+    async def test_the_default_reply_keeps_the_forms_groups(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[{"id": "a", "label": "A", "group": "Identity"}, {"id": "b", "label": "B"}],
+        )
+        interaction = _make_interaction()
+
+        await view.on_submit(interaction, {"a": "x", "b": None})
+
+        sent = interaction.response.send_message.call_args.args[0]
+        assert sent == "Submitted.\n\n**Identity**\nA: x\nB: Not set"
+
+    async def test_the_default_reply_is_cut_to_discords_message_limit(self):
+        """Thirty long answers made the reply one Discord refuses."""
+        fields = [{"id": f"f{n}", "label": f"Field {n}", "group": f"G{n // 5}"} for n in range(30)]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+        interaction = _make_interaction()
+
+        await view.on_submit(interaction, {f"f{n}": "x" * 4000 for n in range(30)})
+
+        sent = interaction.response.send_message.call_args.args[0]
+        assert len(sent) == 2000 and sent.endswith("\N{HORIZONTAL ELLIPSIS}")
+
+    @pytest.mark.parametrize("grouped", [False, True], ids=["ungrouped", "grouped"])
+    async def test_a_form_message_sits_under_the_title(self, grouped):
+        """An ungrouped form drew the message above its title."""
+        field = {"id": "n", "label": "Name"}
+        if grouped:
+            field["group"] = "Identity"
+        view = FormLayoutView(interaction=_make_interaction(), title="Sign up", fields=[field])
+        view.refresh = AsyncMock()
+
+        await view.set_form_error("Fix the dates.")
+
+        (card,) = self._cards(view)
+        title, message = card[0].split("\n")
+        assert title == "## Sign up"
+        assert message.endswith("Fix the dates.")
+        assert card[-1] == "**Name:** Not set"
+
+    async def test_a_form_without_a_message_shows_none(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), title="Sign up", fields=[{"id": "n", "label": "Name"}]
+        )
+        view.refresh = AsyncMock()
+        await view.set_form_error("Fix the dates.")
+
+        await view.set_form_error(None)
+
+        assert self._cards(view) == [["## Sign up", "**Name:** Not set"]]
+
+
+# // ========================================( Long answers )======================================== // #
+
+
+class TestALongAnswerShowsCut:
+    """A text input takes 4000 characters; the form shows each answer cut at
+    100 and keeps it whole in ``values`` and the Edit dialog. Shown whole, a
+    V2 form's redraw after the dialog's submit raised at Discord's text cap,
+    and a V1 group passed an embed field's 1024."""
+
+    _LONG = "Support main for six seasons on the late-night team. " * 80
+
+    @staticmethod
+    def _bound(view):
+        message = MagicMock(id=999)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+        return message
+
+    async def test_a_v2_form_redraws_after_a_4000_character_answer(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            title="Sign up",
+            fields=[{"id": "name", "label": "Name"}, {"id": "bio", "label": "Bio"}],
+            user_id=100,
+        )
+        message = self._bound(view)
+        edit = next(
+            b
+            for b in view.walk_children()
+            if isinstance(b, discord.ui.Button) and b.label == "Edit"
+        )
+        clicked = _make_interaction(user_id=100, message=message)
+        await view._scheduled_task(edit, clicked)
+        modal = clicked.response.send_modal.call_args.args[0]
+        answer = self._LONG[:4000]
+
+        assert await modal.submit(_make_interaction(user_id=100), {"Name": "Ada", "Bio": answer})
+
+        assert message.edit.await_count == 1
+        assert view.values["bio"] == answer
+        (bio,) = [t for card in _card_texts(view) for t in card if "**Bio:**" in t]
+        shown = bio.split("**Bio:** ", 1)[1]
+        assert len(shown) <= 100 and shown.endswith("\N{HORIZONTAL ELLIPSIS}")
+        assert answer.startswith(shown[:-1])
+        reopened = _build_form_modal(view, "Edit")
+        assert {item.text: item.component.default for item in reopened.children}["Bio"] == answer
+
+    def test_a_short_answer_shows_whole(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), fields=[{"id": "bio", "label": "Bio"}]
+        )
+        view.values["bio"] = "x" * 100
+        view._rebuild_display()
+        assert any(f"**Bio:** {'x' * 100}" == t for card in _card_texts(view) for t in card)
+
+    def test_picks_and_a_draft_show_cut_too(self):
+        options = [{"label": f"Option {'o' * 40} {k}", "value": str(k)} for k in range(5)]
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[
+                {"id": "tags", "label": "Tags", "type": "multi_select", "options": options},
+                {"id": "age", "label": "Age", "type": "integer"},
+            ],
+        )
+        tags = view._format_field_value(view.fields[0], [str(k) for k in range(5)])
+        view._raw_drafts["age"] = "9" * 300
+        (age,) = [
+            line for line in view._format_field_lines(view.fields[1]) if line.startswith("Age")
+        ]
+        assert len(tags) <= 100 and tags.endswith("\N{HORIZONTAL ELLIPSIS}")
+        assert len(age.split(": ", 1)[1]) == 100
+
+    def test_the_default_reply_shows_each_answer_cut(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), fields=[{"id": "bio", "label": "Bio"}]
+        )
+        (line,) = view._summary_lines({"bio": self._LONG})
+        assert line == "Bio: " + view._format_field_value(view.fields[0], self._LONG)
+        assert len(line) <= len("Bio: ") + 100
+
+    def test_a_v1_group_past_an_embed_field_goes_on_in_another(self):
+        label = lambda k: f"{k}".ljust(45, "L")  # noqa: E731
+        options = [{"label": "o" * 100, "value": "v"}]
+        fields = [{"id": f"t{k}", "label": label(f"T{k}"), "group": "G"} for k in range(5)]
+        fields += [
+            {
+                "id": f"s{k}",
+                "label": label(f"S{k}"),
+                "type": "select",
+                "options": options,
+                "group": "G",
+            }
+            for k in range(4)
+        ]
+        view = FormView(interaction=_make_interaction(), fields=fields)
+        view.values.update({f"t{k}": self._LONG for k in range(5)})
+        view.values.update({f"s{k}": "v" for k in range(4)})
+        view._field_errors = {f"t{k}": ["Must be at most 120."] for k in range(5)}
+
+        embed = view._build_form_embed()
+
+        assert [f.name for f in embed.fields] == ["**G**", "​"]
+        assert all(len(f.value) <= 1024 for f in embed.fields)
+        shown = "\n".join(f.value for f in embed.fields)
+        assert all(label(f"T{k}") in shown for k in range(5))
+        assert all(label(f"S{k}") in shown for k in range(4))
+
+
+# // ========================================( Misspelled field keys )======================================== // #
+
+
+class TestAMisspelledFieldKeyIsRefused:
+    """A field dict key one or two letters off a key the form reads is refused.
+
+    A ``"requried"`` field was optional with nothing to show the key was
+    ignored; ``FormField(requried=...)`` already raised.
+    """
+
+    @pytest.mark.parametrize(
+        "key, meant", [("requried", "required"), ("lable", "label"), ("placholder", "placeholder")]
+    )
+    def test_a_near_miss_names_the_key(self, key, meant):
+        field = {"id": "name", "label": "Name", key: True}
+        with pytest.raises(
+            TypeError,
+            match=rf"FormLayoutView fields\[0\] has the key '{key}', which is not read\. "
+            rf"Did you mean '{meant}'\?",
+        ):
+            FormLayoutView(interaction=_make_interaction(), fields=[field])
+
+    def test_a_key_of_your_own_is_kept(self):
+        field = {"id": "name", "label": "Name", "help": "Your display name"}
+        view = FormLayoutView(interaction=_make_interaction(), fields=[field])
+        assert view.fields[0]["help"] == "Your display name"
+
+
+# // ========================================( fields= read once )======================================== // #
+
+
+class TestFieldsGivenAsAGenerator:
+    """``fields=`` from a generator is kept as a list for the rebuild.
+
+    The kwargs snapshot held the spent generator, so the form ``pop()`` or
+    the Continue rebuilt had no fields.
+    """
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView], ids=["V1", "V2"])
+    def test_the_rebuild_reads_the_same_fields(self, cls):
+        view = cls(
+            interaction=_make_interaction(),
+            fields=({"id": n, "type": "boolean", "label": n.upper()} for n in "ab"),
+        )
+        rebuilt = cls(interaction=_make_interaction(), **view._init_kwargs)
+        assert [f["id"] for f in rebuilt.fields] == ["a", "b"]
+
+    def test_a_list_is_kept_as_given(self):
+        fields = [{"id": "a", "type": "boolean", "label": "A"}]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+        assert view._init_kwargs["fields"] is fields
+
+
+class TestTheFormDisplayReportsItsRender:
+    """``FormLayoutView._update_form_display()`` returned ``None`` where the
+    V1 form returns the render's outcome."""
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView], ids=["V1", "V2"])
+    async def test_it_returns_the_outcome(self, cls):
+        from cascadeui import RenderOutcome
+
+        view = cls(
+            interaction=_make_interaction(),
+            fields=[{"id": "ok", "type": "boolean", "label": "Ready"}],
+        )
+        view.refresh = AsyncMock(return_value=RenderOutcome.RENDERED)
+
+        assert await view._update_form_display() is RenderOutcome.RENDERED
+
+
+# // ========================================( The V2 card )======================================== // #
+
+
+class TestTheV2FormCard:
+    """A V2 form is one card: the title, each group's answers beside an Edit
+    button, each pick as buttons, a dropdown, or a toggle, then Submit."""
+
+    @staticmethod
+    def _choice(n, label="Option"):
+        return {
+            "id": f"pick{n}",
+            "label": f"Pick {n}",
+            "type": "select",
+            "options": [{"label": f"{label} {i}", "value": f"v{i}"} for i in range(5)],
+        }
+
+    def test_selects_become_dropdowns_when_buttons_would_pass_the_component_cap(self):
+        fields = [self._choice(n) for n in range(6)]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        selects = [c for c in view.walk_children() if isinstance(c, StatefulSelect)]
+        assert [s.custom_id for s in selects] == [f"form_pick{n}" for n in range(6)]
+        assert view.total_components <= 40
+
+    def test_a_few_selects_stay_buttons(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=[self._choice(0)])
+
+        assert not [c for c in view.walk_children() if isinstance(c, StatefulSelect)]
+        assert _option_button(view, "pick0", "Option 3").label == "Option 3"
+
+    def test_a_select_too_long_for_a_button_keeps_its_dropdown(self):
+        field = {
+            "id": "pick",
+            "label": "Pick",
+            "type": "select",
+            "options": [{"label": "x" * 81, "value": "a"}, {"label": "B", "value": "b"}],
+        }
+        view = FormLayoutView(interaction=_make_interaction(), fields=[field])
+
+        assert any(isinstance(c, StatefulSelect) for c in view.walk_children())
+
+    def test_an_unanswered_boolean_reads_not_set(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[{"id": "news", "label": "Newsletter", "type": "boolean"}],
+        )
+
+        assert _toggle(view, "news").label == "Off"
+        assert "**Newsletter**\n-# Not set" in _card_texts(view)[0]
+
+        view.values["news"] = False
+        view._rebuild_display()
+
+        assert "**Newsletter**" in _card_texts(view)[0]
+        assert _toggle(view, "news").label == "Off"
+
+    async def test_each_group_edits_its_own_answers(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[
+                {"id": "user", "label": "Username", "group": "Account"},
+                {"id": "mail", "label": "Email", "group": "Account"},
+                {"id": "bio", "label": "Bio", "group": "Profile"},
+            ],
+        )
+        opened = []
+
+        async def open_modal(interaction, modal):
+            opened.append(modal)
+
+        view.open_modal = open_modal
+        buttons = {
+            c.custom_id: c
+            for c in view.walk_children()
+            if isinstance(c, StatefulButton) and c.label == "Edit"
+        }
+        assert set(buttons) == {"form_edit_text", "form:edit:bio"}
+
+        await buttons["form:edit:bio"].callback(_make_interaction())
+
+        (modal,) = opened
+        assert modal.title == "Profile"
+        assert [child.text for child in modal.children] == ["Bio"]
+
+    def test_a_groups_typed_answers_come_before_its_picks(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            title="Sign up",
+            fields=[
+                {"id": "news", "label": "Newsletter", "type": "boolean"},
+                {"id": "name", "label": "Name", "required": True},
+            ],
+        )
+        view.values["news"] = True
+        view._rebuild_display()
+
+        assert _card_texts(view) == [["## Sign up", "**Name \\*:** Not set", "**Newsletter**"]]
+
+    def test_an_edit_label_set_on_the_class_names_both_button_and_dialog(self):
+        class _Form(FormLayoutView):
+            text_edit_button_label = "Change"
+
+        view = _Form(interaction=_make_interaction(), fields=[{"id": "n", "label": "Name"}])
+        button = next(
+            c for c in view.walk_children() if getattr(c, "custom_id", None) == "form_edit_text"
+        )
+        assert button.label == "Change"
+
+
+# // ========================================( fields_in_modal )======================================== // #
+
+
+class TestFieldsInModal:
+    """``fields_in_modal`` answers every field in the Edit dialog: the panel
+    lists the answers with one Edit and one Submit button."""
+
+    FIELDS = [
+        {"id": "name", "label": "Name", "required": True},
+        {"id": "age", "label": "Age", "type": "integer"},
+        {
+            "id": "role",
+            "label": "Role",
+            "type": "select",
+            "required": True,
+            "options": [{"label": "Player", "value": "p"}, {"label": "Coach", "value": "c"}],
+        },
+        {
+            "id": "tags",
+            "label": "Tags",
+            "type": "multi_select",
+            "options": [{"label": "Red", "value": "r"}, {"label": "Blue", "value": "b"}],
+        },
+        {"id": "news", "label": "Newsletter", "type": "boolean"},
+    ]
+
+    @staticmethod
+    def _cls(base=FormLayoutView):
+        class _InDialog(base):
+            fields_in_modal = True
+
+        return _InDialog
+
+    def _dialog(self, view):
+        return _build_form_modal(view, view._dialog_title(), view.fields)
+
+    @pytest.mark.parametrize("base", [FormView, FormLayoutView], ids=["V1", "V2"])
+    def test_the_panel_has_only_edit_and_submit(self, base):
+        view = self._cls(base)(interaction=_make_interaction(), title="Sign up", fields=self.FIELDS)
+
+        buttons = [c for c in view.walk_children() if isinstance(c, discord.ui.Button)]
+        assert [(b.custom_id, b.label) for b in buttons] == [
+            ("form_edit_text", "Edit"),
+            ("form_submit", "Submit"),
+        ]
+        assert not [c for c in view.walk_children() if isinstance(c, discord.ui.Select)]
+
+    def test_the_dialog_holds_an_input_per_field(self):
+        from cascadeui.components.inputs import TextInput
+
+        view = self._cls()(interaction=_make_interaction(), title="Sign up", fields=self.FIELDS)
+        view.values.update(role="c", tags=["b"], news=True)
+        modal = self._dialog(view)
+
+        assert modal.title == "Sign up"
+        kinds = [type(i).__name__ for i in modal.inputs.values()]
+        assert kinds == ["TextInput", "TextInput", "RadioGroup", "CheckboxGroup", "RadioGroup"]
+        _, _, role, tags, news = modal.inputs.values()
+        assert [(o.value, o.default) for o in role.options] == [("p", False), ("c", True)]
+        assert [(o.value, o.default) for o in tags.options] == [("r", False), ("b", True)]
+        assert [(o.value, o.default) for o in news.options] == [("yes", True), ("no", False)]
+        assert isinstance(next(iter(modal.inputs.values())), TextInput)
+
+    async def test_a_submitted_dialog_writes_every_answer(self):
+        changes = []
+
+        class _Form(self._cls()):
+            async def on_field_changed(self, field_id, old, new):
+                changes.append((field_id, old, new))
+
+        view = _Form(interaction=_make_interaction(), fields=self.FIELDS)
+        view._update_form_display = AsyncMock()
+        modal = self._dialog(view)
+        name, age, role, tags, news = modal.inputs.values()
+        name.value, age.value, role.value, tags.values, news.value = "Ada", "36", "c", ["r"], "yes"
+
+        await modal.user_callback(_make_interaction(), {})
+
+        assert view.values == {"name": "Ada", "age": 36, "role": "c", "tags": ["r"], "news": True}
+        assert [c[0] for c in changes] == ["name", "age", "role", "tags", "news"]
+
+    async def test_options_past_a_radio_group_go_in_a_dropdown(self):
+        field = {
+            "id": "pick",
+            "label": "Pick",
+            "type": "select",
+            "options": [{"label": f"O{i}", "value": f"v{i}"} for i in range(12)],
+        }
+        view = self._cls()(interaction=_make_interaction(), fields=[field])
+        view._update_form_display = AsyncMock()
+        modal = self._dialog(view)
+        (label,) = modal.inputs.values()
+
+        assert isinstance(label, discord.ui.Label)
+        assert isinstance(label.component, discord.ui.Select)
+        label.component._values = ["v11"]
+        await modal.user_callback(_make_interaction(), {})
+
+        assert view.values["pick"] == "v11"
+
+    def test_more_fields_than_the_dialog_holds_are_refused(self):
+        fields = [{"id": f"f{n}", "label": f"F{n}", "type": "boolean"} for n in range(6)]
+
+        with pytest.raises(ValueError, match=r"_InDialog\.fields_in_modal .* caps at 5 inputs"):
+            self._cls()(interaction=_make_interaction(), fields=fields)
+
+    def test_turning_it_on_for_one_form_checks_that_form(self):
+        fields = [{"id": f"f{n}", "label": f"F{n}", "type": "boolean"} for n in range(6)]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        with pytest.raises(ValueError, match="caps at 5 inputs"):
+            view.set_class_attribute("fields_in_modal", True)
+
+        assert view.fields_in_modal is False
+
+    def test_turning_it_on_for_one_form_rebuilds_its_panel(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=self.FIELDS)
+        view.set_class_attribute("fields_in_modal", True)
+        view._rebuild_display()
+
+        labels = [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
+        assert labels == ["Edit", "Submit"]
+
+    async def test_a_v1_form_turned_on_rebuilds_its_controls_at_the_next_render(self):
+        view = FormView(interaction=_make_interaction(), fields=self.FIELDS)
+        view.refresh = AsyncMock()
+        view.set_class_attribute("fields_in_modal", True)
+
+        await view._update_form_display()
+
+        labels = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
+        assert labels == ["Edit", "Submit"]
+
+    def test_a_select_with_no_options_is_refused(self):
+        field = {"id": "pick", "label": "Pick", "type": "select", "options": []}
+
+        with pytest.raises(ValueError, match="field 'pick' has no options"):
+            self._cls()(interaction=_make_interaction(), fields=[field])
+
+    def test_a_label_past_the_dialogs_cap_is_refused(self):
+        field = {"id": "ok", "label": "x" * 46, "type": "boolean"}
+
+        with pytest.raises(ValueError, match="field 'ok' label is 46 characters"):
+            self._cls()(interaction=_make_interaction(), fields=[field])
+
+    def test_a_long_form_title_leaves_the_dialog_a_short_one(self):
+        view = self._cls()(interaction=_make_interaction(), title="T" * 50, fields=self.FIELDS)
+
+        assert self._dialog(view).title == "Edit Fields"
+
+    def test_the_type_is_checked_where_the_class_is_defined(self):
+        with pytest.raises(TypeError, match="fields_in_modal"):
+
+            class _Bad(FormLayoutView):
+                fields_in_modal = 1
+
+    def test_every_yes_no_is_a_choice_only_a_required_one_must_answer(self):
+        """Discord's checkbox cannot require an answer, so a required yes/no
+        field in the dialog could be left unticked and was stored as No."""
+        from cascadeui.components.inputs import RadioGroup
+
+        fields = [
+            {"id": "weekends", "label": "Weekends?", "type": "boolean", "required": True},
+            {"id": "news", "label": "Newsletter", "type": "boolean"},
+        ]
+        view = self._cls()(interaction=_make_interaction(), fields=fields)
+        view.values["weekends"] = False
+        weekends, news = self._dialog(view).inputs.values()
+
+        assert isinstance(weekends, RadioGroup) and weekends.required is True
+        assert [(o.value, o.default) for o in weekends.options] == [("yes", False), ("no", True)]
+        assert isinstance(news, RadioGroup) and news.required is False
+        assert [(o.value, o.default) for o in news.options] == [("yes", False), ("no", False)]
+
+    @pytest.mark.parametrize("base", [FormView, FormLayoutView], ids=["V1", "V2"])
+    async def test_an_optional_yes_no_left_blank_stays_unanswered(self, base):
+        """A checkbox has no blank: submitting the dialog to fill in another
+        field stored No for a question the person never touched, where the
+        card without fields_in_modal keeps it unanswered."""
+        fields = [
+            {"id": "name", "label": "Name"},
+            {"id": "news", "label": "Newsletter", "type": "boolean"},
+        ]
+        view = self._cls(base)(interaction=_make_interaction(), fields=fields)
+        view._update_form_display = AsyncMock()
+        modal = self._dialog(view)
+        name, news = modal.inputs.values()
+        name.value = "Ada"
+
+        await modal.user_callback(_make_interaction(), {})
+
+        assert view.values == {"name": "Ada", "news": None}
+
+    @pytest.mark.parametrize("picked, stored", [("yes", True), ("no", False)])
+    async def test_the_yes_no_choice_is_stored_as_true_or_false(self, picked, stored):
+        fields = [{"id": "weekends", "label": "Weekends?", "type": "boolean", "required": True}]
+        view = self._cls()(interaction=_make_interaction(), fields=fields)
+        view._update_form_display = AsyncMock()
+        modal = self._dialog(view)
+        (choice,) = modal.inputs.values()
+        choice.value = picked
+
+        await modal.user_callback(_make_interaction(), {})
+
+        assert view.values["weekends"] is stored
+
+    def test_a_dropdown_past_discords_cap_is_refused_when_built(self):
+        """It was built, then refused when the Edit button was clicked."""
+        options = [{"label": f"O{i}", "value": f"v{i}"} for i in range(26)]
+        field = {"id": "pick", "label": "Pick", "type": "select", "options": options}
+
+        with pytest.raises(ValueError, match=r"field 'pick' has 26 options.* holds 25"):
+            self._cls()(interaction=_make_interaction(), fields=[field])
+
+    def test_two_fields_sharing_a_label_are_named_when_built(self):
+        """Only the typed fields were checked, so a typed field and a yes/no
+        field sharing a label raised the dialog's own error, naming neither."""
+        fields = [{"id": "a", "label": "Name"}, {"id": "b", "label": "Name", "type": "boolean"}]
+
+        with pytest.raises(ValueError, match=r"label 'Name': 'a' and 'b'"):
+            self._cls()(interaction=_make_interaction(), fields=fields)
+
+
+def _components(view):
+    from cascadeui.views.layout import count_components
+
+    return sum(count_components(item) for item in view.children)
+
+
+def _ids(view):
+    return [c.custom_id for c in view.walk_children() if getattr(c, "custom_id", None)]
+
+
+def _select_field(fid, count):
+    options = [{"label": f"Option {n}", "value": f"{fid}_{n}"} for n in range(count)]
+    return {"id": fid, "label": fid.title(), "type": "select", "options": options}
+
+
+class TestAFormPastTheMessageLimit:
+    """A V2 form whose labelled card would pass Discord's 40 components draws
+    a denser card. Each field's label line made the card cost one component
+    more per control, so forms of twelve yes/no fields or twelve selects
+    raised when built."""
+
+    @staticmethod
+    def _setup_fields(booleans=9):
+        return [
+            {"id": "name", "label": "Server name", "required": True},
+            _select_field("region", 6),
+            _select_field("language", 6),
+            *[{"id": f"b{n}", "label": f"Setting {n}", "type": "boolean"} for n in range(booleans)],
+        ]
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            [{"id": f"b{n}", "label": f"B{n}", "type": "boolean"} for n in range(12)],
+            [_select_field(f"s{n}", 6) for n in range(12)],
+            [_select_field(f"s{n}", 6) for n in range(18)],
+            [{**_select_field(f"m{n}", 3), "type": "multi_select"} for n in range(18)],
+        ],
+        ids=["12_booleans", "12_selects", "18_selects", "18_multi_selects"],
+    )
+    def test_a_form_of_many_controls_is_drawn(self, fields):
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        assert _components(view) <= 40
+
+    def test_the_dense_card_lists_answers_beside_one_button_per_yes_no(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), title="Server Setup", fields=self._setup_fields()
+        )
+        view.values.update(region="region_2", b0=True, b1=False)
+        view._rebuild_display()
+
+        (texts,) = _card_texts(view)
+        assert texts[0] == "## Server Setup\n**Server name \\*:** Not set"
+        assert texts[1:3] == ["**Region**", "**Language**"]
+        assert [_toggle(view, f"b{n}").label for n in range(3)] == [
+            "Setting 0: On",
+            "Setting 1: Off",
+            "Setting 2: Not set",
+        ]
+        assert _toggle(view, "b0").style is discord.ButtonStyle.success
+        assert _toggle(view, "b1").style is discord.ButtonStyle.secondary
+        assert {"form_region", "form_language"} <= set(_ids(view))
+        edits = [
+            c for c in view.walk_children() if isinstance(c, StatefulButton) and c.label == "Edit"
+        ]
+        assert [e.custom_id for e in edits] == ["form_edit_text"]
+        assert _components(view) <= 40
+
+    def test_each_dense_dropdown_sits_under_its_label_when_it_fits(self):
+        """The dense card named a dropdown only in the answer lines above, so a
+        picked dropdown showing "Option 2" was matched to its field by order."""
+        from discord.ui import ActionRow, Container, TextDisplay
+
+        view = FormLayoutView(interaction=_make_interaction(), fields=self._setup_fields())
+        view.values["region"] = "region_2"
+        view._rebuild_display()
+
+        (body,) = [item for item in view.children if isinstance(item, Container)]
+        parts = list(body.children)
+        for index, part in enumerate(parts):
+            if isinstance(part, ActionRow) and isinstance(part.children[0], discord.ui.Select):
+                assert isinstance(parts[index - 1], TextDisplay)
+        heading = next(p for p in parts if isinstance(p, TextDisplay) and p.content == "**Region**")
+        picked = parts[parts.index(heading) + 1].children[0]
+        assert [o.label for o in picked.options if o.default] == ["Option 2"]
+        assert "**Region:**" not in _card_texts(view)[0][0]
+        assert _components(view) <= 40
+
+    def test_a_labelled_dense_group_with_no_answer_line_adds_no_text_block(self):
+        from discord.ui import TextDisplay
+
+        fields = [
+            _select_field("region", 6),
+            _select_field("language", 6),
+            *[
+                {"id": f"b{n}", "label": f"Setting {n}", "type": "boolean", "group": "Settings"}
+                for n in range(12)
+            ],
+        ]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        texts = [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
+        assert texts == ["## Form", "**Region**", "**Language**", "### Settings"]
+        assert _components(view) <= 40
+
+    def test_the_dense_card_names_dropdowns_in_its_answers_when_labels_do_not_fit(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), fields=[_select_field(f"s{n}", 6) for n in range(13)]
+        )
+        view.values["s0"] = "s0_2"
+        view._rebuild_display()
+
+        (texts,) = _card_texts(view)
+        assert len(texts) == 1
+        assert texts[0].splitlines()[1:3] == ["**S0:** Option 2", "**S1:** Not set"]
+        assert _components(view) <= 40
+
+    def test_a_form_that_fits_keeps_its_labelled_card(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), fields=self._setup_fields(booleans=2)
+        )
+
+        sections = [c for c in view.walk_children() if isinstance(c, discord.ui.Section)]
+        # Each yes/no field is a label beside its toggle, and the typed answers a third.
+        assert len(sections) == 3
+
+    async def test_a_dense_toggle_flips_its_answer(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=self._setup_fields())
+        view.refresh = AsyncMock()
+
+        await _toggle(view, "b0").callback(_make_interaction())
+
+        assert view.values["b0"] is True
+        assert _toggle(view, "b0").label == "Setting 0: On"
+
+    def test_each_groups_edit_button_names_its_group_in_the_dense_card(self):
+        fields = [
+            {"id": "user", "label": "Username", "group": "Account"},
+            {"id": "bio", "label": "Bio", "group": "Profile"},
+            *[
+                {"id": f"b{n}", "label": f"B{n}", "type": "boolean", "group": "Profile"}
+                for n in range(14)
+            ],
+        ]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        edits = {
+            c.custom_id: c.label
+            for c in view.walk_children()
+            if isinstance(c, StatefulButton) and _is_edit_id(c.custom_id)
+        }
+        assert edits == {"form_edit_text": "Edit Account", "form:edit:bio": "Edit Profile"}
+
+    def test_a_form_too_big_for_any_card_names_itself(self):
+        class Survey(FormLayoutView):
+            pass
+
+        fields = [{"id": f"b{n}", "label": f"B{n}", "type": "boolean"} for n in range(31)]
+
+        with pytest.raises(
+            ValueError, match=r"(?s)Survey does not fit in one message.*WizardLayoutView"
+        ):
+            Survey(interaction=_make_interaction(), fields=fields)
+
+    def test_extra_items_are_counted_before_the_card_is_chosen(self):
+        """build_extra_items() ran after the card was laid out for a message
+        holding nothing else, so extras that fit beside the dropdown card
+        raised inside the hook."""
+
+        class _WithExtras(FormLayoutView):
+            def build_extra_items(self):
+                buttons = [
+                    StatefulButton(label=f"X{n}", custom_id=f"x{n}", callback=AsyncMock())
+                    for n in range(5)
+                ]
+                self.add_item(ActionRow(*buttons))
+                self.add_item(discord.ui.TextDisplay("Help"))
+
+        fields = [_select_field(f"s{n}", 5) for n in range(4)]
+        view = _WithExtras(interaction=_make_interaction(), fields=fields)
+
+        assert "x0" in _ids(view) and _components(view) <= 40
+
+    @pytest.mark.parametrize("booleans, back_shown", [(24, True), (26, False)])
+    def test_a_form_with_no_room_for_back_leaves_it_off(self, booleans, back_shown):
+        """A dense form pushed to at 39 or 40 components raised on every click,
+        counting the Back button as part of the form."""
+
+        class _Pushed(FormLayoutView):
+            auto_back_button = True
+
+        fields = [{"id": f"b{n}", "label": f"B{n}", "type": "boolean"} for n in range(booleans)]
+        view = _Pushed(interaction=_make_interaction(), fields=fields)
+        view._add_back_button()
+
+        view._rebuild_display()
+
+        assert any(item is view._auto_back_item for item in view.children) is back_shown
+        assert _components(view) <= 40
+
+    async def test_an_error_on_a_yes_no_field_keeps_the_card_it_was_built_with(self):
+        """A yes/no field with no heading of its own gained a text block for its
+        error, so a dense form built at 40 raised from the click that set it."""
+        fields = [
+            {"id": "t", "label": "T", "group": "A"},
+            *[{"id": f"b{n}", "label": f"B{n}", "type": "boolean"} for n in range(25)],
+        ]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+        view.refresh = AsyncMock()
+        assert _components(view) == 40
+
+        await view.set_field_error("b0", "Must accept")
+
+        assert _components(view) == 40
+        assert "Must accept" in _card_texts(view)[0][0]
+
+    async def test_a_card_is_chosen_once_until_a_setting_changes(self):
+        """A dense form built the labelled and compact cards on every change
+        before settling on the dense one."""
+        fields = [{"id": f"b{n}", "label": f"B{n}", "type": "boolean"} for n in range(20)]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+        view.refresh = AsyncMock()
+        built = []
+        original = view._form_card
+        view._form_card = lambda compact: built.append(compact) or original(compact)
+
+        await view._change_field("b0", True)
+        assert built == []
+
+        view.set_class_attribute("text_edit_button_label", "Change")
+        view._rebuild_display()
+        assert built == [False, True]
+
+    def test_each_edit_button_in_the_dense_card_reads_differently(self):
+        """Groups with no name, or a name two groups share, all read "Edit"
+        or "Edit Account"."""
+        fields = []
+        for n, group in enumerate([None, "Account", None, "Account", "G" * 78]):
+            in_group = {"group": group} if group else {}
+            fields.append({"id": f"t{n}", "label": f"T{n}", **in_group})
+            fields += [
+                {"id": f"b{n}_{k}", "label": f"B{n}{k}", "type": "boolean", **in_group}
+                for k in range(3)
+            ]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        labels = [
+            c.label
+            for c in view.walk_children()
+            if isinstance(c, StatefulButton) and _is_edit_id(c.custom_id)
+        ]
+        assert labels[:4] == ["Edit T0", "Edit T1", "Edit T2", "Edit T3"]
+        assert labels[4].startswith("Edit GGG") and labels[4].endswith("\N{HORIZONTAL ELLIPSIS}")
+        assert len(labels[4]) == 80 and len(set(labels)) == 5
+
+    def test_a_build_form_of_a_subclass_s_own_is_the_first_tree(self):
+        """The form drew its card again once build_extra_items() had run,
+        over a tree the subclass had built itself."""
+
+        class _Own(FormLayoutView):
+            def _build_form(self):
+                self.add_item(discord.ui.TextDisplay("Built by the subclass"))
+
+        view = _Own(interaction=_make_interaction(), fields=[{"id": "n", "label": "Name"}])
+
+        assert [type(item).__name__ for item in view.children] == ["TextDisplay"]
+
+
+class TestFormControlIds:
+    """A V2 form's option buttons, toggles, and group Edit buttons take ids
+    no field id or option value can make two controls share, and an option
+    button keeps its answer when the options are reordered. A select named
+    ``role`` and a yes/no field named ``role_0`` drew one id."""
+
+    @staticmethod
+    def _role(values, fid="role"):
+        options = [{"label": value.title(), "value": value} for value in values]
+        return {"id": fid, "label": "Role", "type": "select", "options": options}
+
+    @staticmethod
+    def _option_ids(view):
+        return {
+            b.label: b.custom_id
+            for b in view.walk_children()
+            if isinstance(b, discord.ui.Button) and (b.custom_id or "").startswith("form:pick_")
+        }
+
+    def test_an_option_button_is_keyed_by_its_value(self):
+        before = FormLayoutView(
+            interaction=_make_interaction(), fields=[self._role(["player", "coach"])]
+        )
+        after = FormLayoutView(
+            interaction=_make_interaction(), fields=[self._role(["coach", "player"])]
+        )
+
+        expected = {"Player": "form:pick_role:player", "Coach": "form:pick_role:coach"}
+        assert self._option_ids(before) == self._option_ids(after) == expected
+
+    def test_a_yes_no_field_cannot_take_a_select_buttons_id(self):
+        fields = [self._role(["a", "b"]), {"id": "role_0", "label": "Ready", "type": "boolean"}]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        ids = _ids(view)
+        assert len(ids) == len(set(ids))
+
+    def test_a_yes_no_field_named_like_a_form_button_draws(self):
+        """A toggle's id was ``form_`` and its field id, so a yes/no field
+        named ``submit`` drew the Submit button's id."""
+        fields = [
+            {"id": "submit", "label": "Submit now", "type": "boolean"},
+            {"id": "exit", "label": "Exit after", "type": "boolean"},
+        ]
+
+        class _Form(FormLayoutView):
+            auto_exit_button = True
+
+        ids = _ids(_Form(interaction=_make_interaction(), fields=fields))
+        assert len(ids) == len(set(ids)) and "form:toggle:submit" in ids
+
+    @pytest.mark.parametrize("value", ["v" * 60, "a:b", "#tag"])
+    def test_a_value_that_cannot_stand_in_an_id_gets_a_short_code(self, value):
+        fields = [self._role([value, "plain"], fid="pick")]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        ids = self._option_ids(view)
+        assert ids["Plain"] == "form:pick_pick:plain"
+        assert re.fullmatch(r"form:pick_pick:#[0-9a-f]{12}", ids[value.title()])
+
+    @pytest.mark.parametrize("fid", ["submit", "exit"])
+    def test_a_select_named_like_a_form_button_is_refused(self, fid):
+        class _Form(FormLayoutView):
+            auto_exit_button = True
+
+        with pytest.raises(
+            ValueError, match=rf"(?s)field '{fid}' and the \w+ button .* 'form_{fid}'.*the field"
+        ):
+            _Form(interaction=_make_interaction(), fields=[self._role(["a", "b"], fid=fid)])
+
+    def test_a_v1_select_named_like_a_yes_no_button_is_refused(self):
+        fields = [{"id": "x", "label": "X", "type": "boolean"}, self._role(["a", "b"], "x_yes")]
+
+        with pytest.raises(
+            ValueError, match=r"(?s)field 'x_yes' and field 'x' .* 'form_x_yes'.*one of the fields"
+        ):
+            FormView(interaction=_make_interaction(), fields=fields)
+
+    def test_a_field_id_too_long_for_its_control_is_refused(self):
+        fields = [self._role(["a", "b"], fid="s" * 96)]
+
+        with pytest.raises(ValueError, match=r"101 characters, and Discord takes 100"):
+            FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+    def test_the_first_typed_field_s_edit_button_keeps_its_published_id(self):
+        """Every V2 Edit button took a new id, so a posted panel's Edit button
+        reached no control."""
+        fields = [
+            {"id": "user", "label": "User", "group": "Account"},
+            {"id": "bio", "label": "Bio", "group": "Profile"},
+        ]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+        assert [i for i in _ids(view) if _is_edit_id(i)] == ["form_edit_text", "form:edit:bio"]
+
+    def test_a_v2_select_named_like_the_edit_button_is_refused(self):
+        fields = [{"id": "n", "label": "Name"}, self._role(["a", "b"], fid="edit_text")]
+
+        with pytest.raises(ValueError, match=r"'form_edit_text'"):
+            FormLayoutView(interaction=_make_interaction(), fields=fields)
+
+    @pytest.mark.parametrize("cls", [FormLayoutView, FormView])
+    def test_turning_exit_on_cannot_give_a_select_its_id(self, cls):
+        """The override landed and two controls drew form_exit, refused only
+        at the next render."""
+        view = cls(interaction=_make_interaction(), fields=[self._role(["a", "b"], fid="exit")])
+
+        with pytest.raises(ValueError, match=r"'form_exit'"):
+            view.set_class_attribute("auto_exit_button", True)
+
+        assert view.auto_exit_button is False and "auto_exit_button" not in view.__dict__
+
+    @pytest.mark.parametrize("cls", [FormLayoutView, FormView])
+    def test_turning_fields_in_modal_off_cannot_give_a_select_the_submit_id(self, cls):
+        class _InModal(cls):
+            fields_in_modal = True
+
+        view = _InModal(interaction=_make_interaction(), fields=[self._role(["a", "b"], "submit")])
+
+        with pytest.raises(ValueError, match=r"'form_submit'"):
+            view.set_class_attribute("fields_in_modal", False)
+
+        assert view.fields_in_modal is True
+
+    @pytest.mark.parametrize("booleans, fits", [(12, True), (20, False)])
+    def test_turning_exit_on_is_refused_when_the_form_would_pass_40(self, booleans, fits):
+        fields = [{"id": f"t{g}", "label": f"T{g}", "group": f"G{g}"} for g in range(4)]
+        fields += [
+            {"id": f"b{n}", "label": f"B{n}", "type": "boolean", "group": "G3"}
+            for n in range(booleans)
+        ]
+        view = FormLayoutView(interaction=_make_interaction(), fields=fields)
+        built_for = view._controls_built_for
+
+        if fits:
+            view.set_class_attribute("auto_exit_button", True)
+            view._rebuild_display()
+            assert "form_exit" in _ids(view) and _components(view) <= 40
+        else:
+            with pytest.raises(ValueError, match=r"does not fit in one message"):
+                view.set_class_attribute("auto_exit_button", True)
+            assert view.auto_exit_button is False
+            assert view._controls_built_for == built_for
+
+    @pytest.mark.parametrize("setting", ["auto_exit_button", "fields_in_modal"])
+    def test_a_dialog_form_is_sized_when_a_setting_changes(self, setting):
+        # The dialog form's one card went unsized, so the setting landed and
+        # every later render raised.
+        def make(extras):
+            class Full(FormLayoutView):
+                fields_in_modal = setting == "auto_exit_button"
+
+                def build_extra_items(self):
+                    for _ in range(extras):
+                        self.add_item(discord.ui.TextDisplay("x"))
+
+            return Full(title="T", fields=[{"id": "name", "label": "Name"}], user_id=1)
+
+        # The dialog card takes 8; a one-field form beside 35 extras draws its 5-component dense card.
+        view = make(32 if setting == "auto_exit_button" else 35)
+        assert view.total_components == 40
+        with pytest.raises(ValueError, match=r"does not fit in one message"):
+            view.set_class_attribute(setting, True)
+        assert getattr(view, setting) is False
+
+    @staticmethod
+    def _selects(count):
+        opts = [{"label": "A", "value": "a"}]
+        return [
+            {"id": f"s{n}", "type": "select", "label": f"S{n}", "options": opts}
+            for n in range(count)
+        ]
+
+    @pytest.mark.parametrize("selects, fits", [(2, True), (5, False)])
+    def test_turning_fields_in_modal_off_is_refused_when_the_v1_rows_cannot_hold_it(
+        self, selects, fits
+    ):
+        """V1 accepted the setting and the next render, inside a click, raised
+        that Submit did not fit."""
+
+        class _InModal(FormView):
+            fields_in_modal = True
+
+        view = _InModal(interaction=_make_interaction(), fields=self._selects(selects))
+        built_for = view._controls_built_for
+
+        if fits:
+            view.set_class_attribute("fields_in_modal", False)
+            view._match_controls()
+            assert "form_s0" in _ids(view)
+        else:
+            with pytest.raises(ValueError, match=r"_InModal's Submit button does not fit"):
+                view.set_class_attribute("fields_in_modal", False)
+            assert view.fields_in_modal is True
+            assert view._controls_built_for == built_for
+
+    @pytest.mark.parametrize(
+        "count, row, refused",
+        [(15, None, "'x13' (1 slot(s)) on any row"), (4, 1, "'x0' (1 slot(s)) on row 1")],
+        ids=["first_free_row", "named_row"],
+    )
+    def test_turning_fields_in_modal_off_is_refused_when_the_extras_find_no_row(
+        self, count, row, refused
+    ):
+        """Placed as discord.py places them: on the row an item names, else the
+        first with room. Both fit beside the dialog's buttons alone."""
+
+        class _Crowded(FormView):
+            fields_in_modal = True
+            auto_exit_button = True
+
+            def build_extra_items(self):
+                for n in range(count):
+                    self.add_item(StatefulButton(label=f"x{n}", custom_id=f"x{n}", row=row))
+
+        view = _Crowded(interaction=_make_interaction(), fields=self._selects(2))
+
+        with pytest.raises(ValueError) as caught:
+            view.set_class_attribute("fields_in_modal", False)
+
+        message = str(caught.value)
+        assert message.startswith(
+            "_Crowded has no room beside the form's own controls for the items from "
+            f"build_extra_items(): StatefulButton {refused}"
+        )
+        # The form's Exit sits among its own buttons, not among the extras.
+        assert "auto_exit_button" not in message
+        assert view.fields_in_modal is True
+
+
+class TestALongUnparsedAnswer:
+    """A parse error quoted the whole answer, so a long one made the V2
+    redraw pass Discord's 4000 characters for a text block."""
+
+    def test_the_error_quotes_the_answer_cut(self):
+        _, error = _parse_field_value({"type": "integer"}, "x" * 3900)
+
+        assert len(error) < 150 and "\N{HORIZONTAL ELLIPSIS}" in error
+
+    async def test_the_redraw_holds_a_long_unparsed_answer(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[{"id": "age", "label": "Age", "type": "integer"}],
+        )
+        view.refresh = AsyncMock()
+        modal = _build_form_modal(view, "Edit", view.fields)
+        (age,) = modal.inputs.values()
+        age.value = "x" * 3900
+
+        await modal.user_callback(_make_interaction(), {})
+
+        assert "age" in view._field_errors
+        assert max(len(text) for card_texts in _card_texts(view) for text in card_texts) <= 4000

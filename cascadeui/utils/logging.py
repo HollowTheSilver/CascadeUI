@@ -24,6 +24,8 @@ from logging import (
 from logging.handlers import BaseRotatingHandler, QueueHandler, QueueListener
 from typing import Optional, Union
 
+from .identity import _holds
+
 # // ========================================( Color Schemes )======================================== // #
 
 
@@ -190,21 +192,11 @@ class ColoredStreamFormatter(Formatter):
         template: Union[FormatTemplate, str, None] = None,
     ):
         super().__init__()
-        # \\ resolve colors
-        if colors is None:
-            self.colors = COLOR_SCHEMES["default"]
-        elif isinstance(colors, str):
-            self.colors = COLOR_SCHEMES.get(colors, COLOR_SCHEMES["default"])
-        else:
-            self.colors = colors
-
-        # \\ resolve template
-        if template is None:
-            self.template = FORMAT_TEMPLATES["default"]
-        elif isinstance(template, str):
-            self.template = FORMAT_TEMPLATES.get(template, FORMAT_TEMPLATES["default"])
-        else:
-            self.template = template
+        owner = "ColoredStreamFormatter()"
+        self.colors = _resolve_preset(colors, COLOR_SCHEMES, ColorScheme, "colors", owner)
+        self.template = _resolve_preset(
+            template, FORMAT_TEMPLATES, FormatTemplate, "template", owner
+        )
 
         # \\ pre-build a Formatter for each log level
         self._formatters: dict[int, Formatter] = {}
@@ -235,13 +227,9 @@ class FileFormatter(Formatter):
     """
 
     def __init__(self, template: Union[FormatTemplate, str, None] = None):
-        # \\ resolve template
-        if template is None:
-            self.template = FORMAT_TEMPLATES["default"]
-        elif isinstance(template, str):
-            self.template = FORMAT_TEMPLATES.get(template, FORMAT_TEMPLATES["default"])
-        else:
-            self.template = template
+        self.template = _resolve_preset(
+            template, FORMAT_TEMPLATES, FormatTemplate, "template", "FileFormatter()"
+        )
 
         super().__init__(
             fmt=self.template.file_fmt,
@@ -372,13 +360,39 @@ def _resolve_level(level: Union[int, str], owner: str) -> int:
             f"{owner} level must be a level name such as 'DEBUG' or an int, "
             f"got {type(level).__name__}."
         )
+    # An unknown name comes back as the string "Level <NAME>".
     value = logging.getLevelName(level.upper())
-    if not isinstance(value, int):
+    if isinstance(value, str):
         raise ValueError(
             f"{owner} level {level!r} is not a logging level. Use one of "
             f"'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL', or an int."
         )
     return value
+
+
+def _resolve_preset(value, presets: dict, kind: type, param: str, owner: str):
+    """The preset ``value`` names, ``value`` itself when it is a ``kind``, or the default.
+
+    A name the table does not hold raises, as a misspelled level does, rather
+    than drawing every line with the default.
+    """
+    if value is None:
+        return presets["default"]
+    if isinstance(value, kind):
+        return value
+    if not isinstance(value, str):
+        raise TypeError(
+            f"{owner} {param} must be a {kind.__name__} or a preset name, "
+            f"got {type(value).__name__}."
+        )
+    try:
+        return presets[value]
+    except KeyError:
+        names = ", ".join(repr(name) for name in sorted(presets))
+        raise ValueError(
+            f"{owner} {param} {value!r} is not a preset. Use one of {names}, "
+            f"or a {kind.__name__}."
+        ) from None
 
 
 # // ========================================( Queue Machinery )======================================== // #
@@ -390,6 +404,8 @@ _queue_handler: Optional[QueueHandler] = None
 _queue_listener: Optional[QueueListener] = None
 _direct_handler: Optional[Handler] = None
 _atexit_registered: bool = False
+# \\ the LoggingMiddleware the last setup_logging call installed, the one a later call may change
+_action_log = None
 
 
 def _stop_queue_listener() -> None:
@@ -565,6 +581,10 @@ def setup_logging(
                            (e.g. ``"DEBUG"``) to set the action stream's
                            emission level so it hides under INFO logging and
                            surfaces only at that level; ``False`` skips it.
+                           A later call changes or removes the action log an
+                           earlier call installed. One installed with
+                           ``setup_middleware()`` is the bot's and is left
+                           alone.
         file:              Whether to write to a log file named for the day,
                            moving to the next day's file at midnight.
         stream:            Whether to write colored output to the console.
@@ -604,18 +624,31 @@ def setup_logging(
 
     Raises:
         ValueError: ``level`` or an ``actions`` level is a name logging does
-            not know. The previous configuration stays in place.
-        TypeError: ``level`` is neither a level name nor an int.
+            not know, or ``colors`` or ``template`` names no preset. The
+            previous configuration stays in place.
+        TypeError: ``level`` is neither a level name nor an int, ``colors``
+            or ``template`` is neither a preset name nor a ``ColorScheme`` /
+            ``FormatTemplate``, or ``max_files`` is not an int while the file
+            sink is built. The previous configuration stays in place.
     """
     global _direct_handler
 
     root_logger = logging.getLogger("cascadeui")
 
-    # Both checked before anything is torn down, so a misspelled level leaves
-    # the previous configuration in place.
+    # Checked before anything is torn down, so a refused value leaves the
+    # previous configuration in place.
     level = _resolve_level(level, "setup_logging()")
     if isinstance(actions, str):
         _resolve_level(actions, "setup_logging() actions")
+    colors = _resolve_preset(colors, COLOR_SCHEMES, ColorScheme, "colors", "setup_logging()")
+    template = _resolve_preset(
+        template, FORMAT_TEMPLATES, FormatTemplate, "template", "setup_logging()"
+    )
+    if file and handler is None and (not isinstance(max_files, int) or isinstance(max_files, bool)):
+        raise TypeError(
+            f"setup_logging() max_files must be a whole number of files to keep (0 keeps them "
+            f"all), got {type(max_files).__name__} {max_files!r}"
+        )
     root_logger.setLevel(level)
 
     # \\ reconfigure: release whatever a previous call installed
@@ -664,11 +697,35 @@ def setup_logging(
 
         _install_viewstore_trace()
 
-    if actions:
-        from ..state.middleware import LoggingMiddleware
-        from ..state.singleton import get_store
+    _set_action_log(actions)
 
-        store = get_store()
-        if not store.has_middleware(LoggingMiddleware):
-            action_level = actions if isinstance(actions, str) else "INFO"
-            store._add_middleware(LoggingMiddleware(level=action_level))
+
+def _set_action_log(actions: Union[bool, str]) -> None:
+    """Install, change, or remove the action log an earlier call installed.
+
+    A ``LoggingMiddleware`` installed another way (``setup_middleware()``) is the
+    bot's: it is left as it is, and none is added beside it.
+    """
+    global _action_log
+    if not actions and _action_log is None:
+        return
+    from ..state.middleware import LoggingMiddleware
+    from ..state.singleton import get_store
+
+    store = get_store()
+    ours = (
+        _action_log if _action_log is not None and _holds(store._middleware, _action_log) else None
+    )
+    _action_log = None
+    if not actions:
+        if ours is not None:
+            store._remove_middleware(ours)
+        return
+    new = LoggingMiddleware(level=actions if isinstance(actions, str) else "INFO")
+    if ours is not None:
+        store._replace_middleware(ours, new)
+    elif store.has_middleware(LoggingMiddleware):
+        return
+    else:
+        store._add_middleware(new)
+    _action_log = new

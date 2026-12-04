@@ -6,12 +6,17 @@ FileUpload) and are auto-collected by ``Modal`` at construction time.
 """
 
 import asyncio
-from unittest.mock import AsyncMock
+import datetime
+import io
+import logging
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from helpers import make_interaction
+from discord.ui import ActionRow, TextDisplay
+from helpers import make_interaction, until
 
+from cascadeui.components.base import StatefulButton
 from cascadeui.components.inputs import (
     Checkbox,
     CheckboxGroup,
@@ -22,8 +27,9 @@ from cascadeui.components.inputs import (
     _assign_submitted_value,
 )
 from cascadeui.state.singleton import get_store
-from cascadeui.testing import stub_interaction
+from cascadeui.testing import StubMessage, stub_interaction, stub_message
 from cascadeui.validation import min_length, regex
+from cascadeui.views.layout import StatefulLayoutView
 
 # // ========================================( TextInput._slug )======================================== // #
 
@@ -172,6 +178,26 @@ class TestModalViewIdWiring:
         """A real ``discord.ui.Modal`` parameter was discarded with the rest."""
         modal = Modal(title="Test", inputs=[TextInput(label="X")], custom_id="settings_modal")
         assert modal.custom_id == "settings_modal"
+
+    def test_a_custom_id_that_is_not_a_str_is_refused(self):
+        """discord.py stores a modal's id unchecked, and a submission, whose id
+        is text, was then discarded as unknown: the modal opened and its
+        submit ran nothing."""
+        with pytest.raises(TypeError, match="Modal: custom_id must be a str, got int: 5"):
+            Modal(title="Test", inputs=[TextInput(label="X")], custom_id=5)
+
+    def test_a_custom_id_over_100_characters_is_refused(self):
+        """discord.py documents the cap and does not check it, so the modal
+        constructed and opened; every builder already refused one."""
+        with pytest.raises(ValueError, match="Modal: custom_id .* is 101 characters"):
+            Modal(title="Test", inputs=[TextInput(label="X")], custom_id="x" * 101)
+        assert Modal(title="Test", inputs=[TextInput(label="X")], custom_id="x" * 100)
+
+    def test_an_empty_custom_id_is_refused(self):
+        """discord.py keeps ``""`` and sends it; Discord takes 1 to 100 characters,
+        so the modal failed to open on the click."""
+        with pytest.raises(ValueError, match="Modal custom_id is empty; Discord takes 1 to 100"):
+            Modal(title="Test", inputs=[TextInput(label="X")], custom_id="")
 
     def test_a_one_parameter_callback_is_refused(self):
         """``on_submit`` calls the handler with the collected values, always.
@@ -329,13 +355,20 @@ class TestModalAckBackstop:
         interaction = MagicMock()
         interaction.user.id = 1
         interaction.response.is_done.return_value = False
-        interaction.response.send_message = AsyncMock()
-        interaction.response.defer = AsyncMock()
+
+        def answered(*args, **kwargs):
+            interaction.response.is_done.return_value = True
+
+        interaction.response.send_message = AsyncMock(side_effect=answered)
+        interaction.response.defer = AsyncMock(side_effect=answered)
         interaction.followup.send = AsyncMock()
 
         await modal.on_submit(interaction)
 
         assert deferred_during["value"] is True
+        # The deferred submission's errors go out as a followup.
+        interaction.response.send_message.assert_not_awaited()
+        interaction.followup.send.assert_awaited_once()
 
     async def test_scheduled_task_covers_slow_interaction_check(self):
         """A slow interaction_check override is acked before the 3s wall.
@@ -390,6 +423,71 @@ class TestModalAckBackstop:
         await modal._scheduled_task(interaction, [], {})
 
         assert interaction.response.is_done()
+
+    @staticmethod
+    def _refusing_send(interaction):
+        """Refuse a second answer with InteractionResponded, as discord.py does."""
+        answer = interaction.response.send_message
+
+        async def refuse(*args, **kwargs):
+            if interaction.response.is_done():
+                raise discord.InteractionResponded(interaction)
+            return await answer(*args, **kwargs)
+
+        interaction.response.send_message = AsyncMock(side_effect=refuse)
+        return interaction
+
+    async def test_an_on_error_answer_the_timer_beat_is_reported(self, caplog):
+        """An on_error override answering through interaction.response after
+        the submission's timer acknowledged it raised InteractionResponded out
+        of the dispatch, and the log named no cause."""
+        import logging
+
+        class LateModal(Modal):
+            auto_defer_delay = 0.05
+
+            async def interaction_check(self, interaction):
+                return True
+
+            async def on_submit(self, interaction):
+                raise RuntimeError("boom")
+
+            async def on_error(self, interaction, error):
+                await until(interaction.response.is_done)
+                await interaction.response.send_message("Sorry!", ephemeral=True)
+
+        modal = LateModal(title="T", inputs=[])
+        interaction = self._refusing_send(make_interaction())
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await modal._scheduled_task(interaction, [], {})
+
+        assert any(
+            "respond()" in r.getMessage() and "LateModal" in r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and r.levelno == logging.WARNING
+        )
+
+    async def test_an_on_error_answering_twice_itself_still_raises(self):
+        """Only an answer the acknowledgement beat is caught; a second answer
+        the override made itself raises, as in discord.py."""
+
+        class TwiceModal(Modal):
+            async def interaction_check(self, interaction):
+                return True
+
+            async def on_submit(self, interaction):
+                raise RuntimeError("boom")
+
+            async def on_error(self, interaction, error):
+                await interaction.response.send_message("one", ephemeral=True)
+                await interaction.response.send_message("two", ephemeral=True)
+
+        modal = TwiceModal(title="T", inputs=[])
+        interaction = self._refusing_send(make_interaction())
+
+        with pytest.raises(discord.InteractionResponded):
+            await modal._scheduled_task(interaction, [], {})
 
     def test_negative_auto_defer_delay_rejected_at_definition(self):
         """A non-positive auto_defer_delay fails when the Modal subclass is defined."""
@@ -471,9 +569,9 @@ class TestCheckbox:
         cb = Checkbox(label="Check", validators=[v])
         assert cb.validators == [v]
 
-    def test_create_discord_component(self):
+    def test_builds_its_discord_component(self):
         cb = Checkbox(label="Check", default=True)
-        comp = cb.create_discord_component()
+        comp = cb._create_discord_component()
         assert isinstance(comp, discord.ui.Label)
         assert comp.text == "Check"
         inner = comp.component
@@ -531,14 +629,14 @@ class TestCheckboxGroup:
         cg = CheckboxGroup(label="X", options=[opt])
         assert cg.options[0] is opt
 
-    def test_create_discord_component(self):
+    def test_builds_its_discord_component(self):
         cg = CheckboxGroup(
             label="Sizes",
             options=[discord.CheckboxGroupOption(label="S", value="s")],
             min_values=1,
             max_values=3,
         )
-        comp = cg.create_discord_component()
+        comp = cg._create_discord_component()
         assert isinstance(comp, discord.ui.Label)
         assert comp.text == "Sizes"
         inner = comp.component
@@ -599,8 +697,70 @@ class TestConstructionBoundValidation:
             FileUpload(label="X", max_values=11)
 
     def test_fileupload_valid_bounds_ok(self):
-        fu = FileUpload(label="X", min_values=0, max_values=5)
+        fu = FileUpload(label="X", min_values=0, max_values=5, required=False)
         assert fu.max_values == 5
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda **kw: CheckboxGroup("Pick", options=[{"label": "a"}], **kw),
+            lambda **kw: FileUpload("Files", **kw),
+        ],
+        ids=["checkbox_group", "file_upload"],
+    )
+    def test_no_minimum_on_a_required_input_raises(self, build):
+        """Discord's reference: ``min_values`` "must be either omitted or at
+        least 1 if required is omitted or true", so the modal failed to open."""
+        with pytest.raises(ValueError, match="min_values=0 asks for no pick while required=True"):
+            build(min_values=0)
+        assert build(min_values=0, required=False).min_values == 0
+        assert build(min_values=1).min_values == 1
+
+    @pytest.mark.parametrize(
+        "component",
+        [
+            lambda **kw: discord.ui.CheckboxGroup(
+                options=[discord.CheckboxGroupOption(label="a", value="a")], **kw
+            ),
+            lambda **kw: discord.ui.FileUpload(**kw),
+            lambda **kw: discord.ui.Select(options=[discord.SelectOption(label="a")], **kw),
+        ],
+        ids=["checkbox_group", "file_upload", "select"],
+    )
+    def test_no_minimum_on_a_required_raw_input_raises(self, component):
+        """discord.py defaults these to required and sends the pair Discord refuses."""
+        with pytest.raises(ValueError, match="Modal: .* min_values=0 asks for no pick"):
+            Modal(title="T", inputs=[discord.ui.Label(text="X", component=component(min_values=0))])
+        optional = component(min_values=0, required=False)
+        assert Modal(title="T", inputs=[discord.ui.Label(text="X", component=optional)])
+
+    def test_textinput_min_length_above_max_length_raises(self):
+        with pytest.raises(ValueError, match="min_length=10 is above max_length=5"):
+            TextInput(label="X", min_length=10, max_length=5)
+        assert TextInput(label="X", min_length=5, max_length=5).min_length == 5
+
+    def test_textinput_style_that_is_not_a_text_style_raises(self):
+        """discord.py read ``.value`` off the style only when the modal opened,
+        so ``style="long"`` raised AttributeError there, naming nothing."""
+        with pytest.raises(TypeError, match="style must be a discord.TextStyle, got str"):
+            TextInput(label="Bio", style="long")
+        styled = TextInput(label="Bio", style=discord.TextStyle.paragraph)
+        assert styled._create_discord_component().component.style is discord.TextStyle.paragraph
+
+    def test_checkboxgroup_min_values_above_max_values_raises(self):
+        options = [{"label": str(n), "value": str(n)} for n in range(4)]
+        with pytest.raises(ValueError, match="min_values=3 is above max_values=2"):
+            CheckboxGroup(label="X", options=options, min_values=3, max_values=2)
+
+    def test_checkboxgroup_min_values_above_its_options_raises(self):
+        options = [{"label": "A", "value": "a"}, {"label": "B", "value": "b"}]
+        with pytest.raises(ValueError, match="min_values=3 is above its 2 options"):
+            CheckboxGroup(label="X", options=options, min_values=3)
+        assert CheckboxGroup(label="X", options=options, min_values=2).min_values == 2
+
+    def test_fileupload_min_values_above_max_values_raises(self):
+        with pytest.raises(ValueError, match="min_values=4 is above max_values=2"):
+            FileUpload(label="X", min_values=4, max_values=2)
 
     def test_statefulselect_option_cap_raises(self):
         from cascadeui.components.base import StatefulSelect
@@ -615,6 +775,34 @@ class TestConstructionBoundValidation:
         options = [discord.SelectOption(label=f"o{i}", value=str(i)) for i in range(25)]
         sel = StatefulSelect(options=options)
         assert len(sel.options) == 25
+
+    def test_statefulselect_repeated_value_raises(self):
+        """Discord refuses a select whose options share a value (50035), and the
+        refusal came after the callback that rebuilt the screen had acted."""
+        from cascadeui.components.base import StatefulSelect
+
+        options = [
+            discord.SelectOption(label="Post 666", value="a47c3a95"),
+            discord.SelectOption(label="Post 672", value="a47c3a95"),
+        ]
+        expected = "'Post 666' and 'Post 672' share the value 'a47c3a95'"
+        with pytest.raises(ValueError, match=expected):
+            StatefulSelect(options=options, max_values=2)
+
+    def test_dropdown_repeated_value_raises(self):
+        from cascadeui import Dropdown
+
+        with pytest.raises(ValueError, match="'A' and 'B' share the value 'x'"):
+            Dropdown(options=[{"label": "A", "value": "x"}, {"label": "B", "value": "x"}])
+
+    def test_statefulselect_checks_values_not_labels(self):
+        from cascadeui.components.base import StatefulSelect
+
+        options = [
+            discord.SelectOption(label="Same", value="a"),
+            discord.SelectOption(label="Same", value="b"),
+        ]
+        assert [o.value for o in StatefulSelect(options=options).options] == ["a", "b"]
 
 
 class TestRadioGroup:
@@ -657,7 +845,7 @@ class TestRadioGroup:
         assert len(rg.options) == 2
         assert isinstance(rg.options[0], discord.RadioGroupOption)
 
-    def test_create_discord_component(self):
+    def test_builds_its_discord_component(self):
         rg = RadioGroup(
             label="Mode",
             options=[
@@ -665,7 +853,7 @@ class TestRadioGroup:
                 discord.RadioGroupOption(label="Hard", value="hard"),
             ],
         )
-        comp = rg.create_discord_component()
+        comp = rg._create_discord_component()
         assert isinstance(comp, discord.ui.Label)
         assert comp.text == "Mode"
         inner = comp.component
@@ -700,9 +888,9 @@ class TestFileUpload:
         fu = FileUpload(label="X")
         assert fu.values is None
 
-    def test_create_discord_component(self):
+    def test_builds_its_discord_component(self):
         fu = FileUpload(label="Docs", min_values=1, max_values=5)
-        comp = fu.create_discord_component()
+        comp = fu._create_discord_component()
         assert isinstance(comp, discord.ui.Label)
         assert comp.text == "Docs"
         inner = comp.component
@@ -718,6 +906,38 @@ class TestFileUpload:
         assert modal._wrapped_pairs[0][0] is fu
 
 
+class TestTheOldBuildNameIsRefused:
+    """Modal builds each input through a private method, so an input class
+    defining the old public name, itself or through a mixin, is refused when
+    it is defined instead of having its override silently skipped."""
+
+    def test_an_input_defining_the_old_name_is_refused(self):
+        with pytest.raises(
+            TypeError, match=r"(?s)Shout defines create_discord_component\(\).*Label"
+        ):
+
+            class Shout(TextInput):
+                def create_discord_component(self):
+                    return super()._create_discord_component()
+
+    def test_a_mixin_defining_the_old_name_is_refused(self):
+        class Builds:
+            def create_discord_component(self):
+                return None
+
+        with pytest.raises(TypeError, match=r"Builds defines create_discord_component\(\)"):
+
+            class Picks(Builds, RadioGroup):
+                pass
+
+    def test_an_input_without_the_old_name_is_built(self):
+        class Quiet(TextInput):
+            pass
+
+        comp = Quiet(label="Name")._create_discord_component()
+        assert isinstance(comp.component, discord.ui.TextInput)
+
+
 # // ========================================( ui.Label description )======================================== // #
 
 
@@ -726,13 +946,13 @@ class TestLabelDescription:
 
     def test_text_input_description(self):
         ti = TextInput(label="Name", description="Your full name")
-        comp = ti.create_discord_component()
+        comp = ti._create_discord_component()
         assert isinstance(comp, discord.ui.Label)
         assert comp.description == "Your full name"
 
     def test_checkbox_description(self):
         cb = Checkbox(label="Agree", description="To the terms")
-        comp = cb.create_discord_component()
+        comp = cb._create_discord_component()
         assert comp.description == "To the terms"
 
     def test_checkbox_group_description(self):
@@ -741,7 +961,7 @@ class TestLabelDescription:
             description="Pick any combination",
             options=[discord.CheckboxGroupOption(label="A", value="a")],
         )
-        comp = cg.create_discord_component()
+        comp = cg._create_discord_component()
         assert comp.description == "Pick any combination"
 
     def test_radio_group_description(self):
@@ -753,17 +973,17 @@ class TestLabelDescription:
                 discord.RadioGroupOption(label="B", value="b"),
             ],
         )
-        comp = rg.create_discord_component()
+        comp = rg._create_discord_component()
         assert comp.description == "Choose one"
 
     def test_file_upload_description(self):
         fu = FileUpload(label="Docs", description="PDF or DOCX only")
-        comp = fu.create_discord_component()
+        comp = fu._create_discord_component()
         assert comp.description == "PDF or DOCX only"
 
     def test_description_default_is_none(self):
         ti = TextInput(label="Name")
-        comp = ti.create_discord_component()
+        comp = ti._create_discord_component()
         assert comp.description is None
 
 
@@ -1003,9 +1223,10 @@ class TestStubInteraction:
     """``submit()`` asks for a double; ``cascadeui.testing`` supplies it.
 
     Left to build one, a consumer both over-builds and under-builds: the
-    surface actually read is three attributes, while the part that cannot
-    be reached by measurement is which half answers a rejection, since
-    that depends on whether an ack backstop had already fired.
+    surface the library reads is checked against the double below, while
+    the part that cannot be reached by measurement is which half answers a
+    rejection, since that depends on whether an ack backstop had already
+    fired.
     """
 
     @staticmethod
@@ -1049,10 +1270,79 @@ class TestStubInteraction:
     async def test_opening_a_modal_counts_as_answered(self):
         """It spends the response slot, so the seam has answered."""
         interaction = stub_interaction()
-        await interaction.response.send_modal(object())
+        await interaction.response.send_modal(discord.ui.Modal(title="Form"))
 
         assert interaction.response.is_done() is True
         assert interaction.answered is True
+
+    async def test_a_modal_that_is_not_one_is_refused_as_discord_py_refuses_it(self):
+        """discord.py builds the payload with ``to_dict()`` before the request;
+        the double recorded anything it was given."""
+        interaction = stub_interaction()
+
+        with pytest.raises(AttributeError, match="to_dict"):
+            await interaction.response.send_modal("not a modal")
+
+        assert interaction.modals == []
+        assert interaction.response.is_done() is False
+
+    async def test_an_answered_interaction_reports_that_before_the_modal(self):
+        # discord.py checks the slot before it builds the payload.
+        interaction = stub_interaction()
+        await interaction.response.send_message("first")
+
+        with pytest.raises(discord.InteractionResponded):
+            await interaction.response.send_modal("not a modal")
+
+    @pytest.mark.parametrize(
+        "kind, thinking, expected",
+        [
+            ("modal_submit", False, "deferred_message_update"),
+            ("component", False, "deferred_message_update"),
+            ("modal_submit", True, "deferred_channel_message"),
+            ("application_command", False, "deferred_channel_message"),
+        ],
+    )
+    async def test_a_defer_records_the_type_discord_py_records(self, kind, thinking, expected):
+        """A component or modal defer recorded a channel message, which
+        discord.py sends only for a command or a defer with thinking=True."""
+        interaction = stub_interaction()
+        interaction.type = getattr(discord.InteractionType, kind)
+
+        await interaction.response.defer(thinking=thinking)
+
+        assert interaction.response.type is getattr(discord.InteractionResponseType, expected)
+        assert interaction.deferred is True
+
+    async def test_a_defer_of_any_other_type_sends_nothing(self):
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.autocomplete
+
+        await interaction.response.defer()
+
+        assert interaction.response.is_done() is False
+        assert interaction.response.type is None
+
+    @pytest.mark.parametrize("kind", ["application_command", "autocomplete"])
+    async def test_an_edit_outside_a_component_or_modal_sends_nothing(self, kind):
+        """discord.py edits only through a component or modal answer; the
+        double claimed the slot and recorded the edit for any type."""
+        interaction = stub_interaction()
+        interaction.type = getattr(discord.InteractionType, kind)
+
+        await interaction.response.edit_message(content="x")
+
+        assert interaction.response.is_done() is False
+        assert interaction.edits == []
+
+    async def test_an_edit_of_a_component_answer_is_recorded(self):
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.component
+
+        await interaction.response.edit_message(content="x")
+
+        assert interaction.response.type is discord.InteractionResponseType.message_update
+        assert interaction.edits == [{"content": "x"}]
 
     async def test_the_response_slot_reports_itself_spent(self):
         """A library path that checks before answering sees a real slot."""
@@ -1062,6 +1352,552 @@ class TestStubInteraction:
         await self._modal().submit(interaction, {"Name": "ab"})
 
         assert interaction.response.is_done() is True
+
+    async def test_a_view_built_with_it_takes_its_user_and_guild(self):
+        """``__init__`` read ``interaction.guild``, which the double did not
+        carry, so a view could not be built with one."""
+        from cascadeui.views.view import StatefulView
+
+        view = StatefulView(interaction=stub_interaction(user_id=7, guild_id=9))
+        in_dm = StatefulView(interaction=stub_interaction(user_id=7, guild_id=None))
+
+        assert (view.user_id, view.guild_id) == (7, 9)
+        assert (in_dm.user_id, in_dm.guild_id) == (7, None)
+
+    async def test_a_view_refreshed_during_a_submission_renders(self):
+        """A callback that refreshed the view its modal came from failed on
+        the interaction's ``type``, which the double did not carry."""
+        from cascadeui import RenderOutcome
+        from cascadeui.views.view import StatefulView
+
+        outcomes = []
+
+        async def on_submitted(interaction, values):
+            outcomes.append(await view.refresh(embed=discord.Embed(title="Saved")))
+
+        view = StatefulView(interaction=make_interaction())
+        await view.send()
+        view._message.edit = AsyncMock(return_value=view._message)
+        modal = Modal(title="V", inputs=[TextInput(label="Name")], callback=on_submitted)
+        await view.open_modal(make_interaction(), modal)
+
+        assert await modal.submit(stub_interaction(), {"Name": "Kael"}) is True
+
+        assert outcomes == [RenderOutcome.RENDERED]
+        assert view._message.edit.await_args.kwargs["embed"].title == "Saved"
+
+    async def test_each_send_keeps_its_keywords(self):
+        """Only the content was kept, so a test could not see the files,
+        view, or ``ephemeral`` a reply carried, through either half."""
+        interaction = stub_interaction()
+        chart = discord.File(io.BytesIO(b"png"), filename="chart.png")
+        panel = object()
+
+        await interaction.response.send_message("Full Record", files=[chart], ephemeral=True)
+        await interaction.followup.send("More", view=panel)
+
+        assert interaction.replies == ["Full Record", "More"]
+        assert interaction.sends == [
+            {"content": "Full Record", "files": [chart], "ephemeral": True},
+            {"content": "More", "view": panel},
+        ]
+
+    async def test_a_reply_with_no_text_is_an_empty_reply_and_a_none_send(self):
+        """``respond()`` passes ``content=None`` for an embed alone, which
+        ``replies`` kept as ``None``, so ``"x" in reply`` over the list raised."""
+        interaction = stub_interaction()
+        card = discord.Embed(title="Card")
+
+        await interaction.response.send_message(embed=card)
+        await interaction.followup.send(None, embed=card)
+        await interaction.followup.send(embed=card)
+
+        assert interaction.replies == ["", "", ""]
+        assert interaction.sends == [{"content": None, "embed": card}] * 3
+
+    async def test_each_defer_keeps_its_keywords(self):
+        interaction = stub_interaction()
+
+        await interaction.response.defer(thinking=True, ephemeral=True)
+
+        assert interaction.defers == [{"thinking": True, "ephemeral": True}]
+        assert interaction.deferred is True
+
+    async def test_a_defer_that_sends_nothing_records_nothing(self):
+        """discord.py answers nothing for an interaction type that takes no
+        defer, so the double leaves the slot open and keeps no record."""
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.ping
+
+        await interaction.response.defer()
+
+        assert interaction.defers == []
+        assert interaction.response.is_done() is False
+
+    async def test_an_edit_spends_the_slot_and_is_recorded(self):
+        interaction = stub_interaction()
+        await interaction.response.edit_message(content="x")
+
+        assert interaction.edits == [{"content": "x"}]
+        assert interaction.response.type is discord.InteractionResponseType.message_update
+        assert interaction.answered is True
+        with pytest.raises(discord.InteractionResponded):
+            await interaction.response.defer()
+
+    @pytest.mark.parametrize(
+        "call, says",
+        [
+            (lambda i: i.response.defer(True), "too many positional arguments"),
+            (lambda i: i.response.defer(epheremal=True), "keyword argument 'epheremal'"),
+            (lambda i: i.response.send_message("x", ephemral=True), "keyword argument 'ephemral'"),
+            (lambda i: i.response.edit_message(conten="x"), "keyword argument 'conten'"),
+            (lambda i: i.followup.send("x", delete_after=5), "keyword argument 'delete_after'"),
+            (lambda i: i.edit_original_response(conten="x"), "keyword argument 'conten'"),
+            (lambda i: i.response.send_modal(modal=object()), "positional-only arguments"),
+        ],
+        ids=[
+            "defer-positional",
+            "defer-typo",
+            "send-typo",
+            "edit-typo",
+            "followup",
+            "original",
+            "modal-keyword",
+        ],
+    )
+    async def test_a_call_discord_py_refuses_by_signature_raises(self, call, says):
+        """The double took any keyword, so a test passed over a call that
+        raises in production before a request is made, and the reply never
+        went out (``delete_after`` is a response keyword, not a followup's)."""
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.component
+        interaction.message = object()
+
+        with pytest.raises(TypeError, match=says):
+            await call(interaction)
+
+        assert (interaction.sends, interaction.edits, interaction.defers) == ([], [], [])
+        assert interaction.modals == []
+        assert interaction.response.is_done() is False
+
+    @pytest.mark.parametrize(
+        "call, error, says",
+        [
+            (
+                lambda i, e, f: i.response.send_message(embed=e, embeds=[e]),
+                TypeError,
+                "Cannot mix embed and embeds",
+            ),
+            (
+                lambda i, e, f: i.response.send_message(embeds=[e] * 11),
+                ValueError,
+                "embeds has a maximum of 10",
+            ),
+            (
+                lambda i, e, f: i.response.send_message(file=f, files=[f]),
+                TypeError,
+                "Cannot mix file and files",
+            ),
+            (
+                lambda i, e, f: i.response.edit_message(embed=e, embeds=[e]),
+                TypeError,
+                "Cannot mix embed and embeds",
+            ),
+            (
+                lambda i, e, f: i.followup.send(embed=e, embeds=[e]),
+                TypeError,
+                "Cannot mix embed and embeds",
+            ),
+        ],
+        ids=["send-embeds", "send-eleven", "send-files", "edit-embeds", "followup-embeds"],
+    )
+    async def test_a_message_discord_py_refuses_raises(self, call, error, says):
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.component
+        embed = discord.Embed(title="x")
+        file = discord.File(io.BytesIO(b"x"), filename="x.txt")
+
+        with pytest.raises(error, match=says):
+            await call(interaction, embed, file)
+
+        assert (interaction.sends, interaction.edits) == ([], [])
+
+    async def test_a_call_discord_py_takes_is_recorded(self):
+        interaction = stub_interaction()
+        embed = discord.Embed(title="x")
+
+        await interaction.response.send_message("x", ephemeral=True, embed=embed)
+        await interaction.followup.send("y", embeds=[embed], wait=True)
+
+        assert interaction.replies == ["x", "y"]
+
+    async def test_a_keyword_given_as_missing_counts_as_left_out(self):
+        """discord.py's own callers pass ``MISSING`` for each keyword they were
+        not given (``commands.Context.send`` passes every one), and discord.py
+        reads it as absent. Counted as given, ``file=MISSING, files=MISSING``
+        was refused as a mix."""
+        missing = discord.utils.MISSING
+        unset = dict(embed=missing, embeds=missing, file=missing, files=missing, view=missing)
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.component
+        interaction.message = stub_message()
+
+        await interaction.response.send_message("x", **unset)
+        await interaction.followup.send(missing, **unset)
+        # An edit takes attachments, not file or files, as discord.py's does.
+        await interaction.edit_original_response(
+            content="z", embed=missing, embeds=missing, view=missing
+        )
+
+        assert interaction.sends == [{"content": "x"}, {"content": None}]
+        assert interaction.edits == [{"content": "z"}]
+        assert interaction.followup is not None and interaction.replies == ["x", ""]
+
+    def test_it_expires_fifteen_minutes_after_it_was_created(self):
+        interaction = stub_interaction()
+
+        assert interaction.expires_at - interaction.created_at == datetime.timedelta(minutes=15)
+        assert interaction.is_expired() is False
+        interaction.created_at -= datetime.timedelta(minutes=15, seconds=1)
+        assert interaction.is_expired() is True
+
+    async def test_a_hybrid_commands_context_answers_through_it(self):
+        """A hybrid command's slash invocation gets a ``commands.Context`` whose
+        ``interaction`` is set; its ``send()`` asks ``is_expired()`` and passes
+        ``MISSING`` for every keyword it was not given. The stub had neither
+        answer, so it could not stand in there."""
+        from types import SimpleNamespace
+
+        from discord.ext import commands
+
+        bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+        interaction = stub_interaction(user_id=7)
+        interaction.type = discord.InteractionType.application_command
+        message = SimpleNamespace(
+            id=1, author=interaction.user, guild=None, channel=None, _state=bot._connection
+        )
+        ctx = commands.Context(message=message, bot=bot, view=None, interaction=interaction)
+
+        first = await ctx.send("hi", ephemeral=True)
+        second = await ctx.send("again")
+        view = StatefulLayoutView(context=ctx)
+        view.add_item(TextDisplay("Score: 0"))
+        posted = await view.send()
+
+        assert interaction.replies == ["hi", "again", ""]
+        assert first.flags.ephemeral and second is not None and not second.flags.ephemeral
+        assert view.user_id == 7 and view.message is posted
+        await view.exit()
+        await bot.close()
+
+    async def test_with_no_message_the_original_response_is_unknown(self):
+        """The double posts nothing, so there is no original response to read
+        back or edit. It answers as Discord does for a missing message, since
+        the send reads the original response back until it gets one."""
+        interaction = stub_interaction()
+
+        for call in (interaction.original_response, interaction.edit_original_response):
+            with pytest.raises(discord.NotFound) as raised:
+                await call()
+            assert raised.value.code == 10008
+
+    async def test_with_a_message_the_original_response_is_that_message(self):
+        message = object()
+        interaction = stub_interaction()
+        interaction.message = message
+
+        assert await interaction.original_response() is message
+        assert await interaction.edit_original_response(content="x") is message
+        assert interaction.edits == [{"content": "x"}]
+
+    async def test_a_view_sent_through_it_gets_the_message_its_reply_posted(self):
+        """The reply is the original response, which the send reads back."""
+        interaction = stub_interaction()
+        view = StatefulLayoutView(interaction=interaction)
+        view.add_item(TextDisplay("Score: 0"))
+
+        message = await view.send()
+
+        assert isinstance(message, StubMessage) and view.message is message
+        assert await interaction.original_response() is message
+        assert message.flags.components_v2 and not message.flags.ephemeral
+        assert [c.content for c in message.components] == ["Score: 0"]
+        await view.exit()
+
+    async def test_a_render_after_the_send_edits_the_posted_message(self):
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(TextDisplay("Score: 0"))
+        message = await view.send()
+        view.clear_items()
+        view.add_item(TextDisplay("Score: 1"))
+
+        await view.refresh()
+
+        assert [edit["view"] for edit in message.edits] == [view]
+        assert [c.content for c in message.components] == ["Score: 1"]
+        await view.exit()
+
+    async def test_a_private_send_posts_a_private_message(self):
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(TextDisplay("Only you"))
+
+        message = await view.send(ephemeral=True)
+
+        assert message.flags.ephemeral
+        await view.exit()
+
+    async def test_each_reply_returns_the_message_it_posted(self):
+        """The response slot's reply and the followup after it, as respond() sends them."""
+        from cascadeui.utils.responses import respond_safe
+
+        interaction = stub_interaction()
+
+        first = await respond_safe(interaction, "One")
+        second = await respond_safe(interaction, "Two")
+
+        assert (first.content, second.content) == ("One", "Two")
+        assert first.id != second.id
+        assert await interaction.original_response() is first
+
+    async def test_the_first_followup_after_a_deferred_reply_is_the_original_response(self):
+        # Discord puts it in place of the "thinking" message, which keeps the
+        # defer's visibility.
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.application_command
+        await interaction.response.defer(ephemeral=True)
+        posted = await interaction.followup.send("done", wait=True)
+        assert await interaction.original_response() is posted
+        assert posted.flags.ephemeral is True
+        later = await interaction.followup.send("more", wait=True, ephemeral=False)
+        assert later is not posted and await interaction.original_response() is posted
+
+    async def test_a_reply_after_the_thinking_message_is_deleted_posts_as_it_asked(self):
+        """The stub had no thinking message, so a private reply after the
+        library's public defer was posted publicly, where Discord posts it
+        privately once the library has deleted that message."""
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.application_command
+        await interaction.response.defer()
+        thinking = await interaction.original_response()
+        assert thinking.flags.loading is True and thinking.flags.ephemeral is False
+
+        await interaction.delete_original_response()
+        posted = await interaction.followup.send("Only you", wait=True, ephemeral=True)
+
+        assert posted.flags.ephemeral is True
+        with pytest.raises(discord.NotFound):
+            await interaction.original_response()
+
+    async def test_the_library_answers_a_private_refusal_privately_after_its_own_defer(self):
+        from cascadeui.utils.responses import _note_loading_shown, respond_safe
+
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.application_command
+        await interaction.response.defer()
+        _note_loading_shown(interaction)
+
+        posted = await respond_safe(interaction, "Refused", ephemeral=True)
+
+        assert posted.flags.ephemeral is True and interaction.deleted is True
+
+    async def test_a_followup_returns_its_message_only_when_asked_to_wait(self):
+        interaction = stub_interaction()
+
+        assert await interaction.followup.send("Quiet") is None
+        assert (await interaction.followup.send("Kept", wait=True)).content == "Kept"
+
+    async def test_a_click_answered_with_an_update_edits_the_clicked_message(self):
+        message = stub_message()
+        click = stub_interaction()
+        click.type = discord.InteractionType.component
+        click.message = message
+
+        await click.response.edit_message(content="Picked")
+        await click.edit_original_response(content="Picked again")
+
+        assert message.edits == click.edits == [{"content": "Picked"}, {"content": "Picked again"}]
+        assert message.content == "Picked again"
+
+    def test_the_double_carries_every_attribute_the_library_reads(self):
+        """A library change that reads something new off an interaction fails
+        here rather than in a consumer's offline test.
+
+        An interaction is any expression whose last name is lowercase and ends
+        in ``interaction``, and a read through ``getattr`` / ``hasattr`` with a
+        literal name counts. A read off an attribute the double leaves as
+        ``None`` (``message``, ``guild``) is guarded by the code that makes it.
+        """
+        import ast
+        from pathlib import Path
+
+        import cascadeui
+
+        def is_interaction(node):
+            name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", None)
+            return isinstance(name, str) and name == name.lower() and name.endswith("interaction")
+
+        root = Path(cascadeui.__file__).parent
+        stub = stub_interaction()
+        missing = set()
+        for path in root.rglob("*.py"):
+            if path == root / "testing.py":
+                continue
+            where = path.relative_to(root.parent).as_posix()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call):
+                    args = node.args
+                    if (
+                        isinstance(node.func, ast.Name)
+                        and node.func.id in ("getattr", "hasattr")
+                        and len(args) >= 2
+                        and is_interaction(args[0])
+                        and isinstance(args[1], ast.Constant)
+                        and not hasattr(stub, args[1].value)
+                    ):
+                        missing.add(f"{args[1].value} at {where}:{node.lineno}")
+                if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
+                    continue
+                if is_interaction(node.value) and not hasattr(stub, node.attr):
+                    missing.add(f"{node.attr} at {where}:{node.lineno}")
+                if isinstance(node.value, ast.Attribute) and is_interaction(node.value.value):
+                    inner = getattr(stub, node.value.attr, None)
+                    if inner is not None and not hasattr(inner, node.attr):
+                        missing.add(f"{node.value.attr}.{node.attr} at {where}:{node.lineno}")
+
+        assert not missing, sorted(missing)
+
+
+class TestStubMessage:
+    async def test_an_edit_with_a_layout_view_marks_it_components_v2(self):
+        # discord.py sends a V2 view's flag with the edit, and Discord keeps it.
+        view = StatefulLayoutView(interaction=make_interaction())
+        view.add_item(TextDisplay("hi"))
+        message = stub_message()
+        assert message.flags.components_v2 is False
+        await message.edit(view=view)
+        assert message.flags.components_v2 is True
+
+    def test_it_is_a_message_in_the_channel_and_guild_given(self):
+        message = stub_message(5, 7)
+
+        assert isinstance(message, discord.Message)
+        assert (message.channel.id, message.guild.id) == (5, 7)
+        assert message.id != stub_message().id
+        assert stub_message(guild_id=None).guild is None
+
+    async def test_an_edit_keeps_what_it_leaves_out(self):
+        embed = discord.Embed(title="Board")
+        message = stub_message()
+
+        await message.edit(content="Top", embed=embed)
+        await message.edit(content="Top two")
+        assert (message.content, message.embeds) == ("Top two", [embed])
+
+        await message.edit(embed=None)
+        assert message.embeds == [] and len(message.edits) == 3
+
+    async def test_a_deleted_message_is_unknown_to_every_later_call(self):
+        message = stub_message()
+
+        await message.delete()
+
+        assert message.deleted
+        for call in (message.edit, message.delete, message.fetch):
+            with pytest.raises(discord.NotFound) as raised:
+                await call()
+            assert raised.value.code == 10008
+        assert message.edits == []
+
+    async def test_an_edit_discord_py_refuses_raises_here_too(self):
+        message = stub_message()
+
+        with pytest.raises(TypeError, match="conten"):
+            await message.edit(conten="x")
+        with pytest.raises(TypeError, match="Cannot mix embed and embeds"):
+            await message.edit(embed=discord.Embed(), embeds=[])
+        assert message.edits == []
+
+    async def test_a_view_given_one_records_its_renders(self):
+        class Scoreboard(StatefulLayoutView):
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(TextDisplay("Score: 3"))
+
+        view = Scoreboard(user_id=1, guild_id=2)
+        view.message = stub_message()
+
+        await view.reload()
+
+        assert [c.content for c in view.message.components] == ["Score: 3"]
+        assert len(view.message.edits) == 1
+
+    def test_it_carries_every_message_attribute_the_library_reads(self):
+        """A library change that reads a new message attribute fails here
+        rather than in a consumer's offline test.
+
+        A read is one off an expression whose last name is lowercase and ends
+        in ``message``, of an attribute ``discord.Message`` defines: the
+        library's ``*_message`` templates and dicts keyed by message are named
+        alike, and their ``format()`` or ``get()`` reads no message. A
+        ``getattr`` with a default is guarded by that default.
+        """
+        import ast
+        from pathlib import Path
+
+        import cascadeui
+
+        def is_message(node):
+            name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", None)
+            return isinstance(name, str) and name == name.lower() and name.endswith("message")
+
+        def lacks(name):
+            return hasattr(discord.Message, name) and not hasattr(stub, name)
+
+        root = Path(cascadeui.__file__).parent
+        stub = stub_message()
+        missing = set()
+        for path in root.rglob("*.py"):
+            if path == root / "testing.py":
+                continue
+            where = path.relative_to(root.parent).as_posix()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call):
+                    args = node.args
+                    if (
+                        isinstance(node.func, ast.Name)
+                        and node.func.id in ("getattr", "hasattr")
+                        and len(args) == 2
+                        and is_message(args[0])
+                        and isinstance(args[1], ast.Constant)
+                        and lacks(args[1].value)
+                    ):
+                        missing.add(f"{args[1].value} at {where}:{node.lineno}")
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.ctx, ast.Load)
+                    and is_message(node.value)
+                    and lacks(node.attr)
+                ):
+                    missing.add(f"{node.attr} at {where}:{node.lineno}")
+
+        assert not missing, sorted(missing)
+
+
+class TestStubClient:
+    def test_building_one_logs_no_warning(self, caplog):
+        """A suite counting WARNING records counts nothing per test client built.
+
+        discord.py's connection state warns for each client built without the
+        guilds intent. (Its once-per-process PyNaCl notice depends on what is
+        installed, not on the client, so only the state's logger is read.)
+        """
+        from cascadeui.testing import stub_client
+
+        with caplog.at_level(logging.WARNING, logger="discord.state"):
+            stub_client()
+            stub_client()
+
+        assert [r.getMessage() for r in caplog.records if r.name == "discord.state"] == []
 
 
 class TestModalSubmit:
@@ -1081,6 +1917,63 @@ class TestModalSubmit:
             seen.append(values)
 
         return Modal(title="Profile", inputs=[name], callback=on_submitted)
+
+    async def test_a_choice_left_out_keeps_the_option_marked_as_its_default(self):
+        """discord.py gives a choice no value until a submission arrives, whatever option is marked."""
+        seen = {}
+
+        async def cb(interaction, values):
+            seen.update(values)
+
+        opts = [{"label": "A", "value": "a", "default": True}, {"label": "B", "value": "b"}]
+        modal = Modal(
+            title="T",
+            inputs=[
+                RadioGroup("Radio", opts, required=False),
+                CheckboxGroup("Group", opts, required=False, min_values=0),
+            ],
+            callback=cb,
+        )
+        assert await modal.submit(stub_interaction(), {}) is True
+        assert seen == {"input_radio": "a", "input_group": ["a"]}
+
+    async def test_a_choice_an_earlier_submit_cleared_stays_cleared(self):
+        """Whether a choice was ever given a value was read off the stored
+        value, which a cleared choice shares, so the next submit refilled its
+        defaults."""
+        seen = {}
+
+        async def cb(interaction, values):
+            seen.update(values)
+
+        opts = [{"label": "A", "value": "a", "default": True}, {"label": "B", "value": "b"}]
+        modal = Modal(
+            title="T",
+            inputs=[
+                RadioGroup("Radio", opts, required=False),
+                CheckboxGroup("Group", opts, required=False, min_values=0),
+            ],
+            callback=cb,
+        )
+        assert await modal.submit(stub_interaction(), {"Radio": None, "Group": []}) is True
+        assert await modal.submit(stub_interaction(), {}) is True
+        assert seen == {"input_radio": None, "input_group": []}
+
+    async def test_a_pick_list_discord_never_sends_is_refused(self):
+        opts = [{"label": n, "value": n} for n in "abc"]
+        modal = Modal(title="T", inputs=[CheckboxGroup("Tags", opts, required=False, max_values=2)])
+        with pytest.raises(ValueError, match=r"'Tags' takes at most 2 picks, got 3"):
+            await modal.submit(stub_interaction(), {"Tags": ["a", "b", "c"]})
+        with pytest.raises(ValueError, match=r"'Tags' names an option more than once"):
+            await modal.submit(stub_interaction(), {"Tags": ["a", "a"]})
+
+    async def test_a_choice_given_a_value_no_option_has_is_refused(self):
+        opts = [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]
+        modal = Modal(title="T", inputs=[RadioGroup("Answer", opts, required=False)])
+        with pytest.raises(TypeError, match=r"'Answer' takes option values as text, got True"):
+            await modal.submit(stub_interaction(), {"Answer": True})
+        with pytest.raises(ValueError, match=r"'maybe' is not an option of 'Answer'"):
+            await modal.submit(stub_interaction(), {"Answer": "maybe"})
 
     async def test_a_rejected_value_reports_false_and_skips_the_callback(self):
         """The case the direct-callback route could not see."""
@@ -1402,7 +2295,7 @@ class TestModalSubmit:
         )
 
         offline = asyncio.create_task(modal.submit(make_interaction(), {"Name": "abcdef"}))
-        await parked.wait()
+        await asyncio.wait_for(parked.wait(), 5)
 
         # What discord.py does: fill the components, await on_submit, in
         # its own task. This submission is rejected by the validators.
@@ -1804,6 +2697,31 @@ class TestSubmissionToAClosedView:
         await modal.submit(submit, {"Name": "Kael"})
 
         assert self._sent(submit) == ["Saved."]
+
+    async def test_a_panel_sent_after_the_backstop_deferred_gets_no_notice(self):
+        """A panel the callback sends once the backstop has deferred goes out
+        as a followup, which the response type does not show, so the notice
+        went out beside it."""
+        from discord.ui import TextDisplay
+
+        from cascadeui import StatefulLayoutView
+
+        async def slow(interaction, values):
+            await until(lambda: interaction.response.is_done())
+            card = StatefulLayoutView(interaction=interaction, timeout=300)
+            card.add_item(TextDisplay("Saved."))
+            await card.send(ephemeral=True)
+
+        view, modal = await self._opened(slow)
+        modal.auto_defer_delay = 0.01
+        await view.exit()
+        submit = make_interaction()
+        submit.followup.send = AsyncMock(return_value=MagicMock(id=777))
+
+        await modal.submit(submit, {"Name": "Kael"})
+
+        assert "This session has ended." not in self._sent(submit)
+        assert submit.followup.send.await_count == 1
 
     async def test_a_callback_that_deferred_itself_is_left_to_reply(self):
         """A defer the callback makes is the prelude to its own followup, and
@@ -2275,24 +3193,90 @@ class TestModalRerenderAnswersTheSubmission:
 
 
 class TestModalDuplicateInputs:
-    """Modal rejects two inputs that derive the same custom_id."""
+    """Modal refuses two inputs that share a label, and gives every other
+    input an id of its own."""
 
     def test_same_label_raises(self):
-        with pytest.raises(ValueError, match="Duplicate modal input custom_id"):
-            Modal(title="T", inputs=[TextInput(label="Name"), TextInput(label="Name")])
-
-    def test_error_names_the_slug(self):
-        with pytest.raises(ValueError, match="input_name"):
+        with pytest.raises(ValueError, match="two inputs share the label 'Name'"):
             Modal(title="T", inputs=[TextInput(label="Name"), TextInput(label="Name")])
 
     def test_cross_type_same_label_raises(self):
         # All five wrappers share the input_{label} namespace.
-        with pytest.raises(ValueError, match="Duplicate modal input custom_id"):
+        with pytest.raises(ValueError, match="two inputs share the label 'Opt'"):
             Modal(title="T", inputs=[TextInput(label="Opt"), Checkbox(label="Opt")])
 
     def test_distinct_labels_pass(self):
         modal = Modal(title="T", inputs=[TextInput(label="Name"), TextInput(label="Email")])
         assert len(modal.inputs) == 2
+
+    @pytest.mark.parametrize(
+        "labels",
+        [
+            ("名前", "年齢", "住所"),
+            ("Имя", "Город"),
+            ("\N{VIDEO GAME}", "\N{TROPHY}"),
+            ("Name", "Name!", "name"),
+        ],
+        ids=["japanese", "russian", "emoji", "punctuation-and-case"],
+    )
+    async def test_labels_sharing_no_ascii_letters_each_get_their_own_id(self, labels):
+        # The id keeps only a label's ASCII letters and digits, so these
+        # labels all derived one id, and the modal refused a set plain
+        # discord.py accepts.
+        fields = [TextInput(label=label) for label in labels]
+        modal = Modal(title="T", inputs=fields)
+        assert len({field.custom_id for field in fields}) == len(labels)
+
+        typed = {label: f"typed into {label}" for label in labels}
+        assert await modal.submit(stub_interaction(), typed) is True
+        assert [field.value for field in fields] == [typed[label] for label in labels]
+
+    def test_the_first_input_keeps_the_id_its_label_gives(self):
+        first, second = TextInput(label="名前"), TextInput(label="年齢")
+        Modal(title="T", inputs=[first, second])
+        assert first.custom_id == "input_"
+        assert second.custom_id.startswith("input_") and second.custom_id != "input_"
+
+    def test_a_label_gives_the_same_id_on_every_build(self):
+        def build():
+            fields = [TextInput(label="名前"), TextInput(label="年齢")]
+            Modal(title="T", inputs=fields)
+            return [field.custom_id for field in fields]
+
+        assert build() == build()
+
+    def test_a_raw_item_taking_a_wrapped_inputs_id_is_refused(self):
+        raw = discord.ui.TextInput(label="Other", custom_id="input_name")
+        with pytest.raises(
+            ValueError, match="custom_id 'input_name' \\(the first is labeled 'Name'\\)"
+        ):
+            Modal(title="T", inputs=[TextInput(label="Name"), raw])
+
+    def test_a_wrapped_input_after_a_raw_item_holding_its_id_takes_its_own(self):
+        raw = discord.ui.TextInput(label="Other", custom_id="input_name")
+        field = TextInput(label="Name")
+        Modal(title="T", inputs=[raw, field])
+        assert field.custom_id not in ("input_name", "")
+
+
+class TestModalTimeout:
+    """discord.py times a modal on its timeout=, which it never checks: a
+    string failed only when the modal opened, NaN left it never timing out,
+    and a negative number ended it before the user could submit."""
+
+    @pytest.mark.parametrize(
+        "value, error",
+        [("30", TypeError), (True, TypeError), (float("nan"), ValueError), (-5, ValueError)],
+    )
+    def test_a_timeout_no_timer_can_read_is_refused(self, value, error):
+        with pytest.raises(error, match="Modal.timeout"):
+            Modal(title="T", inputs=[TextInput(label="Name")], timeout=value)
+
+    @pytest.mark.parametrize("value", [None, 0, 120, 30.5])
+    def test_a_number_or_none_is_kept(self, value):
+        modal = Modal(title="T", inputs=[TextInput(label="Name")], timeout=value)
+
+        assert modal.timeout == value
 
 
 class TestOpenModalEmptyGuard:
@@ -2306,6 +3290,458 @@ class TestOpenModalEmptyGuard:
         view = StatefulLayoutView(interaction=make_interaction())
         with pytest.raises(ValueError, match="no components"):
             await view.open_modal(make_interaction(), Modal(title="Empty", inputs=[]))
+
+
+class TestOpenModalChecksRawItems:
+    """Raw discord.py items Discord would refuse are refused before the modal opens.
+
+    discord.py stores them unchecked, and Discord answered the open with a
+    400 in front of the person who clicked.
+    """
+
+    @staticmethod
+    def _raw(*items, title="Report"):
+        modal = discord.ui.Modal(title=title)
+        for item in items:
+            modal.add_item(item)
+        return modal
+
+    @staticmethod
+    def _select(count=1, **kwargs):
+        options = [discord.SelectOption(label=f"o{i}") for i in range(count)]
+        return discord.ui.Select(options=options, **kwargs)
+
+    CASES = {
+        "label-text": (
+            lambda s: s._raw(discord.ui.Label(text="x" * 46, component=discord.ui.TextInput())),
+            "text is 46 characters",
+        ),
+        "label-text-empty": (
+            lambda s: s._raw(discord.ui.Label(text="", component=discord.ui.TextInput())),
+            "text is empty",
+        ),
+        "description": (
+            lambda s: s._raw(
+                discord.ui.Label(text="A", description="d" * 101, component=discord.ui.TextInput())
+            ),
+            "description is 101",
+        ),
+        "placeholder": (
+            lambda s: s._raw(
+                discord.ui.Label(text="A", component=discord.ui.TextInput(placeholder="p" * 101))
+            ),
+            "placeholder is 101",
+        ),
+        "value": (
+            lambda s: s._raw(
+                discord.ui.Label(text="A", component=discord.ui.TextInput(default="v" * 4001))
+            ),
+            "value is 4001",
+        ),
+        "custom_id": (
+            lambda s: s._raw(
+                discord.ui.Label(text="A", component=discord.ui.TextInput(custom_id="c" * 101))
+            ),
+            "custom_id is 101",
+        ),
+        "legacy-label": (lambda s: s._raw(discord.ui.TextInput(label="L" * 46)), "label is 46"),
+        "26-options": (
+            lambda s: s._raw(discord.ui.Label(text="A", component=s._select(26))),
+            "has 26 options",
+        ),
+        "no-options": (
+            lambda s: s._raw(discord.ui.Label(text="A", component=s._select(0))),
+            "has 0 options",
+        ),
+        "option-text": (
+            lambda s: s._raw(
+                discord.ui.Label(
+                    text="A",
+                    component=discord.ui.Select(options=[discord.SelectOption(label="l" * 101)]),
+                )
+            ),
+            "option 0: label is 101",
+        ),
+        "select-placeholder": (
+            lambda s: s._raw(
+                discord.ui.Label(text="A", component=s._select(placeholder="p" * 151))
+            ),
+            "placeholder is 151",
+        ),
+        "disabled-select": (
+            lambda s: s._raw(discord.ui.Label(text="A", component=s._select(disabled=True))),
+            "disabled select",
+        ),
+        "empty-text-display": (lambda s: s._raw(discord.ui.TextDisplay("")), "content is empty"),
+        "title": (lambda s: s._raw(discord.ui.TextDisplay("hi"), title="T" * 46), "title is 46"),
+    }
+
+    @pytest.mark.parametrize("case", list(CASES))
+    async def test_a_raw_item_discord_refuses_is_refused_before_the_open(self, case):
+        from cascadeui.utils.responses import open_modal_safe
+
+        build, message = self.CASES[case]
+        interaction = make_interaction()
+        with pytest.raises(ValueError, match=message):
+            await open_modal_safe(interaction, build(self))
+        interaction.response.send_modal.assert_not_awaited()
+
+    async def test_raw_and_library_modals_within_the_rules_open(self):
+        from cascadeui.utils.responses import open_modal_safe
+
+        raw = self._raw(
+            discord.ui.Label(text="Name", description="Yours", component=discord.ui.TextInput()),
+            discord.ui.TextDisplay("Pick one"),
+            discord.ui.Label(text="Size", component=self._select(25)),
+        )
+        library = Modal(title="Report", inputs=[TextInput(label="Name"), TextInput(label="Why")])
+        for modal in (raw, library):
+            interaction = make_interaction()
+            assert await open_modal_safe(interaction, modal) is True
+            interaction.response.send_modal.assert_awaited_once()
+
+
+class TestAModalTakesOneSubmission:
+    """discord.py stops a modal once a submission returns, a rejected one
+    included, and never stores a finished modal again: opened a second time,
+    the dialog showed and what the person sent was dropped."""
+
+    @staticmethod
+    async def _submitted(modal, value):
+        from helpers import make_interaction
+
+        interaction = make_interaction()
+        interaction.type = discord.InteractionType.modal_submit
+        payload = [
+            {"type": 18, "component": {"type": 4, "custom_id": "input_name", "value": value}}
+        ]
+        await modal._scheduled_task(interaction, payload, {})
+
+    @pytest.mark.parametrize("value", ["Ada", "A"], ids=["accepted", "rejected"])
+    async def test_a_modal_that_took_a_submission_is_refused_when_opened_again(self, value):
+        from helpers import make_interaction
+
+        from cascadeui import StatefulLayoutView, min_length
+
+        view = StatefulLayoutView(interaction=make_interaction())
+        modal = Modal(title="Rename", inputs=[TextInput("Name", validators=[min_length(2)])])
+        assert await view.open_modal(make_interaction(), modal) is True
+        await self._submitted(modal, value)
+        assert modal.is_finished() is True
+
+        reopen = make_interaction()
+        with pytest.raises(RuntimeError, match="'Rename' has already taken a submission"):
+            await view.open_modal(reopen, modal)
+        reopen.response.send_modal.assert_not_awaited()
+
+    async def test_a_modal_dismissed_without_a_submission_opens_again(self):
+        from helpers import make_interaction
+
+        from cascadeui import StatefulLayoutView
+
+        view = StatefulLayoutView(interaction=make_interaction())
+        modal = Modal(title="Rename", inputs=[TextInput("Name")])
+        assert await view.open_modal(make_interaction(), modal) is True
+        assert await view.open_modal(make_interaction(), modal) is True
+
+
+class TestASubmissionFromSomeoneElse:
+    """discord.py files a modal by its custom_id alone, so two modals opened
+    with one ``custom_id=`` left the second in its store, and the first
+    person's submission ran the second modal's callback with their values."""
+
+    @staticmethod
+    def _opened(user_id, received, custom_id="rename"):
+        name = TextInput("Name")
+
+        async def save(interaction, values):
+            received.append((user_id, interaction.user.id, name.value))
+
+        return Modal(title="Rename", inputs=[name], callback=save, custom_id=custom_id), name
+
+    @staticmethod
+    def _submission(user_id, value):
+        from helpers import make_interaction
+
+        interaction = make_interaction(user_id=user_id)
+        interaction.type = discord.InteractionType.modal_submit
+        payload = [
+            {"type": 18, "component": {"type": 4, "custom_id": "input_name", "value": value}}
+        ]
+        return interaction, payload
+
+    async def test_a_submission_reaching_a_modal_opened_for_another_is_refused(self, caplog):
+        from helpers import make_interaction
+
+        from cascadeui.utils.responses import open_modal_safe
+
+        received = []
+        first, _ = self._opened(1, received)
+        second, second_name = self._opened(2, received)
+        await open_modal_safe(make_interaction(user_id=1), first)
+        await open_modal_safe(make_interaction(user_id=2), second)
+
+        # discord.py routes the first person's submission to the second modal.
+        interaction, payload = self._submission(1, "Ada")
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            await second._scheduled_task(interaction, payload, {})
+        assert received == []
+        assert second_name.value is None
+        assert second.is_finished() is False
+        interaction.response.send_message.assert_awaited_once()
+        assert interaction.response.send_message.call_args.args[0] == (
+            Modal.stale_submission_message
+        )
+        assert "refused a submission from user 1" in caplog.text
+
+        # The person it was opened for still submits.
+        interaction, payload = self._submission(2, "Bo")
+        await second._scheduled_task(interaction, payload, {})
+        assert received == [(2, 2, "Bo")]
+
+    async def test_a_modal_opened_for_two_people_takes_either(self):
+        from helpers import make_interaction
+
+        from cascadeui.utils.responses import open_modal_safe
+
+        received = []
+        modal, _ = self._opened(1, received, custom_id=None)
+        await open_modal_safe(make_interaction(user_id=1), modal)
+        await open_modal_safe(make_interaction(user_id=2), modal)
+        interaction, payload = self._submission(1, "Ada")
+        await modal._scheduled_task(interaction, payload, {})
+        assert [entry[1:] for entry in received] == [(1, "Ada")]
+
+    async def test_a_modal_no_library_helper_opened_takes_any_submission(self):
+        received = []
+        modal, _ = self._opened(1, received)
+        interaction, payload = self._submission(7, "Ada")
+        await modal._scheduled_task(interaction, payload, {})
+        assert [entry[1:] for entry in received] == [(7, "Ada")]
+
+    async def test_a_silent_refusal_still_acknowledges(self):
+        from helpers import make_interaction
+
+        from cascadeui.utils.responses import open_modal_safe
+
+        class Quiet(Modal):
+            stale_submission_message = None
+
+        received = []
+        name = TextInput("Name")
+        modal = Quiet(title="Rename", inputs=[name], callback=lambda i, v: received.append(v))
+        await open_modal_safe(make_interaction(user_id=2), modal)
+        interaction, payload = self._submission(1, "Ada")
+        await modal._scheduled_task(interaction, payload, {})
+        assert received == []
+        interaction.response.send_message.assert_not_awaited()
+        assert interaction.response.is_done() is True
+
+
+class TestAClosedModalLeavesTheStore:
+    """Discord sends nothing when a dialog closes unsubmitted, and a modal's
+    default timeout is None, so discord.py kept every dismissed modal, with
+    its callback and the view that opened it, for the life of the process."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_record(self, monkeypatch):
+        from cascadeui.utils import responses
+
+        monkeypatch.setattr(responses, "_NEWEST_MODAL", {})
+
+    @pytest.fixture
+    def store(self):
+        from discord.ui.view import ViewStore
+
+        return ViewStore(MagicMock())
+
+    @staticmethod
+    def _opening(store, user_id):
+        """An interaction whose send_modal files the modal as discord.py does."""
+        interaction = make_interaction(user_id=user_id)
+        answered = interaction.response.send_modal.side_effect
+
+        def send_modal(modal):
+            answered(modal)
+            if not modal.is_finished():
+                store.add_view(modal)
+
+        interaction.response.send_modal.side_effect = send_modal
+        return interaction
+
+    @staticmethod
+    def _modal(kind="library", custom_id=None):
+        if kind == "raw":
+            modal = discord.ui.Modal(
+                title="Go to page", **({"custom_id": custom_id} if custom_id else {})
+            )
+            modal.add_item(discord.ui.TextInput(label="Page"))
+            return modal
+        return Modal(title="Rename", inputs=[TextInput("Name")], custom_id=custom_id)
+
+    @pytest.mark.parametrize("kind", ["library", "raw"])
+    async def test_opening_another_modal_releases_the_one_the_person_closed(self, store, kind):
+        from cascadeui.utils.responses import open_modal_safe
+
+        closed, opened = self._modal(kind), self._modal(kind)
+        assert await open_modal_safe(self._opening(store, 1), closed) is True
+        assert store._modals == {closed.custom_id: closed}
+
+        assert await open_modal_safe(self._opening(store, 1), opened) is True
+        assert store._modals == {opened.custom_id: opened}
+        # Released, not stopped: plain discord.py opens a dismissed modal again.
+        assert closed.is_finished() is False
+        assert await open_modal_safe(self._opening(store, 1), closed) is True
+        assert store._modals == {closed.custom_id: closed}
+
+    async def test_another_persons_modal_stays(self, store):
+        from cascadeui.utils.responses import open_modal_safe
+
+        first, second = self._modal(), self._modal()
+        await open_modal_safe(self._opening(store, 1), first)
+        await open_modal_safe(self._opening(store, 2), second)
+        await open_modal_safe(self._opening(store, 1), self._modal())
+        assert store._modals.get(second.custom_id) is second
+        assert first.custom_id not in store._modals
+
+    async def test_a_modal_someone_else_still_has_open_stays(self, store):
+        from cascadeui.utils.responses import open_modal_safe
+
+        shared = self._modal(custom_id="rename")
+        await open_modal_safe(self._opening(store, 1), shared)
+        await open_modal_safe(self._opening(store, 2), shared)
+
+        await open_modal_safe(self._opening(store, 1), self._modal())
+        assert store._modals.get("rename") is shared
+        await open_modal_safe(self._opening(store, 2), self._modal())
+        assert "rename" not in store._modals
+
+    async def test_a_newer_modal_with_the_same_custom_id_stays(self, store):
+        from cascadeui.utils.responses import open_modal_safe
+
+        older, newer = self._modal(custom_id="rename"), self._modal(custom_id="rename")
+        await open_modal_safe(self._opening(store, 1), older)
+        await open_modal_safe(self._opening(store, 2), newer)
+
+        # discord.py's remove_view drops whatever holds the custom_id.
+        await open_modal_safe(self._opening(store, 1), self._modal())
+        assert store._modals.get("rename") is newer
+
+    async def test_a_displaced_modal_closing_leaves_the_newer_one(self, store):
+        """discord.py drops whatever modal holds a ``custom_id``, so the modal a
+        newer one displaced removed the newer one when it stopped or timed out,
+        and the second person's submission found nothing. The newer one is filed
+        as a raw ``send_modal`` files it, so no modal the library tracks can
+        take the entry back after a wrong removal."""
+        from types import SimpleNamespace
+
+        from cascadeui.utils.responses import _store_of, open_modal_safe
+
+        get_store()._wrap_view_store(
+            SimpleNamespace(_connection=SimpleNamespace(_view_store=store))
+        )
+        older, newer = self._modal(custom_id="rename"), self._modal(custom_id="rename")
+        await open_modal_safe(self._opening(store, 1), older)
+        store.add_view(newer)
+        assert _store_of(newer) is store
+
+        older.stop()
+        assert store._modals.get("rename") is newer
+        newer.stop()
+        assert "rename" not in store._modals
+
+    async def test_a_modal_leaving_gives_its_slot_to_the_one_it_displaced(self, store):
+        """Once the newer modal was submitted or timed out, its entry was empty
+        and the first person's submission found no modal."""
+        from types import SimpleNamespace
+
+        from cascadeui.utils.responses import open_modal_safe
+
+        get_store()._wrap_view_store(
+            SimpleNamespace(_connection=SimpleNamespace(_view_store=store))
+        )
+        older, newer = self._modal(custom_id="rename"), self._modal(custom_id="rename")
+        await open_modal_safe(self._opening(store, 1), older)
+        await open_modal_safe(self._opening(store, 2), newer)
+
+        newer.stop()
+        assert store._modals.get("rename") is older
+
+    async def test_opening_a_modal_wraps_the_bots_store(self, store):
+        """A modal filed before anything wrapped the store kept discord.py's
+        removal, which drops whatever modal holds the ``custom_id``."""
+        from types import SimpleNamespace
+
+        from cascadeui.utils.responses import open_modal_safe
+
+        def opening(user_id):
+            interaction = self._opening(store, user_id)
+            interaction.client = SimpleNamespace(_connection=SimpleNamespace(_view_store=store))
+            return interaction
+
+        older, newer = self._modal(custom_id="rename"), self._modal(custom_id="rename")
+        await open_modal_safe(opening(1), older)
+        await open_modal_safe(opening(2), newer)
+
+        older.stop()
+        assert store._modals.get("rename") is newer
+
+    async def test_a_released_slot_goes_back_to_the_modal_it_displaced(self, store):
+        """Opening ``newer`` displaced ``older`` from the store; releasing
+        ``newer`` emptied the slot, and the first person's submission found no
+        modal at all."""
+        from cascadeui.utils.responses import open_modal_safe
+
+        older, newer = self._modal(custom_id="rename"), self._modal(custom_id="rename")
+        await open_modal_safe(self._opening(store, 1), older)
+        await open_modal_safe(self._opening(store, 2), newer)
+
+        await open_modal_safe(self._opening(store, 2), self._modal())
+        assert store._modals.get("rename") is older
+        await open_modal_safe(self._opening(store, 1), self._modal())
+        assert "rename" not in store._modals
+
+    async def test_the_same_modal_opened_again_stays(self, store):
+        from cascadeui.utils.responses import open_modal_safe
+
+        modal = self._modal()
+        await open_modal_safe(self._opening(store, 1), modal)
+        await open_modal_safe(self._opening(store, 1), modal)
+        assert store._modals == {modal.custom_id: modal}
+
+    async def test_a_modal_whose_open_fell_back_releases_nothing(self, store):
+        from cascadeui.utils.responses import open_modal_safe
+
+        kept = self._modal()
+        await open_modal_safe(self._opening(store, 1), kept)
+        answered = self._opening(store, 1)
+        answered.response.is_done.return_value = True
+        answered.response.type = discord.InteractionResponseType.deferred_message_update
+        assert await open_modal_safe(answered, self._modal()) is False
+        assert store._modals == {kept.custom_id: kept}
+
+    async def test_the_record_goes_with_the_modal(self, store):
+        import gc
+
+        from cascadeui.utils import responses
+        from cascadeui.utils.responses import open_modal_safe
+
+        modal = self._modal()
+        await open_modal_safe(self._opening(store, 1), modal)
+        assert 1 in responses._NEWEST_MODAL
+        modal.stop()
+        del modal
+        gc.collect()
+        assert 1 not in responses._NEWEST_MODAL
+
+    def test_discord_py_files_a_modal_where_the_release_reads_it(self, store):
+        """Pins discord.py's private shape: a release that found no ``_modals``
+        would keep every closed modal again, with nothing failing."""
+        modal = self._modal()
+        store.add_view(modal)
+        assert store._modals == {modal.custom_id: modal}
+        store.remove_view(modal)
+        assert store._modals == {}
 
 
 class TestModalRespond:
@@ -2357,6 +3793,59 @@ class TestModalTextCaps:
         with pytest.raises(ValueError, match="must not be empty"):
             TextInput("")
 
+    def test_a_placeholder_past_100_characters_is_refused(self):
+        with pytest.raises(ValueError, match="placeholder is 101 characters, over Discord's 100"):
+            TextInput("Name", placeholder="x" * 101)
+        assert TextInput("Name", placeholder="x" * 100).placeholder == "x" * 100
+
+    def test_a_default_past_4000_characters_is_refused(self):
+        with pytest.raises(ValueError, match="default is 4001 characters, over Discord's 4000"):
+            TextInput("Bio", default="x" * 4001)
+        assert len(TextInput("Bio", default="x" * 4000).default) == 4000
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda d: TextInput("F", description=d),
+            lambda d: Checkbox("F", description=d),
+            lambda d: CheckboxGroup("F", options=[{"label": "a", "value": "a"}], description=d),
+            lambda d: RadioGroup(
+                "F",
+                options=[{"label": "a", "value": "a"}, {"label": "b", "value": "b"}],
+                description=d,
+            ),
+            lambda d: FileUpload("F", description=d),
+        ],
+        ids=["TextInput", "Checkbox", "CheckboxGroup", "RadioGroup", "FileUpload"],
+    )
+    def test_a_description_past_100_characters_is_refused(self, make):
+        with pytest.raises(ValueError, match="description is 101 characters, over Discord's 100"):
+            make("x" * 101)
+        assert make("x" * 100).description == "x" * 100
+
+    @pytest.mark.parametrize("field", ["placeholder", "default", "description"])
+    def test_a_text_that_is_not_a_str_is_refused(self, field):
+        with pytest.raises(TypeError, match=f"{field} must be a str or None, got int"):
+            TextInput("Name", **{field: 5})
+
+    @pytest.mark.parametrize("cls", [CheckboxGroup, RadioGroup])
+    @pytest.mark.parametrize("field", ["label", "value", "description"])
+    def test_an_option_text_past_100_characters_is_refused(self, cls, field):
+        long = {"label": "a", "value": "a", field: "x" * 101}
+        options = [long, {"label": "b", "value": "b"}]
+        with pytest.raises(ValueError, match=f"options\\[0\\] {field} is 101 characters"):
+            cls("F", options=options)
+
+    @pytest.mark.parametrize("cls", [CheckboxGroup, RadioGroup])
+    @pytest.mark.parametrize("field", ["label", "value", "description"])
+    def test_an_option_text_that_is_not_a_str_is_refused(self, cls, field):
+        """discord.py sends an int as a JSON number, which Discord refuses when
+        the modal opens, in front of the person who clicked."""
+        bad = {"label": "a", "value": "a", field: 1}
+        options = [bad, {"label": "b", "value": "b"}]
+        with pytest.raises(TypeError, match=f"options\\[0\\] {field} must be a str, got int"):
+            cls("F", options=options)
+
 
 class TestFormEditLabelFitsTheModalTitle:
     """The grouped edit label doubles as the modal title.
@@ -2385,3 +3874,312 @@ class TestFormEditLabelFitsTheModalTitle:
 
         fields = [{"id": "n", "label": "A" * 60, "type": "text"}]
         assert _resolve_modal_edit_label("Custom", fields) == "Custom"
+
+
+# // ========================================( Option keys )======================================== // #
+
+
+class TestAnOptionKeyIsChecked:
+    """A misspelled option key was read as absent: ``"valeu"`` sent the
+    option's label as its value, so the submitted value never matched."""
+
+    @pytest.mark.parametrize("cls, count", [(CheckboxGroup, 1), (RadioGroup, 2)])
+    def test_a_misspelled_key_is_refused(self, cls, count):
+        good = [{"label": f"L{i}", "value": f"v{i}"} for i in range(count)]
+        with pytest.raises(TypeError, match=r"options\[0\] has the key 'valeu'"):
+            cls(label="Pick", options=[{"label": "Red", "valeu": "r"}, *good])
+
+    @pytest.mark.parametrize("cls", [CheckboxGroup, RadioGroup])
+    def test_every_key_it_reads_is_taken(self, cls):
+        options = [
+            {"label": "Red", "value": "r", "description": "warm", "default": False},
+            {"label": "Blue", "value": "b"},
+        ]
+        assert [o.value for o in cls(label="Pick", options=options).options] == ["r", "b"]
+
+
+# // ========================================( Modal.wait() and the click turn )======================================== // #
+
+
+class TestModalWaitGivesUpTheClickTurn:
+    """A callback awaiting a library modal's ``wait()`` lets other clicks on its view run.
+
+    Discord sends nothing when a person closes a dialog, so a dismissed
+    modal's ``wait()`` never returns, and holding the view's click turn
+    through it stopped every later click on the view, for everyone.
+    """
+
+    @staticmethod
+    async def _waits(view, interaction):
+        view.modal = Modal(title="Name", inputs=[TextInput(label="Name")])
+        await view.open_modal(interaction, view.modal)
+        await view.modal.wait()
+        view.events.append(("edit done", view._interaction_lock.locked()))
+
+    @staticmethod
+    async def _waits_with_a_quiet_refresh(view, interaction):
+        async def refresh_only(submission, values):
+            await view.refresh()
+
+        view.modal = Modal(title="Name", inputs=[TextInput(label="Name")], callback=refresh_only)
+        await view.open_modal(interaction, view.modal)
+        await view.modal.wait()
+        view.events.append(("edit done", view._interaction_lock.locked()))
+
+    @staticmethod
+    async def _waits_in_a_task(view, interaction):
+        view.modal = Modal(title="Name", inputs=[TextInput(label="Name")])
+        await view.open_modal(interaction, view.modal)
+        view.waiter = asyncio.ensure_future(view.modal.wait())
+        await view.release.wait()
+        view.events.append("edit done")
+
+    async def _sent(self, edit, *, hold_count=False):
+        class Panel(StatefulLayoutView):
+            owner_only = False
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.events, self.release, self.modal = [], asyncio.Event(), None
+                self.add_item(TextDisplay("panel"))
+                self.edit = StatefulButton(label="Edit", custom_id="edit", callback=self.on_edit)
+                self.count = StatefulButton(
+                    label="Count", custom_id="count", callback=self.on_count
+                )
+                self.add_item(ActionRow(self.edit, self.count))
+
+            async def on_edit(self, interaction):
+                await edit(self, interaction)
+
+            async def on_count(self, interaction):
+                self.events.append(("count", interaction.user.id))
+                if hold_count:
+                    await self.release.wait()
+
+        view = Panel(interaction=make_interaction(user_id=1))
+        await view.send()
+        return view
+
+    @staticmethod
+    def _click(view, item, user):
+        interaction = make_interaction(user_id=user, message=view._message)
+        return interaction, asyncio.ensure_future(view._scheduled_task(item, interaction))
+
+    @staticmethod
+    async def _given_up(view, interaction):
+        await until(
+            lambda: interaction.response.send_modal.await_count == 1
+            and not view._interaction_lock.locked()
+        )
+
+    async def test_another_click_runs_while_a_callback_waits_on_a_modal(self):
+        view = await self._sent(self._waits)
+        opening, first = self._click(view, view.edit, 1)
+        await until(lambda: opening.response.send_modal.await_count == 1)
+        _, second = self._click(view, view.count, 2)
+
+        await until(lambda: ("count", 2) in view.events)
+
+        assert not first.done()
+        view.modal.stop()
+        await asyncio.gather(first, second)
+        assert view.events == [("count", 2), ("edit done", True)]
+
+    async def test_a_dismissed_dialog_stops_counting_as_paused_when_its_click_expires(self):
+        """Past the opening click's fifteen minutes its code can answer nothing."""
+        import datetime
+
+        view = await self._sent(self._waits)
+        opening = make_interaction(user_id=1, message=view._message)
+        opening.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=899.8)
+        first = asyncio.ensure_future(view._scheduled_task(view.edit, opening))
+        await self._given_up(view, opening)
+        assert len(view._paused_turns) == 1
+        try:
+            await until(lambda: not view._paused_turns, timeout=3)
+            assert not first.done()
+        finally:
+            view.modal.stop()
+            await first
+
+    async def test_a_click_that_retimes_the_view_leaves_the_dialogs_expiry(self):
+        """Each click re-timing a Continue cancels the view's timers; the expiry is not one."""
+        import datetime
+
+        view = await self._sent(self._waits)
+        opening = make_interaction(user_id=1, message=view._message)
+        opening.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=899.8)
+        first = asyncio.ensure_future(view._scheduled_task(view.edit, opening))
+        await self._given_up(view, opening)
+        view.task_manager._cancel_timers(view.id)
+        try:
+            await until(lambda: not view._paused_turns, timeout=3)
+        finally:
+            view.modal.stop()
+            await first
+
+    async def test_a_dialog_the_person_replaced_stops_counting_as_paused(self):
+        """Opening another dialog closes the first, so its click no longer holds answers back."""
+        from cascadeui.utils.responses import _note_modal_shown
+
+        view = await self._sent(self._waits)
+        opening, first = self._click(view, view.edit, 1)
+        await self._given_up(view, opening)
+        assert len(view._paused_turns) == 1
+
+        _note_modal_shown(Modal(title="Other", inputs=[TextInput(label="Other")]), 1)
+
+        try:
+            assert view._paused_turns == set()
+            assert not first.done()
+        finally:
+            view.modal.stop()
+            await first
+
+    async def test_the_code_after_wait_takes_its_turn_after_a_click_running(self):
+        view = await self._sent(self._waits, hold_count=True)
+        opening, first = self._click(view, view.edit, 1)
+        await self._given_up(view, opening)
+        _, second = self._click(view, view.count, 2)
+        await until(lambda: ("count", 2) in view.events)
+
+        view.modal.stop()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert view.events == [("count", 2)]
+        view.release.set()
+        await asyncio.gather(first, second)
+
+        assert view.events == [("count", 2), ("edit done", True)]
+
+    async def test_a_wait_cancelled_while_given_up_leaves_another_clicks_turn(self):
+        """The cancelled click's exit releases nothing: the lock is the other click's."""
+        view = await self._sent(self._waits, hold_count=True)
+        opening, first = self._click(view, view.edit, 1)
+        await self._given_up(view, opening)
+        _, second = self._click(view, view.count, 2)
+        await until(lambda: ("count", 2) in view.events)
+
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+        assert view._interaction_lock.locked()
+        view.release.set()
+        await second
+        assert not view._interaction_lock.locked() and view._active_turn is None
+        _, third = self._click(view, view.count, 3)
+        await third
+        assert ("count", 3) in view.events
+
+    async def test_a_submission_sends_no_skipped_render_while_its_opener_waits(self):
+        """The opener's callback is paused, not finished, so the render its
+        submission skipped is not sent under it, as while it held the turn."""
+        view = await self._sent(self._waits_with_a_quiet_refresh)
+        opening, first = self._click(view, view.edit, 1)
+        await self._given_up(view, opening)
+        submit = make_interaction(user_id=1, message=view._message)
+        submit.type = discord.InteractionType.modal_submit
+
+        await view.modal.submit(submit, {"Name": "Ada"})
+        view.modal.stop()
+        await first
+
+        submit.response.edit_message.assert_not_awaited()
+        assert view.events == [("edit done", True)]
+
+    async def test_a_wait_in_a_task_the_callback_started_keeps_the_turn(self):
+        """The click's own code is still running, so its turn is not given up."""
+        view = await self._sent(self._waits_in_a_task)
+        _, first = self._click(view, view.edit, 1)
+        await until(lambda: hasattr(view, "waiter"))
+        _, second = self._click(view, view.count, 2)
+
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert ("count", 2) not in view.events
+
+        view.release.set()
+        view.modal.stop()
+        await asyncio.gather(first, second, view.waiter)
+        assert view.events == ["edit done", ("count", 2)]
+
+
+class TestADefaultOutsideItsLengthBounds:
+    """Discord refused a modal whose text input's prefilled text was longer than max_length,
+    or shorter than min_length, when it opened. An empty default is not sent at all."""
+
+    def test_a_default_longer_than_max_length_is_refused(self):
+        with pytest.raises(ValueError, match="8 characters, longer than max_length=5"):
+            TextInput("Name", default="abcdefgh", max_length=5)
+
+    def test_a_default_shorter_than_min_length_is_refused(self):
+        with pytest.raises(ValueError, match="2 characters, shorter than min_length=5"):
+            TextInput("Name", default="ab", min_length=5)
+
+    def test_one_character_is_counted_in_the_singular(self):
+        with pytest.raises(ValueError, match="default is 1 character, shorter than min_length=3"):
+            TextInput("Name", default="a", min_length=3)
+
+    def test_an_empty_default_passes(self):
+        TextInput("Name", default="", min_length=5)
+
+    def test_a_default_within_the_bounds_passes(self):
+        TextInput("Name", default="abcde", min_length=5, max_length=5)
+
+    async def test_a_raw_input_is_refused_before_the_modal_opens(self):
+        from cascadeui.utils.responses import open_modal_safe
+
+        modal = discord.ui.Modal(title="Raw")
+        modal.add_item(discord.ui.TextInput(label="Name", max_length=5, default="abcdefgh"))
+        interaction = stub_interaction()
+        with pytest.raises(ValueError, match="longer than max_length=5"):
+            await open_modal_safe(interaction, modal)
+        assert interaction.modals == []
+
+
+class TestARawModalSelectOptionEmoji:
+    """A select in a modal sends its options' emoji as a message's select does."""
+
+    async def test_a_word_emoji_is_refused_before_the_modal_opens(self):
+        from cascadeui.utils.responses import open_modal_safe
+
+        select = discord.ui.Select(
+            options=[discord.SelectOption(label="Red", value="r", emoji="fire")]
+        )
+        modal = discord.ui.Modal(title="Raw")
+        modal.add_item(discord.ui.Label(text="Pick", component=select))
+        interaction = stub_interaction()
+        with pytest.raises(ValueError, match="emoji 'fire' is a word"):
+            await open_modal_safe(interaction, modal)
+        assert interaction.modals == []
+
+
+class TestARawModalWithANonStrCustomId:
+    """discord.py files a modal under its custom_id and looks a submission up by Discord's
+    string, so a modal given an int opened and its submission never arrived."""
+
+    async def test_open_modal_refuses_it_before_it_opens(self):
+        from cascadeui.utils.responses import open_modal_safe
+
+        modal = discord.ui.Modal(title="Raw", custom_id=5)
+        modal.add_item(discord.ui.TextInput(label="Name"))
+        interaction = stub_interaction()
+        with pytest.raises(TypeError, match="custom_id must be a str, got int"):
+            await open_modal_safe(interaction, modal)
+        assert interaction.modals == []
+
+
+class TestAModalAnsweringAModal:
+    """Discord accepts a modal opened in answer to a modal's submission (both open)."""
+
+    async def test_open_modal_opens_one_from_a_submission_with_no_message(self):
+        from cascadeui.utils.responses import open_modal_safe
+
+        interaction = stub_interaction()
+        assert interaction.type is discord.InteractionType.modal_submit
+        assert interaction.message is None
+        second = discord.ui.Modal(title="Second")
+        second.add_item(discord.ui.TextInput(label="More"))
+        assert await open_modal_safe(interaction, second) is True
+        assert interaction.modals == [second]

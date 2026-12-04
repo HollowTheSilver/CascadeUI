@@ -3,7 +3,8 @@
 
 from typing import Any, Dict, Iterable, List, Optional
 
-from .types import ComponentId, GuildId, SessionId, UserId, ViewId
+from ..utils.coercion import _id_of
+from .types import ComponentId, GuildId, ScopedData, SessionId, UserId, ViewId
 
 # Type alias for action payloads
 ActionPayload = Dict[str, Any]
@@ -170,6 +171,16 @@ class ActionCreators:
         return {"deleted": deleted, "cutoff": cutoff, "slots": list(slots)}
 
     @staticmethod
+    def application_slots_reloaded(slots: Iterable[str]) -> ActionPayload:
+        """Create an APPLICATION_SLOTS_RELOADED action payload.
+
+        Fires after the persistence manager reads saved slots another process
+        changed or removed. ``slots`` names the slots it changed in the running
+        bot, which happens before the action is dispatched.
+        """
+        return {"slots": list(slots)}
+
+    @staticmethod
     def registry_pruned(
         deleted: int,
         reason: str,
@@ -206,7 +217,7 @@ class ActionCreators:
     def scoped_update(
         scope: str,
         identifiers: Dict[str, Any],
-        data: Dict[str, Any],
+        data: ScopedData,
         *,
         slot_name: str = "scoped",
     ) -> ActionPayload:
@@ -220,6 +231,14 @@ class ActionCreators:
             "user_guild" -> {"user_id": ..., "guild_id": ...}
             "global"     -> {}
 
+        An identifier given as an object with an integer ``.id`` (a
+        ``Member``, a ``Guild``) is carried as that id, so the payload
+        names the scope the way the key it builds does.
+
+        ``data`` is a dict of the keys to change, or a function that takes
+        a copy of the slice's current value and returns that dict; the
+        reducer calls it.
+
         ``slot_name`` routes the write to a named bucket under
         ``state["application"]``. Defaults to the shared ``"scoped"``
         bucket so generic callers keep working; views with a
@@ -228,7 +247,7 @@ class ActionCreators:
         """
         return {
             "scope": scope,
-            "identifiers": identifiers,
+            "identifiers": {name: _id_of(value) for name, value in identifiers.items()},
             "data": data,
             "slot_name": slot_name,
         }

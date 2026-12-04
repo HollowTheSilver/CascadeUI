@@ -3,7 +3,9 @@
 
 import asyncio
 import contextvars
+import hashlib
 import logging
+import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import discord
@@ -11,20 +13,39 @@ from discord import CheckboxGroupOption, Interaction, RadioGroupOption, TextStyl
 from discord.ui.select import BaseSelect
 
 from ..state.store import _CURRENT_INTERACTION
+from ..utils.guards import (
+    _CUSTOM_ID_MAX_CHARS,
+    _INPUT_HINT_MAX_CHARS,
+    _MODAL_TEXT_MAX_CHARS,
+    _OPTION_TEXT_MAX_CHARS,
+    _TEXT_INPUT_MAX_CHARS,
+    _check_custom_id_length,
+    _check_default_length,
+    _checked_timeout,
+    _refuse_misspelled_keys,
+)
 from ..utils.hooks import await_maybe
+from ..utils.overrides import check_private_names
 from ..utils.responses import (
+    DISCORD_CALL_ERRORS,
+    _answer_pick,
+    _answered_on_screen,
     _collect_replies,
     _collect_skipped_answers,
     _collect_stalled_renders,
+    _owing_pick,
+    _token_expiry,
     ack_backstop,
     answer_with_skipped_render,
+    describe_discord_error,
     respond_safe,
     ship_stalled_renders,
     trailing_ack,
     validate_ack_delay,
 )
 from ..utils.strings import slugify
-from ..validation import validate_fields
+from ..utils.tasks import _destroyed
+from ..validation import _check_validators, validate_fields
 from .base import StatefulComponent, require_value_callback
 
 logger = logging.getLogger(__name__)
@@ -53,12 +74,6 @@ def _validate_range(owner: str, name: str, value: Optional[int], lo: int, hi: in
         raise ValueError(f"{owner} {name}={value} is out of range; Discord accepts {lo}-{hi}.")
 
 
-# Discord caps a modal title and each input label at 45 characters, and
-# rejects an empty one. discord.py stores both unchecked, so a label built
-# from a schema field or a record name fails only when the modal opens.
-_MODAL_TEXT_MAX = 45
-
-
 def _validate_text(owner: str, name: str, value: str) -> None:
     """Reject a modal title or label Discord will not accept.
 
@@ -69,11 +84,68 @@ def _validate_text(owner: str, name: str, value: str) -> None:
         raise TypeError(f"{owner} {name} must be a str, got {type(value).__name__}: {value!r}")
     if not value:
         raise ValueError(f"{owner} {name} must not be empty; Discord rejects a blank {name}.")
-    if len(value) > _MODAL_TEXT_MAX:
+    if len(value) > _MODAL_TEXT_MAX_CHARS:
         raise ValueError(
             f"{owner} {name} is {len(value)} characters, over Discord's "
-            f"{_MODAL_TEXT_MAX}-character cap. Shorten it, or move the detail "
+            f"{_MODAL_TEXT_MAX_CHARS}-character cap. Shorten it, or move the detail "
             f"into the placeholder or description."
+        )
+
+
+def _validate_optional_text(owner: str, name: str, value: Optional[str], cap: int) -> None:
+    """Reject an optional text set past Discord's cap; ``None`` is left alone.
+
+    discord.py stores these unchecked, and Discord refuses the modal when it
+    opens, in front of the person who clicked.
+    """
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise TypeError(
+            f"{owner} {name} must be a str or None, got {type(value).__name__}: {value!r}"
+        )
+    if len(value) > cap:
+        raise ValueError(
+            f"{owner} {name} is {len(value)} characters, over Discord's {cap}-character cap."
+        )
+
+
+def _validate_option_texts(owner: str, options: list) -> None:
+    """Reject an option whose label, value, or description is not text or is past Discord's cap.
+
+    discord.py sends an int value as a JSON number, which Discord refuses when
+    the modal opens, in front of the person who clicked.
+    """
+    for index, option in enumerate(options):
+        for name in ("label", "value", "description"):
+            text = getattr(option, name, None)
+            if text is not None and not isinstance(text, str):
+                raise TypeError(
+                    f"{owner} options[{index}] {name} must be a str, got "
+                    f"{type(text).__name__}: {text!r}"
+                )
+            if isinstance(text, str) and len(text) > _OPTION_TEXT_MAX_CHARS:
+                raise ValueError(
+                    f"{owner} options[{index}] {name} is {len(text)} characters, over "
+                    f"Discord's {_OPTION_TEXT_MAX_CHARS}-character cap."
+                )
+
+
+def _validate_bound_order(owner: str, low_name: str, low, high_name: str, high) -> None:
+    """Reject a minimum above its maximum, which no answer can meet."""
+    if low is not None and high is not None and low > high:
+        raise ValueError(
+            f"{owner} {low_name}={low} is above {high_name}={high}, so no answer can meet both."
+        )
+
+
+def _validate_required_minimum(owner: str, required: bool, min_values: Optional[int]) -> None:
+    """Reject ``min_values=0`` on a required input, a pair Discord refuses when the modal opens."""
+    if min_values == 0 and required:
+        raise ValueError(
+            f"{owner} min_values=0 asks for no pick while required=True, a pair Discord "
+            f"refuses when the modal opens.\n  Fix: pass required=False to let the person "
+            f"leave it empty, or set min_values to 1 or more."
         )
 
 
@@ -127,11 +199,25 @@ class TextInput(StatefulComponent):
         self.required = required
         self.min_length = min_length
         self.max_length = max_length
-        _validate_text(f"TextInput {label!r}", "label", label)
-        _validate_range(f"TextInput {label!r}", "min_length", min_length, 0, 4000)
-        _validate_range(f"TextInput {label!r}", "max_length", max_length, 1, 4000)
+        owner = f"TextInput {label!r}"
+        _validate_text(owner, "label", label)
+        _validate_optional_text(owner, "description", description, _INPUT_HINT_MAX_CHARS)
+        _validate_optional_text(owner, "placeholder", placeholder, _INPUT_HINT_MAX_CHARS)
+        _validate_optional_text(owner, "default", default, _TEXT_INPUT_MAX_CHARS)
+        _validate_range(owner, "min_length", min_length, 0, _TEXT_INPUT_MAX_CHARS)
+        _validate_range(owner, "max_length", max_length, 1, _TEXT_INPUT_MAX_CHARS)
+        _validate_bound_order(owner, "min_length", min_length, "max_length", max_length)
+        _check_default_length(owner, default, min_length, max_length)
+        # discord.py stores any style and reads ``.value`` off it only when
+        # the modal opens, so a string would raise AttributeError naming nothing.
+        if not isinstance(style, TextStyle):
+            raise TypeError(
+                f"{owner} style must be a discord.TextStyle, got "
+                f"{type(style).__name__}: {style!r}\n"
+                f"  Fix: pass discord.TextStyle.short or discord.TextStyle.paragraph."
+            )
         self.style = style
-        self.validators: List[Callable] = list(validators) if validators else []
+        self.validators: List[Callable] = _check_validators(f"TextInput {label!r}", validators)
         self.custom_id = self._slug(label)
         # Populated by Modal.on_submit after validation passes. ``None`` until
         # the user submits a modal containing this input; stable across
@@ -150,7 +236,7 @@ class TextInput(StatefulComponent):
         """
         return f"input_{slugify(label)}"
 
-    def create_discord_component(self):
+    def _create_discord_component(self):
         """Build a ``ui.Label`` wrapping the inner ``ui.TextInput``."""
         inner = discord.ui.TextInput(
             placeholder=self.placeholder,
@@ -195,13 +281,16 @@ class Checkbox(StatefulComponent):
     ):
         self.label = label
         _validate_text(f"Checkbox {label!r}", "label", label)
+        _validate_optional_text(
+            f"Checkbox {label!r}", "description", description, _INPUT_HINT_MAX_CHARS
+        )
         self.description = description
         self.default = default
-        self.validators: List[Callable] = list(validators) if validators else []
+        self.validators: List[Callable] = _check_validators(f"Checkbox {label!r}", validators)
         self.custom_id = TextInput._slug(label)
         self.value: Optional[bool] = None
 
-    def create_discord_component(self):
+    def _create_discord_component(self):
         """Build a ``ui.Label`` wrapping the inner ``ui.Checkbox``."""
         inner = discord.ui.Checkbox(
             default=self.default,
@@ -234,7 +323,7 @@ class CheckboxGroup(StatefulComponent):
     required:
         Whether at least one option must be selected. Defaults to ``True``.
     min_values:
-        Minimum selections required (0-10).
+        Minimum selections required (0-10); 0 needs ``required=False``.
     max_values:
         Maximum selections allowed (1-10).
     validators:
@@ -252,7 +341,9 @@ class CheckboxGroup(StatefulComponent):
         description: Optional[str] = None,
     ):
         self.label = label
-        _validate_text(f"CheckboxGroup {label!r}", "label", label)
+        owner = f"CheckboxGroup {label!r}"
+        _validate_text(owner, "label", label)
+        _validate_optional_text(owner, "description", description, _INPUT_HINT_MAX_CHARS)
         self.description = description
         self.options = self._process_options(options, CheckboxGroupOption)
         # Discord rejects an out-of-range option count with HTTP 400 when
@@ -262,12 +353,20 @@ class CheckboxGroup(StatefulComponent):
                 f"CheckboxGroup {label!r} has {len(self.options)} options; Discord "
                 f"accepts 1-10. Trim the list or split the choices across inputs."
             )
+        _validate_option_texts(owner, self.options)
         self.required = required
         self.min_values = min_values
         self.max_values = max_values
-        _validate_range(f"CheckboxGroup {label!r}", "min_values", min_values, 0, 10)
-        _validate_range(f"CheckboxGroup {label!r}", "max_values", max_values, 1, 10)
-        self.validators: List[Callable] = list(validators) if validators else []
+        _validate_range(owner, "min_values", min_values, 0, 10)
+        _validate_range(owner, "max_values", max_values, 1, 10)
+        _validate_bound_order(owner, "min_values", min_values, "max_values", max_values)
+        _validate_required_minimum(owner, required, min_values)
+        if min_values is not None and min_values > len(self.options):
+            raise ValueError(
+                f"{owner} min_values={min_values} is above its {len(self.options)} "
+                f"options, so no answer can meet it."
+            )
+        self.validators: List[Callable] = _check_validators(f"CheckboxGroup {label!r}", validators)
         self.custom_id = TextInput._slug(label)
         self.values: Optional[List[str]] = None
 
@@ -282,7 +381,7 @@ class CheckboxGroup(StatefulComponent):
         "a"}`` would produce two options named ``"label"`` and ``"value"``,
         which the count check would then count and approve. Both would fail
         at modal-open with an attribute error from inside discord.py, and
-        the user would see "This interaction failed".
+        the user would see "didn't respond in time".
         """
         if hasattr(raw, "items"):
             raise TypeError(
@@ -293,6 +392,11 @@ class CheckboxGroup(StatefulComponent):
         processed = []
         for index, opt in enumerate(raw):
             if isinstance(opt, dict):
+                _refuse_misspelled_keys(
+                    f"{option_cls.__name__} options[{index}]",
+                    opt,
+                    ("label", "value", "description", "default"),
+                )
                 processed.append(
                     option_cls(
                         label=opt.get("label", "Option"),
@@ -311,7 +415,7 @@ class CheckboxGroup(StatefulComponent):
                 )
         return processed
 
-    def create_discord_component(self):
+    def _create_discord_component(self):
         """Build a ``ui.Label`` wrapping the inner ``ui.CheckboxGroup``."""
         inner = discord.ui.CheckboxGroup(
             options=self.options,
@@ -357,7 +461,9 @@ class RadioGroup(StatefulComponent):
         description: Optional[str] = None,
     ):
         self.label = label
-        _validate_text(f"RadioGroup {label!r}", "label", label)
+        owner = f"RadioGroup {label!r}"
+        _validate_text(owner, "label", label)
+        _validate_optional_text(owner, "description", description, _INPUT_HINT_MAX_CHARS)
         self.description = description
         self.options = CheckboxGroup._process_options(options, RadioGroupOption)
         # Discord rejects an out-of-range option count with HTTP 400 when
@@ -368,12 +474,13 @@ class RadioGroup(StatefulComponent):
                 f"requires 2-10. Use a Checkbox for a single yes/no choice, or "
                 f"trim the list."
             )
+        _validate_option_texts(owner, self.options)
         self.required = required
-        self.validators: List[Callable] = list(validators) if validators else []
+        self.validators: List[Callable] = _check_validators(f"RadioGroup {label!r}", validators)
         self.custom_id = TextInput._slug(label)
         self.value: Optional[str] = None
 
-    def create_discord_component(self):
+    def _create_discord_component(self):
         """Build a ``ui.Label`` wrapping the inner ``ui.RadioGroup``."""
         inner = discord.ui.RadioGroup(
             options=self.options,
@@ -407,7 +514,7 @@ class FileUpload(StatefulComponent):
     required:
         Whether at least one file must be uploaded. Defaults to ``True``.
     min_values:
-        Minimum uploads required (0-10).
+        Minimum uploads required (0-10); 0 needs ``required=False``.
     max_values:
         Maximum uploads allowed (1-10).
     validators:
@@ -424,18 +531,22 @@ class FileUpload(StatefulComponent):
         description: Optional[str] = None,
     ):
         self.label = label
-        _validate_text(f"FileUpload {label!r}", "label", label)
+        owner = f"FileUpload {label!r}"
+        _validate_text(owner, "label", label)
+        _validate_optional_text(owner, "description", description, _INPUT_HINT_MAX_CHARS)
         self.description = description
         self.required = required
         self.min_values = min_values
         self.max_values = max_values
-        _validate_range(f"FileUpload {label!r}", "min_values", min_values, 0, 10)
-        _validate_range(f"FileUpload {label!r}", "max_values", max_values, 1, 10)
-        self.validators: List[Callable] = list(validators) if validators else []
+        _validate_range(owner, "min_values", min_values, 0, 10)
+        _validate_range(owner, "max_values", max_values, 1, 10)
+        _validate_bound_order(owner, "min_values", min_values, "max_values", max_values)
+        _validate_required_minimum(owner, required, min_values)
+        self.validators: List[Callable] = _check_validators(f"FileUpload {label!r}", validators)
         self.custom_id = TextInput._slug(label)
         self.values: Optional[List] = None
 
-    def create_discord_component(self):
+    def _create_discord_component(self):
         """Build a ``ui.Label`` wrapping the inner ``ui.FileUpload``."""
         inner = discord.ui.FileUpload(
             required=self.required,
@@ -543,6 +654,59 @@ def _assign_submitted_value(inner, key: str, value) -> None:
     setattr(inner, storage, value)
 
 
+def _option_values(inner) -> Optional[List[str]]:
+    """The option values a choice input offers, or ``None`` for an input with no options."""
+    options = getattr(inner, "options", None)
+    if not isinstance(options, list) or not options:
+        return None
+    return [option.value for option in options]
+
+
+def _opening_options(inner) -> Optional[List[str]]:
+    """The option values marked as defaults, which the dialog opens on; ``None`` without options."""
+    if _option_values(inner) is None:
+        return None
+    return [option.value for option in inner.options if getattr(option, "default", False) is True]
+
+
+def _check_option_values(inner, key: str, value) -> None:
+    """Refuse a submitted value that names no option, as Discord sends only option values."""
+    allowed = _option_values(inner)
+    if allowed is None:
+        return
+    many = hasattr(type(inner), "values")
+    if many and (isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple))):
+        raise TypeError(
+            f"Modal.submit: {key!r} takes a list of option values, got "
+            f"{type(value).__name__}.\n  Fix: pass a list of these: {allowed}."
+        )
+    for pick in value if many else ([] if value is None else [value]):
+        if not isinstance(pick, str):
+            raise TypeError(
+                f"Modal.submit: {key!r} takes option values as text, got {pick!r}.\n"
+                f"  Fix: pass one of {allowed}."
+            )
+        if pick not in allowed:
+            raise ValueError(
+                f"Modal.submit: {pick!r} is not an option of {key!r}.\n"
+                f"  Fix: pass one of {allowed}."
+            )
+    if many:
+        # Discord sends each option once, and no more of them than the
+        # control lets a person pick.
+        if len(set(value)) != len(value):
+            raise ValueError(
+                f"Modal.submit: {key!r} names an option more than once: {list(value)}.\n"
+                f"  Fix: pass each option once."
+            )
+        most = getattr(inner, "max_values", None)
+        if most is not None and len(value) > most:
+            raise ValueError(
+                f"Modal.submit: {key!r} takes at most {most} picks, got {len(value)}.\n"
+                f"  Fix: pass {most} or fewer."
+            )
+
+
 class Modal(discord.ui.Modal, StatefulComponent):
     """A modal dialog with stateful inputs and auto-collected validation.
 
@@ -559,6 +723,18 @@ class Modal(discord.ui.Modal, StatefulComponent):
     inner component, so the modal's component tree carries
     ``ui.Label`` children for wrapped inputs and raw items for the
     escape hatch.
+
+    A wrapped input's ``custom_id`` is ``input_`` plus its label's ASCII
+    letters and digits. An input whose id an earlier input already holds
+    (a label in another script, or one differing only in punctuation or
+    case) takes a code made from its label after the id. Read submitted
+    values from each input's ``.value`` / ``.values`` rather than by id.
+
+    A modal takes one submission: discord.py stops it once a submission
+    returns, so build a new one for each open. discord.py files an open
+    modal by its ``custom_id`` alone, so a modal opened through a library
+    helper refuses a submission from anyone it was not opened for, replying
+    with ``stale_submission_message``.
 
     Parameters
     ----------
@@ -589,18 +765,24 @@ class Modal(discord.ui.Modal, StatefulComponent):
     Raises:
         TypeError: An unrecognized keyword, a non-``str`` title, ``inputs``
             given as a single wrapper rather than a list, a ``callback``
-            that cannot receive ``(interaction, values)``, or an input
-            carrying no ``custom_id`` and therefore no value to collect.
-        ValueError: An empty title, or two inputs deriving the same
-            ``custom_id``. That id comes from the label, so two inputs
-            sharing a label collide on one key and the second would
-            silently replace the first.
+            that cannot receive ``(interaction, values)``, an input
+            carrying no ``custom_id`` and therefore no value to collect, a
+            ``custom_id`` that is not a ``str``, or a ``timeout`` that is not a
+            number.
+        ValueError: An empty title, a ``custom_id`` over 100 characters,
+            two inputs sharing a label or a ``custom_id``, or a ``timeout``
+            that is NaN or negative. Two such inputs would collect their
+            values under one key, and the second would silently replace
+            the first.
     """
 
     # Ack backstop for discord.py's modal dispatch, which has no auto-defer
     # timer. A slow async validator or the MODAL_SUBMITTED fan-out runs on the
     # 3s interaction clock; this timer acks before the wall.
     auto_defer_delay: float = 2.5
+    # Sent to a person whose submission reached a modal opened for someone
+    # else; None acknowledges without a reply.
+    stale_submission_message: Optional[str] = "This form is no longer open. Please open it again."
 
     def __init_subclass__(cls, **kwargs):
         """Reject an unusable ``auto_defer_delay`` at subclass-definition time.
@@ -612,6 +794,7 @@ class Modal(discord.ui.Modal, StatefulComponent):
         view side's ``_ACK_DELAY_ATTRS`` check.
         """
         super().__init_subclass__(**kwargs)
+        check_private_names(cls)
         validate_ack_delay(cls.__name__, "auto_defer_delay", cls.auto_defer_delay)
 
     def __init__(
@@ -624,6 +807,14 @@ class Modal(discord.ui.Modal, StatefulComponent):
         custom_id: Optional[str] = None,
     ):
         _validate_text("Modal", "title", title)
+        _checked_timeout(type(self), timeout)
+        _check_custom_id_length(custom_id, "Modal")
+        if custom_id == "":
+            raise ValueError(
+                f"Modal custom_id is empty; Discord takes 1 to {_CUSTOM_ID_MAX_CHARS} "
+                f"characters.\n  Fix: Pass a non-empty id, or leave custom_id out to have "
+                f"one generated."
+            )
         # discord.py generates a custom_id when none is supplied, and its
         # sentinel default is not None, so the caller's value is forwarded
         # only when there is one.
@@ -635,6 +826,10 @@ class Modal(discord.ui.Modal, StatefulComponent):
         self.view_id = view_id
         # The view that opened this modal through open_modal(), if one did.
         self._opened_by = None
+        # The opener's click turn, while wait() has given it up.
+        self._paused_turn = None
+        # Ids of the people a library helper opened this modal for.
+        self._opened_for: set = set()
         self.inputs: Dict[str, Any] = {}
         self.validators: Dict[str, List[Callable]] = {}
         # Pairs each wrapped CascadeUI input (TextInput, Checkbox, etc.)
@@ -657,9 +852,9 @@ class Modal(discord.ui.Modal, StatefulComponent):
             )
         for input_item in inputs:
             if isinstance(input_item, _WRAPPED_INPUT_TYPES):
-                label_wrapper = input_item.create_discord_component()
+                self._claim_input_id(input_item)
+                label_wrapper = input_item._create_discord_component()
                 inner = label_wrapper.component
-                self._reject_duplicate_input(input_item.custom_id)
                 self.add_item(label_wrapper)
                 self.inputs[input_item.custom_id] = input_item
                 self._wrapped_pairs.append((input_item, inner))
@@ -686,7 +881,7 @@ class Modal(discord.ui.Modal, StatefulComponent):
 
         # on_submit calls this with the collected values on every submit,
         # so a one-parameter callback is broken from the first one.
-        require_value_callback(callback, "Modal", "callback", "values")
+        require_value_callback(callback, "Modal", "callback", "values", optional=True)
         self.user_callback = callback
 
     def add_item(self, item):
@@ -709,23 +904,50 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 f"only inside a ui.Label.\n"
                 f"  Fix: pass discord.ui.Label(text=..., component=select)."
             )
+        inner = _unwrap_label(item)
+        _validate_required_minimum(
+            f"Modal: {type(inner).__name__}",
+            getattr(inner, "required", False) is True,
+            getattr(inner, "min_values", None),
+        )
         return super().add_item(item)
 
-    def _reject_duplicate_input(self, custom_id: str) -> None:
-        """Raise before a duplicate input custom_id silently overwrites.
+    def _claim_input_id(self, item) -> None:
+        """Give a wrapped input an id no earlier input on this modal holds.
 
-        Modal input ids derive from the label (``input_{label}``), so two
-        inputs with the same label collide on one key. Without this guard
-        the second silently overwrites the first in ``self.inputs`` and
-        its submitted value is lost at ``on_submit``.
+        The id keeps only a label's ASCII letters and digits, so labels in
+        another script, emoji, and labels that differ only in punctuation or
+        case derive the same one. Such an input takes a code made from its
+        whole label after the id, the same on every build. Two inputs
+        sharing a label are refused, since nothing would tell their values
+        apart.
+        """
+        holder = self.inputs.get(item.custom_id)
+        if holder is None:
+            return
+        if _label_text(holder) == item.label:
+            raise ValueError(
+                f"Modal: two inputs share the label {item.label!r}, so one value "
+                f"would silently replace the other.\n"
+                f"  Fix: give each input its own label."
+            )
+        code = hashlib.blake2b(item.label.encode("utf-8"), digest_size=6).hexdigest()
+        item.custom_id = f"{item.custom_id.rstrip('_')}_{code}"
+        self._reject_duplicate_input(item.custom_id)
+
+    def _reject_duplicate_input(self, custom_id: str) -> None:
+        """Raise before a second input takes a custom_id one already holds.
+
+        The second would silently replace the first in ``self.inputs``, and
+        its submitted value would be lost at ``on_submit``.
         """
         if custom_id in self.inputs:
+            held_by = _label_text(self.inputs[custom_id])
             raise ValueError(
-                f"Duplicate modal input custom_id: {custom_id!r}. Modal input ids derive "
-                f"from the label ('input_{{label}}'), so two inputs with the same label "
-                f"collide on one key: one would silently overwrite the other and its "
-                f"submitted value would be lost.\n"
-                f"  Fix: Give the colliding inputs distinct labels."
+                f"Modal: two inputs carry the custom_id {custom_id!r}"
+                + (f" (the first is labeled {held_by!r})" if held_by else "")
+                + ", so one value would silently replace the other.\n"
+                f"  Fix: give each input its own custom_id."
             )
 
     async def _auto_defer_timer(self, interaction: Interaction) -> bool:
@@ -739,6 +961,48 @@ class Modal(discord.ui.Modal, StatefulComponent):
             interaction, self.auto_defer_delay, owner=self.__class__.__name__, log=logger
         )
 
+    async def wait(self) -> bool:
+        """Wait until the modal is submitted or times out, as discord.py's ``wait()``.
+
+        Called from a click on the view that opened the modal (through
+        ``open_modal()``), it gives up that view's click turn while it waits
+        and takes it back before returning, so other clicks on the view run
+        in the meantime, as on a plain discord.py view, and the code after
+        ``wait()`` runs after them. Discord sends nothing when the person
+        closes the dialog, so a dismissed modal's ``wait()`` never returns;
+        holding the turn would stop every later click on the view.
+        """
+        view = self._opened_by
+        turn = getattr(view, "_active_turn", None)
+        if turn is None or turn._task is not asyncio.current_task():
+            return await super().wait()
+        # Paused, not finished: an answer to a pick this click made still
+        # treats the click's code as running until the turn is back, until
+        # the dialog is known closed (see _release_modal), or until the
+        # opening click's token runs out, past which it can answer nothing.
+        turn._let_go()
+        view._paused_turns.add(turn)
+        self._paused_turn = turn
+        # A loop timer of its own: the view's timers are cancelled together
+        # whenever a click re-times its Continue.
+        expired = asyncio.get_running_loop().call_later(
+            max(0.0, _token_expiry(turn._holder) - time.monotonic()),
+            view._paused_turns.discard,
+            turn,
+        )
+        try:
+            # A cancel here or in the take-back leaves the turn released, and its
+            # exit then releases nothing: the lock may be another click's by then.
+            finished = await super().wait()
+            await turn._take_back()
+        finally:
+            if _destroyed():
+                raise
+            expired.cancel()
+            view._paused_turns.discard(turn)
+            self._paused_turn = None
+        return finished
+
     async def _scheduled_task(self, interaction, components, resolved):
         """Arm the ack backstop before discord.py's dispatcher runs ``interaction_check``.
 
@@ -749,24 +1013,80 @@ class Modal(discord.ui.Modal, StatefulComponent):
         arms a backstop for the whole dispatch and, in the ``finally``, acks any
         interaction the dispatch left unanswered (the raise path). ``on_submit``
         uses this backstop and arms its own only when called without it.
+
+        A submission from someone a library helper did not open this modal
+        for is refused before discord.py writes its values onto the inputs:
+        discord.py files a modal by its custom_id alone, so a second modal
+        opened with the same ``custom_id=`` replaced this one, and the first
+        person's submission arrived here.
         """
+        if self._opened_for and interaction.user.id not in self._opened_for:
+            await self._refuse_stale_submission(interaction)
+            return
         defer_task = None
         if not interaction.response.is_done():
             defer_task = asyncio.create_task(self._auto_defer_timer(interaction))
         armed = _DISPATCH_BACKSTOP.set((interaction, defer_task))
+        opener = None if self._opened_by is None else self._opened_by._last_successor()
+        if opener is not None:
+            opener._note_click_arrived(interaction)
         try:
-            await super()._scheduled_task(interaction, components, resolved)
+            try:
+                await super()._scheduled_task(interaction, components, resolved)
+            except (discord.InteractionResponded, discord.HTTPException) as failure:
+                # Raised by on_error(): discord.py's dispatch catches everything
+                # else. An answer through interaction.response after this timer
+                # (or a defer earlier in the submission) acknowledged it would
+                # leave the person with nothing and an unreported task error.
+                late = isinstance(failure, discord.InteractionResponded) or failure.code == 40060
+                if not late or _answered_on_screen(interaction):
+                    raise
+                logger.warning(
+                    f"on_error() of {self.__class__.__name__} answered through "
+                    f"interaction.response after the submission was acknowledged "
+                    f"({describe_discord_error(failure)}). Reply through respond(), which "
+                    f"sends a followup once the submission is acknowledged: by its timer "
+                    f"{self.auto_defer_delay}s after it arrives, or by a defer earlier in "
+                    f"the submission."
+                )
         finally:
+            if _destroyed():
+                raise
             _DISPATCH_BACKSTOP.reset(armed)
             if defer_task is not None and not defer_task.done():
                 defer_task.cancel()
             # Ack anything the dispatch left unanswered (the raise path: discord.py's
             # Modal.on_error only logs). Reuses the is_done-aware post-submit helper.
             await self._safe_post_submit_defer(interaction)
+            # A submission answered as an update reaches the opener's message
+            # past the send's token, as a click does.
+            if self._opened_by is not None:
+                self._opened_by._last_successor()._adopt_handle(interaction)
+            if opener is not None:
+                opener._note_click_settled(interaction)
+
+    async def _refuse_stale_submission(self, interaction: Interaction) -> None:
+        """Tell a person their submission reached a modal opened for someone else."""
+        logger.warning(
+            f"Modal {self.title!r} (custom_id {self.custom_id!r}) refused a submission "
+            f"from user {interaction.user.id}, for whom it was not opened: another "
+            f"modal opened with the same custom_id replaced theirs. Leave custom_id= "
+            f"unset, or give each open a custom_id of its own."
+        )
+        try:
+            if self.stale_submission_message is None:
+                await trailing_ack(interaction, owner=self.__class__.__name__, log=logger)
+            else:
+                await self.respond(interaction, self.stale_submission_message, ephemeral=True)
+        except DISCORD_CALL_ERRORS as e:
+            logger.debug(
+                f"Could not answer the refused submission to {self.title!r}: "
+                f"{describe_discord_error(e)}"
+            )
 
     async def respond(
         self, interaction: Interaction, content=None, *, ephemeral: bool = False, **kwargs
-    ) -> None:
+    ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already acked.
 
         ``on_submit`` arms an auto-defer timer before the validators and the
@@ -775,9 +1095,43 @@ class Modal(discord.ui.Modal, StatefulComponent):
         ``interaction.response.is_done()`` and routes to
         ``interaction.followup.send`` when the slot is already consumed. A
         ``Modal`` subclass overriding ``on_submit`` calls ``self.respond(...)``
-        for replies; mirrors ``_StatefulMixin.respond``.
+        for replies; mirrors ``_StatefulMixin.respond``, returning the message
+        the reply posted, or None when Discord returned none.
         """
-        await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
+        return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
+
+    def _owed_pick(self, interaction: Interaction) -> Optional[int]:
+        """The render number of a pick that opened this modal and is still owed, or None.
+
+        A dropdown option that opens a modal leaves the pick on the client
+        until the opener's message is edited, so the submission answers with
+        the opener's render when it acts on that message.
+        """
+        opener = self._opened_by
+        if opener is None or opener._pick_owed is None or not opener._acts_on_message(interaction):
+            return None
+        return opener._pick_owed
+
+    def _owing_opener_pick(self, interaction: Interaction, *, settled: bool):
+        """Mark ``interaction`` as owing the opener's render for the pick that opened this modal.
+
+        ``settled`` for a reply made before the callback runs, which with no
+        click on the opener running sends the opener's full render. A reply
+        from the callback may come part-way through a change to the opener's
+        tree, so it sends the tree only while it is as the callback found it.
+        """
+        owed = self._owed_pick(interaction)
+        if owed is None:
+            return _owing_pick(interaction, None, None)
+        opener = self._opened_by
+        return _owing_pick(
+            interaction,
+            opener,
+            owed,
+            baseline=opener._pick_baseline(),
+            picked_by=opener._picked_by,
+            settled=settled,
+        )
 
     async def on_submit(self, interaction: Interaction):
         """Handle modal submission with optional validation."""
@@ -852,8 +1206,10 @@ class Modal(discord.ui.Modal, StatefulComponent):
                         lines.append(f"**{name}**: {err.message}")
                 # is_done-aware: the auto-defer timer may have acked during a
                 # slow validator, so a bare send_message would raise
-                # InteractionResponded.
-                await self.respond(interaction, "\n".join(lines), ephemeral=True)
+                # InteractionResponded. A pick that opened the modal is
+                # answered with the opener's render before the errors.
+                with self._owing_opener_pick(interaction, settled=True):
+                    await self.respond(interaction, "\n".join(lines), ephemeral=True)
                 _SUBMIT_VERDICT.set(False)
                 return
 
@@ -869,7 +1225,6 @@ class Modal(discord.ui.Modal, StatefulComponent):
                     self.values_by_input[wrapped] = discord_input.value
 
             with _collect_stalled_renders() as stalled, _collect_skipped_answers() as skipped:
-                # Dispatch state update
                 if self.view_id:
                     from ..state.singleton import get_store
 
@@ -885,6 +1240,9 @@ class Modal(discord.ui.Modal, StatefulComponent):
 
                 # Read before the callback, which may close or move the view itself.
                 closed_before = self._opened_by is not None and self._opened_by._closed()
+                # A reply through respond() answers a pick that opened the
+                # modal with the opener's render first, as the errors do.
+                owing = self._owing_opener_pick(interaction, settled=False)
                 # A re-render inside the callback answers the submission with
                 # its edit, as it answers a click. Not a render the dispatch
                 # above drove, which would take the answer from a callback
@@ -892,16 +1250,35 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 # closed, when the notice below is the answer.
                 acting = None if closed_before else _CURRENT_INTERACTION.set(interaction)
                 try:
-                    with _collect_replies() as replied:
+                    with _collect_replies() as replied, owing:
                         if self.user_callback:
                             await await_maybe(self.user_callback(interaction, values))
                 finally:
+                    if _destroyed():
+                        raise
                     if acting is not None:
                         _CURRENT_INTERACTION.reset(acting)
                 # A re-render the callback skipped as unchanged answers the
-                # submission, unless a click holds the view; inside the block,
-                # so a stalled answer is sent again.
-                await answer_with_skipped_render(skipped, interaction, take_lock=True)
+                # submission unless a click holds the view. This runs inside
+                # the stalled-render block, so a stalled answer is sent again.
+                # With nothing skipped, a modal a select pick opened is answered
+                # by the opener's render: the client shows that pick until the
+                # message is edited. The pick's own click may still be waiting
+                # on this modal, and then the opener's tree goes only as the
+                # pick left it.
+                owed = None if skipped else self._owed_pick(interaction)
+                if owed is not None:
+                    opener = self._opened_by
+                    await _answer_pick(
+                        opener,
+                        owed,
+                        interaction,
+                        opener._pick_baseline(),
+                        opener._picked_by,
+                        settled=True,
+                    )
+                else:
+                    await answer_with_skipped_render(skipped, interaction, take_lock=True)
 
             # The closed-view notice, unless the callback replied or deferred
             # the submission itself (the prelude to a raw followup, which
@@ -917,6 +1294,8 @@ class Modal(discord.ui.Modal, StatefulComponent):
             # here may have edited via the channel endpoint without acking.
             await self._safe_post_submit_defer(interaction)
         finally:
+            if _destroyed():
+                raise
             # Only the timer armed here: the dispatch's also covers on_error.
             if defer_task is not None and not defer_task.done():
                 defer_task.cancel()
@@ -951,7 +1330,12 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 input; a label is an alias, and takes only a name no
                 custom_id has claimed. A field left out keeps whatever
                 value it holds, so a test supplies only the fields it
-                cares about.
+                cares about; a choice never given a value holds the
+                options marked as defaults, which the dialog opens on.
+                A choice takes its options' values (``"yes"``, not
+                ``True``): a list of them for a select or a checkbox
+                group, even one that takes a single pick, and one value
+                for a radio group.
 
         Returns:
             ``True`` when the submission was accepted and the callback
@@ -970,9 +1354,14 @@ class Modal(discord.ui.Modal, StatefulComponent):
             modal one submission at a time.
 
         Raises:
-            TypeError: ``values`` is not a mapping.
-            ValueError: A key matches no input on this modal, or two keys
-                name the same input (its label and its custom_id both).
+            TypeError: ``values`` is not a mapping, or a choice's value is
+                not text, or not a list of text for a select or a checkbox
+                group.
+            ValueError: A key matches no input on this modal, two keys
+                name the same input (its label and its custom_id both), a
+                choice's value is none of its options, or a list names an
+                option twice, or names more options than the input's
+                ``max_values``.
                 Raised before any value is written, so a mapping carrying
                 one bad key leaves the modal untouched.
             RuntimeError: The component has no storage behind its value
@@ -1013,9 +1402,26 @@ class Modal(discord.ui.Modal, StatefulComponent):
                     f"  Fix: pass that field once."
                 )
             claimed[id(inner)] = key
+            _check_option_values(inner, key, value)
             resolved.append((inner, key, value))
+        # A choice left out and never given a value holds the options the
+        # dialog opened on, as a text box holds its default. "Never given" is
+        # read from what earlier submits wrote: a choice one of them cleared
+        # holds the same empty value and keeps it.
+        written = self.__dict__.setdefault("_submitted_inputs", set())
+        inputs = {id(i): i for i in targets.values()}
+        for inner in inputs.values():
+            if id(inner) in claimed or id(inner) in written:
+                continue
+            if _opening_options(inner) is not None:
+                prop = "values" if hasattr(type(inner), "values") else "value"
+                if getattr(inner, f"_{prop}", None) in (None, []):
+                    picked = _opening_options(inner)
+                    opened = picked if prop == "values" else (picked[0] if picked else None)
+                    _assign_submitted_value(inner, inner.custom_id, opened)
         for inner, key, value in resolved:
             _assign_submitted_value(inner, key, value)
+        written.update(inputs)
 
         # on_submit records its decision at both points where it decides,
         # into a channel scoped to this task, so this call's recording is
@@ -1026,6 +1432,8 @@ class Modal(discord.ui.Modal, StatefulComponent):
             await self.on_submit(interaction)
             verdict = _SUBMIT_VERDICT.get()
         finally:
+            if _destroyed():
+                raise
             _SUBMIT_VERDICT.reset(token)
         if verdict is None:
             # Nothing recorded a decision, so the submit pipeline did not

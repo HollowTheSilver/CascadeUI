@@ -2,20 +2,24 @@
 
 Exercises :class:`~cascadeui.persistence.protocols.PersistenceBackend`
 against every library-shipped implementation. One parametrized class
-runs the full Protocol surface against :class:`InMemoryBackend` and
-:class:`SQLiteBackend`, so any future backend author can drop their
-class into the ``BACKENDS`` fixture list and see the same coverage.
+runs the full Protocol surface against :class:`InMemoryBackend`,
+:class:`SQLiteBackend`, and :class:`PostgresBackend` (when Docker is
+available), so any future backend author can drop their class into the
+``backend`` fixture and see the same coverage.
 
-Three contract items have their own classes because they are subtle
+Four contract items have their own classes because they are subtle
 enough to warrant explicit coverage: copy-on-store (row_upsert must
 defensively copy inputs), NULL-safe TTL prune (row_delete_where_lt
-must not sweep rows whose column is missing/None), and scan-snapshot
-safety (kv_scan must not RuntimeError when the caller writes mid-iter).
+must not sweep rows whose column is missing/None), scan-snapshot
+safety (kv_scan must not RuntimeError when the caller writes mid-iter),
+and deletes matching what a read returned (row_delete must match a where
+built from the values row_select returned).
 """
 
 import asyncio
 import logging
 import os
+import time
 
 import pytest
 
@@ -74,9 +78,10 @@ def _backend_ids():
 @pytest.fixture(params=_backend_ids())
 async def backend(request, tmp_path):
     """Protocol-parametrized backend instance, initialized and closed
-    around each test. Skips SQLiteBackend when aiosqlite is unavailable
-    and PostgresBackend when asyncpg / testcontainers / Docker are
-    unavailable.
+    around each test. SQLiteBackend is left out of the parameters when
+    aiosqlite cannot be imported, and PostgresBackend when asyncpg or
+    testcontainers cannot, so neither leaves a skip line; a PostgresBackend
+    case skips when Docker is not running.
     """
     if request.param == "PostgresBackend":
         # Resolve the SYNC postgres_container fixture lazily so the InMemory
@@ -114,6 +119,34 @@ async def backend(request, tmp_path):
 
 class TestBackendProtocolConformance:
     """Every library backend passes the full Protocol surface."""
+
+    @pytest.mark.parametrize(
+        "call, message",
+        [
+            (
+                lambda b: b.row_delete(TABLE_APPLICATION_SLOTS, {}),
+                "row_delete requires a non-empty where clause",
+            ),
+            (
+                lambda b: b.row_upsert(TABLE_APPLICATION_SLOTS, {"slot_name": "a"}, []),
+                "row_upsert requires at least one key column",
+            ),
+            (
+                lambda b: b.row_upsert_many(TABLE_APPLICATION_SLOTS, [{"slot_name": "a"}], []),
+                "row_upsert_many requires at least one key column",
+            ),
+            (
+                lambda b: b.row_upsert(TABLE_APPLICATION_SLOTS, {}, ["slot_name"]),
+                "row_upsert requires at least one column",
+            ),
+        ],
+        ids=["delete_no_where", "upsert_no_keys", "upsert_many_no_keys", "upsert_no_columns"],
+    )
+    async def test_an_empty_where_or_key_set_is_refused(self, backend, call, message):
+        """The reference backend deleted every row, or overwrote the first, on
+        input both SQL backends refuse."""
+        with pytest.raises(ValueError, match=message):
+            await call(backend)
 
     async def test_declares_capability_flag(self, backend):
         assert isinstance(backend.capabilities, Capability)
@@ -163,7 +196,7 @@ class TestBackendProtocolConformance:
                 await release.wait()
 
         task = asyncio.create_task(stuck())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 5)
         try:
             await asyncio.wait_for(backend.close(), 5)
         finally:
@@ -372,12 +405,11 @@ class TestBackendCopyOnStore:
     """row_upsert must not retain references to caller-owned dicts.
 
     A backend that stores the reference would leak later mutations
-    into its storage, producing ghost writes on the next select.
+    into its storage, producing ghost writes on the next select. The four
+    contract classes run against every shipped backend.
     """
 
-    async def test_input_mutation_does_not_affect_storage(self, tmp_path):
-        backend = InMemoryBackend()
-        await backend.initialize()
+    async def test_input_mutation_does_not_affect_storage(self, backend):
         row = {
             "slot_name": "pref",
             "payload": '{"v": 1}',
@@ -390,9 +422,7 @@ class TestBackendCopyOnStore:
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert rows[0]["payload"] == '{"v": 1}'
 
-    async def test_returned_rows_are_independent(self, tmp_path):
-        backend = InMemoryBackend()
-        await backend.initialize()
+    async def test_returned_rows_are_independent(self, backend):
         await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {
@@ -419,9 +449,7 @@ class TestBackendNullSafeTTLPrune:
     implementations.
     """
 
-    async def test_null_expires_at_survives_prune(self):
-        backend = InMemoryBackend()
-        await backend.initialize()
+    async def test_null_expires_at_survives_prune(self, backend):
         await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {
@@ -450,17 +478,59 @@ class TestBackendNullSafeTTLPrune:
         assert rows[0]["slot_name"] == "forever"
 
 
+class TestPruneApplicationCutoffOnEveryBackend:
+    """The cutoff ``prune_application(older_than_days=)`` passes is one every
+    backend can compare: an integer epoch second inside 64 bits, whatever
+    number of days the caller gave."""
+
+    async def _seed(self, backend, *expired_days_ago):
+        now = int(time.time())
+        for days in expired_days_ago:
+            await backend.row_upsert(
+                TABLE_APPLICATION_SLOTS,
+                {
+                    "slot_name": f"{days}d",
+                    "payload": "{}",
+                    "schema_version": 1,
+                    "updated_at": 1,
+                    "expires_at": now - days * 86400,
+                },
+                ["slot_name"],
+            )
+
+    def _mgr(self, backend):
+        return PersistenceManager(
+            store=get_store(), application=ApplicationPersistence(backend=backend)
+        )
+
+    async def test_a_fraction_of_a_day_is_a_cutoff(self, backend):
+        await self._seed(backend, 2, 1)
+        cutoffs = []
+        get_store().on(
+            "APPLICATION_SLOTS_PRUNED",
+            lambda action, state: cutoffs.append(action["payload"]["cutoff"]),
+        )
+        assert await self._mgr(backend).prune_application(older_than_days=1.5) == 1
+        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        assert [r["slot_name"] for r in rows] == ["1d"]
+        assert [type(c) for c in cutoffs] == [int]
+
+    async def test_a_cutoff_before_1970_deletes_nothing(self, backend):
+        await self._seed(backend, 2)
+        assert await self._mgr(backend).prune_application(older_than_days=10**20) == 0
+        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        assert [r["slot_name"] for r in rows] == ["2d"]
+
+
 class TestBackendScanSnapshotSafety:
     """kv_scan must not raise RuntimeError when callers write mid-iter.
 
-    Snapshotting the keys up-front lets callers safely rewrite the
-    namespace during iteration, which the rehydrate path occasionally
-    does when migrating row shapes.
+    Snapshotting the keys up-front lets a caller rewrite the namespace
+    while it scans. On SQLite a scan that held the connection's lock
+    while yielding would leave the write inside the loop waiting on it.
     """
 
-    async def test_concurrent_write_during_scan(self):
-        backend = InMemoryBackend()
-        await backend.initialize()
+    async def test_concurrent_write_during_scan(self, backend):
         for i in range(5):
             await backend.kv_write("ns", f"k{i}", b"v")
 
@@ -471,6 +541,75 @@ class TestBackendScanSnapshotSafety:
             await backend.kv_write("ns", f"new-{key}", b"x")
 
         assert len(seen) == 5
+
+
+class TestBackendDeleteMatchesWhatItRead:
+    """row_delete must match a where built from the values row_select returned.
+
+    A registry prune deletes a row only while it still names the message it
+    checked, by passing back the snowflake ids it read. A backend that
+    converts a column one way on read and another way in a where clause
+    matches nothing, and the prune never removes the row. Runs against every
+    shipped backend, since that conversion is where they differ.
+    """
+
+    async def test_row_delete_matches_every_column_by_the_values_read_back(self, backend):
+        await backend.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "panel",
+                "view_class": "MyPanel",
+                "custom_id": None,
+                "message_id": 1234567890123456789,
+                "channel_id": 987654321098765432,
+                "guild_id": None,
+                "user_id": None,
+                "session_id": None,
+                "init_kwargs": "{}",
+                "kwargs_schema_version": 1,
+                "schema_version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+                "first_unreachable_at": None,
+            },
+            ["persistence_key"],
+        )
+        read = (await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel"}))[0]
+        where = {
+            "persistence_key": "panel",
+            "message_id": read["message_id"],
+            "channel_id": read["channel_id"],
+        }
+
+        assert (
+            await backend.row_delete(
+                TABLE_PERSISTENT_VIEWS, {**where, "message_id": read["message_id"] + 1}
+            )
+            == 0
+        )
+        assert await backend.row_delete(TABLE_PERSISTENT_VIEWS, where) == 1
+        assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_a_none_in_the_where_clause_matches_no_row(self, backend):
+        """SQL's ``col = NULL`` is never true, while InMemoryBackend, the
+        reference a backend author reads, matched a stored None with it."""
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "slot",
+                "payload": "{}",
+                "schema_version": 1,
+                "updated_at": 1,
+                "expires_at": None,
+            },
+            ["slot_name"],
+        )
+        read = (await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "slot"}))[0]
+        where = {"slot_name": "slot", "expires_at": read["expires_at"]}
+
+        assert await backend.row_select(TABLE_APPLICATION_SLOTS, where) == []
+        assert await backend.row_delete(TABLE_APPLICATION_SLOTS, where) == 0
+        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
 
 
 # // ========================================( SQLiteBackend persistence )======================================== // #
@@ -487,6 +626,31 @@ class TestSQLiteBackendPersistence:
         await backend.initialize()
         await asyncio.wait_for(asyncio.gather(backend.close(), backend.close()), 5)
 
+    async def test_two_closes_cut_off_by_one_transaction_both_return(self, tmp_path, monkeypatch):
+        # Both closes stop waiting for the lock the stuck transaction holds. The
+        # second closed the connection again while the first was still closing
+        # it, and neither returned.
+        import cascadeui.persistence.backends.sqlite as sqlite_module
+
+        monkeypatch.setattr(sqlite_module, "_CLOSE_WAIT_SECONDS", 0.05)
+        backend = SQLiteBackend(str(tmp_path / "twice_cut.db"))
+        await backend.initialize()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def stuck():
+            async with backend.transaction():
+                entered.set()
+                await release.wait()
+
+        task = asyncio.create_task(stuck())
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            await asyncio.wait_for(asyncio.gather(backend.close(), backend.close()), 5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_close_waits_for_a_transaction_in_flight(self, tmp_path):
         path = str(tmp_path / "inflight.db")
         backend = SQLiteBackend(path)
@@ -501,7 +665,7 @@ class TestSQLiteBackendPersistence:
                 await backend.execute("INSERT INTO t VALUES (?)", 1)
 
         task = asyncio.create_task(writer())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 5)
         await backend.close()
         await task
 
@@ -530,7 +694,7 @@ class TestSQLiteBackendPersistence:
                 await release.wait()
 
         task = asyncio.create_task(stuck())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 5)
         await backend.close()
         await backend.initialize()
         try:
@@ -545,6 +709,33 @@ class TestSQLiteBackendPersistence:
         finally:
             release.set()
             await backend.close()
+
+    async def test_a_call_after_a_cut_off_close_fails_at_once(self, tmp_path, monkeypatch):
+        # The transaction the close cut off still holds the old write lock; a
+        # call queued on that lock waited for the transaction to end instead of
+        # reporting the closed backend.
+        import cascadeui.persistence.backends.sqlite as sqlite_module
+
+        monkeypatch.setattr(sqlite_module, "_CLOSE_WAIT_SECONDS", 0.05)
+        backend = SQLiteBackend(str(tmp_path / "after_cut.db"))
+        await backend.initialize()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def stuck():
+            async with backend.transaction():
+                entered.set()
+                await release.wait()
+
+        task = asyncio.create_task(stuck())
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            await backend.close()
+            with pytest.raises(RuntimeError, match="after close"):
+                await asyncio.wait_for(backend.kv_read("ns", "k"), 1)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_a_statement_still_running_at_the_close_is_interrupted(
         self, tmp_path, monkeypatch
@@ -629,23 +820,6 @@ class TestSQLiteBackendPersistence:
                     await asyncio.wait_for(backend.kv_write("ns", "k", b"v"), 1)
             await backend.kv_write("ns", "k", b"v")
             assert await backend.kv_read("ns", "k") == b"v"
-        finally:
-            await backend.close()
-
-    async def test_a_child_cannot_open_a_transaction_inside_its_parents(self, tmp_path):
-        # A savepoint on the parent's transaction from another task commits
-        # with the parent and fails to release once the parent moved on.
-        backend = SQLiteBackend(str(tmp_path / "nested.db"))
-        await backend.initialize()
-        try:
-
-            async def child():
-                async with backend.transaction():
-                    pass
-
-            async with backend.transaction():
-                with pytest.raises(RuntimeError, match="cannot open one of its own"):
-                    await asyncio.wait_for(asyncio.create_task(child()), 1)
         finally:
             await backend.close()
 
@@ -737,7 +911,7 @@ class TestSQLiteBackendPersistence:
                 await backend.execute("INSERT INTO t VALUES (?)", 1)
 
         task = asyncio.create_task(stuck())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 5)
         await backend.close()
         await backend.initialize()
         try:
@@ -781,7 +955,7 @@ class TestSQLiteBackendPersistence:
                 await backend.execute("INSERT INTO t VALUES (?)", 2)
 
         first = asyncio.create_task(stuck())
-        await stuck_in.wait()
+        await asyncio.wait_for(stuck_in.wait(), 5)
         waiting = asyncio.create_task(queued())
         await asyncio.sleep(0.01)
         await backend.close()
@@ -847,6 +1021,25 @@ class TestTablePrefix:
             return sorted(r[0] for r in rows)
         finally:
             conn.close()
+
+    async def test_a_prefix_starting_with_idx_names_tables_once(self, tmp_path):
+        """The index pass ran after the table pass and prefixed again every
+        table name such a prefix had produced: the tables were created as
+        ``idx_idx_cascadeui_*`` and every call addressed ``idx_cascadeui_*``."""
+        path = str(tmp_path / "idx.db")
+        backend = SQLiteBackend(path, table_prefix="idx_")
+        await backend.initialize()
+        try:
+            await backend.kv_write("ns", "k", b"v")
+            assert await backend.kv_read("ns", "k") == b"v"
+            assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+        finally:
+            await backend.close()
+
+        names = await self._object_names(path)
+        assert "idx_cascadeui_kv" in names
+        assert "idx_idx_cascadeui_kv" not in names
+        assert "idx_idx_cascadeui_persistent_views_message" in names
 
     async def test_default_names_are_unchanged(self, tmp_path):
         """Default parity: a consumer who sets nothing sees what shipped."""
@@ -1194,6 +1387,60 @@ class TestLegacyTableRename:
     columns and the current name holds no rows, and refuses everything else.
     """
 
+    async def test_a_prefixed_deployment_leaves_another_deployments_tables(self, tmp_path):
+        """A prefix that is another deployment's plus ``cascadeui_`` made the
+        old-name probe find that deployment's current tables, and the rename
+        took them, its rows included, with nothing logged above INFO."""
+        if SQLiteBackend is None:
+            pytest.skip("aiosqlite is not installed")
+        path = str(tmp_path / "shared.db")
+        first = SQLiteBackend(path)
+        await first.initialize()
+        await _manager_for(first).apply_migrations()
+        row = {
+            "slot_name": "prefs",
+            "payload": "{}",
+            "schema_version": 1,
+            "updated_at": 1,
+            "expires_at": None,
+        }
+        await first.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name"])
+        second = SQLiteBackend(path, table_prefix="cascadeui_")
+        try:
+            await second.initialize()
+            await _manager_for(second).apply_migrations()
+
+            slots = await first.row_select(TABLE_APPLICATION_SLOTS)
+            assert [r["slot_name"] for r in slots] == ["prefs"]
+            assert await second.row_select(TABLE_APPLICATION_SLOTS) == []
+        finally:
+            await second.close()
+            await first.close()
+
+    async def test_a_raw_sql_backend_in_another_dialect_starts(self):
+        """The rename speaks SQLite and PostgreSQL. A raw-SQL backend whose
+        placeholders are neither (a MySQL driver's ``format``) was sent
+        PostgreSQL's catalog query, which failed, and every start raised
+        ``PersistenceSchemaError``."""
+        sent = []
+
+        class _OtherDialect(InMemoryBackend):
+            capabilities = InMemoryBackend.capabilities | Capability.RAW_SQL
+            placeholder_style = "format"
+
+            async def fetch(self, sql, *args):
+                sent.append(sql)
+                raise RuntimeError("syntax error near '$1'")
+
+            async def fetch_one(self, sql, *args):
+                sent.append(sql)
+                raise RuntimeError("syntax error near '$1'")
+
+        backend = _OtherDialect()
+        await backend.initialize()
+        await _manager_for(backend).apply_migrations()
+        assert sent == []
+
     async def test_a_fresh_install_creates_only_the_prefixed_names(self, sql_backend):
         names = await _table_names(sql_backend)
         assert TABLE_PERSISTENT_VIEWS in names
@@ -1290,7 +1537,10 @@ class TestLegacyTableRename:
         assert "application_slots" not in names
 
     @pytest.mark.skipif(not sqlite_available, reason="aiosqlite not installed")
-    async def test_the_rename_composes_with_table_prefix(self, tmp_path):
+    async def test_a_prefixed_backend_renames_nothing(self, tmp_path):
+        """``table_prefix`` came with the current names, so no release left a
+        prefixed table under an old one: a table the probe finds there, even
+        one with the library's columns, belongs to something else."""
         backend = SQLiteBackend(str(tmp_path / "pfx.db"), table_prefix="pfx_")
         await backend.initialize()
         try:
@@ -1298,18 +1548,14 @@ class TestLegacyTableRename:
             await _manager_for(backend).apply_migrations()
 
             names = await _table_names(backend)
-            assert f"pfx_{TABLE_PERSISTENT_VIEWS}" in names
-            assert f"pfx_{TABLE_APPLICATION_SLOTS}" in names
-            assert "pfx_persistent_views" not in names
-            assert "pfx_application_slots" not in names
-
-            rows = await backend.row_select(TABLE_PERSISTENT_VIEWS)
-            assert [r["persistence_key"] for r in rows] == ["legacy-panel"]
-            assert await backend.get_schema_version(TABLE_PERSISTENT_VIEWS) == 2
+            assert {"pfx_persistent_views", "pfx_application_slots"} <= names
+            assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+            assert await backend.row_select(TABLE_APPLICATION_SLOTS) == []
+            legacy = await backend.fetch("SELECT persistence_key FROM pfx_persistent_views")
+            assert [r["persistence_key"] for r in legacy] == ["legacy-panel"]
 
             indexes = await _index_names(backend)
-            assert "pfx_idx_cascadeui_persistent_views_message" in indexes
-            assert "pfx_idx_persistent_views_message" not in indexes
+            assert "pfx_idx_persistent_views_message" in indexes
         finally:
             await backend.close()
 
@@ -1390,7 +1636,8 @@ class TestLegacyTableRename:
         original = sql_backend.fetch
 
         async def drop_it_first(sql, *args, **kwargs):
-            if sql.startswith("SELECT persistence_key, view_class"):
+            # The column probe: a SELECT of the columns on SQLite, the catalog on PostgreSQL.
+            if sql.startswith("SELECT persistence_key, view_class") or "pg_attribute" in sql:
                 sql_backend.fetch = original
                 await sql_backend.execute(f"DROP TABLE {old_name}")
             return await original(sql, *args, **kwargs)
@@ -1493,11 +1740,10 @@ class TestLegacyTableRename:
         assert "Renamed primary-key constraint" not in caplog.text
 
     @pytest.mark.skipif(not postgres_available, reason="asyncpg or testcontainers not installed")
-    async def test_pkey_normalization_composes_with_table_prefix(self, request):
+    async def test_pkey_normalization_composes_with_table_prefix(self, postgres_container):
         from tests._pg_helpers import postgres_test_db
 
-        container = request.getfixturevalue("postgres_container")
-        async with postgres_test_db(container) as dsn:
+        async with postgres_test_db(postgres_container) as dsn:
             backend = PostgresBackend(dsn, table_prefix="pfx_")
             await backend.initialize()
             try:
@@ -1569,10 +1815,69 @@ class TestPostgresTransactionReleasesItsConnection:
             def _pool_or_raise(self):
                 return _Pool()
 
+            def _txn_conn(self):
+                return None
+
         with pytest.raises(asyncio.CancelledError):
             async with _PostgresTransaction(_Backend()):
                 pass
         assert released == [True]
+
+
+@pytest.mark.skipif(not postgres_available, reason="asyncpg or testcontainers not installed")
+class TestPostgresCancelledDelete:
+    """A delete cut off while it runs leaves the row as it was."""
+
+    async def test_a_delete_cancelled_while_it_waits_on_a_lock_leaves_the_row(
+        self, postgres_container
+    ):
+        """asyncpg cancels the statement on the server when the call awaiting
+        it is cancelled. A registry prune reads a row back after a delete it
+        lost track of, so a delete still waiting there would land after the
+        read and make it wrong."""
+        from tests._pg_helpers import postgres_test_db
+
+        container = postgres_container
+        where = {"slot_name": "cancelled"}
+        async with postgres_test_db(container) as dsn:
+            backend = PostgresBackend(dsn)
+            await backend.initialize()
+            holder = await asyncpg.connect(dsn)
+            watcher = await asyncpg.connect(dsn)
+            try:
+                await backend.row_upsert(
+                    TABLE_APPLICATION_SLOTS, TestSQLiteBatchAtomicity._SLOT, ["slot_name"]
+                )
+                table = physical_table(backend, TABLE_APPLICATION_SLOTS)
+                lock = holder.transaction()
+                await lock.start()
+                await holder.execute(
+                    f"SELECT 1 FROM {table} WHERE slot_name = 'cancelled' FOR UPDATE"
+                )
+                task = asyncio.create_task(backend.row_delete(TABLE_APPLICATION_SLOTS, where))
+
+                async def deletes_running(count):
+                    while count != await watcher.fetchval(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                        " AND state = 'active' AND query LIKE 'DELETE FROM%'"
+                    ):
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(deletes_running(1), 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                # Nothing is left on the server to land once the lock goes.
+                await asyncio.wait_for(deletes_running(0), 5)
+                await lock.rollback()
+
+                assert len(await backend.row_select(TABLE_APPLICATION_SLOTS, where)) == 1
+                assert await backend.row_delete(TABLE_APPLICATION_SLOTS, where) == 1
+                assert await backend.row_select(TABLE_APPLICATION_SLOTS, where) == []
+            finally:
+                await watcher.close()
+                await holder.close()
+                await backend.close()
 
 
 @pytest.mark.skipif(not sqlite_available, reason="aiosqlite not installed")
@@ -1679,6 +1984,40 @@ class TestSQLiteBatchAtomicity:
         finally:
             await backend.close()
 
+    async def test_a_delete_cancelled_before_its_commit_leaves_the_row(self, tmp_path, monkeypatch):
+        """A registry prune reads a row back after a delete it lost track of.
+        On the one connection an open delete reads as done, so the row must be
+        rolled back, and stay put through the next write's commit."""
+        import aiosqlite
+
+        backend = SQLiteBackend(str(tmp_path / "cancel_delete.db"))
+        await backend.initialize()
+        where = {"slot_name": "cancelled"}
+        try:
+            await backend.row_upsert(TABLE_APPLICATION_SLOTS, self._SLOT, ["slot_name"])
+            real_commit = aiosqlite.Connection.commit
+            reached = asyncio.Event()
+
+            async def commit(conn):
+                if not reached.is_set():
+                    reached.set()
+                    await asyncio.Event().wait()
+                return await real_commit(conn)
+
+            monkeypatch.setattr(aiosqlite.Connection, "commit", commit)
+            task = asyncio.create_task(backend.row_delete(TABLE_APPLICATION_SLOTS, where))
+            await asyncio.wait_for(reached.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert len(await backend.row_select(TABLE_APPLICATION_SLOTS, where)) == 1
+            await backend.kv_write("ns", "after", b"v")
+            assert len(await backend.row_select(TABLE_APPLICATION_SLOTS, where)) == 1
+            assert await backend.row_delete(TABLE_APPLICATION_SLOTS, where) == 1
+        finally:
+            await backend.close()
+
     async def test_a_write_cancelled_while_still_queued_leaves_nothing(self, tmp_path):
         """aiosqlite runs a queued statement even when the call awaiting it is
         cancelled, so the rollback has to follow it rather than depend on a
@@ -1707,9 +2046,12 @@ class TestSQLiteBatchAtomicity:
             del db._execute
             assert not db.in_transaction
             task.cancel()
+            # The task takes the cancel and queues its rollback while the worker
+            # is still held, so the statement has not run when the rollback is chosen.
+            await asyncio.sleep(0)
+            worker_free.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            worker_free.set()
             await blocker
 
             await backend.execute("INSERT INTO t VALUES (98)")

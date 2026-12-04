@@ -1,6 +1,7 @@
 """Tests for LeaderboardLayoutView and PersistentLeaderboardLayoutView."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -15,6 +16,7 @@ from discord.ui import (
     Thumbnail,
 )
 from helpers import make_interaction as _make_interaction
+from helpers import real_member
 
 from cascadeui import MAX_MESSAGE_COMPONENTS
 from cascadeui.state.singleton import get_store
@@ -127,6 +129,47 @@ class TestLeaderboardLayoutViewInit:
         interaction = _make_interaction()
         view = LeaderboardLayoutView(interaction=interaction, entries=SAMPLE_ENTRIES)
         assert view.pages == []
+
+    @pytest.mark.parametrize("given", ["generator", "mapping", "members"])
+    def test_a_board_rebuilt_from_its_kwargs_has_the_same_entries(self, given):
+        """pop() and the Continue rebuild from the kwargs snapshot, and a
+        persistent board's row saves it. A spent generator rebuilt an empty
+        board, a mapping saved its ids as strings, and a member saved nothing."""
+        pairs = [(111, {"wins": 10}), (222, {"wins": 7})]
+        entries = {
+            "generator": lambda: (pair for pair in pairs),
+            "mapping": lambda: dict(pairs),
+            "members": lambda: [(real_member(uid, name=f"p{uid}")[0], s) for uid, s in pairs],
+        }[given]()
+        view = LeaderboardLayoutView(interaction=_make_interaction(), entries=entries)
+
+        rebuilt = LeaderboardLayoutView(**view._init_kwargs)
+        restored = LeaderboardLayoutView(
+            entries=json.loads(json.dumps(view._init_kwargs["entries"]))
+        )
+
+        assert [tuple(entry) for entry in view.get_entries()] == pairs
+        assert [tuple(entry) for entry in rebuilt.get_entries()] == pairs
+        assert [tuple(entry) for entry in restored.get_entries()] == pairs
+
+    async def test_a_member_entry_shows_its_mention(self):
+        """The default name formats the id as a mention; a Member rendered as
+        <@name>, which Discord shows as plain text."""
+
+        class Board(LeaderboardLayoutView):
+            def get_entries(self):
+                return [(real_member(111, name="alice")[0], {"wins": 10})]
+
+        view = await _make_view(cls=Board)
+
+        assert "<@111>" in _page_text(view)
+        assert "alice" not in _page_text(view)
+
+    def test_entries_of_ids_are_kept_as_given(self):
+        """Entries with nothing to convert stay the caller's own list."""
+        view = LeaderboardLayoutView(interaction=_make_interaction(), entries=SAMPLE_ENTRIES)
+        assert view.get_entries() is SAMPLE_ENTRIES
+        assert view._init_kwargs["entries"] is SAMPLE_ENTRIES
 
 
 class TestLeaderboardBotProperty:
@@ -241,8 +284,119 @@ class TestLeaderboardLayoutViewRendering:
         assert "### " not in _page_text(view)
 
 
+class TestBuildSubtitle:
+    """The line above the ranked rows could only be an H3 of ``subtitle``, and
+    a board with no subtitle always carried a gap where it would sit."""
+
+    @staticmethod
+    def _shape(view, page_idx=0):
+        """The rankings card's children: first text line, divider, gap, or section."""
+        card = next(c for c in view.pages[page_idx] if isinstance(c, Container))
+        shape = []
+        for child in card.children:
+            if isinstance(child, Separator):
+                shape.append("divider" if child.visible else "gap")
+            elif isinstance(child, TextDisplay):
+                shape.append(child.content.split("\n")[0])
+            else:
+                shape.append(type(child).__name__)
+        return shape
+
+    @staticmethod
+    def _board(line=None, layout="lines"):
+        class _Board(LeaderboardLayoutView):
+            entry_layout = layout
+
+            def build_subtitle(self, page):
+                return line
+
+        return _Board
+
+    @pytest.mark.parametrize("layout", ["lines", "sections"])
+    async def test_by_default_the_line_follows_subtitle(self, layout):
+        class _Board(LeaderboardLayoutView):
+            entry_layout = layout
+
+        with_subtitle = await _make_view(cls=_Board, entries=SAMPLE_ENTRIES)
+        without = await _make_view(cls=_Board, entries=SAMPLE_ENTRIES, subtitle=None)
+
+        assert self._shape(with_subtitle)[:3] == ["## Leaderboard", "divider", "### Rankings"]
+        assert self._shape(without)[:3] == ["## Leaderboard", "divider", "gap"]
+
+    async def test_a_returned_line_replaces_the_h3_in_the_rows_text(self):
+        view = await _make_view(cls=self._board("-# Updated hourly"), entries=SAMPLE_ENTRIES)
+
+        assert self._shape(view) == ["## Leaderboard", "divider", "-# Updated hourly"]
+        assert "### Rankings" not in _page_text(view)
+
+    @pytest.mark.parametrize("layout", ["lines", "sections"])
+    async def test_an_empty_line_leaves_no_gap(self, layout):
+        view = await _make_view(cls=self._board("", layout), entries=SAMPLE_ENTRIES)
+
+        shape = self._shape(view)
+        assert shape[:2] == ["## Leaderboard", "divider"]
+        assert "gap" not in shape
+        assert "### Rankings" not in _page_text(view)
+
+    async def test_each_page_gets_its_own_line(self):
+        class _Board(LeaderboardLayoutView):
+            leaderboard_per_page = 1
+
+            async def build_subtitle(self, page):
+                return f"-# Page {page + 1}"
+
+        view = await _make_view(cls=_Board, entries=SAMPLE_ENTRIES)
+
+        assert [self._shape(view, i)[2] for i in range(3)] == [
+            "-# Page 1",
+            "-# Page 2",
+            "-# Page 3",
+        ]
+
+    async def test_a_line_that_is_not_text_is_refused_naming_the_hook(self):
+        with pytest.raises(TypeError, match=r"build_subtitle\(\) must return a str or None"):
+            await _make_view(cls=self._board(TextDisplay("x")), entries=SAMPLE_ENTRIES)
+
+
 class TestLeaderboardOverrideHooks:
     """Custom format_entry, build_header stats, and data-source overrides."""
+
+    @staticmethod
+    def _returning(hook, value):
+        def returns(self, *args):
+            return value
+
+        return type("Board", (LeaderboardLayoutView,), {hook: returns})
+
+    @pytest.mark.parametrize(
+        "hook", ["build_title", "build_header", "build_footer", "on_leaderboard_empty"]
+    )
+    async def test_a_hook_returning_something_else_is_refused_naming_it(self, hook):
+        """The value reached discord.py, which raised 'expected Item not int'
+        from inside the library and named neither the hook nor the fix."""
+        entries = [] if hook == "on_leaderboard_empty" else SAMPLE_ENTRIES
+        with pytest.raises(
+            TypeError, match=rf"Board\.{hook}\(\) must return V2 components or strings, got int"
+        ):
+            await _make_view(cls=self._returning(hook, 42), entries=entries)
+
+    async def test_an_empty_state_hook_missing_its_return_is_refused(self):
+        """None read as a cursor page still loading, so the board showed a
+        'Loading...' line that never went away."""
+        with pytest.raises(
+            TypeError, match=r"on_leaderboard_empty\(\) must return V2 components or a string"
+        ):
+            await _make_view(cls=self._returning("on_leaderboard_empty", None), entries=[])
+
+    @pytest.mark.parametrize(
+        "value",
+        [["Nobody yet", "Play a game"], lambda: TextDisplay("Nobody yet")],
+        ids=["strings", "callable"],
+    )
+    async def test_an_empty_state_of_strings_or_a_callable_renders(self, value):
+        view = await _make_view(cls=self._returning("on_leaderboard_empty", value), entries=[])
+
+        assert "Nobody yet" in _page_text(view)
 
     async def test_custom_format_entry(self):
         class CustomFormat(LeaderboardLayoutView):
@@ -356,6 +510,27 @@ class TestDefaultAvatarResolution:
             await view.get_avatar_url(111, {}) == "https://cdn.discordapp.com/embed/avatars/0.png"
         )
 
+    async def test_a_digit_string_id_is_looked_up_as_the_id_it_names(self):
+        """JSON hands ids back as strings (scoped data after a restart). The
+        default-avatar formula raised TypeError on one, on every render of a
+        section board with a bot, and a cached member missed the cache."""
+        bot = self._bot_with_user()
+        view = LeaderboardLayoutView(interaction=_make_interaction(), bot=bot)
+        assert await view.get_avatar_url("111", {}) == "https://cdn.example/avatar.png"
+        bot.get_user.assert_called_once_with(111)
+
+        bot.get_user.return_value = None
+        assert (
+            await view.get_avatar_url("111", {}) == "https://cdn.discordapp.com/embed/avatars/0.png"
+        )
+
+    async def test_an_id_that_names_no_user_gets_no_avatar(self):
+        bot = self._bot_with_user()
+        view = LeaderboardLayoutView(interaction=_make_interaction(), bot=bot)
+        for user_id in ("team-a", "007"):
+            assert await view.get_avatar_url(user_id, {}) is None
+        bot.get_user.assert_not_called()
+
     async def test_bot_kwarg_stored_on_view(self):
         bot = MagicMock(spec=discord.Client)
         view = LeaderboardLayoutView(interaction=_make_interaction(), bot=bot)
@@ -383,6 +558,18 @@ class TestDefaultAvatarResolution:
         await view.on_bind(bot)
         assert view._bot is bot
         assert await view.get_avatar_url(111, {}) == "https://cdn.example/avatar.png"
+
+    async def test_a_manual_on_bind_with_a_bot_that_is_not_a_client_raises(self):
+        """A manual on_bind stored any object as the panel's bot, which the
+        constructor and the setter both refuse. The send's own bind stores its
+        bot before the hook, so a test double it hands over still passes."""
+        view = PersistentLeaderboardLayoutView(
+            interaction=_make_interaction(), persistence_key="test-bind-not-a-client"
+        )
+
+        with pytest.raises(TypeError, match="bot must be a discord.Client"):
+            await view.on_bind(object())
+        assert view.bot is None
 
     async def test_an_on_bind_that_skips_super_still_has_the_bot_after_send(self):
         """The send called on_bind without storing the bot, so an override that
@@ -418,7 +605,7 @@ class TestDefaultAvatarResolution:
         await view.on_bind(bot)
         await view.send()
 
-        assert view.bot is bot
+        assert await view.get_avatar_url(111, {}) == "https://cdn.example/avatar.png"
 
     async def test_a_bare_channel_send_keeps_a_bot_passed_to_the_view(self):
         """The fallback only fills a view with no bot: an explicit ``bot=``
@@ -437,7 +624,8 @@ class TestDefaultAvatarResolution:
         """Read when the panel renders, not stored at send: a restart in the
         same process adopts its new bot after the panel went out, and a
         stored copy kept resolving through the closed one."""
-        old, new = self._bot_with_user(), self._bot_with_user()
+        old = self._bot_with_user("https://cdn.example/old.png")
+        new = self._bot_with_user("https://cdn.example/new.png")
         view = PersistentLeaderboardLayoutView(
             context=self._bare_channel(), persistence_key="test-bind-live"
         )
@@ -445,15 +633,30 @@ class TestDefaultAvatarResolution:
         await view.send()
         view.state_store.persistence_manager._bot = new
 
-        assert view.bot is new
+        assert await view.get_avatar_url(111, {}) == "https://cdn.example/new.png"
 
-    def test_a_leaderboard_that_is_not_persistent_reads_no_held_bot(self):
+    async def test_bot_on_a_persistent_board_is_the_client_it_was_given(self):
+        """``bot`` means one thing on every view: the client the view was
+        given. The persistent board's avatars still resolve through the bot
+        persistence holds, but ``self.bot is None`` reads as "not given one"
+        here as it does on every other view."""
+        view = PersistentLeaderboardLayoutView(
+            context=self._bare_channel(), persistence_key="test-bind-meaning"
+        )
+        self._hold_bot(view, self._bot_with_user())
+        await view.send()
+
+        assert view.bot is None
+        assert await view.get_avatar_url(111, {}) == "https://cdn.example/avatar.png"
+
+    async def test_a_leaderboard_that_is_not_persistent_reads_no_held_bot(self):
         """Without a bot a leaderboard renders entries as stacked text, so a
         fallback here would change every unbound board's layout."""
         view = LeaderboardLayoutView(interaction=_make_interaction())
         self._hold_bot(view, self._bot_with_user())
 
         assert view.bot is None
+        assert await view.get_avatar_url(111, {}) is None
 
     @staticmethod
     def _bare_channel():
@@ -594,6 +797,32 @@ class TestAvatarBackfill:
         view.reload.assert_awaited_once_with(force=True)
         # get_avatar_url now serves the cached real avatar, not a default.
         assert await view.get_avatar_url(111, {}) == "https://real/111.png"
+
+    async def test_a_digit_string_id_is_backfilled_as_the_id_it_names(self):
+        """The miss check raised TypeError on a string id from the
+        default-avatar formula, and the fetch asked Discord for the string."""
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        class _Board(LeaderboardLayoutView):
+            avatar_backfill = True
+
+        user = MagicMock()
+        user.display_avatar.with_size.return_value.url = "https://real/111.png"
+        bot = MagicMock(spec=discord.Client)
+        bot.fetch_user = AsyncMock(return_value=user)
+        view = _Board(interaction=_make_interaction(), bot=bot)
+        scheduled = self._capture(view)
+
+        top = [("111", {}), ("team-a", {"display_name": "Team A"})]
+        view._maybe_schedule_avatar_backfill(top, [_default_avatar_url(111), None])
+        assert len(scheduled) == 1
+
+        view.reload = AsyncMock()
+        await view._backfill_avatars(["111", "team-a"])
+
+        bot.fetch_user.assert_awaited_once_with(111)
+        assert view._avatar_cache == {"111": "https://real/111.png"}
+        assert await view.get_avatar_url("111", {}) == "https://real/111.png"
 
     async def test_a_backfill_that_resolves_during_the_send_reaches_the_message(self):
         """The backfill is scheduled from inside the send's own on_load. When
@@ -825,10 +1054,10 @@ class TestPageFrameHooks:
         assert view._nav_row in list(view.children)
 
     async def test_frames_render_on_the_empty_page(self):
-        """The frames compose around the empty state the same way the
-        masthead does: the board keeps its frame while empty. A footer
-        that carries board state (a pause notice on a lapsed board) is
-        needed most exactly when there are no entries to render.
+        """The frames compose around the empty state as they do around the
+        rankings card: the board keeps its frame while empty. A footer that
+        carries board state (a pause notice on a lapsed board) is needed
+        most exactly when there are no entries to render.
         """
 
         class Framed(LeaderboardLayoutView):
@@ -840,14 +1069,14 @@ class TestPageFrameHooks:
 
         view = await _make_view(cls=Framed)
         page = view.pages[0]
-        # Header above the masthead, mirroring its above-the-card placement.
+        assert len(page) == 2
+        # Header above the card, as on a page with entries.
         assert isinstance(page[0], TextDisplay)
         assert page[0].content == "header line"
-        # Footer below the empty-state content. No rankings card exists on
-        # this page, so the raw component floats at top level instead of
-        # folding into a card.
-        assert isinstance(page[-1], TextDisplay)
-        assert page[-1].content == "-# paused: season lapsed"
+        # A raw footer folds into the empty-state card below its content.
+        empty_card = page[1]
+        assert isinstance(empty_card, Container)
+        assert empty_card.children[-1].content == "-# paused: season lapsed"
         assert "No entries recorded yet" in _page_text(view)
 
     async def test_container_footer_renders_as_own_card_on_empty_page(self):
@@ -911,6 +1140,20 @@ class TestCardMasthead:
             for t in self._rankings_card(view, page_idx).walk_children()
             if isinstance(t, TextDisplay)
         )
+
+    @pytest.mark.parametrize("entries", [SAMPLE_ENTRIES, []], ids=["entries", "empty"])
+    async def test_a_card_from_build_title_is_refused_naming_the_hook(self, entries):
+        """The masthead renders inside the rankings card. A card there failed
+        inside card() itself, whose message told the caller to place it as a
+        sibling, which build_title cannot do."""
+        from cascadeui import card
+
+        class _Board(LeaderboardLayoutView):
+            def build_title(self, page):
+                return card("## Season 3")
+
+        with pytest.raises(ValueError, match=r"_Board\.build_title\(\) returned a Container"):
+            await _make_view(cls=_Board, entries=entries)
 
     async def test_banner_renders_above_title(self):
         view = await _make_view(entries=SAMPLE_ENTRIES, banner=self.BANNER_URL)
@@ -1055,6 +1298,19 @@ class TestLeaderboardPagination:
         view = await _make_view(entries=SAMPLE_ENTRIES)
         assert len(view.pages) == 1
 
+    async def test_no_top_n_and_no_paging_put_every_entry_on_one_page(self):
+        """Both set to None raised TypeError from inside the page build."""
+
+        class EveryEntry(LeaderboardLayoutView):
+            leaderboard_top_n = None
+            leaderboard_per_page = None
+
+        entries = [(i, {"wins": 100 - i, "games": 100}) for i in range(12)]
+        view = await _make_view(cls=EveryEntry, entries=entries)
+
+        assert len(view.pages) == 1
+        assert len(view.ranked_entries) == 12
+
     async def test_multi_page_when_entries_exceed_per_page(self):
         """10 entries with per_page=3 produces 4 pages (3+3+3+1)."""
 
@@ -1194,6 +1450,91 @@ class TestLeaderboardReload:
     (on_load + refresh) is the public out-of-band refresh, replacing the
     reach into _build_nav_buttons / _update_page / _entries_signature.
     """
+
+    async def test_a_reload_whose_fetch_fails_keeps_the_page_a_click_showed(self):
+        """A page turn that went out while reload() fetched was undone once
+        the fetch failed: the tree went back to the one the reload began on,
+        page one's rows under the "Page 2/3" the click had set, and the close
+        froze that."""
+        from helpers import until
+
+        entries = [(1000 + i, {"score": 100 - i}) for i in range(15)]
+        fetched = asyncio.Event()
+
+        class _Board(LeaderboardLayoutView):
+            leaderboard_top_n = 15
+            leaderboard_per_page = 5
+            failing = False
+
+            async def get_entries(self):
+                if self.failing:
+                    self.failing = False
+                    await fetched.wait()
+                    raise RuntimeError("the database is down")
+                return entries
+
+        view = _Board(interaction=_make_interaction(), entries=entries)
+        await view.send()
+        view.failing = True
+        reload = asyncio.create_task(view.reload())
+        await until(lambda: not view.failing)
+        await view._scheduled_task(view._next_btn, _make_interaction(message=view._message))
+        page_two = list(view.children)
+        fetched.set()
+
+        with pytest.raises(RuntimeError, match="the database is down"):
+            await reload
+
+        assert view.current_page == 1
+        assert list(view.children) == page_two
+
+    async def test_a_page_turn_that_never_landed_stays_undone_when_the_reload_fails(self):
+        """A page turn whose edit never reached Discord rewound to page one,
+        and the reload failing after it put page two's rows back under the
+        rewound "Page 1/3", which the close then froze."""
+        import aiohttp
+        from discord.ui import TextDisplay
+        from helpers import until
+
+        entries = [(1000 + i, {"score": 100 - i}) for i in range(15)]
+        fetched = asyncio.Event()
+
+        class _Board(LeaderboardLayoutView):
+            leaderboard_top_n = 15
+            leaderboard_per_page = 5
+            failing = False
+
+            async def get_entries(self):
+                if self.failing:
+                    self.failing = False
+                    await fetched.wait()
+                    raise RuntimeError("the database is down")
+                return entries
+
+        def texts(tree):
+            return [c.content for c in tree.walk_children() if isinstance(c, TextDisplay)]
+
+        view = _Board(interaction=_make_interaction(), entries=entries)
+        await view.send()
+        page_one = texts(view)
+        view.failing = True
+        reload = asyncio.create_task(view.reload())
+        await until(lambda: not view.failing)
+        click = _make_interaction(message=view._message)
+        dropped = aiohttp.ClientConnectionError("reset")
+        click.response.edit_message = AsyncMock(side_effect=dropped)
+        landed = view._message.edit.side_effect
+        view._message.edit.side_effect = dropped
+        await view._scheduled_task(view._next_btn, click)
+        view._message.edit.side_effect = landed
+        assert view.current_page == 0
+        fetched.set()
+
+        with pytest.raises(RuntimeError, match="the database is down"):
+            await reload
+
+        assert view.current_page == 0
+        assert texts(view) == page_one
 
     async def test_on_load_builds_pages_and_tree(self):
         # on_load is the preload seam: after it runs, pages are built and
@@ -1800,11 +2141,40 @@ class TestTextAttributeValidation:
             ("leaderboard_empty_message", 5, "leaderboard_empty_message must be a str"),
             ("title", ["Top"], "title must be a str or None"),
             ("subtitle", 42, "subtitle must be a str or None"),
+            # card() refused it at the first send, naming card.
+            pytest.param(
+                "card_color",
+                "red",
+                "_Board card_color must be a discord.Colour or an int",
+                id="card_color-str",
+            ),
         ],
     )
     def test_a_wrong_shape_is_refused_at_definition(self, name, value, message):
-        with pytest.raises((TypeError, ValueError), match=message):
+        with pytest.raises(TypeError, match=message):
             type("_Board", (LeaderboardLayoutView,), {name: value, "__module__": __name__})
+
+    def test_a_card_color_out_of_range_is_refused_at_definition(self):
+        with pytest.raises(
+            ValueError, match="_Board card_color must be between 0x000000 and 0xFFFFFF"
+        ):
+            type(
+                "_Board",
+                (LeaderboardLayoutView,),
+                {"card_color": 0x1000000, "__module__": __name__},
+            )
+
+    @pytest.mark.parametrize("value", [None, 0x3498DB, discord.Color.blue()])
+    def test_a_card_color_the_card_takes_is_accepted(self, value):
+        board = type(
+            "_Board", (LeaderboardLayoutView,), {"card_color": value, "__module__": __name__}
+        )
+        assert board.card_color == value
+
+    def test_set_class_attribute_refuses_a_wrong_card_color(self):
+        view = LeaderboardLayoutView(entries=[])
+        with pytest.raises(TypeError, match="card_color must be a discord.Colour or an int"):
+            view.set_class_attribute("card_color", "red")
 
     @pytest.mark.parametrize("name", ["title", "subtitle"])
     def test_a_masthead_kwarg_of_the_wrong_shape_is_refused(self, name):
@@ -1819,7 +2189,7 @@ class TestTextAttributeValidation:
 
 
 class TestEntryLayoutValidation:
-    """Class-definition-time validation for entry_layout and its coupling with per_page."""
+    """entry_layout validation, and the component budget a page of rows is held to."""
 
     def test_default_entry_layout_is_lines(self):
         assert LeaderboardLayoutView.entry_layout == "lines"
@@ -1837,22 +2207,6 @@ class TestEntryLayoutValidation:
 
         assert SectionsBoard.entry_layout == "sections"
 
-    def test_sections_accepts_per_page_equal_to_five(self):
-        """The cap is inclusive: per_page == 5 is the max permitted with sections."""
-
-        class AtCapBoard(LeaderboardLayoutView):
-            entry_layout = "sections"
-            leaderboard_per_page = 5
-
-        assert AtCapBoard.leaderboard_per_page == 5
-
-    def test_sections_accepts_per_page_below_cap(self):
-        class BelowCapBoard(LeaderboardLayoutView):
-            entry_layout = "sections"
-            leaderboard_per_page = 3
-
-        assert BelowCapBoard.leaderboard_per_page == 3
-
     def test_typo_entry_layout_rejected_at_class_definition(self):
         """Invalid enum string fails at class-definition time via __init_subclass__."""
         with pytest.raises(ValueError, match="entry_layout"):
@@ -1860,30 +2214,103 @@ class TestEntryLayoutValidation:
             class TypoBoard(LeaderboardLayoutView):
                 entry_layout = "section"  # missing trailing 's'
 
-    def test_sections_with_per_page_above_cap_rejected(self):
-        """sections + per_page > 5 raises at class-definition time."""
-        with pytest.raises(ValueError, match="leaderboard_per_page <= 5"):
+    async def test_sections_takes_more_than_five_rows_when_they_fit(self):
+        """A class-definition cap of five refused boards that render: eight
+        section rows and the default frame fit the budget with a bot bound."""
 
-            class OverCapBoard(LeaderboardLayoutView):
-                entry_layout = "sections"
-                leaderboard_per_page = 10
+        class Eight(LeaderboardLayoutView):
+            entry_layout = "sections"
+            leaderboard_per_page = 8
 
-    def test_sections_with_per_page_six_is_rejected(self):
-        """Boundary check: the smallest overflow value is caught."""
-        with pytest.raises(ValueError, match="leaderboard_per_page <= 5"):
+        entries = [(1000 + i, {"score": 1}) for i in range(10)]
+        view = Eight(entries=entries, user_id=1, guild_id=2, bot=stub_client())
+        await view.on_load()
 
-            class JustOverBoard(LeaderboardLayoutView):
-                entry_layout = "sections"
-                leaderboard_per_page = 6
+        assert len(view.pages) == 2
+        assert view.total_components <= MAX_MESSAGE_COMPONENTS
+
+    @pytest.mark.parametrize("route", ["class", "instance"])
+    async def test_a_section_page_over_the_budget_is_refused_when_it_builds(self, route):
+        """Every route to ten section rows a page meets one check, made where
+        the board knows whether a client is bound."""
+        attrs = {"entry_layout": "sections", "leaderboard_top_n": 20}
+        if route == "class":
+            attrs["leaderboard_per_page"] = 10
+        board = type("OverBudgetBoard", (LeaderboardLayoutView,), attrs)
+        entries = [(1000 + i, {"score": 1}) for i in range(20)]
+        view = board(entries=entries, user_id=1, guild_id=2, bot=stub_client())
+        if route == "instance":
+            view.set_class_attribute("leaderboard_per_page", 10)
+
+        with pytest.raises(ValueError, match="composes 10 entries per page"):
+            await view.on_load()
+
+    async def test_an_over_budget_board_ranking_every_entry_says_how_to_rank_fewer(self):
+        """With no ``leaderboard_top_n`` the advice cannot name a value to lower."""
+
+        class EveryEntry(LeaderboardLayoutView):
+            entry_layout = "sections"
+            leaderboard_top_n = None
+            leaderboard_per_page = None
+
+        entries = [(1000 + i, {"score": 1}) for i in range(12)]
+        view = EveryEntry(entries=entries, user_id=1, guild_id=2, bot=stub_client())
+        with pytest.raises(ValueError, match="set leaderboard_top_n to rank fewer") as caught:
+            await view.on_load()
+
+        assert "currently None" not in str(caught.value)
+
+    async def test_an_over_budget_board_with_one_fix_offers_it_alone(self):
+        """A page past the budget whose only trim is fewer rows per page read
+        "Fix: , or lower leaderboard_per_page"."""
+
+        class Wide(LeaderboardLayoutView):
+            entry_layout = "sections"
+            leaderboard_top_n = None
+            leaderboard_per_page = 40
+
+        entries = [(1000 + i, {"score": 1}) for i in range(90)]
+        view = Wide(entries=entries, user_id=1, guild_id=2)
+        with pytest.raises(ValueError) as caught:
+            await view.on_load()
+
+        assert "  Fix: lower leaderboard_per_page (currently 40)" in str(caught.value)
+
+    async def test_a_setting_on_a_full_board_is_left_to_its_render(self):
+        """A board's pages are rebuilt from its entries at every load, so the
+        pages a set-time check would read are not the next render's: here the
+        entries shrink, and the Exit fits."""
+        from cascadeui.components.base import StatefulButton
+
+        class Board(LeaderboardLayoutView):
+            entry_layout = "sections"
+            leaderboard_per_page = None
+            leaderboard_top_n = None
+            rows = 9
+
+            async def get_entries(self):
+                return [(1000 + i, {"score": i}) for i in range(self.rows)]
+
+        view = Board(user_id=1, guild_id=2, bot=stub_client())
+        await view.on_load()
+        assert view.total_components == 40
+
+        view.set_class_attribute("auto_exit_button", True)
+        view.rows = 3
+        await view.on_load()
+
+        exits = [
+            b for b in view.walk_children() if isinstance(b, StatefulButton) and b.label == "Exit"
+        ]
+        assert len(exits) == 1
 
     async def test_sections_over_budget_names_the_leaderboard_attributes(self):
         """A board that overflows reports it in leaderboard terms.
 
         ``leaderboard_per_page=None`` collapses the board onto one page of
-        ``leaderboard_top_n``, which the paged cap above never reads. The
-        layout error the tree raises names components and suggests folding
-        text nodes, advice that does not apply to a board whose size is set
-        by how many entries a page carries.
+        ``leaderboard_top_n``. The layout error the tree raises names
+        components and suggests folding text nodes, advice that does not
+        apply to a board whose size is set by how many entries a page carries.
         """
         entries = [(1000 + i, {"score": 1}) for i in range(10)]
 
@@ -1899,6 +2326,42 @@ class TestEntryLayoutValidation:
         # action that reaches a paged board from an unpaged one.
         assert "lower leaderboard_per_page" not in str(caught.value)
         assert "set leaderboard_per_page" in str(caught.value)
+        # One page holds every ranked entry, so top_n sets that page's rows.
+        assert "lower leaderboard_top_n (currently 10)" in str(caught.value)
+
+    async def test_a_paged_board_is_not_told_to_lower_top_n(self):
+        """With more pages than one, lowering leaderboard_top_n shortens only
+        the last page, so the advice sent the reader to a knob that changes
+        nothing on the page that overflowed. The message also gives the rows'
+        share and names the rest of the page, where a header card's
+        components go."""
+        entries = [(1000 + i, {"score": 1}) for i in range(25)]
+
+        class OverBudget(LeaderboardLayoutView):
+            entry_layout = "sections"
+            leaderboard_per_page = 9
+            leaderboard_top_n = 25
+
+        view = OverBudget(entries=entries, user_id=1, guild_id=2, bot=stub_client())
+        with pytest.raises(ValueError, match="entries per page") as caught:
+            await view.on_load()
+        message = str(caught.value)
+        assert "leaderboard_top_n" not in message
+        assert "4 component(s) per row, 36 in all" in message
+        assert "build_header" in message and "trim build_header / build_footer" in message
+
+    async def test_rows_past_the_budget_alone_are_not_told_to_trim_the_frame(self):
+        entries = [(1000 + i, {"score": 1}) for i in range(11)]
+
+        class OverBudget(LeaderboardLayoutView):
+            entry_layout = "sections"
+            leaderboard_per_page = None
+            leaderboard_top_n = 11
+
+        view = OverBudget(entries=entries, user_id=1, guild_id=2, bot=stub_client())
+        with pytest.raises(ValueError, match="44 in all") as caught:
+            await view.on_load()
+        assert "trim build_header" not in str(caught.value)
 
     async def test_a_board_whose_avatars_do_not_resolve_is_not_priced_as_sections(self):
         """A bound client lets an avatar resolve; it does not guarantee one did.
@@ -1963,7 +2426,7 @@ class TestEntryLayoutValidation:
 
     async def test_frame_over_budget_names_the_page_frame_hooks(self):
         """When the entries are a minority of the overflow, the message
-        points at build_header/build_footer/_build_extra_items instead of
+        points at build_header/build_footer/build_extra_items instead of
         the rows -- the sibling branch of the "rows" message above, reached
         only when rows_cost <= half the component budget."""
         from discord.ui import TextDisplay
@@ -2463,24 +2926,30 @@ class TestEmptyBoardKeepsItsMasthead:
 
     BANNER = "https://example.invalid/banner.png"
 
+    @staticmethod
+    def _card_children(view):
+        """The children of the empty page's one card, where the masthead sits."""
+        cards = [c for c in view.pages[0] if isinstance(c, Container)]
+        assert len(cards) == 1, view.pages[0]
+        return list(cards[0].children)
+
     async def test_banner_renders_on_an_empty_board(self):
         class Board(LeaderboardLayoutView):
             banner = TestEmptyBoardKeepsItsMasthead.BANNER
             title = "Season Standings"
 
         view = await _make_view(cls=Board)
-        page = view.pages[0]
-        galleries = [c for c in page if isinstance(c, MediaGallery)]
-        assert galleries, "empty board dropped its banner"
-        assert galleries[0].items[0].media.url == self.BANNER
+        children = self._card_children(view)
+        assert isinstance(children[0], MediaGallery), "empty board dropped its banner"
+        assert children[0].items[0].media.url == self.BANNER
 
     async def test_title_heading_renders_on_an_empty_board(self):
         class Board(LeaderboardLayoutView):
             title = "Season Standings"
 
         view = await _make_view(cls=Board)
-        headings = [c.content for c in view.pages[0] if isinstance(c, TextDisplay)]
-        assert "## Season Standings" in headings
+        headings = [c.content for c in self._card_children(view) if isinstance(c, TextDisplay)]
+        assert headings[0] == "## Season Standings"
 
     async def test_an_override_inherits_the_masthead(self):
         """The point of composing outside the hook: a replaced body keeps it."""
@@ -2494,9 +2963,9 @@ class TestEmptyBoardKeepsItsMasthead:
                 return [card(TextDisplay("Play your first match!"))]
 
         view = await _make_view(cls=Board)
-        page = view.pages[0]
-        assert [c for c in page if isinstance(c, MediaGallery)]
-        assert "Play your first match!" in _page_text(view)
+        children = self._card_children(view)
+        assert isinstance(children[0], MediaGallery)
+        assert children[-1].content == "Play your first match!"
 
     async def test_build_title_empty_list_opts_out(self):
         """The existing per-page opt-out governs the empty page too."""
@@ -2541,13 +3010,13 @@ class TestEmptyBoardKeepsItsMasthead:
                 return card(TextDisplay("bare, not a list"))
 
         view = await _make_view(cls=Board)
-        assert [c for c in view.pages[0] if isinstance(c, MediaGallery)]
-        assert "bare, not a list" in _page_text(view)
+        children = self._card_children(view)
+        assert isinstance(children[0], MediaGallery)
+        assert children[-1].content == "bare, not a list"
 
     async def test_empty_page_composes_a_valid_tree(self):
-        """The masthead sits at the page's top level (no rankings card while
-        the board is empty), so the composed tree must clear the placement
-        validator's top-level rules."""
+        """The masthead moves into the empty-state card, so the composed tree
+        must clear the placement validator's Container rules."""
         from cascadeui.views._placement import validate_placement
 
         class Board(LeaderboardLayoutView):
@@ -2557,6 +3026,223 @@ class TestEmptyBoardKeepsItsMasthead:
         view = Board(interaction=_make_interaction())
         await view.on_load()
         validate_placement(view)
+
+
+class TestEmptyBoardMatchesAPopulatedOne:
+    """An empty board lays out the way a board with entries does.
+
+    The empty page put the masthead and frames at its top level above a
+    separate empty-state card, so a board changed shape on its first entry,
+    and the default card ignored ``card_color``. It now composes one card,
+    as a page with entries does.
+    """
+
+    @staticmethod
+    def _describe(item):
+        if isinstance(item, TextDisplay):
+            return ("text", item.content)
+        if isinstance(item, Container):
+            return ("card",)
+        return (type(item).__name__,)
+
+    async def test_the_default_empty_card_matches_the_rankings_card(self):
+        empty = LeaderboardLayoutView(interaction=_make_interaction(), entries=[])
+        await empty.on_load()
+        full = LeaderboardLayoutView(interaction=_make_interaction(), entries=SAMPLE_ENTRIES)
+        await full.on_load()
+
+        (empty_card,) = empty.pages[0]
+        (rankings,) = full.pages[0]
+        described = [self._describe(c) for c in empty_card.children]
+        assert described == [
+            ("text", "## Leaderboard"),
+            ("Separator",),
+            ("text", "No entries recorded yet."),
+        ]
+        assert [self._describe(c) for c in rankings.children][:2] == described[:2]
+        assert empty_card.accent_color == rankings.accent_color
+        assert empty_card._cascadeui_theme_accent and rankings._cascadeui_theme_accent
+
+    async def test_the_default_empty_card_takes_card_color(self):
+        class Gold(LeaderboardLayoutView):
+            card_color = discord.Color.gold()
+
+        view = await _make_view(cls=Gold)
+        (empty_card,) = view.pages[0]
+        assert empty_card.accent_color == discord.Color.gold()
+        assert not empty_card._cascadeui_theme_accent
+
+    async def test_a_returned_card_keeps_its_own_accent(self):
+        """Read after the render seam re-resolves themed cards: a copy that
+        lost the source's explicit color would be re-themed there."""
+        from cascadeui.components.patterns.v2 import card
+
+        class Red(LeaderboardLayoutView):
+            card_color = discord.Color.gold()
+
+            def on_leaderboard_empty(self):
+                return [card("Play your first match!", color=discord.Color.red())]
+
+        view = Red(interaction=_make_interaction(), entries=[])
+        await view.on_load()
+        view._apply_theme_defaults()
+
+        (empty_card,) = [c for c in view.children if isinstance(c, Container)]
+        assert empty_card.accent_color == discord.Color.red()
+        assert empty_card.children[0].content == "## Leaderboard"
+        assert empty_card.children[-1].content == "Play your first match!"
+
+    async def test_a_spoiler_card_leaves_the_title_outside_it(self):
+        """The title went inside the spoiler, hidden until the card was revealed."""
+        from cascadeui.components.patterns.v2 import card
+
+        class Hidden(LeaderboardLayoutView):
+            def on_leaderboard_empty(self):
+                return [card("Scores reveal on Friday.", spoiler=True)]
+
+        view = await _make_view(cls=Hidden)
+
+        page = view.pages[0]
+        assert page[0].content == "## Leaderboard"
+        (hidden,) = [c for c in page if isinstance(c, Container)]
+        assert hidden.spoiler is True
+        assert [c.content for c in hidden.children] == ["Scores reveal on Friday."]
+
+    async def test_a_card_returned_on_every_build_is_copied_not_changed(self):
+        """An override that hands back one stored card gets one masthead per
+        page, however many times the board rebuilds."""
+        from cascadeui.components.patterns.v2 import card
+
+        shared = card("cached body")
+
+        class Cached(LeaderboardLayoutView):
+            def on_leaderboard_empty(self):
+                return [shared]
+
+        view = await _make_view(cls=Cached)
+        await view.rebuild_pages(force=True)
+        await view.rebuild_pages(force=True)
+
+        assert [c.content for c in shared.children] == ["cached body"]
+        (empty_card,) = view.pages[0]
+        assert empty_card is not shared
+        headings = [
+            c
+            for c in empty_card.children
+            if isinstance(c, TextDisplay) and c.content == "## Leaderboard"
+        ]
+        assert len(headings) == 1
+
+    async def test_a_container_subclass_ships_as_returned(self):
+        """A copy into a plain card dropped the subclass's interaction_check,
+        so a host-only button inside a gated card opened to everyone."""
+
+        class HostOnly(Container):
+            async def interaction_check(self, interaction):
+                return False
+
+        gated = HostOnly(TextDisplay("Nobody has played yet."))
+        start = discord.ui.Button(label="Start", custom_id="start")
+        gated.add_item(discord.ui.ActionRow(start))
+
+        class Gated(LeaderboardLayoutView):
+            def on_leaderboard_empty(self):
+                return [gated]
+
+        view = await _make_view(cls=Gated)
+
+        assert gated in view.pages[0], "the subclass was copied into a plain card"
+        assert await start._run_checks(_make_interaction()) is False
+
+    async def test_a_returned_cards_id_carries_to_the_copy(self):
+        from cascadeui.components.patterns.v2 import card
+
+        class WithId(LeaderboardLayoutView):
+            def on_leaderboard_empty(self):
+                return [card("empty", id=42)]
+
+        view = await _make_view(cls=WithId)
+
+        (empty_card,) = view.pages[0]
+        assert empty_card.id == 42
+
+    async def test_a_theme_managed_card_still_follows_the_theme(self):
+        """The copy keeps the theme marker, so a theme set after the build
+        reaches the empty card at the next render."""
+        from cascadeui.theming.core import Theme
+
+        view = LeaderboardLayoutView(interaction=_make_interaction(), entries=[])
+        await view.on_load()
+        view.theme = Theme("gold", {"accent_colour": discord.Color.gold()})
+        view._apply_theme_defaults()
+
+        (empty_card,) = [c for c in view.children if isinstance(c, Container)]
+        assert empty_card.accent_color == discord.Color.gold()
+
+    async def test_raw_components_are_wrapped_in_a_card_color_card(self):
+        from discord.ui import ActionRow
+
+        from cascadeui.views._placement import validate_placement
+
+        class Raw(LeaderboardLayoutView):
+            card_color = discord.Color.gold()
+
+            def on_leaderboard_empty(self):
+                return [
+                    TextDisplay("No games yet."),
+                    ActionRow(discord.ui.Button(label="Play", custom_id="play_first")),
+                ]
+
+        view = Raw(interaction=_make_interaction(), entries=[])
+        await view.on_load()
+        validate_placement(view)
+
+        (empty_card,) = view.pages[0]
+        assert empty_card.accent_color == discord.Color.gold()
+        assert [self._describe(c) for c in empty_card.children] == [
+            ("text", "## Leaderboard"),
+            ("Separator",),
+            ("text", "No games yet."),
+            ("ActionRow",),
+        ]
+
+    async def test_a_string_return_is_wrapped_in_a_card(self):
+        class Plain(LeaderboardLayoutView):
+            def on_leaderboard_empty(self):
+                return "Nobody has played yet."
+
+        view = await _make_view(cls=Plain)
+        (empty_card,) = view.pages[0]
+        assert empty_card.children[0].content == "## Leaderboard"
+        assert empty_card.children[-1].content == "Nobody has played yet."
+        assert empty_card._cascadeui_theme_accent
+
+    async def test_two_cards_keep_the_masthead_at_the_top_level(self):
+        from cascadeui.components.patterns.v2 import card
+
+        class Two(LeaderboardLayoutView):
+            def build_footer(self, page):
+                return TextDisplay("-# footer")
+
+            def on_leaderboard_empty(self):
+                return [card("first"), card("second")]
+
+        view = await _make_view(cls=Two)
+        assert [self._describe(c) for c in view.pages[0]] == [
+            ("text", "## Leaderboard"),
+            ("Separator",),
+            ("card",),
+            ("card",),
+            ("text", "-# footer"),
+        ]
+
+    async def test_the_empty_page_renders_no_subtitle_line(self):
+        class Subtitled(LeaderboardLayoutView):
+            def build_subtitle(self, page):
+                return "### Season 3"
+
+        view = await _make_view(cls=Subtitled)
+        assert "Season 3" not in _page_text(view)
 
 
 # // ========================================( Hook Async Shapes )======================================== // #
@@ -2713,3 +3399,531 @@ def _page_text_from(pages) -> str:
         for component in page:
             walk(component, collected)
     return " ".join(collected)
+
+
+class TestABannerFileTravelsWithTheBoard:
+    """A ``banner=`` given as a ``discord.File`` was turned into its reference
+    and the file dropped, so a ``pop()`` back to the board went out naming a
+    file it did not carry."""
+
+    BYTES = b"banner image bytes"
+
+    @classmethod
+    def _file(cls):
+        import io
+
+        return discord.File(io.BytesIO(cls.BYTES), filename="banner.png")
+
+    @staticmethod
+    def _sent_files(interaction):
+        files = interaction.response.send_message.call_args.kwargs.get("files") or []
+        return [(f.filename, f.fp.read()) for f in files]
+
+    async def test_a_send_carries_the_banner_without_files(self):
+        view = LeaderboardLayoutView(
+            interaction=_make_interaction(), entries=SAMPLE_ENTRIES, banner=self._file()
+        )
+        await view.send()
+
+        assert self._sent_files(view.interaction) == [("banner.png", self.BYTES)]
+
+    async def test_a_file_the_caller_sends_and_closes_stays_uploadable(self):
+        """discord.py may close a file it sent; the board keeps its own copy."""
+        banner = self._file()
+        view = LeaderboardLayoutView(
+            interaction=_make_interaction(), entries=SAMPLE_ENTRIES, banner=banner
+        )
+        # discord.py's File.close() after a send puts the stream's own close()
+        # back, and aiohttp 3.11 closes a stream it writes.
+        banner.close()
+        banner.fp.close()
+        assert banner.fp.closed
+
+        await view.send()
+
+        assert self._sent_files(view.interaction) == [("banner.png", self.BYTES)]
+
+    async def test_a_pop_back_to_the_board_carries_the_banner(self):
+        class Detail(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(TextDisplay("detail"))
+                self.add_item(discord.ui.ActionRow(self.make_back_button()))
+
+        board = LeaderboardLayoutView(
+            interaction=_make_interaction(), entries=SAMPLE_ENTRIES, banner=self._file()
+        )
+        await board.send()
+        await board.push(Detail, interaction=_make_interaction(message=board._message))
+        detail = board.current_view
+        await detail.pop(interaction=_make_interaction(message=detail._message))
+
+        restored = detail.current_view
+        assert isinstance(restored, LeaderboardLayoutView)
+        (file,) = restored.get_files()
+        file.fp.seek(0)
+        assert (file.filename, file.fp.read()) == ("banner.png", self.BYTES)
+
+    def test_a_persistent_board_saves_the_banner_as_its_reference(self):
+        import json
+
+        from cascadeui.state.middleware.persistence import PersistenceMiddleware
+
+        view = PersistentLeaderboardLayoutView(
+            interaction=_make_interaction(),
+            persistence_key="board",
+            entries=SAMPLE_ENTRIES,
+            banner=self._file(),
+        )
+        mw = PersistenceMiddleware.__new__(PersistenceMiddleware)
+        row = mw._build_registry_row(
+            {
+                "class_name": "PersistentLeaderboardLayoutView",
+                "message_id": "1",
+                "channel_id": "2",
+                "persistence_key": "board",
+            },
+            view,
+        )
+
+        assert row is not None, "the row was declined over the file"
+        assert json.loads(row["init_kwargs"])["banner"] == "attachment://banner.png"
+        assert isinstance(view._init_kwargs["banner"], discord.File)
+
+    async def test_an_override_adds_its_files_to_the_banner(self):
+        import io
+
+        chart = discord.File(io.BytesIO(b"chart"), filename="chart.png")
+
+        class Board(LeaderboardLayoutView):
+            def get_files(self):
+                return [*(super().get_files() or []), chart]
+
+        view = Board(interaction=_make_interaction(), entries=SAMPLE_ENTRIES, banner=self._file())
+
+        assert [f.filename for f in view.get_files()] == ["banner.png", "chart.png"]
+
+
+class TestTheBannerKeepsItsDescriptionAndSpoiler:
+    """The drawn banner was ``gallery(media)`` alone, so a ``discord.File``
+    banner's description and spoiler never reached it, and there was no way to
+    give the banner alt text at all."""
+
+    @staticmethod
+    def _file(**kwargs):
+        import io
+
+        return discord.File(io.BytesIO(b"png"), filename="banner.png", **kwargs)
+
+    @staticmethod
+    def _banner_item(view):
+        card = [c for c in view.pages[0] if isinstance(c, Container)][-1]
+        (gallery,) = [g for g in card.walk_children() if isinstance(g, MediaGallery)]
+        (item,) = gallery.items
+        return item
+
+    @staticmethod
+    def _row_kwargs(view):
+        import json
+
+        from cascadeui.state.middleware.persistence import PersistenceMiddleware
+
+        mw = PersistenceMiddleware.__new__(PersistenceMiddleware)
+        row = mw._build_registry_row(
+            {
+                "class_name": type(view).__name__,
+                "message_id": "1",
+                "channel_id": "2",
+                "persistence_key": "board",
+            },
+            view,
+        )
+        return json.loads(row["init_kwargs"])
+
+    async def test_a_file_banner_shows_its_own_description(self):
+        view = await _make_view(entries=SAMPLE_ENTRIES, banner=self._file(description="Season 3"))
+
+        assert self._banner_item(view).description == "Season 3"
+
+    async def test_banner_description_wins_over_the_file(self):
+        view = await _make_view(
+            entries=SAMPLE_ENTRIES,
+            banner=self._file(description="Season 3"),
+            banner_description="Spring cup",
+        )
+
+        assert self._banner_item(view).description == "Spring cup"
+
+    async def test_a_url_banner_takes_banner_description_from_the_class(self):
+        class Board(LeaderboardLayoutView):
+            banner = "https://example.com/banner.png"
+            banner_description = "Spring cup"
+
+        view = await _make_view(cls=Board, entries=SAMPLE_ENTRIES)
+
+        assert self._banner_item(view).description == "Spring cup"
+
+    @pytest.mark.parametrize(
+        "banner",
+        [lambda f: f(spoiler=True), lambda f: "attachment://SPOILER_banner.png"],
+        ids=["file", "restored-reference"],
+    )
+    async def test_a_spoiler_banner_shows_blurred(self, banner):
+        view = await _make_view(entries=SAMPLE_ENTRIES, banner=banner(self._file))
+
+        assert self._banner_item(view).spoiler is True
+
+    async def test_a_plain_banner_is_not_blurred(self):
+        view = await _make_view(entries=SAMPLE_ENTRIES, banner=self._file())
+
+        assert self._banner_item(view).spoiler is False
+
+    async def test_a_restored_board_keeps_the_file_description(self):
+        view = PersistentLeaderboardLayoutView(
+            interaction=_make_interaction(),
+            persistence_key="board",
+            entries=SAMPLE_ENTRIES,
+            banner=self._file(description="Season 3"),
+        )
+        kwargs = self._row_kwargs(view)
+        assert kwargs["banner_description"] == "Season 3"
+
+        restored = await _make_view(
+            cls=PersistentLeaderboardLayoutView, persistence_key="board", **kwargs
+        )
+        assert self._banner_item(restored).description == "Season 3"
+
+    def test_the_row_leaves_the_description_to_a_class_that_sets_one(self):
+        class Board(PersistentLeaderboardLayoutView):
+            banner_description = "Class words"
+
+        view = Board(
+            interaction=_make_interaction(),
+            persistence_key="board",
+            entries=SAMPLE_ENTRIES,
+            banner=self._file(description="Season 3"),
+        )
+
+        assert "banner_description" not in self._row_kwargs(view)
+
+    def test_the_row_leaves_out_a_keyword_the_constructor_does_not_take(self):
+        """A restore passes the row's keywords to the constructor, so one it does
+        not take would make the restore raise."""
+
+        class Board(PersistentLeaderboardLayoutView):
+            def __init__(
+                self, *, interaction=None, persistence_key=None, entries=None, banner=None
+            ):
+                super().__init__(
+                    interaction=interaction,
+                    persistence_key=persistence_key,
+                    entries=entries,
+                    banner=banner,
+                )
+
+        view = Board(
+            interaction=_make_interaction(),
+            persistence_key="board",
+            entries=SAMPLE_ENTRIES,
+            banner=self._file(description="Season 3"),
+        )
+
+        kwargs = self._row_kwargs(view)
+        assert "banner_description" not in kwargs
+        Board(interaction=_make_interaction(), persistence_key="board", **kwargs)
+
+    @pytest.mark.parametrize(
+        ("value", "error", "match"),
+        [
+            (5, TypeError, "must be a str or None"),
+            ("d" * 1025, ValueError, "is 1025 characters"),
+        ],
+        ids=["not-text", "too-long"],
+    )
+    def test_a_wrong_banner_description_is_refused_at_every_route(self, value, error, match):
+        with pytest.raises(error, match=match):
+            LeaderboardLayoutView(interaction=_make_interaction(), banner_description=value)
+        with pytest.raises(error, match=match):
+            type("Board", (LeaderboardLayoutView,), {"banner_description": value})
+        view = LeaderboardLayoutView(interaction=_make_interaction())
+        with pytest.raises(error, match=match):
+            view.set_class_attribute("banner_description", value)
+
+
+class TestARestoredBannerTravelsToANewMessage:
+    """A persistent board restored after a restart holds its File banner as the
+    ``attachment://`` reference its row saved. Its own message resolves that,
+    but a send to a new message went out naming a file it did not carry, which
+    Discord refuses."""
+
+    BYTES = b"banner image bytes"
+
+    @staticmethod
+    def _saved_kwargs(banner):
+        """The kwargs a restore rebuilds the board from: the row's JSON."""
+        import io
+        import json
+
+        from cascadeui.state.middleware.persistence import PersistenceMiddleware
+
+        original = PersistentLeaderboardLayoutView(
+            interaction=_make_interaction(),
+            persistence_key="board",
+            entries=SAMPLE_ENTRIES,
+            banner=discord.File(io.BytesIO(b"original"), filename=banner),
+        )
+        mw = PersistenceMiddleware.__new__(PersistenceMiddleware)
+        row = mw._build_registry_row(
+            {
+                "class_name": "PersistentLeaderboardLayoutView",
+                "message_id": "1000",
+                "channel_id": "888",
+                "persistence_key": "board",
+            },
+            original,
+        )
+        original.stop()
+        return json.loads(row["init_kwargs"])
+
+    @staticmethod
+    def _message(message_id, uploads=()):
+        """A posted message whose fetch returns Discord's copy of it, parsed by
+        discord.py: a container holding a gallery of each upload. The copy the
+        board already holds carries the links as they were at the restore,
+        whose signatures the CDN no longer accepts.
+
+        The fetched copy is a real ``discord.Message`` built from a payload, as
+        ``fetch_message`` builds it, and the held copy carries a real message's
+        components: they carry no connection, so ``read()`` on a media item
+        raises. A fixture building the components with one would pass while
+        every real read-back fails."""
+        from discord.message import Message
+
+        state = MagicMock()
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 888
+        blobs = {}
+
+        def parsed(signed):
+            items = []
+            for name, data in uploads:
+                url = f"https://cdn.discordapp.com/attachments/888/{message_id}/{name}?ex={signed}"
+                if signed == "fresh":
+                    blobs[url] = data
+                items.append({"media": {"url": url, "proxy_url": url, "attachment_id": "77"}})
+            container = {
+                "type": 17,
+                "id": 1,
+                "components": [{"type": 10, "id": 3, "content": "## Board"}],
+            }
+            if items:
+                container["components"].insert(0, {"type": 12, "id": 2, "items": items})
+            data = {
+                "id": str(message_id),
+                "channel_id": "888",
+                "type": 0,
+                "content": "",
+                "author": {"id": "5", "username": "bot", "discriminator": "0", "avatar": None},
+                "attachments": [],
+                "embeds": [],
+                "mentions": [],
+                "mention_roles": [],
+                "pinned": False,
+                "mention_everyone": False,
+                "tts": False,
+                "timestamp": "2026-10-22T00:00:00+00:00",
+                "edited_timestamp": None,
+                "flags": 1 << 15,
+                "components": [container],
+            }
+            return Message(state=state, channel=channel, data=data)
+
+        def cdn(url):
+            if url not in blobs:
+                raise discord.NotFound(MagicMock(status=404, reason="Not Found"), "expired")
+            return blobs[url]
+
+        state.http.get_from_cdn = AsyncMock(side_effect=cdn)
+        message = MagicMock(id=message_id, channel=MagicMock(id=888))
+        message.components = parsed("stale").components
+        message._state = state
+        message.edit = AsyncMock(return_value=message)
+        message.delete = AsyncMock()
+        message.fetch = AsyncMock(return_value=parsed("fresh"))
+        message.cdn = state.http.get_from_cdn
+        return message
+
+    @staticmethod
+    def _restored(kwargs, message, posts, cls=PersistentLeaderboardLayoutView):
+        """The board as a restore leaves it: built from the row, on its message, registered."""
+        context = MagicMock()
+        context.author = MagicMock(id=1)
+        context.guild = MagicMock(id=100)
+        context.send = AsyncMock(side_effect=posts)
+        board = cls(context=context, persistence_key="board", **kwargs)
+        board._message = message
+        board._registry_message_id = str(message.id)
+        board.state_store._register_view(board)
+        return board
+
+    @staticmethod
+    def _posted_files(board):
+        files = board.context.send.call_args.kwargs.get("files") or []
+        return [(f.filename, f.fp.read()) for f in files]
+
+    @pytest.mark.parametrize("name", ["banner.png", "SPOILER_banner.png"])
+    async def test_a_restored_board_sent_to_a_new_message_carries_its_banner(self, name, caplog):
+        kwargs = self._saved_kwargs(name)
+        assert kwargs["banner"] == f"attachment://{name}"
+        first = self._message(1000, [(name, self.BYTES)])
+        second, third = self._message(2000, [(name, self.BYTES)]), self._message(3000)
+        board = self._restored(kwargs, first, [second, third])
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            assert await board.send() is second
+
+        assert self._posted_files(board) == [(name, self.BYTES)]
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+        # The file rode that send alone: the board keeps its reference, and
+        # the next send reads the upload back from the message it is on now.
+        assert board.banner == f"attachment://{name}"
+        assert board._init_kwargs["banner"] == f"attachment://{name}"
+        assert await board.send() is third
+        assert self._posted_files(board) == [(name, self.BYTES)]
+        assert first.fetch.await_count == 1
+        assert second.fetch.await_count == 1
+
+    async def test_a_send_that_fails_after_the_read_back_leaves_the_board_as_it_was(self):
+        """The board adopted the file it read back before the post, so a post
+        Discord refused left it holding that file on its old message, and its
+        next edit uploaded the banner alone, replacing the message's other
+        uploads."""
+        first = self._message(1000, [("banner.png", self.BYTES)])
+        board = self._restored(self._saved_kwargs("banner.png"), first, [self._message(2000)])
+        board.context.send = AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "denied")
+        )
+
+        with pytest.raises(discord.Forbidden):
+            await board.send()
+
+        assert board._message is first
+        assert board.banner == "attachment://banner.png"
+        assert board._init_kwargs["banner"] == "attachment://banner.png"
+        assert board._files_from_hook() == {}
+
+    async def test_a_send_that_carries_the_banner_reads_nothing_back(self):
+        import io
+
+        first = self._message(1000, [("banner.png", self.BYTES)])
+        board = self._restored(self._saved_kwargs("banner.png"), first, [self._message(2000)])
+
+        await board.send(files=[discord.File(io.BytesIO(b"given"), filename="banner.png")])
+
+        first.fetch.assert_not_awaited()
+        assert self._posted_files(board) == [("banner.png", b"given")]
+
+    async def test_a_banner_get_files_supplies_reads_nothing_back(self):
+        import io
+
+        class Board(PersistentLeaderboardLayoutView):
+            def get_files(self):
+                return [discord.File(io.BytesIO(b"hooked"), filename="banner.png")]
+
+        first = self._message(1000, [("banner.png", self.BYTES)])
+        board = self._restored(
+            self._saved_kwargs("banner.png"), first, [self._message(2000)], cls=Board
+        )
+
+        await board.send()
+
+        first.fetch.assert_not_awaited()
+        assert self._posted_files(board) == [("banner.png", b"hooked")]
+
+    async def test_a_banner_that_cannot_be_read_back_is_named_in_a_warning(self, caplog):
+        first = self._message(1000, [("banner.png", self.BYTES)])
+        first.cdn.side_effect = discord.NotFound(MagicMock(status=404, reason="Not Found"), "gone")
+        board = self._restored(self._saved_kwargs("banner.png"), first, [self._message(2000)])
+
+        with caplog.at_level("WARNING", logger="cascadeui.views.patterns.leaderboard"):
+            await board.send()
+
+        (record,) = [r for r in caplog.records if r.name == "cascadeui.views.patterns.leaderboard"]
+        assert "could not read its banner back from message 1000" in record.getMessage()
+        assert "send(files=[...])" in record.getMessage()
+        assert board.banner == "attachment://banner.png"
+        assert self._posted_files(board) == []
+
+    async def test_a_message_that_shows_no_such_upload_leaves_the_banner_alone(self, caplog):
+        """The read-back gave up without saying so, where a failed fetch beside
+        it names the message and the fix."""
+        first = self._message(1000, [("other.png", self.BYTES)])
+        board = self._restored(self._saved_kwargs("banner.png"), first, [self._message(2000)])
+
+        with caplog.at_level("WARNING", logger="cascadeui.views.patterns.leaderboard"):
+            await board.send()
+
+        first.cdn.assert_not_awaited()
+        assert board.banner == "attachment://banner.png"
+        assert self._posted_files(board) == []
+        (record,) = [r for r in caplog.records if r.name == "cascadeui.views.patterns.leaderboard"]
+        assert "message 1000, which has no upload named 'banner.png'" in record.getMessage()
+        assert "send(files=[...])" in record.getMessage()
+
+
+# // ========================================( Board attributes set on the instance )======================================== // #
+
+
+class TestBoardAttributesSetOnTheInstance:
+    """``set_class_attribute()`` on a board's own attributes showed only once
+    the entries changed: the rebuild skipped on an unchanged entry list."""
+
+    @staticmethod
+    def _headings(view):
+        return [
+            item.content
+            for item in view.walk_children()
+            if isinstance(item, TextDisplay) and item.content.startswith("## ")
+        ]
+
+    async def test_a_new_title_and_page_size_show_at_the_next_reload(self):
+        entries = [(i, {"wins": 20 - i, "games": 20}) for i in range(1, 9)]
+        view = LeaderboardLayoutView(entries=entries, interaction=_make_interaction())
+        await view.send()
+        assert len(view.pages) == 2
+
+        view.set_class_attribute("title", "Season 2")
+        view.set_class_attribute("leaderboard_per_page", 8)
+        await view.reload()
+
+        assert self._headings(view) == ["## Season 2"]
+        assert len(view.pages) == 1
+
+    async def test_a_board_with_nothing_changed_keeps_its_pages(self):
+        view = LeaderboardLayoutView(entries=SAMPLE_ENTRIES, interaction=_make_interaction())
+        await view.send()
+        pages = view.pages
+
+        await view.reload()
+
+        assert view.pages is pages
+
+
+class TestALeaderboardReadsItsThemeAtTheRender:
+    """A board starts with no pages, and its empty card was drawn under
+    ``get_theme()`` in ``__init__``, so an override reading a field set after
+    ``super().__init__()`` raised from the constructor."""
+
+    def test_a_get_theme_reading_a_later_field_constructs(self):
+        from cascadeui import Theme
+
+        class _Late(LeaderboardLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.palette = Theme("late", {"accent_colour": discord.Color.gold()})
+
+            def get_theme(self):
+                return self.palette
+
+        view = _Late(entries=SAMPLE_ENTRIES, interaction=_make_interaction())
+        assert view.get_theme().name == "late"

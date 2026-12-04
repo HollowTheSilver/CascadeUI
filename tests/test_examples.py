@@ -1,9 +1,10 @@
 """Guards on the shipped example cogs.
 
-The examples are reference material users copy verbatim, but nothing else in
-the suite loads them. An example that raises on import, or whose view rejects
-the arguments the cog beside it constructs, ships broken and is only caught by
-running the bot.
+The examples are reference material users copy verbatim, and nothing else in
+the suite loads them. Each one imports here, and each command its cog
+registers runs offline, once as a slash command and once as a typed ``!``
+command, so an example whose command raises, or whose view the library
+refuses, fails here instead of in a running bot.
 """
 
 # // ========================================( Modules )======================================== // #
@@ -11,11 +12,29 @@ running the bot.
 
 import importlib.util
 import io
+import itertools
+import json
+import logging
 import pathlib
 import sys
 
 import discord
 import pytest
+from discord.ext import commands
+
+from cascadeui import (
+    InMemoryBackend,
+    PersistenceMiddleware,
+    UndoMiddleware,
+    get_store,
+    setup_middleware,
+)
+from cascadeui.testing import (
+    StubMessage,
+    _refuse_as_discord_does,
+    flush_notifications,
+    stub_interaction,
+)
 
 # // ========================================( Constants )======================================== // #
 
@@ -23,6 +42,62 @@ import pytest
 EXAMPLES_DIR = pathlib.Path(__file__).resolve().parent.parent / "examples"
 EXAMPLE_PATHS = sorted(EXAMPLES_DIR.glob("*.py"))
 EXAMPLE_IDS = [p.stem for p in EXAMPLE_PATHS]
+
+# Every command each example's cog registers, with the arguments a run passes
+# (a callable of the run, for a person to challenge). TestExampleCommandsRun
+# checks this table against the cogs, so a command added to an example is run
+# or fails that check.
+EXAMPLE_COMMANDS = {
+    "navigation": {"navtest": None},
+    "settings_menu": {"settings": None},
+    "v2_attachments": {
+        "attach_download": None,
+        "attach_gallery": None,
+        "attach_section": None,
+        "attach_swap": None,
+    },
+    "v2_battleship": {
+        "battleship leaderboard": None,
+        "battleship play": lambda run: {"opponent": run.person()},
+        "battleship stats": None,
+    },
+    "v2_computed": {"poll": None},
+    "v2_dashboard": {"v2dashboard": None},
+    "v2_db_navigation": {"tasks": None, "tasks_close": None},
+    "v2_form": {"v2form": None},
+    "v2_grids": {
+        "button_grid": lambda run: {"rows": 3, "cols": 3},
+        "daily_chest": None,
+        "emoji_grid": lambda run: {"rows": 5, "cols": 5},
+        "grid_gallery": None,
+        "image_gallery": None,
+    },
+    "v2_hello_world": {"hello": None},
+    "v2_leaderboard": {"leaderboard": None},
+    "v2_library": {"v2library": None},
+    "v2_lobby": {"lobby": None},
+    "v2_pagination": {"v2cursor": None, "v2pages": None},
+    "v2_persistence": {
+        "v2desk": None,
+        "v2desk_move": lambda run: {"channel": run.channel},
+        "v2visits": None,
+    },
+    "v2_player": {"player": None},
+    "v2_settings": {"v2settings": None},
+    "v2_tictactoe": {
+        "tictactoe leaderboard": None,
+        "tictactoe play": lambda run: {"opponent": run.person()},
+        "tictactoe stats": None,
+    },
+    "v2_wizard": {"v2wizard": None},
+}
+COMMAND_RUNS = [
+    (stem, name, slash)
+    for stem, names in EXAMPLE_COMMANDS.items()
+    for name in names
+    for slash in (True, False)
+]
+_IDS = itertools.count(100_000_000_000_000_001)
 
 
 # // ========================================( Functions )======================================== // #
@@ -44,6 +119,103 @@ def _png(name: str) -> discord.File:
     return discord.File(io.BytesIO(b"\x89PNG"), filename=name)
 
 
+async def _offline_fetch(url, filename, **kwargs) -> discord.File:
+    """``fetch_as_file()`` without the network: a placeholder file under the name asked for."""
+    return discord.File(
+        io.BytesIO(b"\x89PNG"),
+        filename=filename,
+        spoiler=kwargs.get("spoiler", False),
+        description=kwargs.get("description"),
+    )
+
+
+async def _bot_with(stem: str) -> commands.Bot:
+    """A bot set up as the Example Cogs page's bot.py sets one up, with one example loaded.
+
+    Persistence keeps its rows in memory instead of a SQLite file.
+    """
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    await load_example(EXAMPLES_DIR / f"{stem}.py").setup(bot)
+    await setup_middleware(
+        PersistenceMiddleware(backend=InMemoryBackend(), bot=bot), UndoMiddleware()
+    )
+    return bot
+
+
+class _Channel:
+    """A text channel that keeps what is posted in it, where discord.py's would make a request."""
+
+    def __init__(self, guild: discord.Guild):
+        self.id = next(_IDS)
+        self.guild = guild
+        self.name = "examples"
+        self.mention = f"<#{self.id}>"
+        self.posted = []
+
+    async def send(self, content=None, **kwargs):
+        _refuse_as_discord_does(discord.abc.Messageable.send, content=content, **kwargs)
+        message = StubMessage(self.id, self.guild.id)
+        message.channel = self
+        message._show({"content": content, **kwargs})
+        self.posted.append(message)
+        return message
+
+
+class _TypedContext(commands.Context):
+    """A typed ``!`` command's context, whose send posts to the stub channel."""
+
+    async def send(self, content=None, **kwargs):
+        _refuse_as_discord_does(commands.Context.send, content=content, **kwargs)
+        # discord.py's channel branch leaves ephemeral out of the post.
+        kwargs.pop("ephemeral", None)
+        return await self.channel.send(content, **kwargs)
+
+
+class _Run:
+    """One command run: an author in a guild, in a channel, on the example's bot.
+
+    The author, the guild, and anyone the command is given are discord.py's own
+    objects built from payloads. The context's message is a stand-in holding
+    the author, guild, and channel, which is all a context reads from it.
+    """
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self.guild = discord.Guild(
+            data={"id": str(next(_IDS)), "name": "Example Guild"}, state=bot._connection
+        )
+        self.channel = _Channel(self.guild)
+        self.author = self.person()
+
+    def person(self) -> discord.User:
+        uid = next(_IDS)
+        data = {"id": str(uid), "username": f"user{uid % 1000}", "discriminator": "0"}
+        return discord.User(state=self.bot._connection, data={**data, "avatar": None})
+
+    def context(self, command, slash: bool) -> commands.Context:
+        from types import SimpleNamespace
+
+        message = SimpleNamespace(
+            id=next(_IDS),
+            author=self.author,
+            guild=self.guild,
+            channel=self.channel,
+            content="",
+            _state=self.bot._connection,
+        )
+        shared = dict(message=message, bot=self.bot, view=None, command=command)
+        if not slash:
+            return _TypedContext(**shared, prefix="!", invoked_with=command.name)
+        interaction = stub_interaction(user_id=self.author.id, guild_id=self.guild.id)
+        interaction.user = self.author
+        interaction.type = discord.InteractionType.application_command
+        interaction.client = self.bot
+        interaction.channel_id = self.channel.id
+        return commands.Context(
+            **shared, prefix="/", invoked_with=command.name, interaction=interaction
+        )
+
+
 # // ========================================( Class )======================================== // #
 
 
@@ -53,7 +225,7 @@ class TestExamplesImport:
     def test_examples_directory_is_populated(self):
         # Guards the parametrize below: an empty glob would make every other
         # test in this file vacuously pass.
-        assert len(EXAMPLE_PATHS) >= 18, f"found only {len(EXAMPLE_PATHS)} examples"
+        assert len(EXAMPLE_PATHS) >= 19, f"found only {len(EXAMPLE_PATHS)} examples"
 
     @pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=EXAMPLE_IDS)
     def test_example_imports(self, path):
@@ -129,3 +301,72 @@ class TestAttachmentExampleViews:
             labels=[("**Invoker**", "Invoker"), ("**Bot**", "Bot")],
         )
         validate_placement(view)
+
+
+# // ========================================( Class )======================================== // #
+
+
+class TestExampleCommandsRun:
+    """Each example command sends, as a slash command and as a typed ``!`` command.
+
+    The command's callback is called with a real ``commands.Context``: a slash
+    run's carries a ``stub_interaction()``, so discord.py's own
+    ``Context.send`` answers through it, and a typed run's posts to a stub
+    channel. Command checks such as ``guild_only()`` are not run. A run passes
+    when the callback raises nothing, something is sent, every live view
+    serializes as discord.py serializes it for the request, and the library
+    logs no WARNING or ERROR.
+    """
+
+    async def test_the_table_names_every_command_each_example_registers(self):
+        assert sorted(EXAMPLE_COMMANDS) == EXAMPLE_IDS
+        for stem in EXAMPLE_IDS:
+            bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+            await load_example(EXAMPLES_DIR / f"{stem}.py").setup(bot)
+            registered = {
+                c.qualified_name
+                for c in bot.walk_commands()
+                if c.cog is not None and not isinstance(c, commands.Group)
+            }
+            await bot.close()
+            assert registered == set(EXAMPLE_COMMANDS[stem]), stem
+
+    @pytest.mark.parametrize(
+        "stem,name,slash",
+        COMMAND_RUNS,
+        ids=[
+            f"{s}-{n.replace(' ', '_')}-{'slash' if sl else 'typed'}" for s, n, sl in COMMAND_RUNS
+        ],
+    )
+    async def test_the_command_sends_and_logs_no_warning(
+        self, stem, name, slash, caplog, monkeypatch
+    ):
+        bot = await _bot_with(stem)
+        try:
+            run = _Run(bot)
+            command = bot.get_command(name)
+            # An example that fetches its images reads them over the network; the run stays offline.
+            # The callback's globals are its module's, so its views' fetches take this too.
+            if "fetch_as_file" in command.callback.__globals__:
+                monkeypatch.setitem(command.callback.__globals__, "fetch_as_file", _offline_fetch)
+            arguments = EXAMPLE_COMMANDS[stem][name]
+            ctx = run.context(command, slash)
+            caplog.set_level(logging.WARNING, logger="cascadeui")
+            caplog.clear()
+
+            await command.callback(command.cog, ctx, **(arguments(run) if arguments else {}))
+            await flush_notifications()
+
+            loud = [
+                f"{r.levelname} {r.name}: {r.getMessage()}"
+                for r in caplog.records
+                if r.name.startswith("cascadeui") and r.levelno >= logging.WARNING
+            ]
+            assert loud == []
+            stub = ctx.interaction
+            sent = (stub.sends + stub.modals if stub is not None else []) + run.channel.posted
+            assert sent, "the command sent nothing"
+            for view in get_store().get_active_views().values():
+                json.dumps(view.to_components())
+        finally:
+            await bot.close()

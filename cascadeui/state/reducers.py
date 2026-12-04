@@ -1,10 +1,10 @@
 # // ========================================( Modules )======================================== // #
 
 import copy
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ._batching import next_commit_sequence
-from .middleware.undo import _MISSING, _KeyedDiff
+from .middleware.undo import _MISSING, _KeyedDiff, _SessionData, _undoable
 from .types import Action, StateData
 
 # // ========================================( Constants )======================================== // #
@@ -12,7 +12,9 @@ from .types import Action, StateData
 # Action types the library owns; @cascade_reducer raises ValueError on any of
 # them rather than let a custom reducer shadow the library's own. REGISTRY_PRUNED
 # reduces, keeping the persistent_views mirror current; APPLICATION_SLOTS_PRUNED
-# is dispatch-only, since the slots it names have left memory before it is sent.
+# and APPLICATION_SLOTS_RELOADED are dispatch-only, since the slots they name have
+# changed in memory before they are sent, and NAVIGATION_REPLACE only announces a
+# replace() to listeners.
 _BUILTIN_REDUCER_ACTIONS = frozenset(
     {
         "VIEW_CREATED",
@@ -31,6 +33,7 @@ _BUILTIN_REDUCER_ACTIONS = frozenset(
         "UNDO",
         "REDO",
         "APPLICATION_SLOTS_PRUNED",
+        "APPLICATION_SLOTS_RELOADED",
         "REGISTRY_PRUNED",
         "INSPECTOR_PURGED_STALE",
         # Synthetic: the batch commit fires it straight at subscribers and
@@ -145,22 +148,16 @@ def _without_views(state: StateData, view_ids) -> StateData:
     new_state = {**state}
     new_state["views"] = {k: v for k, v in views.items() if k not in gone}
 
-    # Remove component interaction entries owned by these views
+    # Remove component and modal entries owned by these views. Each is left
+    # empty, not absent: both are keys _build_initial_state establishes, and
+    # dropping one leaves the state shape depending on whether a view happened
+    # to be destroyed.
     if components:
-        # Empty, not absent: ``components`` is a key _build_initial_state
-        # establishes, and dropping it leaves the state shape depending on
-        # whether a view happened to be destroyed.
         new_state["components"] = {
             cid: c for cid, c in components.items() if c.get("view_id") not in ids
         }
-
-    # Remove modal submission entries owned by these views
     if stale_modals:
-        new_modals = {k: v for k, v in modals.items() if k not in ids}
-        if new_modals:
-            new_state["modals"] = new_modals
-        else:
-            new_state.pop("modals", None)
+        new_state["modals"] = {k: v for k, v in modals.items() if k not in ids}
 
     # Remove them from their sessions
     sessions = state.get("sessions", {})
@@ -205,7 +202,6 @@ async def reduce_session_created(action: Action, state: StateData) -> StateData:
         "created_at": action["timestamp"],
         "updated_at": action["timestamp"],
         "members": [],
-        "history": [],
         "shared_data": payload.get("shared_data", {}),
     }
     return {**state, "sessions": {**sessions, session_id: new_session}}
@@ -229,36 +225,6 @@ async def reduce_session_updated(action: Action, state: StateData) -> StateData:
             **payload["shared_data"],
         }
 
-    return {**state, "sessions": {**sessions, session_id: new_session}}
-
-
-async def reduce_navigation_replace(action: Action, state: StateData) -> StateData:
-    """Handle NAVIGATION_REPLACE actions."""
-    payload = action["payload"]
-
-    source_id = action.get("source")
-    dest_view_type = payload.get("destination")
-    if not source_id or not dest_view_type:
-        return state
-
-    views = state.get("views", {})
-    if source_id not in views:
-        return state
-
-    session_id = views[source_id].get("session_id")
-    sessions = state.get("sessions", {})
-    if not session_id or session_id not in sessions:
-        return state
-
-    old_session = sessions[session_id]
-    history = old_session.get("history", [])
-    new_event = {
-        "from_view": source_id,
-        "to_view_type": dest_view_type,
-        "timestamp": action["timestamp"],
-        "params": payload.get("params", {}),
-    }
-    new_session = {**old_session, "history": [*history, new_event]}
     return {**state, "sessions": {**sessions, session_id: new_session}}
 
 
@@ -369,6 +335,9 @@ async def reduce_registry_pruned(action: Action, state: StateData) -> StateData:
     Reducing does not stop a subscriber or hook from observing the prune.
     Reducers run inside the middleware chain and both notification passes
     run after it, so the payload reaches every listener either way.
+
+    An entry naming a message other than the deleted row's stays: the key was
+    posted again and its write has not reached the backend yet.
     """
     payload = action["payload"]
 
@@ -377,13 +346,19 @@ async def reduce_registry_pruned(action: Action, state: StateData) -> StateData:
         return state
 
     persistent_views = state.get("persistent_views", {})
-    pruned = set(keys)
-    if not pruned & set(persistent_views):
+    messages = payload.get("messages") or {}
+
+    def deleted(key: str, entry: dict[str, Any]) -> bool:
+        message = messages.get(key)
+        return message is None or entry.get("message_id") in (None, message.get("message_id"))
+
+    gone = {key for key in keys if key in persistent_views and deleted(key, persistent_views[key])}
+    if not gone:
         return state
 
     return {
         **state,
-        "persistent_views": {k: v for k, v in persistent_views.items() if k not in pruned},
+        "persistent_views": {k: v for k, v in persistent_views.items() if k not in gone},
     }
 
 
@@ -441,11 +416,7 @@ async def reduce_inspector_purged_stale(action: Action, state: StateData) -> Sta
 
     modals = state.get("modals")
     if modals:
-        kept_modals = {k: v for k, v in modals.items() if k == inspector_id}
-        if kept_modals:
-            new_state["modals"] = kept_modals
-        else:
-            new_state.pop("modals", None)
+        new_state["modals"] = {k: v for k, v in modals.items() if k == inspector_id}
 
     return new_state
 
@@ -480,29 +451,23 @@ async def reduce_scoped_update(action: Action, state: StateData) -> StateData:
     """Handle SCOPED_UPDATE -- merge data into a scoped state slice.
 
     Delegates key construction to ``StateStore._build_scope_key`` so the
-    write path and read path stay in sync. Returns state unchanged when the
-    payload is malformed (missing scope / bad identifiers) rather than
-    writing an unreachable key.
+    write path and read path stay in sync. A payload with an unknown scope
+    or a missing id raises, as a read with them does, and the store logs it
+    at ERROR; a key built from it could not be read back. ``data`` may be a
+    function of the slice's current value (see ``dispatch_scoped()``); what
+    it raises comes out of the dispatch as itself, since the function is
+    the dispatching caller's code, and nothing is written or announced.
     """
     from .slots import read_slot
-    from .store import StateStore  # lazy to avoid circular import
+    from .store import StateStore, _updated_slice  # lazy: circular import
 
     payload = action["payload"]
-    scope = payload.get("scope")
-    if not scope:
-        return state
-
-    identifiers = payload.get("identifiers", {})
-    data = payload.get("data", {})
     slot_name = payload.get("slot_name", "scoped")
-
-    try:
-        scope_key = StateStore._build_scope_key(scope, **identifiers)
-    except ValueError:
-        return state
+    scope_key = StateStore._build_scope_key(payload.get("scope"), **payload.get("identifiers", {}))
 
     old_bucket = read_slot(state, slot_name)
     existing = old_bucket.get(scope_key, {})
+    data = _updated_slice(payload.get("data", {}), existing, "dispatch_scoped()")
     new_bucket = {**old_bucket, scope_key: {**existing, **data}}
     old_application = state.get("application", {})
     new_application = {**old_application, slot_name: new_bucket}
@@ -573,8 +538,45 @@ def _invert_keyed(current: Any, diff: Dict[str, Any]) -> _KeyedDiff:
     return inverse
 
 
+def _applied_part(state: StateData, session_id: Optional[str], diff: Dict[str, Any]) -> dict:
+    """The part of ``diff`` an undo or redo puts back.
+
+    That is its slots, and session data only for ``session_id``'s row. A
+    session part the payload does not name is left out of the step pushed to
+    the other stack, so that stack never replays a change this one did not
+    make.
+    """
+    own = _SessionData(session_id) if session_id in state.get("sessions", {}) else None
+    return {
+        name: value
+        for name, value in diff.items()
+        if not isinstance(name, _SessionData) or name == own
+    }
+
+
+def _restored(state: StateData, session_id: Optional[str], diff: Dict[str, Any]) -> StateData:
+    """``state`` with ``diff`` applied to its slots and ``session_id``'s data.
+
+    The session's data sits beside the slots under its ``_SessionData`` key,
+    so only the keys a step changed there are put back.
+    """
+    applied = _apply_slot_diff(_undoable(state, session_id), diff)
+    key = _SessionData(session_id) if session_id else None
+    new_state = {
+        **state,
+        "application": {
+            name: value for name, value in applied.items() if not isinstance(name, _SessionData)
+        },
+    }
+    sessions = state.get("sessions", {})
+    if key in diff and session_id in sessions:
+        session = sessions[session_id]
+        new_state["sessions"] = {**sessions, session_id: {**session, "shared_data": applied[key]}}
+    return new_state
+
+
 async def reduce_undo(action: Action, state: StateData) -> StateData:
-    """Handle UNDO -- pop view's undo stack, apply per-slot diff, push inverse to redo."""
+    """Handle UNDO -- pop view's undo stack, apply per-key diff, push inverse to redo."""
     payload = action["payload"]
 
     view_id = payload.get("view_id")
@@ -588,42 +590,25 @@ async def reduce_undo(action: Action, state: StateData) -> StateData:
     if not undo_stack:
         return state
 
-    sessions = state.get("sessions", {})
-    session = sessions.get(session_id) if session_id else None
-
     snapshot = undo_stack[-1]
-    new_undo_stack = undo_stack[:-1]
-    undo_diff: Dict[str, Any] = snapshot.get("application_slots", {})
-
-    current_application = state.get("application", {})
-    current_shared = session.get("shared_data", {}) if session else {}
-
-    redo_diff = _build_inverse_diff(current_application, undo_diff)
+    undo_diff = _applied_part(state, session_id, snapshot.get("application_slots", {}))
     redo_snapshot = {
-        "application_slots": redo_diff,
-        "shared_data": copy.deepcopy(current_shared),
+        "application_slots": _build_inverse_diff(_undoable(state, session_id), undo_diff),
+        # The same step, so its redo is heard by the views that heard it.
+        "types": snapshot.get("types", ()),
     }
-    redo_stack = view.get("redo_stack", [])
-    new_redo_stack = [*redo_stack, redo_snapshot]
-
-    new_application = _apply_slot_diff(current_application, undo_diff)
-
-    new_view = {**view, "undo_stack": new_undo_stack, "redo_stack": new_redo_stack}
-    new_state = {
-        **state,
-        "views": {**views, view_id: new_view},
-        "application": new_application,
+    new_view = {
+        **view,
+        "undo_stack": undo_stack[:-1],
+        "redo_stack": [*view.get("redo_stack", []), redo_snapshot],
     }
-
-    if session is not None:
-        new_session = {**session, "shared_data": snapshot.get("shared_data", {})}
-        new_state["sessions"] = {**sessions, session_id: new_session}
-
+    new_state = _restored(state, session_id, undo_diff)
+    new_state["views"] = {**views, view_id: new_view}
     return new_state
 
 
 async def reduce_redo(action: Action, state: StateData) -> StateData:
-    """Handle REDO -- pop view's redo stack, apply per-slot diff, push inverse to undo."""
+    """Handle REDO -- pop view's redo stack, apply per-key diff, push inverse to undo."""
     payload = action["payload"]
 
     view_id = payload.get("view_id")
@@ -637,38 +622,20 @@ async def reduce_redo(action: Action, state: StateData) -> StateData:
     if not redo_stack:
         return state
 
-    sessions = state.get("sessions", {})
-    session = sessions.get(session_id) if session_id else None
-
     snapshot = redo_stack[-1]
-    new_redo_stack = redo_stack[:-1]
-    redo_diff: Dict[str, Any] = snapshot.get("application_slots", {})
-
-    current_application = state.get("application", {})
-    current_shared = session.get("shared_data", {}) if session else {}
-
-    undo_diff = _build_inverse_diff(current_application, redo_diff)
+    redo_diff = _applied_part(state, session_id, snapshot.get("application_slots", {}))
     # A redo is a new change: stamped like one, so a batch that began after it
     # places its own entry above this one when it ends.
     undo_snapshot = {
-        "application_slots": undo_diff,
-        "shared_data": copy.deepcopy(current_shared),
+        "application_slots": _build_inverse_diff(_undoable(state, session_id), redo_diff),
         "seq": next_commit_sequence(),
+        "types": snapshot.get("types", ()),
     }
-    undo_stack = view.get("undo_stack", [])
-    new_undo_stack = [*undo_stack, undo_snapshot]
-
-    new_application = _apply_slot_diff(current_application, redo_diff)
-
-    new_view = {**view, "undo_stack": new_undo_stack, "redo_stack": new_redo_stack}
-    new_state = {
-        **state,
-        "views": {**views, view_id: new_view},
-        "application": new_application,
+    new_view = {
+        **view,
+        "undo_stack": [*view.get("undo_stack", []), undo_snapshot],
+        "redo_stack": redo_stack[:-1],
     }
-
-    if session is not None:
-        new_session = {**session, "shared_data": snapshot.get("shared_data", {})}
-        new_state["sessions"] = {**sessions, session_id: new_session}
-
+    new_state = _restored(state, session_id, redo_diff)
+    new_state["views"] = {**views, view_id: new_view}
     return new_state

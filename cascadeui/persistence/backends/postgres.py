@@ -7,7 +7,7 @@ PostgreSQL via ``asyncpg``. The Protocol-conformance suite at
 
 Requires the ``asyncpg`` extra::
 
-    pip install pycascadeui[postgres]
+    pip install "pycascadeui[postgres]"
 
 Connection model: an :class:`asyncpg.Pool` for queries plus a separate
 dedicated :class:`asyncpg.Connection` for ``LISTEN``/``NOTIFY``. The
@@ -15,32 +15,39 @@ listener stays outside the pool because ``LISTEN`` registrations are
 session-scoped (per ``postgresql.org/docs/current/sql-listen.html``,
 "A session's listen registrations are automatically cleared when the
 session ends") -- a pooled connection released back to rotation would
-unsubscribe immediately.
+unsubscribe immediately. ``listener_dsn`` lets that one connection reach
+PostgreSQL directly while the pool goes through a pooler such as PgBouncer
+in transaction mode, which drops notifications.
 
-Cross-process invalidation: writes to the KV and application-slots
-surfaces broadcast a ``cascadeui_invalidation`` notification with a
-JSON payload naming the namespace and key. The channel carries the
-backend's ``table_prefix``, so deployments sharing one database stay
-off each other's bus the same way they stay out of each other's
-tables. Other CascadeUI processes listening on the same database
-receive the notification and can drop cached state. The library ships
-the broadcast machinery; consumer-side cache invalidation hooks
-register via :meth:`set_invalidation_callback`.
+Cross-process invalidation: every write (key-value, registry, and slot
+rows) broadcasts a ``cascadeui_invalidation`` notification with a JSON
+payload naming the namespace and key. The channel carries the backend's
+``table_prefix``, so deployments sharing one database stay off each
+other's bus the same way they stay out of each other's tables. Other
+CascadeUI processes listening on the same database receive the
+notification: persistence reads a saved slot another process changed
+back into its store, and :meth:`set_invalidation_callback` registers a
+callback for anything else.
 """
 
 # // ========================================( Modules )======================================== // #
 
 
 import asyncio
+import inspect
 import json
 import logging
 import time
+import uuid
 from contextvars import ContextVar
 from typing import Any, AsyncIterator, Callable, ClassVar, Optional
 
 import asyncpg  # hard import -- backends/__init__.py catches ImportError
 
-from ...utils.tasks import _bounded_wait
+from ...exceptions import PersistenceInitError
+from ...utils.guards import _called_too_soon
+from ...utils.overrides import check_private_names
+from ...utils.tasks import _bounded_wait, _destroyed, _reset_var
 from ..protocols import Capability
 from ..schema import (
     TABLE_KV,
@@ -48,7 +55,7 @@ from ..schema import (
     apply_table_prefix,
     validate_table_prefix,
 )
-from ..schema_postgres import ALL_DDL_PG, JSONB_COLUMNS
+from ..schema_postgres import DDL_OBJECTS_PG, JSONB_COLUMNS
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +70,31 @@ identifier-injection vector crosses the seam; the prefix is the only
 caller-supplied part, and it is the same value the table names carry."""
 
 
+_IDENTIFIER_MAX_BYTES: int = 63
+"""PostgreSQL's identifier limit (``NAMEDATALEN - 1``). Longer table and index
+names are cut to it silently; a longer ``NOTIFY`` channel is refused."""
+
+
 _CLOSE_WAIT_SECONDS: float = 5.0
 """How long ``close()`` lets a transaction already running finish before
 terminating its connection."""
+
+
+_LISTENER_CLOSE_SECONDS: float = 2.0
+"""How long ``close()`` waits for the listening connection to close cleanly
+before aborting it. It holds no transaction, so a live server answers at once;
+with the pool's wait it stays under the persistence manager's per-backend bound."""
+
+
+_LISTENER_PING_SECONDS: float = 10.0
+"""How long the listener's health check waits for its query. A connection whose
+path a NAT or load balancer dropped without a reset still reads as open, so the
+check runs a query and treats no answer as a drop."""
+
+
+_RELATION_IN_CREATION_SCHEMA: str = "SELECT to_regclass(quote_ident(current_schema()) || '.' || $1)"
+"""Finds a table or index named ``$1``, spelled as the DDL spells it, in the
+schema an unqualified ``CREATE`` uses. ``NULL`` when there is none."""
 
 
 _NOTIFY_PAYLOAD_LIMIT_BYTES: int = 7900
@@ -75,15 +104,21 @@ configuration it must be shorter than 8000 bytes"). Margin absorbs UTF-8
 multi-byte expansion in slot keys."""
 
 
-_CURRENT_TXN_CONN: ContextVar[Optional[asyncpg.Connection]] = ContextVar(
-    "cascadeui_pg_txn_conn", default=None
-)
-"""Per-task pointer to the asyncpg Connection held by an active
-``backend.transaction()`` block. Raw-SQL methods read this contextvar:
-when set, operations route onto the transaction's connection rather
-than acquiring a fresh one from the pool. ContextVar isolation per
-asyncio Task means concurrent transactions in different tasks correctly
-isolate."""
+_NOTIFY_CHECK_SECONDS: float = 2.0
+"""How long a backend with an invalidation callback waits for its own test
+notification before warning that notifications do not reach it."""
+
+
+_CURRENT_TXN: ContextVar[dict] = ContextVar("cascadeui_pg_txn", default={})
+"""The outermost ``_PostgresTransaction`` of this task's open
+``backend.transaction()`` block on each backend. Raw-SQL methods on a backend
+route onto its transaction's connection while it is active, and acquire their
+own from the pool otherwise; one backend's transaction leaves another's in
+place. A task started inside the block copies this value, which is why the
+transaction carries its own ``_active`` flag. Never changed in place:
+entering a transaction sets a new mapping. Keyed by ``id(backend)``, so a
+backend need not be hashable; the transaction an entry holds keeps its backend
+alive, so the id is not reused while the entry exists."""
 
 
 # // ========================================( Helpers )======================================== // #
@@ -182,8 +217,9 @@ class PostgresBackend:
 
     Cross-process invalidation: writes broadcast on the
     ``cascadeui_invalidation`` channel, prefixed by ``table_prefix`` when
-    one is set. Register a callback with
-    :meth:`set_invalidation_callback` to consume notifications.
+    one is set. Persistence reads a saved slot another process changed back
+    into the store; register a callback with
+    :meth:`set_invalidation_callback` for anything else.
     """
 
     capabilities: ClassVar[Capability] = (
@@ -197,11 +233,14 @@ class PostgresBackend:
     placeholder_style: ClassVar[str] = "numeric"
 
     # Listener tunables a subclass may override: seconds between health checks of
-    # the listener connection (``is_closed()`` answers locally, so a check is
-    # cheap, and a torn connection shows at the next one), and seconds before
-    # reconnecting after an error.
+    # the listener connection (each runs one small query on it), and seconds
+    # before reconnecting after an error.
     listener_poll_seconds: ClassVar[float] = 10.0
     listener_retry_seconds: ClassVar[float] = 5.0
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
 
     def __init__(
         self,
@@ -209,6 +248,7 @@ class PostgresBackend:
         *,
         pool_kwargs: Optional[dict[str, Any]] = None,
         table_prefix: str = "",
+        listener_dsn: Optional[str] = None,
     ) -> None:
         """Construct a PostgresBackend.
 
@@ -221,14 +261,20 @@ class PostgresBackend:
             :func:`asyncpg.create_pool`. Library defaults
             (``min_size=2``, ``max_size=10``, ``statement_cache_size=1024``)
             apply first; ``pool_kwargs`` overrides on a per-key basis.
-            Set ``statement_cache_size=0`` when running behind pgbouncer
-            in transaction or statement mode -- asyncpg's prepared
-            statement cache is incompatible with those modes.
+            Set ``statement_cache_size=0`` behind PgBouncer in transaction
+            mode when its ``max_prepared_statements`` is 0: asyncpg's cached
+            statements are then lost between transactions. Statement mode
+            cannot carry this backend's writes, which run in transactions,
+            so :meth:`initialize` refuses it.
         :param table_prefix: Prepended to every table and index name this
             backend creates and queries. Empty by default, which leaves the
             names unchanged. The default names all carry the ``cascadeui_``
             prefix; ``table_prefix`` keeps two CascadeUI deployments sharing
             one database apart.
+        :param listener_dsn: Connection string for the one connection that
+            listens for notifications, ``dsn`` when left out. Behind PgBouncer
+            in transaction mode, notifications never reach a listener that
+            connects through it, so this points at PostgreSQL directly.
         """
         if not isinstance(dsn, str):
             raise TypeError(f"dsn must be str, got {type(dsn).__name__}")
@@ -236,9 +282,25 @@ class PostgresBackend:
             raise ValueError("dsn must be non-empty")
         if pool_kwargs is not None and not isinstance(pool_kwargs, dict):
             raise TypeError(f"pool_kwargs must be dict, got {type(pool_kwargs).__name__}")
+        if listener_dsn is not None and not isinstance(listener_dsn, str):
+            raise TypeError(f"listener_dsn must be str or None, got {type(listener_dsn).__name__}")
+        if listener_dsn == "":
+            raise ValueError("listener_dsn must be non-empty; leave it out to listen through dsn")
 
         self._dsn = dsn
+        self._listen_dsn = dsn if listener_dsn is None else listener_dsn
         validate_table_prefix(table_prefix, "PostgresBackend")
+        room = _IDENTIFIER_MAX_BYTES - len(CHANNEL_INVALIDATION)
+        if len(table_prefix) > room:
+            # PostgreSQL refuses a channel past its identifier limit at every
+            # NOTIFY, and each write sends one, so no write would land.
+            raise ValueError(
+                f"PostgresBackend table_prefix {table_prefix!r} is {len(table_prefix)} "
+                f"characters; at most {room} fit.\n"
+                f"  The notification channel {table_prefix + CHANNEL_INVALIDATION!r} must "
+                f"stay within PostgreSQL's {_IDENTIFIER_MAX_BYTES}-byte identifier limit.\n"
+                f"  Fix: use a prefix of {room} characters or fewer."
+            )
         self.table_prefix = table_prefix
         # Prefixed like the tables: the payload names the logical namespace, so
         # on a shared channel two deployments would take each other's
@@ -259,8 +321,19 @@ class PostgresBackend:
         # tasks exit normally, and ``close()`` iterates the live set to
         # cancel survivors.
         self._tasks: set[asyncio.Task] = set()
-        self._invalidation_callback: Optional[Callable[[str, str], None]] = None
+        self._invalidation_callback: Optional[Callable[[str, str], Any]] = None
+        # The persistence manager's own listener, told of every notification
+        # and whether this backend sent it. Called with a namespace of None
+        # after the listening connection comes back, since notifications sent
+        # while it was down are lost.
+        self._library_listener: Optional[Callable[[Optional[str], str, bool], None]] = None
+        # Sent with every notification, so this backend knows its own writes.
+        self._origin = uuid.uuid4().hex
         self._closing: bool = False
+        # Test notifications this process sent and is waiting to hear, by token,
+        # and whether this opening of the backend has sent one.
+        self._checks: dict[str, asyncio.Future] = {}
+        self._notifications_checked: bool = False
 
     def _table(self, name: str) -> str:
         """Quote ``name`` under this backend's table prefix.
@@ -274,11 +347,14 @@ class PostgresBackend:
     # // ========================================( Lifecycle )======================================== // #
 
     async def initialize(self) -> None:
-        """Open the pool, run DDL, start the LISTEN/NOTIFY listener.
+        """Open the pool, create missing tables, start the LISTEN/NOTIFY listener.
 
-        Safe to call more than once -- the second call is a no-op. DDL
-        is ``CREATE TABLE IF NOT EXISTS`` throughout, so re-running it
-        against a populated database does not drop data.
+        Safe to call more than once -- the second call is a no-op. Only the
+        tables and indexes that do not exist yet are created, so a role
+        without CREATE on the schema runs against tables the owner made.
+        Raises :class:`~cascadeui.PersistenceInitError` naming the object
+        when one is missing and the role cannot create it. A call that
+        raises closes what it opened, so a later call starts over.
 
         Startup ordering follows the LISTEN race-condition rule from
         ``postgresql.org/docs/current/sql-listen.html`` notes:
@@ -292,26 +368,74 @@ class PostgresBackend:
         # A backend initialized again after close() would otherwise start a
         # listener loop that exits at once and never reconnects.
         self._closing = False
+        self._notifications_checked = False
 
         self._pool = await asyncpg.create_pool(self._dsn, **self._pool_kwargs)
+        try:
+            async with self._pool.acquire() as conn:
+                for name, stmt in DDL_OBJECTS_PG:
+                    await self._create_if_missing(conn, name, stmt)
+                await self._check_transactions(conn)
 
-        async with self._pool.acquire() as conn:
-            for stmt in ALL_DDL_PG:
-                await conn.execute(apply_table_prefix(stmt, self.table_prefix))
-
-        # Listener connection is separate from the pool. add_listener
-        # auto-issues LISTEN and commits.
-        self._listen_conn = await asyncpg.connect(self._dsn)
-        await self._listen_conn.add_listener(self._channel, self._on_notify)
-        listen_task = asyncio.create_task(self._listen_loop())
-        self._tasks.add(listen_task)
-        listen_task.add_done_callback(self._tasks.discard)
+            # Listener connection is separate from the pool. add_listener
+            # auto-issues LISTEN and commits.
+            self._listen_conn = await asyncpg.connect(self._listen_dsn)
+            await self._listen_conn.add_listener(self._channel, self._on_notify)
+        except GeneratorExit:
+            raise
+        except BaseException:
+            # Left open, the pool would make the next initialize() return at once.
+            await self.close()
+            raise
+        self._spawn(self._listen_loop())
+        if self._invalidation_callback is not None or self._library_listener is not None:
+            self._start_notification_check()
 
         logger.debug(
             f"PostgresBackend initialized: pool min/max="
             f"{self._pool_kwargs['min_size']}/{self._pool_kwargs['max_size']}, "
             f"listener attached"
         )
+
+    async def _check_transactions(self, conn: asyncpg.Connection) -> None:
+        """Refuse a server that will not run a transaction, which every write needs.
+
+        PgBouncer in statement mode closes the connection at the first statement
+        of a transaction, so the start would succeed and every write after it fail.
+        """
+        try:
+            async with conn.transaction():
+                await conn.execute("SELECT 1")
+        except asyncpg.ConnectionDoesNotExistError as error:
+            raise PersistenceInitError(
+                f"PostgresBackend could not run a transaction at startup: {error}\n"
+                f"  Every write runs in a transaction, and PgBouncer in statement mode "
+                f"closes the connection at the first one.\n"
+                f"  Fix: set PgBouncer's pool_mode to session or transaction, or connect "
+                f"to PostgreSQL directly."
+            ) from error
+
+    def _spawn(self, coro: Any) -> asyncio.Task:
+        """Run ``coro`` on a task this backend cancels at close."""
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _create_if_missing(self, conn: asyncpg.Connection, name: str, ddl: str) -> None:
+        """Run ``ddl`` unless ``name`` is already a relation in the schema it would create in."""
+        name = apply_table_prefix(name, self.table_prefix)
+        if await conn.fetchval(_RELATION_IN_CREATION_SCHEMA, name) is not None:
+            return
+        try:
+            await conn.execute(apply_table_prefix(ddl, self.table_prefix))
+        except asyncpg.InsufficientPrivilegeError as error:
+            raise PersistenceInitError(
+                f"PostgresBackend cannot create {name}: {error}\n"
+                f"  Fix: run the bot once as the role that owns the tables, so it creates "
+                f"them. A role with CONNECT on the database, USAGE on the schema, and "
+                f"SELECT, INSERT, UPDATE, DELETE on the four tables can run it from then on."
+            ) from error
 
     async def close(self) -> None:
         """Close the listener task, listener connection, and pool. Safe
@@ -322,39 +446,54 @@ class PostgresBackend:
 
         self._closing = True
 
-        # A copy: the done-callback removes tasks from the set during the loop.
-        if self._tasks:
-            tasks = list(self._tasks)
-            for task in tasks:
-                task.cancel()
-            # asyncio.wait rather than awaiting each task: a cancel of this
-            # close still reaches its caller instead of being taken as the
-            # task's own.
-            await asyncio.wait(tasks)
-            for task in tasks:
-                if not task.cancelled():
-                    task.exception()
-            self._tasks.clear()
+        try:
+            # A copy: the done-callback removes tasks from the set during the loop.
+            if self._tasks:
+                tasks = list(self._tasks)
+                for task in tasks:
+                    task.cancel()
+                # asyncio.wait rather than awaiting each task: a cancel of this
+                # close still reaches its caller instead of being taken as the
+                # task's own.
+                await asyncio.wait(tasks)
+                for task in tasks:
+                    if not task.cancelled():
+                        task.exception()
+                self._tasks.clear()
 
-        if self._listen_conn is not None:
-            try:
-                await self._listen_conn.close()
-            except Exception as exc:
-                logger.debug(f"PostgresBackend listener close: {exc}")
-            self._listen_conn = None
+            if self._listen_conn is not None:
+                # Bounded whole: asyncpg's close first waits, unbounded, for the
+                # cancel request of a health check the loop's cancel cut off, and
+                # it aborts the connection when the wait is cut.
+                try:
+                    await _bounded_wait(self._listen_conn.close(), _LISTENER_CLOSE_SECONDS)
+                except Exception as exc:
+                    logger.debug(f"PostgresBackend listener close: {exc!r}")
+                self._listen_conn = None
 
-        if self._pool is not None:
-            # The pool waits for every acquired connection to be released; a
-            # transaction that never finishes would hold shutdown with it.
-            # asyncpg terminates the pool when this wait is cut short.
-            try:
-                await _bounded_wait(self._pool.close(), _CLOSE_WAIT_SECONDS)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    f"PostgresBackend closed with a transaction still open after "
-                    f"{_CLOSE_WAIT_SECONDS:g}s; its connection was terminated"
-                )
-            self._pool = None
+            if self._pool is not None:
+                # The pool waits for every acquired connection to be released; a
+                # transaction that never finishes would hold shutdown with it.
+                # asyncpg terminates the pool when this wait is cut short.
+                try:
+                    await _bounded_wait(self._pool.close(), _CLOSE_WAIT_SECONDS)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        f"PostgresBackend closed with a transaction still open after "
+                        f"{_CLOSE_WAIT_SECONDS:g}s; its connection was terminated"
+                    )
+                self._pool = None
+        finally:
+            if _destroyed():
+                raise
+            # A close cut off part way still lets go of both, or initialize()
+            # would find the pool and return with no listener running.
+            if self._listen_conn is not None:
+                self._listen_conn.terminate()
+                self._listen_conn = None
+            if self._pool is not None:
+                self._pool.terminate()
+                self._pool = None
 
         logger.debug("PostgresBackend closed")
 
@@ -372,6 +511,18 @@ class PostgresBackend:
                 "await backend.initialize() first."
             )
         return self._pool
+
+    def _txn_conn(self) -> Optional[asyncpg.Connection]:
+        """The connection this task's open transaction on this backend runs on, or ``None``."""
+        txn = _CURRENT_TXN.get().get(id(self))
+        if txn is None or not txn._active:
+            return None
+        if txn._pool is not self._pool:
+            raise RuntimeError(
+                "PostgresBackend closed while this transaction was open; nothing it "
+                "wrote was committed."
+            )
+        return txn._conn
 
     # // ========================================( Key-value surface )======================================== // #
 
@@ -650,13 +801,13 @@ class PostgresBackend:
 
         Returns the affected-row count parsed from asyncpg's command tag
         string. DDL statements (CREATE/ALTER/DROP) return ``0``. Inside
-        a ``transaction()`` block the call routes onto the transaction's
-        connection via ``_CURRENT_TXN_CONN``; outside one a connection
-        is acquired from the pool for the duration of the call.
+        a ``transaction()`` block on this backend the call routes onto the
+        transaction's connection; outside one a connection is acquired
+        from the pool for the duration of the call.
         """
         if not sql:
             raise ValueError("execute requires a non-empty sql string")
-        txn_conn = _CURRENT_TXN_CONN.get()
+        txn_conn = self._txn_conn()
         if txn_conn is not None:
             result: str = await txn_conn.execute(sql, *params)
         else:
@@ -673,7 +824,7 @@ class PostgresBackend:
         """
         if not sql:
             raise ValueError("fetch requires a non-empty sql string")
-        txn_conn = _CURRENT_TXN_CONN.get()
+        txn_conn = self._txn_conn()
         if txn_conn is not None:
             records = await txn_conn.fetch(sql, *params)
         else:
@@ -694,7 +845,7 @@ class PostgresBackend:
             raise ValueError("executemany requires a non-empty sql string")
         if not params_list:
             return 0
-        txn_conn = _CURRENT_TXN_CONN.get()
+        txn_conn = self._txn_conn()
         if txn_conn is not None:
             await txn_conn.executemany(sql, params_list)
         else:
@@ -711,7 +862,7 @@ class PostgresBackend:
         """
         if not sql:
             raise ValueError("fetch_one requires a non-empty sql string")
-        txn_conn = _CURRENT_TXN_CONN.get()
+        txn_conn = self._txn_conn()
         if txn_conn is not None:
             record = await txn_conn.fetchrow(sql, *params)
         else:
@@ -723,11 +874,11 @@ class PostgresBackend:
     def transaction(self) -> "_PostgresTransaction":
         """Open an explicit transaction context.
 
-        Outermost entries acquire a connection from the pool and bind
-        it to the ``_CURRENT_TXN_CONN`` ContextVar; raw-SQL methods
-        within the block route onto that connection. Nested entries
-        reuse the outer connection and create savepoints via asyncpg's
-        native ``Connection.transaction()`` nesting support.
+        Outermost entries acquire a connection from the pool; raw-SQL
+        methods on this backend within the block route onto that
+        connection. Nested entries reuse the outer connection and create
+        savepoints via asyncpg's native ``Connection.transaction()``
+        nesting support.
 
         Only the raw-SQL methods (``execute``, ``fetch``,
         ``executemany``, ``fetch_one``) participate in the transaction.
@@ -743,18 +894,84 @@ class PostgresBackend:
 
     # // ========================================( LISTEN / NOTIFY )======================================== // #
 
-    def set_invalidation_callback(self, callback: Optional[Callable[[str, str], None]]) -> None:
+    def set_invalidation_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
         """Register a callback that fires for each cross-process
         invalidation notification.
 
-        The callback receives ``(namespace, key)`` as positional args.
-        Pass ``None`` to clear any registered callback.
+        The callback receives ``(namespace, key)`` as positional args and may
+        be a plain function or an ``async def``; an awaitable it returns runs
+        on a task the backend cancels at :meth:`close`. An error it raises is
+        logged at ERROR. Pass ``None`` to clear any registered callback.
 
-        :raises TypeError: if ``callback`` is neither None nor callable.
+        Once the backend is open, registering a callback sends one test
+        notification, and a WARNING is logged when it does not come back
+        within two seconds: notifications are not reaching this process.
+
+        :raises TypeError: if ``callback`` is neither None nor callable, or
+            cannot be called with ``(namespace, key)``.
         """
         if callback is not None and not callable(callback):
-            raise TypeError(f"callback must be callable or None, got {type(callback).__name__}")
+            raise TypeError(
+                f"callback must be callable or None, got "
+                f"{type(callback).__name__}{_called_too_soon(callback)}"
+            )
+        if callback is not None:
+            from ...state.store import _check_store_callable
+
+            _check_store_callable(
+                "PostgresBackend.set_invalidation_callback():", callback, 2, "(namespace, key)"
+            )
         self._invalidation_callback = callback
+        if callback is not None and self._pool is not None:
+            self._start_notification_check()
+
+    def _start_notification_check(self) -> None:
+        """Send one test notification on a task, once per opening of the backend."""
+        if self._notifications_checked:
+            return
+        self._notifications_checked = True
+        self._spawn(self._check_notifications())
+
+    def _what_goes_unheard(self) -> str:
+        """What stops working while notifications do not reach this process."""
+        lost = []
+        if self._library_listener is not None:
+            lost.append("saved slots another process changes are not read back")
+        if self._invalidation_callback is not None:
+            lost.append("the invalidation callback is not called")
+        if not lost:
+            return "no notification reaches this process"
+        if self._invalidation_callback is None:
+            lost[-1] += " (a bot running one process loses nothing by it)"
+        return " and ".join(lost)
+
+    async def _check_notifications(self) -> None:
+        """Warn when a notification this process sends does not come back to it."""
+        token = uuid.uuid4().hex
+        heard = asyncio.get_running_loop().create_future()
+        self._checks[token] = heard
+        try:
+            pool = self._pool_or_raise()
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "SELECT pg_notify($1, $2)", self._channel, json.dumps({"check": token})
+                )
+            try:
+                await _bounded_wait(asyncio.shield(heard), _NOTIFY_CHECK_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"PostgresBackend sent a test notification on {self._channel!r} and did "
+                    f"not hear it within {_NOTIFY_CHECK_SECONDS:g}s, so "
+                    f"{self._what_goes_unheard()}. Behind PgBouncer in transaction mode "
+                    f"notifications never arrive: pass listener_dsn= a connection string that "
+                    f"reaches PostgreSQL directly."
+                )
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, RuntimeError) as exc:
+            logger.debug(f"PostgresBackend could not send its test notification: {exc}")
+        finally:
+            if _destroyed():
+                raise
+            self._checks.pop(token, None)
 
     async def _notify_invalidation(
         self, conn: asyncpg.Connection, namespace: str, key: str
@@ -767,12 +984,34 @@ class PostgresBackend:
         is executed inside a transaction, the notify events are not
         delivered until and unless the transaction is committed."
         """
-        payload = json.dumps({"namespace": namespace, "key": key})
+        payload = json.dumps({"namespace": namespace, "key": key, "origin": self._origin})
         if len(payload.encode("utf-8")) > _NOTIFY_PAYLOAD_LIMIT_BYTES:
             # Fallback to namespace-only payload; consumers treat empty
             # key as "invalidate everything in this namespace."
-            payload = json.dumps({"namespace": namespace, "key": ""})
+            payload = json.dumps({"namespace": namespace, "key": "", "origin": self._origin})
         await conn.execute("SELECT pg_notify($1, $2)", self._channel, payload)
+
+    def _set_library_listener(
+        self, listener: Optional[Callable[[Optional[str], str, bool], None]]
+    ) -> None:
+        """Set the persistence manager's listener, which runs before the invalidation callback."""
+        self._library_listener = listener
+        if listener is not None and self._pool is not None:
+            self._start_notification_check()
+
+    def _tell_library(self, namespace: Optional[str], key: str, own: bool) -> None:
+        """Pass a notification to the library listener, logging an error it raises."""
+        listener = self._library_listener
+        if listener is None:
+            return
+        try:
+            listener(namespace, key, own)
+        except Exception:
+            logger.error(
+                f"PostgresBackend could not pass the notification ({namespace!r}, {key!r}) "
+                f"to persistence",
+                exc_info=True,
+            )
 
     def _on_notify(
         self,
@@ -784,19 +1023,84 @@ class PostgresBackend:
         """Async-listener callback invoked by asyncpg on each NOTIFY.
 
         Parses the JSON payload and forwards ``(namespace, key)`` to the
-        registered consumer callback. Malformed payloads are logged and
-        dropped -- they do not propagate exceptions back into asyncpg's
-        listener machinery.
+        registered consumer callback. A test notification resolves its own
+        check and goes no further. Malformed payloads are logged and
+        dropped, and so is an error the callback raises: neither reaches
+        asyncpg's listener machinery.
         """
-        if self._invalidation_callback is None:
-            return
         try:
             data = json.loads(payload)
+            check = data.get("check")
             namespace = data.get("namespace", "")
             key = data.get("key", "")
-            self._invalidation_callback(namespace, key)
+            origin = data.get("origin")
         except (json.JSONDecodeError, AttributeError, TypeError) as exc:
             logger.warning(f"PostgresBackend dropped malformed invalidation payload: {exc}")
+            return
+        if check is not None:
+            heard = self._checks.get(check) if isinstance(check, str) else None
+            if heard is not None and not heard.done():
+                heard.set_result(True)
+            return
+        self._tell_library(namespace, key, origin == self._origin)
+        callback = self._invalidation_callback
+        if callback is None:
+            return
+        name = getattr(callback, "__qualname__", repr(callback))
+        try:
+            result = callback(namespace, key)
+        except Exception:
+            logger.error(
+                f"PostgresBackend invalidation callback {name} raised on "
+                f"({namespace!r}, {key!r})",
+                exc_info=True,
+            )
+            return
+        if inspect.isawaitable(result):
+            task = self._spawn(result)
+            task.add_done_callback(lambda done: self._report_callback(done, name, namespace, key))
+
+    @staticmethod
+    def _report_callback(task: asyncio.Task, name: str, namespace: Any, key: Any) -> None:
+        """Log an error an async invalidation callback ended with."""
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                f"PostgresBackend invalidation callback {name} raised on "
+                f"({namespace!r}, {key!r})",
+                exc_info=error,
+            )
+
+    async def _listener_answers(self, conn: asyncpg.Connection) -> bool:
+        """Whether the listening connection answers a query within the ping bound.
+
+        ``is_closed()`` reads a local flag, so a connection whose network path
+        went quiet without a reset reads as open while no notification reaches
+        it. The query also keeps a NAT or load balancer from dropping the
+        connection as idle.
+        """
+        try:
+            await _bounded_wait(conn.fetchval("SELECT 1"), _LISTENER_PING_SECONDS)
+        except (
+            asyncio.TimeoutError,
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            OSError,
+        ) as exc:
+            logger.info(
+                f"PostgresBackend listener did not answer a health check ({exc!r}); reconnecting"
+            )
+            return False
+        except Exception:
+            # asyncpg raises others (InternalClientError, ProtocolError); a
+            # connection that cannot run a query is not listening either.
+            logger.warning(
+                "PostgresBackend listener health check raised; reconnecting", exc_info=True
+            )
+            return False
+        return True
 
     async def _listen_loop(self) -> None:
         """Maintain the listener connection across drops.
@@ -817,19 +1121,27 @@ class PostgresBackend:
                     # any exception closes it first.
                     new_conn = None
                     try:
-                        new_conn = await asyncpg.connect(self._dsn)
+                        new_conn = await asyncpg.connect(self._listen_dsn)
                         await new_conn.add_listener(self._channel, self._on_notify)
                         self._listen_conn = new_conn
                         new_conn = None
                         logger.info("PostgresBackend listener reconnected")
+                        self._tell_library(None, "", False)
+                    except GeneratorExit:
+                        raise
                     except BaseException:
+                        # Terminated, not closed: it never finished LISTEN, so
+                        # nothing is lost, and a close would wait on a quiet path.
                         if new_conn is not None:
-                            try:
-                                await new_conn.close()
-                            except Exception:
-                                pass
+                            new_conn.terminate()
                         raise
                 await asyncio.sleep(self.listener_poll_seconds)
+                # After the sleep, so a connection just opened is not checked
+                # at once; a terminated one reconnects at the top of the loop.
+                conn = self._listen_conn
+                if conn is not None and not conn.is_closed():
+                    if not await self._listener_answers(conn):
+                        conn.terminate()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -872,20 +1184,18 @@ class _PostgresTransaction:
 
     Concurrent transactions in different asyncio Tasks isolate
     correctly: each Task that constructs its own ``backend.transaction()``
-    acquires its own pool connection.
+    acquires its own pool connection, and raw SQL on another backend runs
+    outside this one.
 
-    .. warning::
-        Spawning a child task with ``asyncio.create_task`` INSIDE a
-        ``backend.transaction()`` block produces a child that inherits
-        the parent task's ``_CURRENT_TXN_CONN`` ContextVar (per
-        ``asyncio.create_task`` semantics: child tasks copy the parent's
-        context at spawn time). Raw-SQL calls in the child route onto
-        the parent's transaction connection, producing undefined
-        ordering on a single connection and use-after-release if the
-        parent commits before the child completes. Do not spawn child
-        tasks inside a transaction body. Either issue all raw-SQL calls
-        sequentially within the block, or fan out work BEFORE entering
-        the transaction.
+    A task started inside the block copies its context, so its raw SQL runs
+    as part of the block while the block is open, one statement at a time
+    (asyncpg refuses a second operation on a connection already in use), and
+    on a pool connection of its own from the moment the block's body ends,
+    while its commit is still running. It cannot open a transaction of its
+    own while the block is open.
+
+    When ``close()`` cuts the block off, nothing it wrote is committed, and
+    its next statement or its exit raises ``RuntimeError`` saying so.
     """
 
     def __init__(self, backend: "PostgresBackend") -> None:
@@ -894,25 +1204,48 @@ class _PostgresTransaction:
         self._txn: Optional[Any] = None
         self._token: Optional[Any] = None
         self._pool_acquire: Optional[Any] = None
+        # The pool the connection came from; close() and a reopen replace it.
+        self._pool: Optional[asyncpg.Pool] = None
         self._is_outermost: bool = False
+        self._active: bool = False
+        self._task: Optional[asyncio.Task] = None
 
     async def __aenter__(self) -> "_PostgresTransaction":
-        existing = _CURRENT_TXN_CONN.get()
+        backend = self._backend
+        existing = backend._txn_conn()
+        task = asyncio.current_task()
         if existing is not None:
+            outer = _CURRENT_TXN.get()[id(backend)]
+            if outer._task is not task:
+                # A savepoint on another task's transaction commits with it,
+                # and its release fails once that transaction has given its
+                # connection back to the pool.
+                raise RuntimeError(
+                    "A task spawned inside a PostgresBackend transaction cannot open one "
+                    "of its own while the outer one is open. Open it after the outer "
+                    "transaction ends, or run its statements as part of the outer one."
+                )
             self._conn = existing
+            self._pool = outer._pool
             self._is_outermost = False
         else:
-            pool = self._backend._pool_or_raise()
+            pool = backend._pool_or_raise()
             self._pool_acquire = pool.acquire()
             self._conn = await self._pool_acquire.__aenter__()
+            self._pool = pool
             self._is_outermost = True
-            self._token = _CURRENT_TXN_CONN.set(self._conn)
+            self._task = task
+            self._active = True
+            self._token = _CURRENT_TXN.set({**_CURRENT_TXN.get(), id(backend): self})
         try:
             self._txn = self._conn.transaction()
             await self._txn.__aenter__()
+        except GeneratorExit:
+            raise
         except BaseException:
             # A cancel during BEGIN included: the pool connection goes back.
             if self._is_outermost:
+                self._active = False
                 if self._pool_acquire is not None:
                     await self._pool_acquire.__aexit__(None, None, None)
                 self._reset_marker()
@@ -925,23 +1258,37 @@ class _PostgresTransaction:
         exc_val: Optional[BaseException],
         exc_tb: Optional[Any],
     ) -> None:
+        if self._is_outermost:
+            # A task started inside the block still holds this transaction in
+            # its copied context; from here on it uses a connection of its own.
+            self._active = False
+        if self._backend._pool is not self._pool:
+            # close() cut this transaction off and terminated its connection,
+            # so there is nothing to commit to or give back to the pool.
+            if self._is_outermost:
+                self._reset_marker()
+            if exc_type is None:
+                raise RuntimeError(
+                    "PostgresBackend closed while this transaction was open; nothing it "
+                    "wrote was committed."
+                )
+            return
         try:
             if self._txn is not None:
                 await self._txn.__aexit__(exc_type, exc_val, exc_tb)
         finally:
+            if _destroyed():
+                raise
             if self._is_outermost:
                 try:
                     if self._pool_acquire is not None:
                         await self._pool_acquire.__aexit__(exc_type, exc_val, exc_tb)
                 finally:
+                    if _destroyed():
+                        raise
                     self._reset_marker()
 
     def _reset_marker(self) -> None:
         if self._token is None:
             return
-        try:
-            _CURRENT_TXN_CONN.reset(self._token)
-        except ValueError:
-            # Exited from another context, as when the loop finalizes an
-            # abandoned async generator; that context never set the marker.
-            pass
+        _reset_var(_CURRENT_TXN, self._token)

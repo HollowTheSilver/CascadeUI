@@ -1,249 +1,203 @@
-# Form Validation
+# Validation
 
-CascadeUI provides a validation system for checking user input against rules before processing it. Validators work with `FormView`, `Modal`, or standalone.
+<a id="form-validation"></a>
 
-## Built-in Validators
+A validator checks one answer before your code sees it. Give a list of them to a [form](patterns/form.md)
+field or a [modal](components/modals.md) input. When one refuses, a form shows its message under the field
+and stays open, and a modal replies privately without running its callback.
 
-Each validator is a factory function that returns a validation callable:
+![Diagram: Kael submits the Profile modal. Username reads a!, so both of its validators run and both refuse: Must be at least 3 characters, and Letters, numbers, and underscores only. Bio is required and holds only spaces, so its validator does not run and it gets This field is required. Nickname is optional and empty, so its validator does not run. The private reply lists the three messages, and save() does not run.](../assets/guide/validation/runs.svg)
+
+## Built-in Validators { #built-in-validators }
+
+| Validator | Passes | Message when it refuses |
+|---|---|---|
+| [`min_length(n)`](../api/validation.md#min_lengthn-msgnone) | text of `n` characters or more, or a list of `n` picks or more | `Must be at least n characters`, `Pick at least n` |
+| [`max_length(n)`](../api/validation.md#max_lengthn-msgnone) | text of `n` characters or fewer, or a list of `n` picks or fewer | `Must be at most n characters`, `Pick at most n` |
+| [`regex(pattern)`](../api/validation.md#regexpattern-msgnone) | text the pattern matches from its first character to its last | `Does not match required format` |
+| [`choices(allowed)`](../api/validation.md#choicesallowed-msgnone) | an answer in `allowed`, or a list whose every pick is | `Must be one of: a, b, c` |
+| [`min_value(n)`](../api/validation.md#min_valuen-msgnone) | a number of `n` or more | `Must be at least n`, or `Must be a number >= n` for text that is no number |
+| [`max_value(n)`](../api/validation.md#max_valuen-msgnone) | a number of `n` or less | `Must be at most n`, or `Must be a number <= n` |
+| [`emoji()`](../api/validation.md#emojimsgnone) | one emoji or custom server emoji, or nothing | `Enter a single emoji or a custom server emoji.` |
+
+Each takes `msg=` to say something else. A list is what a [`CheckboxGroup`](../api/components.md#checkboxgroup), a [`FileUpload`](../api/components.md#fileupload), and a
+`multi_select` form field submit. Because `regex()` matches the whole answer, `regex(r"\d+")` refuses `12abc`:
+write `.*` where any text may follow.
+
+Each checks its arguments when it is built, so `min_length("3")`, `min_value(float("nan"))`, `choices("abc")`
+(which would allow `"ab"`), and a bytes pattern raise on the line that wrote them, not when someone submits.
+
+<a id="recipe-an-emoji-input"></a>
+
+Discord has no emoji picker in a modal, so a text input with `emoji()` collects one:
 
 ```python
-from cascadeui import min_length, max_length, regex, choices, min_value, max_value, emoji
+from cascadeui import TextInput, emoji
+
+TextInput("Emoji", placeholder="\N{TROPHY}", required=False, validators=[emoji()])
 ```
 
-| Validator | What it checks | Example |
-|-----------|---------------|---------|
-| `min_length(n)` | String has at least `n` characters | `min_length(3)` |
-| `max_length(n)` | String has at most `n` characters | `max_length(20)` |
-| `regex(pattern, msg)` | String matches the regex | `regex(r"^[a-z]+$", "Lowercase only")` |
-| `choices(allowed)` | Value is in the allowed list | `choices(["a", "b", "c"])` |
-| `min_value(n)` | Number is at least `n` | `min_value(13)` |
-| `max_value(n)` | Number is at most `n` | `max_value(120)` |
-| `emoji()` | A unicode emoji or custom `<:name:id>` token | `emoji()` |
+[Build an Emoji Picker](../howto/index.md#recipe-an-emoji-input) puts it behind a row of emoji to pick from.
 
-All validators accept an optional `msg` parameter to customize the error message.
-
-## Recipe: an emoji input
-
-Discord has no native emoji input, but the pieces to build one already ship: a `choice_row` of your emoji options plus a `Custom` option that opens a `Modal` gated by the `emoji()` validator. There is no separate "emoji picker" widget -- it is composition.
+## Giving Fields Validators { #field-definitions }
 
 ```python
-from cascadeui import Choice, Modal, TextInput, choice_row, emoji
+from cascadeui import FormField, TextInput, choices, regex
 
-# A row of emoji buttons for the options your UI uses, plus a "type your
-# own" escape (choice_row switches to a dropdown past five options):
-choice_row(
-    [Choice("Trophy", "🏆", emoji="🏆"),
-     Choice("Crown", "👑", emoji="👑"),
-     Choice("Fire", "🔥", emoji="🔥"),
-     Choice("Custom...", "__custom__", emoji="✏️")],
-    selected=self.icon,
-    on_select=self._pick_icon,
+username = FormField(
+    id="username",
+    label="Username",
+    required=True,
+    max_length=32,  # (1)!
+    validators=[regex(r"\w+", "Letters, numbers, and underscores only")],
 )
 
-async def _pick_icon(self, interaction, value):
-    if value != "__custom__":
-        self.icon = value
-        self.build_ui()
-        await self.refresh()
-        return
-
-    field = TextInput(label="Emoji", placeholder="🏆", required=False,
-                      validators=[emoji()])
-
-    async def on_submitted(modal_interaction, values):
-        # emoji() rejected anything that is not an emoji before this runs.
-        if field.value:
-            self.icon = field.value
-            self.build_ui()
-            await self.refresh()
-
-    await self.open_modal(
-        interaction,
-        Modal(title="Custom emoji", inputs=[field], callback=on_submitted),
-    )
+topic = TextInput("Topic", validators=[choices(["raids", "trading", "pvp"])])
 ```
 
-The curated emoji list is yours (it is your app's vocabulary); the library supplies the control (`choice_row` renders the options as buttons, or a dropdown past five), the modal, and the `emoji()` gate. `is_emoji()` is also exported from `cascadeui.utils` if you need the bare predicate.
+1. A form field's `min_length` and `max_length` are checked by Discord before the modal can be submitted, and
+   its `min_value` and `max_value` when the answer is read, so validators are for everything else.
 
-## Field Definitions
+A [`Modal`](../api/components.md#modal) takes no validators of its own: each input carries its list. A validator given bare instead of in a
+list, or one that cannot take `(value, field, all_values)`, raises `TypeError` where the field or input is
+declared.
 
-Validators are attached to field definitions as a list:
+What a validator receives:
+
+| Where | The value |
+|---|---|
+| [`TextInput`](../api/components.md#textinput), [`RadioGroup`](../api/components.md#radiogroup) | `str` |
+| [`Checkbox`](../api/components.md#checkbox) | `bool` |
+| `CheckboxGroup` | `list[str]` of the picked values |
+| `FileUpload` | `list[discord.Attachment]` |
+| Form `text` and `select` | `str` |
+| Form `integer`, `float` | `int`, `float`, read before the validators run |
+| Form `date` | `str` as `YYYY-MM-DD`, read before the validators run |
+| Form `multi_select` | `list[str]` |
+| Form `boolean` | `bool` |
+
+## When They Run { #when-they-run }
+
+<a id="integration-with-formview"></a><a id="integration-with-modals"></a>
+
+Every validator of a field runs, in order, so one answer can show more than one message.
+
+- **A form** runs them at Submit, and for its text, number, and date fields also when the person submits the
+  form's modal. Each message shows under its field, the form stays open, and [`on_submit()`](../api/patterns.md#on_submit) does not run. See
+  [Form: Checking Answers](patterns/form.md#inline-validation).
+- **A modal** runs them when it is submitted. The person gets a private reply listing each message, the
+  callback does not run, and every input keeps its value. See
+  [Modals and Inputs: Checking Answers](components/modals.md#checking-answers).
+
+The modal in the drawing above:
 
 ```python
-field_defs = [
-    {
-        "id": "username",
-        "label": "Username",
-        "validators": [
-            min_length(3),
-            max_length(20),
-            regex(r"^[a-zA-Z0-9_]+$", "Alphanumeric and underscores only"),
-        ],
-    },
-    {
-        "id": "age",
-        "label": "Age",
-        "validators": [min_value(13), max_value(120)],
-    },
-]
+from cascadeui import Modal, TextInput, max_length, min_length, regex
+
+modal = Modal(
+    title="Profile",
+    inputs=[
+        TextInput("Username", validators=[min_length(3), regex(r"\w+", "Letters, numbers, and underscores only")]),
+        TextInput("Bio", validators=[min_length(10)]),
+        TextInput("Nickname", required=False, validators=[max_length(16)]),
+    ],
+    callback=save,
+)
 ```
 
-Each field definition is a dict with at minimum an `"id"` key. The `"validators"` key holds a list of validator callables.
+## Blank Answers { #blank-answers }
 
-!!! note "Blank values on optional fields skip validators"
-    When a field is not `required` and its value is blank (`None` or an
-    empty or whitespace string), the runner returns no errors without
-    running the field's validators. Most built-in validators (`min_length`,
-    `regex`, `choices`, `min_value`, `max_value`) reject blank input, which
-    would make every validated optional field secretly required. `0` and
-    `False` count as values, not blanks, so a numeric field defaulting to
-    `0` still runs its validators. The required-check, not the validators,
-    is what blocks a blank *required* field.
+An optional field left blank skips its validators, since most of them refuse a blank. Blank is no answer, text
+of only spaces, or an empty list. `0` and `False` are answers, so they are checked.
 
-## Running Validation
+At a form's Submit and in a modal, a required field left blank skips them too. The form names it in a line
+under its title, and the modal replies "This field is required." (Discord's client refuses an empty required
+box, but accepts one of only spaces.)
 
-### Single field
+## Writing Your Own { #custom-validators }
 
-```python
-from cascadeui import validate_field
-
-errors = await validate_field(value="ab", field_def=field_defs[0], all_values={})
-# errors: [ValidationResult(valid=False, message="Must be at least 3 characters")]
-```
-
-### All fields at once
-
-```python
-from cascadeui import validate_fields
-
-values = {"username": "ab", "age": "10"}
-errors = await validate_fields(values, field_defs)
-# errors: {
-#     "username": [ValidationResult(valid=False, message="Must be at least 3 characters")],
-#     "age": [ValidationResult(valid=False, message="Must be at least 13")],
-# }
-```
-
-`validate_fields` returns a dict mapping field ID to a list of failed `ValidationResult` objects. Fields that pass all validators are not included.
-
-## Custom Validators
-
-A validator is any callable with the signature `(value, field, all_values) -> ValidationResult`:
+A validator is any callable that takes `(value, field, all_values)` and returns a [`ValidationResult`](../api/validation.md#validationresult):
 
 ```python
 from cascadeui import ValidationResult
 
+
 def no_spaces(value, field, all_values):
-    if value and " " in str(value):
-        return ValidationResult(False, "Must not contain spaces")
+    if " " in value:
+        return ValidationResult(False, "No spaces")
     return ValidationResult(True)
 ```
 
-### Async validators
+<a id="async-validators"></a>
 
-For validators that need I/O (e.g., checking a database for uniqueness):
+It may be async, for a check that awaits something:
 
 ```python
 async def unique_name(value, field, all_values):
-    exists = await db.check_username(value)
-    if exists:
-        return ValidationResult(False, "Username already taken")
+    if await db.name_taken(value):
+        return ValidationResult(False, "That name is taken")
     return ValidationResult(True)
 ```
 
-The runner works the same for a plain coroutine function, an object whose
-`__call__` is async, or a `functools.partial` wrapping either: anything
-`inspect.isawaitable` recognizes once called. A validator that returns
-something other than a `ValidationResult` (or an awaitable resolving to one)
-raises `TypeError` naming the validator and the field.
+An object with an async `__call__` and a `functools.partial` of either kind work the same way. A validator
+that returns anything else raises `TypeError` naming it and the field.
 
-### Cross-field validation
+### Checking One Answer Against Another { #cross-field-validation }
 
-The `all_values` parameter gives access to every field's value, enabling cross-field checks:
+`all_values` holds every answer in the submission. A form keys it by field `id`, and a modal by each input's
+`custom_id`, which is `input_password` for an input labeled Password:
 
 ```python
-def passwords_match(value, field, all_values):
-    if value != all_values.get("password"):
-        return ValidationResult(False, "Passwords do not match")
+def matches_password(value, field, all_values):
+    if value != all_values.get("input_password"):
+        return ValidationResult(False, "Does not match the password")
     return ValidationResult(True)
-```
 
-!!! note "`all_values` keys differ between forms and standalone modals"
-    In a `FormView`, `all_values` is keyed by your field `id` (`"password"`).
-    In a standalone `Modal`, fields have no separate id, so `all_values` is
-    keyed by the input's `custom_id`, which is derived from the label
-    (a field labelled "Password" keys as `"input_password"`). A cross-field
-    validator written for one reads a different key in the other. Each context
-    is internally consistent; the difference matters only when moving a
-    validator between the two.
-
-## Integration with FormView
-
-Add `validators` to your field definitions and `FormView` will run them on submit:
-
-```python
-from cascadeui import FormView, choices
-
-fields = [
-    {
-        "id": "role", "type": "select", "label": "Role",
-        "required": True,
-        "options": [
-            {"label": "Developer", "value": "dev"},
-            {"label": "Designer", "value": "design"},
-        ],
-        "validators": [choices(["dev", "design"])],
-    },
-]
-
-view = FormView(context=ctx, fields=fields)
-```
-
-If validation fails, the user sees an ephemeral embed with per-field error messages. Required field checks run first, then validators.
-
-## Integration with Modals
-
-Attach validators directly to each `TextInput`. `Modal` collects them automatically at construction time, so there is no separate modal-level validators argument:
-
-```python
-from cascadeui import Modal, TextInput, min_length, regex
 
 modal = Modal(
-    title="Set Username",
+    title="Set Password",
     inputs=[
-        TextInput(
-            label="Username",
-            placeholder="alphanumeric only",
-            validators=[
-                min_length(3),
-                regex(r"^[a-zA-Z0-9_]+$", "Alphanumeric only"),
-            ],
-        ),
+        TextInput("Password", validators=[min_length(8)]),
+        TextInput("Confirm Password", validators=[matches_password]),
     ],
-    callback=handle_username,
+    callback=save,
 )
-await self.open_modal(interaction, modal)
 ```
 
-Inside a CascadeUI view, use `self.open_modal()` instead of raw `send_modal()`.
+In a form, a check whose message belongs to the whole form goes in `on_submit()`, with [`set_form_error()`](../api/patterns.md#set_form_error).
 
-The same `validators=` attachment works on every wrapped input type, not
-just `TextInput`. Each validator receives whatever its input submits:
+## Running Validators Yourself { #running-validation }
 
-| Input | Value passed to validators |
-|-------|------------------------------|
-| `TextInput` | `str` |
-| `Checkbox` | `bool` |
-| `CheckboxGroup` | `list[str]` |
-| `RadioGroup` | `str` |
-| `FileUpload` | `list[discord.Attachment]` |
+<a id="single-field"></a><a id="all-fields-at-once"></a>
 
-See [Components -- Modal Inputs](components.md#modal-inputs) for the
-construction reference and a composed multi-type example.
+[`validate_field()`](../api/validation.md#validate_fieldvalue-field_def-all_values) runs one field's validators and returns their refusals. [`validate_fields()`](../api/validation.md#validate_fieldsvalues-field_defs) runs a list of
+fields over a dict of answers keyed by `id`, and returns the refusals of each field that has any:
 
-If any validator fails, the user sees an ephemeral message listing the errors and the callback is not called. If all validators pass, the callback runs normally.
+```python
+from cascadeui import min_length, regex, validate_field, validate_fields
 
-You can also call `validate_fields()` manually in a custom `on_submit` if you need more control over error presentation.
+username = {"id": "username", "validators": [min_length(3), regex(r"[A-Za-z]+", "Letters only")]}
 
-!!! note "Discord's own validation"
-    Discord's `TextInput` has built-in `min_length` and `max_length` constraints that are enforced client-side (the modal won't submit if they fail). CascadeUI validators run server-side after submission, so they can check patterns, ranges, and cross-field logic that Discord can't.
+await validate_field("a!", username, {})
+# [ValidationResult(valid=False, message='Must be at least 3 characters'),
+#  ValidationResult(valid=False, message='Letters only')]
+
+await validate_fields({"username": "Kael"}, [username])
+# {}
+```
+
+A blank answer skips the validators unless the field sets `"required": True`, which runs them here: there is
+no form to name it. Each field's validators are checked as an input's are, and a field with no `"id"` raises
+`ValueError`.
+
+## Discord's Own Checks { #discords-own-checks }
+
+Discord checks a `TextInput`'s `required`, `min_length`, and `max_length` before the modal can be submitted,
+so an answer outside them never reaches the bot. Validators cover the rest: patterns, ranges, allowed values,
+and answers checked against each other or against a database.
+
+## Related
+
+- [Form: Checking Answers](patterns/form.md#inline-validation): what a form shows when an answer is refused
+- [Modals and Inputs: Checking Answers](components/modals.md#checking-answers): the modal's reply
+- [API: Validation](../api/validation.md): every name on this page

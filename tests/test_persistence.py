@@ -1,6 +1,6 @@
 """Tests for the persistence manager, namespace configs, and middleware setup.
 
-Covers the orchestration layer that sits between the backend Protocol
+Covers the layer that sits between the backend Protocol
 and the store: :class:`SlotPolicy` validation, the two namespace
 configs (capability requirements, opt-out semantics), the
 :class:`PersistenceManager` pipeline (initialize -> migrate -> rehydrate
@@ -14,13 +14,22 @@ fan-out coverage lives in :mod:`test_persistence_middleware`.
 import asyncio
 import json
 import logging
+import math
 import time
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import discord
 import pytest
-from helpers import make_interaction, refused_by_closed_session, until
+from helpers import (
+    RenderableLayoutView,
+    eager_tasks,
+    make_interaction,
+    needs_eager_tasks,
+    refused_by_closed_session,
+    schedule_bounded_waits_as_before_312,
+    until,
+)
 
 from cascadeui import setup_middleware
 from cascadeui.exceptions import (
@@ -44,6 +53,7 @@ from cascadeui.persistence.migrations import (
 )
 from cascadeui.persistence.schema import (
     CURRENT_SCHEMA_VERSIONS,
+    MIGRATED_TABLES,
     TABLE_APPLICATION_SLOTS,
     TABLE_PERSISTENT_VIEWS,
 )
@@ -280,6 +290,21 @@ class TestManagerInitializeBackends:
         with pytest.raises(PersistenceInitError):
             await mgr.initialize_backends()
 
+    async def test_a_backends_own_init_error_passes_through_unwrapped(self):
+        raised = PersistenceInitError("cannot create t\n  Fix: run it as the owner")
+
+        class Refusing(InMemoryBackend):
+            async def initialize(self):
+                raise raised
+
+        mgr = PersistenceManager(
+            store=get_store(),
+            registry=RegistryPersistence(backend=Refusing()),
+        )
+        with pytest.raises(PersistenceInitError) as excinfo:
+            await mgr.initialize_backends()
+        assert excinfo.value is raised
+
 
 class TestManagerApplyMigrations:
     """apply_migrations seeds fresh installs and raises on missing migrators."""
@@ -353,6 +378,32 @@ class TestManagerApplyMigrations:
             await be.get_schema_version(TABLE_PERSISTENT_VIEWS)
             == CURRENT_SCHEMA_VERSIONS[TABLE_PERSISTENT_VIEWS]
         )
+
+    async def test_a_raw_sql_backend_in_another_dialect_gets_a_plain_alter(self):
+        """``ADD COLUMN IF NOT EXISTS`` is PostgreSQL's; a raw-SQL backend whose
+        placeholders are neither SQLite's nor PostgreSQL's was sent it too."""
+        executed = []
+
+        class _OtherDialect(InMemoryBackend):
+            capabilities = (
+                Capability.KV | Capability.RELATIONAL | Capability.SCHEMA_META | Capability.RAW_SQL
+            )
+            placeholder_style = "format"
+
+            async def fetch(self, sql, *args):
+                raise RuntimeError("Unknown column 'first_unreachable_at'")
+
+            async def execute(self, sql, *args):
+                executed.append(sql)
+
+        be = _OtherDialect()
+        await be.set_schema_version(TABLE_PERSISTENT_VIEWS, 1)
+        mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
+        await mgr.initialize_backends()
+        await mgr.apply_migrations()
+        assert executed == [
+            f"ALTER TABLE {TABLE_PERSISTENT_VIEWS} ADD COLUMN first_unreachable_at BIGINT"
+        ]
 
     async def test_neither_flag_with_a_pending_migration_raises_config_error(self):
         # A fixed-column backend with no raw-SQL surface cannot run the
@@ -470,9 +521,128 @@ class TestPruneRegistryKeys:
         assert captured[0]["reason"] == "explicit"
         assert captured[0]["source"] == "prune_registry"
 
-    async def test_all_absent_keys_report_empty(self):
-        # Pruning only keys that are not on disk reports zero deleted and an
-        # empty keys list, not a false positive.
+    async def test_an_empty_key_list_deletes_and_announces_nothing(self):
+        """An empty list is falsy, so a targeted prune of nothing was
+        announced as a full wipe."""
+        be = InMemoryBackend()
+        await be.initialize()
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {"persistence_key": "panel:a", "view_class": "MyPanel", "message_id": 1},
+            ["persistence_key"],
+        )
+        store = get_store()
+        mgr = PersistenceManager(store=store, registry=RegistryPersistence(backend=be))
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append(action["payload"])
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            deleted = await mgr.prune_registry(persistence_keys=[])
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert deleted == 0
+        assert announced == []
+        assert len(await be.row_select(TABLE_PERSISTENT_VIEWS)) == 1
+
+    async def test_a_string_of_keys_raises_and_deletes_nothing(self):
+        """A string was read one character at a time, so a prune of
+        "tickets:panel" deleted a row keyed by one of its letters and left the
+        panel's own row."""
+        be = InMemoryBackend()
+        await be.initialize()
+        for key in ("t", "tickets:panel"):
+            await be.row_upsert(
+                TABLE_PERSISTENT_VIEWS,
+                {"persistence_key": key, "view_class": "MyPanel", "message_id": 1, "channel_id": 2},
+                ["persistence_key"],
+            )
+        mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
+
+        for keys in ("tickets:panel", b"tickets:panel"):
+            with pytest.raises(TypeError, match=r"takes a list of keys.*Fix: pass \["):
+                await mgr.prune_registry(persistence_keys=keys)
+
+        stored = await be.row_select(TABLE_PERSISTENT_VIEWS)
+        assert sorted(r["persistence_key"] for r in stored) == ["t", "tickets:panel"]
+
+    async def test_a_key_that_is_not_a_string_raises_and_deletes_nothing(self, tmp_path):
+        """SQLite matched the int 123 to the stored key "123" and deleted the
+        row, while both mirrors, keyed by str, kept it."""
+        from cascadeui.persistence.backends.sqlite import SQLiteBackend
+
+        be = SQLiteBackend(str(tmp_path / "prune.db"))
+        await be.initialize()
+        try:
+            await be.row_upsert(
+                TABLE_PERSISTENT_VIEWS,
+                {
+                    "persistence_key": "123",
+                    "view_class": "MyPanel",
+                    "custom_id": None,
+                    "message_id": 1,
+                    "channel_id": 2,
+                    "guild_id": None,
+                    "user_id": None,
+                    "session_id": None,
+                    "init_kwargs": "{}",
+                    "kwargs_schema_version": 1,
+                    "schema_version": 1,
+                    "created_at": 1,
+                    "updated_at": 1,
+                },
+                ["persistence_key"],
+            )
+            mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
+
+            with pytest.raises(TypeError, match=r"holds str keys, not int 123"):
+                await mgr.prune_registry(persistence_keys=["other", 123])
+
+            assert len(await be.row_select(TABLE_PERSISTENT_VIEWS)) == 1
+        finally:
+            await be.close()
+
+    async def test_a_hook_that_edits_the_payload_leaves_the_count_alone(self):
+        """The action carried the dict the count was taken from, so a hook
+        that consumed its entries made a deleted row count as none."""
+        be = InMemoryBackend()
+        await be.initialize()
+        row = {
+            "persistence_key": "panel:a",
+            "view_class": "MyPanel",
+            "custom_id": None,
+            "message_id": 1,
+            "channel_id": 2,
+            "guild_id": None,
+            "user_id": None,
+            "session_id": None,
+            "init_kwargs": "{}",
+            "kwargs_schema_version": 1,
+            "schema_version": 1,
+            "created_at": 1,
+            "updated_at": 1,
+        }
+        await be.row_upsert(TABLE_PERSISTENT_VIEWS, row, ["persistence_key"])
+        store = get_store()
+        mgr = PersistenceManager(store=store, registry=RegistryPersistence(backend=be))
+
+        async def _consume(action, state):
+            action["payload"]["messages"].clear()
+
+        store.on("registry_pruned", _consume)
+        try:
+            deleted = await mgr.prune_registry(persistence_keys=["panel:a"])
+        finally:
+            store.off("registry_pruned", _consume)
+
+        assert deleted == 1
+
+    async def test_all_absent_keys_announce_nothing(self):
+        """A prune that deleted nothing announced an empty REGISTRY_PRUNED, and
+        a hook pruning each pruned key's companions looped on it."""
         be = InMemoryBackend()
         await be.initialize()
         store = get_store()
@@ -490,8 +660,7 @@ class TestPruneRegistryKeys:
             store.off("registry_pruned", _on_pruned)
 
         assert deleted == 0
-        assert captured[0]["keys"] == []
-        assert captured[0]["deleted"] == 0
+        assert captured == []
 
     async def _two_rows(self):
         """A manager over two stored rows, the store's mirror seeded from them."""
@@ -610,6 +779,801 @@ class TestPruneRegistryKeys:
         on_disk = await be.row_select(TABLE_PERSISTENT_VIEWS)
         assert [r["persistence_key"] for r in on_disk] == ["panel:b"]
 
+    @staticmethod
+    async def _post_again(be, key, message_id):
+        row = (await be.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": key}))[0]
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS, {**row, "message_id": message_id}, ["persistence_key"]
+        )
+
+    @pytest.mark.parametrize("keys", [["panel:a"], None], ids=["by_key", "clear_all"])
+    async def test_a_row_posted_again_before_its_delete_is_announced_as_deleted(self, keys):
+        """The prune read a row, deleted whatever held the key, and announced
+        the message it had read, so a panel posted again in between was deleted
+        under its predecessor's message."""
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+        posted = []
+
+        async def _posted_again_once(table, where):
+            if where["persistence_key"] == "panel:a" and not posted:
+                posted.append(True)
+                await self._post_again(be, "panel:a", 99)
+            return await delete(table, where)
+
+        be.row_delete = _posted_again_once
+
+        await mgr.prune_registry(persistence_keys=keys)
+
+        announced = {key: message for p in captured for key, message in p["messages"].items()}
+        assert announced["panel:a"] == {"message_id": "99", "channel_id": "2"}
+        stored = await be.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"})
+        assert stored == []
+
+    async def test_a_row_posted_again_before_every_delete_is_left(self, caplog):
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+        message_ids = [100, 101, 102]
+
+        async def _posted_again_each_time(table, where):
+            await self._post_again(be, "panel:a", message_ids.pop(0))
+            return await delete(table, where)
+
+        be.row_delete = _posted_again_each_time
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+
+        deleted = await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        assert deleted == 0
+        stored = await be.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"})
+        assert [r["message_id"] for r in stored] == [102]
+        messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert any("changed between each of 3 reads" in m for m in messages), messages
+
+    @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+    async def test_a_delete_that_lands_and_then_fails_is_announced(self, failure):
+        """A delete that reached the database and then raised, or was cancelled
+        while its reply was awaited, left the row gone and REGISTRY_PRUNED
+        silent, so nothing told a subscriber the row went."""
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+
+        async def _lands_then_fails(table, where):
+            await delete(table, where)
+            raise failure("reply lost")
+
+        be.row_delete = _lands_then_fails
+
+        with pytest.raises(failure):
+            await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+        assert captured[0]["messages"] == {"panel:a": {"message_id": "11", "channel_id": "2"}}
+        assert set(store.state["persistent_views"]) == {"panel:b"}
+
+    @pytest.mark.parametrize("landed", [True, False], ids=["landed", "never_ran"])
+    async def test_a_failed_delete_whose_key_was_posted_again_claims_nothing(self, landed):
+        """A row naming another message after a failed delete read as the
+        delete having landed, so a delete that never reached the database was
+        announced. The read cannot tell the two cases apart, so neither is."""
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+
+        async def _posted_again_then_fails(table, where):
+            row = (await be.row_select(table, {"persistence_key": "panel:a"}))[0]
+            if landed:
+                await delete(table, where)
+            await be.row_upsert(table, {**row, "message_id": 99}, ["persistence_key"])
+            raise RuntimeError("reply lost")
+
+        be.row_delete = _posted_again_then_fails
+
+        with pytest.raises(RuntimeError, match="reply lost"):
+            await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        assert captured == []
+        stored = await be.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"})
+        assert [r["message_id"] for r in stored] == [99]
+
+    async def test_a_second_cancel_during_the_read_back_still_announces_the_rows_deleted(self):
+        """The read-back after a cancelled delete was unguarded, so a second
+        cancel there skipped the announcement: a row already deleted stayed in
+        both mirrors and no REGISTRY_PRUNED named it."""
+        be, store, mgr, captured = await self._two_rows()
+        delete, select = be.row_delete, be.row_select
+        b_in_flight = asyncio.Event()
+        reading = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+
+        async def _hangs_on_b(table, where):
+            if where["persistence_key"] == "panel:b":
+                b_in_flight.set()
+                await never
+            return await delete(table, where)
+
+        async def _hanging_read(table, where=None):
+            reading.set()
+            await never
+
+        be.row_delete = _hangs_on_b
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a", "panel:b"]))
+        await until(b_in_flight.is_set)
+        be.row_select = _hanging_read
+        task.cancel()
+        await until(reading.is_set)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        be.row_select = select
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+        assert set(store.state["persistent_views"]) == {"panel:b"}
+        assert [r["persistence_key"] for r in mgr._registry_rows] == ["panel:b"]
+
+    async def test_a_second_cancel_waits_for_a_read_back_that_finds_the_row_gone(self):
+        """The second cancel cut the read-back short, so a row the cancelled
+        delete had removed was never reported and both mirrors kept it."""
+        be, store, mgr, captured = await self._two_rows()
+        delete, select = be.row_delete, be.row_select
+        b_in_flight = asyncio.Event()
+        reading = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+        read_reply = asyncio.Event()
+
+        async def _b_lands_then_hangs(table, where):
+            if where["persistence_key"] == "panel:b":
+                await delete(table, where)
+                b_in_flight.set()
+                await never
+            return await delete(table, where)
+
+        async def _slow_read(table, where=None):
+            if where and where.get("persistence_key") == "panel:b":
+                reading.set()
+                await read_reply.wait()
+            return await select(table, where)
+
+        be.row_delete = _b_lands_then_hangs
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a", "panel:b"]))
+        await until(b_in_flight.is_set)
+        be.row_select = _slow_read
+        task.cancel()
+        await until(reading.is_set)
+        task.cancel()
+        await asyncio.sleep(0)
+        read_reply.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        be.row_select = select
+        assert [p["keys"] for p in captured] == [["panel:a", "panel:b"]]
+        assert store.state["persistent_views"] == {}
+        assert mgr._registry_rows == []
+
+    async def test_a_cancel_handed_back_after_the_read_back_still_announces(self, monkeypatch):
+        """Before Python 3.12 the bounded read returns a reply that came in as a second
+        cancel landed, and hands that cancel back at the next await, which was
+        the announcement's dispatch: with a middleware that awaits, nothing was
+        announced and the two mirrors disagreed about rows already deleted."""
+        schedule_bounded_waits_as_before_312(monkeypatch)
+        be, store, mgr, captured = await self._two_rows()
+
+        async def _awaits(action, state, next_fn):
+            if action["type"] == "REGISTRY_PRUNED":
+                await asyncio.sleep(0)
+            return await next_fn(action, state)
+
+        await setup_middleware(_awaits)
+        delete, select = be.row_delete, be.row_select
+        b_in_flight = asyncio.Event()
+        reading = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+        read_reply = asyncio.get_running_loop().create_future()
+
+        async def _b_lands_then_hangs(table, where):
+            if where["persistence_key"] == "panel:b":
+                await delete(table, where)
+                b_in_flight.set()
+                await never
+            return await delete(table, where)
+
+        async def _read_back(table, where=None):
+            if where and where.get("persistence_key") == "panel:b":
+                reading.set()
+                await read_reply
+            return await select(table, where)
+
+        be.row_delete = _b_lands_then_hangs
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a", "panel:b"]))
+        await until(b_in_flight.is_set)
+        be.row_select = _read_back
+        task.cancel()
+        await until(reading.is_set)
+        read_reply.set_result(None)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        be.row_select = select
+        assert [p["keys"] for p in captured] == [["panel:a", "panel:b"]]
+        assert store.state["persistent_views"] == {}
+        assert mgr._registry_rows == []
+
+    async def test_a_cancel_during_the_announcement_waits_for_every_hook(self):
+        """A cancel landing while a REGISTRY_PRUNED hook awaited cut the dispatch:
+        the hooks after it never heard of rows already deleted from disk."""
+        be, store, mgr, captured = await self._two_rows()
+        in_first, release = asyncio.Event(), asyncio.Event()
+        first_done, after = [], []
+
+        async def _first(action, state):
+            in_first.set()
+            await release.wait()
+            first_done.append(action["payload"]["keys"])
+
+        async def _after(action, state):
+            after.append(action["payload"]["keys"])
+
+        store.on("registry_pruned", _first)
+        store.on("registry_pruned", _after)
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(in_first.is_set)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert first_done == [["panel:a"]]
+        assert after == [["panel:a"]]
+
+    async def test_a_cancel_while_a_middleware_holds_the_announcement_still_drops_the_key(self):
+        """A middleware that awaits before next_fn held the dispatch when the cancel
+        landed: the reducer never ran, so the store kept the pruned key and a
+        later send under it closed the message the caller had left standing."""
+        be, store, mgr, captured = await self._two_rows()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def _awaits(action, state, next_fn):
+            if action["type"] == "REGISTRY_PRUNED":
+                entered.set()
+                await release.wait()
+            return await next_fn(action, state)
+
+        await setup_middleware(_awaits)
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(entered.is_set)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+        assert set(store.state["persistent_views"]) == {"panel:b"}
+
+    async def test_an_announcement_past_the_hold_goes_on_without_the_prune(
+        self, caplog, monkeypatch
+    ):
+        """A hook that never returns cannot keep a cancelled prune waiting:
+        the cancel goes on after the hold, and the announcement still runs."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.05)
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        be, store, mgr, captured = await self._two_rows()
+        in_hook, release = asyncio.Event(), asyncio.Event()
+
+        async def _slow(action, state):
+            in_hook.set()
+            await release.wait()
+
+        store.on("registry_pruned", _slow)
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(in_hook.is_set)
+        task.cancel()
+        try:
+            done, _ = await asyncio.wait({task}, timeout=2)
+            assert task in done and task.cancelled()
+            assert any("still running" in r.getMessage() for r in caplog.records)
+            assert len(mgr._announcements) == 1
+        finally:
+            release.set()
+        await until(lambda: not mgr._announcements)
+
+    async def test_close_waits_for_an_announcement_still_running(self):
+        """A REGISTRY_PRUNED hook awaiting when the bot closed had the backends
+        closed under it, so a write it made through them failed."""
+        be, store, mgr, captured = await self._two_rows()
+        events = []
+        in_hook, release = asyncio.Event(), asyncio.Event()
+        close = be.close
+
+        async def _close():
+            events.append("backends closed")
+            await close()
+
+        async def _writes_late(action, state):
+            in_hook.set()
+            await release.wait()
+            events.append("hook done")
+
+        be.close = _close
+        store.on("registry_pruned", _writes_late)
+        prune = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(in_hook.is_set)
+        asyncio.get_running_loop().call_later(0.05, release.set)
+        await asyncio.wait_for(mgr.close(), 5)
+
+        assert await prune == 1
+        assert events == ["hook done", "backends closed"]
+
+    async def test_a_prune_inside_a_batch_tells_every_hook_when_cancelled(self):
+        """The announcement inherited the caller's batch, so its hooks ran at
+        the batch's exit in the caller's task, where a cancel cut off every
+        hook not yet run."""
+        be, store, mgr, captured = await self._two_rows()
+        heard = []
+        in_first, release = asyncio.Event(), asyncio.Event()
+
+        async def _first(action, state):
+            heard.append("first")
+            in_first.set()
+            await release.wait()
+
+        async def _second(action, state):
+            heard.append("second")
+
+        store.on("registry_pruned", _first)
+        store.on("registry_pruned", _second)
+
+        async def _batched():
+            async with store.batch():
+                await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        task = asyncio.ensure_future(_batched())
+        await until(in_first.is_set)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert heard == ["first", "second"]
+
+    async def test_close_from_a_hook_of_a_restore_task_prune_does_not_wait_on_it(self, monkeypatch):
+        """close() cancelled and settled every post-ready restore task, so a
+        hook of a prune an on_restore made, closing persistence, waited the
+        whole hold on the task it ran for."""
+        from cascadeui.persistence import manager as manager_module
+
+        # A wait on the task would last the whole hold, far past the bound below.
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 30.0)
+        be, store, mgr, captured = await self._two_rows()
+        closed = []
+
+        async def _closes(action, state):
+            await mgr.close()
+            closed.append(True)
+
+        store.on("registry_pruned", _closes)
+
+        async def _restore_prunes():
+            await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        task = asyncio.ensure_future(_restore_prunes())
+        mgr._post_ready_restore_tasks.add(task)
+        await asyncio.wait_for(task, 5)
+        assert closed == [True]
+        assert not task.cancelled()
+
+    async def test_a_hook_reloading_the_view_whose_load_pruned_is_refused(self, monkeypatch):
+        """REGISTRY_PRUNED runs on a task the prune awaits, so a hook's reload()
+        of the view whose on_load() pruned waited forever on that load's turn,
+        where a hook run in the load's own task was refused at once."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.1)
+        be, store, mgr, captured = await self._two_rows()
+        prune_on_load, errors = [], []
+
+        class _Dashboard(RenderableLayoutView):
+            async def on_load(self):
+                if prune_on_load:
+                    prune_on_load.clear()
+                    await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        view = _Dashboard(interaction=make_interaction())
+        await view.send()
+
+        async def _reloads(action, state):
+            try:
+                await view.reload()
+            except RuntimeError as exc:
+                errors.append(exc)
+
+        store.on("registry_pruned", _reloads)
+        prune_on_load.append(True)
+        await asyncio.wait_for(view.reload(), 3)
+
+        assert len(errors) == 1
+        assert "holds _Dashboard's reload turn in this task" in str(errors[0])
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+        await view.exit()
+
+    async def test_a_hook_closing_the_source_of_the_push_that_pruned_is_refused(self, monkeypatch):
+        """A hook's exit() of a push's source waited for the push, whose
+        destination's on_load() was waiting for the hook."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.1)
+        be, store, mgr, captured = await self._two_rows()
+        errors = []
+
+        class _Prunes(RenderableLayoutView):
+            async def on_load(self):
+                await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        source = RenderableLayoutView(interaction=make_interaction(user_id=7), user_id=7)
+        await source.send()
+
+        async def _closes_source(action, state):
+            try:
+                await source.exit()
+            except RuntimeError as exc:
+                errors.append(exc)
+
+        store.on("registry_pruned", _closes_source)
+        destination = await asyncio.wait_for(source.push(_Prunes, make_interaction(user_id=7)), 3)
+
+        assert len(errors) == 1
+        assert "push() or pop()" in str(errors[0])
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+        await destination.exit()
+
+    async def test_a_hook_navigating_the_view_whose_send_pruned_is_refused(self, monkeypatch):
+        """A hook's push() of a view being sent waited for the send, whose
+        on_load() was waiting for the hook."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.1)
+        be, store, mgr, captured = await self._two_rows()
+        errors = []
+
+        class _Prunes(RenderableLayoutView):
+            async def on_load(self):
+                await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        view = _Prunes(interaction=make_interaction(user_id=7), user_id=7)
+
+        async def _navigates(action, state):
+            try:
+                await view.push(RenderableLayoutView, make_interaction(user_id=7))
+            except RuntimeError as exc:
+                errors.append(exc)
+
+        store.on("registry_pruned", _navigates)
+        await asyncio.wait_for(view.send(), 3)
+
+        assert len(errors) == 1
+        assert "inside its own send()" in str(errors[0])
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+        await view.exit()
+
+    async def test_a_prune_cut_during_its_delete_waits_for_the_dispatch_only_for_the_hold(
+        self, caplog, monkeypatch
+    ):
+        """A cancel caught during the delete's reply reached the dispatch
+        already held, so the hold never started and the prune waited for every
+        hook to finish."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.05)
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+        deleted, reply, in_hook, release = (asyncio.Event() for _ in range(4))
+
+        async def _slow_reply(table, where):
+            removed = await delete(table, where)
+            deleted.set()
+            await reply.wait()
+            return removed
+
+        async def _slow(action, state):
+            in_hook.set()
+            await release.wait()
+
+        be.row_delete = _slow_reply
+        store.on("registry_pruned", _slow)
+        task = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(deleted.is_set)
+        task.cancel()
+        try:
+            done, _ = await asyncio.wait({task}, timeout=2)
+            assert task in done and task.cancelled()
+            assert in_hook.is_set()
+            assert len(mgr._announcements) == 1
+            # The dispatch is left running, not read as failed.
+            assert not any("Could not announce" in r.getMessage() for r in caplog.records)
+        finally:
+            release.set()
+            reply.set()
+        await until(lambda: not mgr._announcements)
+        assert [p["keys"] for p in captured] == [["panel:a"]]
+
+    async def test_close_waits_for_a_dispatch_its_cancelled_prune_left_running(self, monkeypatch):
+        """A dispatch outlives a prune cancelled past the hold; with no prune
+        left in flight, a close that skipped running dispatches closed the
+        backends under a hook still writing through them."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.05)
+        be, store, mgr, captured = await self._two_rows()
+        events = []
+        close, in_hook, release = be.close, asyncio.Event(), asyncio.Event()
+
+        async def _close():
+            events.append("backends closed")
+            await close()
+
+        async def _writes_late(action, state):
+            in_hook.set()
+            await release.wait()
+            events.append("hook done")
+
+        be.close = _close
+        store.on("registry_pruned", _writes_late)
+        prune = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(in_hook.is_set)
+        prune.cancel()
+        await asyncio.wait({prune}, timeout=2)
+        assert prune.cancelled() and len(mgr._announcements) == 1
+        assert not mgr._prunes
+        # close() waits under the same hold; lengthen it so the hook's release
+        # lands well inside the wait.
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 5.0)
+        asyncio.get_running_loop().call_later(0.05, release.set)
+        await asyncio.wait_for(mgr.close(), 5)
+
+        assert events == ["hook done", "backends closed"]
+
+    async def test_close_waits_for_a_prune_running_in_another_task(self):
+        """close() waited only for dispatches already running, so a prune
+        whose delete was still in flight dispatched after the backends closed,
+        and a hook writing through them failed."""
+        be, store, mgr, captured = await self._two_rows()
+        events = []
+        delete, close, deleting, reply = be.row_delete, be.close, asyncio.Event(), asyncio.Event()
+
+        async def _slow_reply(table, where):
+            deleting.set()
+            await reply.wait()
+            return await delete(table, where)
+
+        async def _close():
+            events.append("backends closed")
+            await close()
+
+        async def _writes(action, state):
+            events.append("hook ran")
+
+        be.row_delete, be.close = _slow_reply, _close
+        store.on("registry_pruned", _writes)
+        prune = asyncio.ensure_future(mgr.prune_registry(persistence_keys=["panel:a"]))
+        await until(deleting.is_set)
+        asyncio.get_running_loop().call_later(0.05, reply.set)
+        await asyncio.wait_for(mgr.close(), 5)
+
+        assert await prune == 1
+        assert events == ["hook ran", "backends closed"]
+
+    async def test_pruning_an_older_row_keeps_the_key_posted_again(self, caplog):
+        """The mirrors dropped a pruned key whatever message it named, so a
+        panel posted again under the key, its write still pending, lost its
+        entry: its exit queued no delete, the closed panel came back after the
+        next restart, and a live-panel warning claimed a loss that never
+        happened."""
+        from cascadeui.state.actions import ActionCreators
+        from cascadeui.views.persistent import PersistentLayoutView
+
+        class _PostedAgainPanel(PersistentLayoutView):
+            pass
+
+        be = InMemoryBackend()
+        await be.initialize()
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "panel:a",
+                "view_class": "MyPanel",
+                "custom_id": None,
+                "message_id": 11,
+                "channel_id": 2,
+                "guild_id": None,
+                "user_id": None,
+                "session_id": None,
+                "init_kwargs": "{}",
+                "kwargs_schema_version": 1,
+                "schema_version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+                "first_unreachable_at": None,
+            },
+            ["persistence_key"],
+        )
+        await setup_middleware(PersistenceMiddleware(backend=be))
+        store = get_store()
+        mgr = store.persistence_manager
+        # The panel posted again: registered in the store, its write held.
+        released = asyncio.Event()
+        upsert_many = be.row_upsert_many
+
+        async def _held_write(namespace, rows, key_columns):
+            await released.wait()
+            return await upsert_many(namespace, rows, key_columns)
+
+        be.row_upsert_many = _held_write
+        panel = _PostedAgainPanel(persistence_key="panel:a")
+        store._register_view(panel)
+        panel._registry_message_id = "222"
+        await store.dispatch(
+            "PERSISTENT_VIEW_REGISTERED",
+            ActionCreators.persistent_view_registered(
+                persistence_key="panel:a", class_name="MyPanel", message_id="222", channel_id="2"
+            ),
+        )
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+
+        try:
+            assert await mgr.prune_registry(persistence_keys=["panel:a"]) == 1
+
+            assert store.state["persistent_views"]["panel:a"]["message_id"] == "222"
+            assert [str(r["message_id"]) for r in mgr._registry_rows] == ["222"]
+            messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+            assert not any("live panel" in m for m in messages), messages
+        finally:
+            # Released either way, so a failure fails instead of leaving the
+            # write waiting.
+            released.set()
+        await mgr.flush_all()
+        await store.dispatch(
+            "PERSISTENT_VIEW_UNREGISTERED",
+            ActionCreators.persistent_view_unregistered("panel:a", message_id="222"),
+        )
+        await mgr.flush_all()
+        assert await be.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_a_failed_delete_whose_read_back_fails_is_not_announced(self):
+        """A read-back that fails says nothing about the row."""
+        be, store, mgr, captured = await self._two_rows()
+
+        async def _fails_then_blind(table, where):
+            be.row_select = AsyncMock(side_effect=OSError("database is locked"))
+            raise RuntimeError("backend down")
+
+        be.row_delete = _fails_then_blind
+
+        with pytest.raises(RuntimeError, match="backend down"):
+            await mgr.prune_registry(persistence_keys=["panel:a"])
+
+        assert captured == []
+        assert set(store.state["persistent_views"]) == {"panel:a", "panel:b"}
+
+    async def test_a_cancelled_delete_reports_a_row_it_finds_gone(self):
+        """A cancelled delete cannot tell whether it reached the row, so a row
+        it reads back gone is reported, even when another prune deleted it and
+        reported it too: a deletion is reported at least once."""
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+        waiting = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+
+        async def _first_never_answers(table, where):
+            if asyncio.current_task().get_name() == "first":
+                waiting.set()
+                await never
+            return await delete(table, where)
+
+        be.row_delete = _first_never_answers
+        first = asyncio.create_task(mgr.prune_registry(persistence_keys=["panel:a"]), name="first")
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert await mgr.prune_registry(persistence_keys=["panel:a"]) == 1
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        assert [payload["keys"] for payload in captured] == [["panel:a"], ["panel:a"]]
+        assert set(store.state["persistent_views"]) == {"panel:b"}
+
+    async def test_a_panel_posted_again_between_two_prunes_gets_its_own_announcement(self):
+        """Reports were counted per key, so a prune that deleted a row posted
+        again after another prune had reported the key's first row stayed
+        silent, and both mirrors kept the row it deleted."""
+        be, store, mgr, captured = await self._two_rows()
+        select = be.row_select
+        reading = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _second_waits(table, where=None):
+            if asyncio.current_task().get_name() == "second":
+                reading.set()
+                await release.wait()
+            return await select(table, where)
+
+        first = (await select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"}))[0]
+        be.row_select = _second_waits
+        second = asyncio.create_task(
+            mgr.prune_registry(persistence_keys=["panel:a"]), name="second"
+        )
+        await asyncio.wait_for(reading.wait(), 5)
+        assert await mgr.prune_registry(persistence_keys=["panel:a"]) == 1
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS, {**first, "message_id": 99}, ["persistence_key"]
+        )
+        release.set()
+        assert await second == 1
+
+        assert [
+            (payload["keys"], payload["messages"]["panel:a"]["message_id"]) for payload in captured
+        ] == [(["panel:a"], "11"), (["panel:a"], "99")]
+
+    async def test_a_key_named_twice_is_pruned_once(self):
+        """A repeated key deleted the panel posted again between the two
+        deletes as well, and the call announced only one of the two rows."""
+        be, store, mgr, captured = await self._two_rows()
+        first = (await be.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"}))[0]
+        delete = be.row_delete
+
+        async def _posted_again_after_the_delete(table, where):
+            removed = await delete(table, where)
+            if removed and where.get("message_id") == 11:
+                await be.row_upsert(table, {**first, "message_id": 99}, ["persistence_key"])
+            return removed
+
+        be.row_delete = _posted_again_after_the_delete
+
+        assert await mgr.prune_registry(persistence_keys=["panel:a", "panel:a"]) == 1
+
+        stored = await be.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"})
+        assert [row["message_id"] for row in stored] == [99]
+        assert [payload["keys"] for payload in captured] == [["panel:a"]]
+
+    async def test_a_clear_all_whose_delete_fails_on_a_row_another_prune_took_reports_it(self):
+        """Another prune deletes and reports a row the clear-all read in bulk,
+        and the clear-all's own delete of it then fails. The clear-all reads the
+        row back, finds it gone, reports it with the row it deleted, and raises
+        the delete's error: a deletion is reported at least once."""
+        be, store, mgr, captured = await self._two_rows()
+        delete = be.row_delete
+
+        async def _another_prune_takes_b_then_b_fails(table, where):
+            # Told apart by name, which the task carries before its body runs.
+            if asyncio.current_task().get_name() == "clearing":
+                if where["persistence_key"] == "panel:a":
+                    removed = await delete(table, where)
+                    await asyncio.create_task(mgr.prune_registry(persistence_keys=["panel:b"]))
+                    return removed
+                raise ConnectionError("connection reset before the statement ran")
+            return await delete(table, where)
+
+        be.row_delete = _another_prune_takes_b_then_b_fails
+        clearing = asyncio.create_task(mgr.prune_registry(), name="clearing")
+        (outcome,) = await asyncio.gather(clearing, return_exceptions=True)
+
+        assert isinstance(outcome, ConnectionError)
+        assert sorted(
+            (key, payload["reason"]) for payload in captured for key in payload["keys"]
+        ) == [
+            ("panel:a", "clear_all"),
+            ("panel:b", "clear_all"),
+            ("panel:b", "explicit"),
+        ]
+        assert store.state["persistent_views"] == {}
+
     async def _mgr_holding(self, key):
         be = InMemoryBackend()
         await be.initialize()
@@ -671,7 +1635,8 @@ class TestPruneRegistryKeys:
 
         store, mgr = await self._mgr_holding("panel:pushed")
         panel = _PushingPanel(persistence_key="panel:pushed", user_id=1, guild_id=2)
-        panel._message = MagicMock(id=999, guild=None)
+        # On the stored row's message, so the prune takes the panel's own row.
+        panel._message = MagicMock(id=1, guild=None)
         panel._message.channel.id = 2
         panel._message.edit = AsyncMock(return_value=panel._message)
         store._register_view(panel)
@@ -758,22 +1723,15 @@ class TestManagerRehydrate:
         await mgr.rehydrate()
         assert mgr.is_rehydrated is True
 
-    async def test_expired_rows_not_rehydrated_when_ttl_slot_registered(self):
-        # expires_at is absolute wall-clock; rows that expired while the
-        # bot was offline must not reappear in memory at restart. The
-        # pre-rehydrate prune pass fires when any registered slot carries
-        # ttl_days, so declaring one TTL policy is enough to activate it
-        # for the whole application namespace.
-        import time as _time
-
-        be = InMemoryBackend()
-        await be.initialize()
-        now = int(_time.time())
-        # Expired row: expires_at is in the past.
-        await be.row_upsert(
+    @staticmethod
+    async def _with_expired_row(backend, name="stale"):
+        """``backend`` holding a row that expired 10 seconds ago and a row with no expiry."""
+        await backend.initialize()
+        now = int(time.time())
+        await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {
-                "slot_name": "stale",
+                "slot_name": name,
                 "payload": json.dumps({"v": 1}),
                 "schema_version": 1,
                 "updated_at": now - 1000,
@@ -781,8 +1739,7 @@ class TestManagerRehydrate:
             },
             ["slot_name"],
         )
-        # Fresh row: no TTL, never touched by the prune contract.
-        await be.row_upsert(
+        await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "keep",
@@ -793,7 +1750,12 @@ class TestManagerRehydrate:
             },
             ["slot_name"],
         )
+        return backend
 
+    async def test_expired_rows_not_rehydrated_when_ttl_slot_registered(self):
+        # expires_at is absolute wall-clock; rows that expired while the
+        # bot was offline must not reappear in memory at restart.
+        be = await self._with_expired_row(InMemoryBackend())
         store = get_store()
         mgr = PersistenceManager(
             store=store,
@@ -807,38 +1769,46 @@ class TestManagerRehydrate:
         assert "stale" not in store.state["application"]
         assert store.state["application"]["keep"] == {"v": 2}
 
-    async def test_expired_rows_survive_when_no_ttl_slot_registered(self):
-        # Without any TTL slot declared, the prune pass is skipped --
-        # deployments that never opt into TTL pay zero cost at startup
-        # and see no behavior change.
-        import time as _time
-
-        be = InMemoryBackend()
-        await be.initialize()
-        now = int(_time.time())
-        await be.row_upsert(
-            TABLE_APPLICATION_SLOTS,
-            {
-                "slot_name": "orphan",
-                "payload": json.dumps({"v": 9}),
-                "schema_version": 1,
-                "updated_at": now - 1000,
-                "expires_at": now - 10,
-            },
-            ["slot_name"],
-        )
-
+    async def test_expired_rows_dropped_with_no_ttl_policy_registered(self):
+        # The row carries its own expiry, so the start drops it whatever
+        # policies are registered by then; only rows with no expiry stay.
+        be = await self._with_expired_row(InMemoryBackend(), "orphan")
         store = get_store()
-        mgr = PersistenceManager(
-            store=store,
-            application=ApplicationPersistence(backend=be),
-        )
+        mgr = PersistenceManager(store=store, application=ApplicationPersistence(backend=be))
         await mgr.rehydrate()
 
-        # No TTL policies registered, so the row-with-expiry is still
-        # loaded. Production wouldn't write such a row without a matching
-        # policy, but the behavior is stable and predictable.
-        assert store.state["application"]["orphan"] == {"v": 9}
+        assert "orphan" not in store.state["application"]
+        assert store.state["application"]["keep"] == {"v": 2}
+        assert "orphan" not in {
+            r["slot_name"] for r in await be.row_select(TABLE_APPLICATION_SLOTS)
+        }
+
+    async def test_a_ttl_policy_registered_after_the_start_finds_no_expired_slot(self):
+        # register_slot_policy() after setup_middleware() is a documented
+        # route; the slot it names must not have been loaded expired.
+        be = await self._with_expired_row(InMemoryBackend())
+        store = get_store()
+        mgr = PersistenceManager(store=store, application=ApplicationPersistence(backend=be))
+        await mgr.rehydrate()
+        mgr.register_slot_policy("stale", SlotPolicy(persistent=True, ttl_days=7))
+
+        assert "stale" not in store.state["application"]
+
+    async def test_a_backend_without_ttl_index_is_not_asked_to_prune(self, caplog):
+        class NoTTLBackend(InMemoryBackend):
+            capabilities = Capability.KV | Capability.RELATIONAL | Capability.SCHEMA_META
+
+            async def row_delete_where_lt(self, table, column, value):
+                raise AssertionError("asked to prune")
+
+        be = await self._with_expired_row(NoTTLBackend())
+        store = get_store()
+        mgr = PersistenceManager(store=store, application=ApplicationPersistence(backend=be))
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await mgr.rehydrate()
+
+        assert store.state["application"]["stale"] == {"v": 1}
+        assert not [r for r in caplog.records if "prune" in r.getMessage()]
 
 
 # // ========================================( Manager runtime surface )======================================== // #
@@ -910,6 +1880,26 @@ class TestManagerSlotPolicy:
         with pytest.raises(TypeError):
             mgr.register_slot_policy("k", "not-a-policy")
 
+    def test_a_ttl_policy_needs_a_backend_that_expires_rows(self):
+        """A persistent ttl_days policy is refused at registration, as in slots=.
+
+        Registered anyway, the start skipped its expiry drop on such a
+        backend and loaded an expired row back.
+        """
+
+        class _NoExpiry(InMemoryBackend):
+            capabilities = InMemoryBackend.capabilities & ~Capability.TTL_INDEX
+
+        mgr = PersistenceManager(
+            store=get_store(),
+            application=ApplicationPersistence(backend=_NoExpiry()),
+        )
+        with pytest.raises(PersistenceConfigError, match="TTL_INDEX"):
+            mgr.register_slot_policy("daily", SlotPolicy(persistent=True, ttl_days=1))
+        # Nothing was recorded, so the same name can be registered without a TTL.
+        assert "daily" not in mgr._slot_policies
+        mgr.register_slot_policy("daily", SlotPolicy(persistent=True))
+
     def test_unknown_slot_returns_default(self):
         mgr = PersistenceManager(store=get_store())
         policy = mgr.get_slot_policy("never-declared")
@@ -930,6 +1920,46 @@ class TestManagerPruneApplication:
         with pytest.raises(ValueError, match="slot OR older_than_days"):
             await mgr.prune_application(slot="a", older_than_days=7)
 
+    @pytest.mark.parametrize(
+        ("bad", "error", "says"),
+        [
+            (True, TypeError, "must be an int or a float"),
+            ("7", TypeError, "must be an int or a float"),
+            (-7, ValueError, "must be a finite number, zero or greater"),
+            (-0.5, ValueError, "must be a finite number, zero or greater"),
+            (float("nan"), ValueError, "must be a finite number, zero or greater"),
+            (float("inf"), ValueError, "must be a finite number, zero or greater"),
+        ],
+        ids=["bool", "str", "negative", "negative-fraction", "nan", "inf"],
+    )
+    async def test_a_bad_cutoff_is_refused_and_deletes_nothing(self, bad, error, says):
+        """A negative cutoff moved it into the future, so slots that had not
+        expired were deleted as if they had."""
+        be = InMemoryBackend()
+        await be.initialize()
+        await be.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "live",
+                "payload": "{}",
+                "schema_version": 1,
+                "updated_at": 1,
+                "expires_at": int(time.time()) + 86400,
+            },
+            ["slot_name"],
+        )
+        mgr = PersistenceManager(store=get_store(), application=ApplicationPersistence(backend=be))
+        with pytest.raises(error, match=f"prune_application older_than_days {says}"):
+            await mgr.prune_application(older_than_days=bad)
+        assert [r["slot_name"] for r in await be.row_select(TABLE_APPLICATION_SLOTS)] == ["live"]
+
+    async def test_a_mistaken_call_raises_without_a_backend_too(self):
+        mgr = PersistenceManager(store=get_store())
+        with pytest.raises(ValueError, match="slot OR older_than_days"):
+            await mgr.prune_application(slot="a", older_than_days=7)
+        with pytest.raises(TypeError, match="prune_application older_than_days"):
+            await mgr.prune_application(older_than_days="7")
+
 
 class TestManagerHooks:
     """register_hook wires observability callbacks the middleware fires."""
@@ -945,19 +1975,48 @@ class TestManagerHooks:
 
     def test_register_hook_type_checks(self):
         mgr = PersistenceManager(store=get_store())
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match=r"^register_hook\(\): hook name must be str"):
             mgr.register_hook(42, lambda: None)
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match=r"^register_hook\(\): hook callback must be callable"):
             mgr.register_hook("on_flush", "not-callable")
+
+    def test_a_name_that_is_not_a_hook_is_refused(self):
+        """A misspelled name was stored and never fired, with nothing said."""
+        mgr = PersistenceManager(store=get_store())
+        with pytest.raises(ValueError, match=r"'on_flsh' is not a persistence hook"):
+            mgr.register_hook("on_flsh", lambda namespace, upserts, deletes: None)
+
+        assert "on_flsh" not in mgr._hooks
+
+    @pytest.mark.parametrize(
+        "name, call",
+        [
+            ("on_flush", r"\(namespace, upsert_count, delete_count\)"),
+            ("on_error", r"\(namespace, exc\)"),
+        ],
+    )
+    def test_a_callback_that_cannot_take_the_hooks_arguments_is_refused(self, name, call):
+        """It raised on every flush, logged as a failed hook."""
+        mgr = PersistenceManager(store=get_store())
+
+        def one_arg(namespace):
+            pass
+
+        with pytest.raises(
+            TypeError, match=rf"register_hook\('{name}'\) .* cannot be called with {call}"
+        ):
+            mgr.register_hook(name, one_arg)
+
+        assert name not in mgr._hooks
 
 
 class TestManagerReattachNoBot:
-    """reattach_persistent_views is a no-op when no bot was provided."""
+    """The restore pass is a no-op when no bot was provided."""
 
     async def test_returns_empty_summary(self):
         mgr = PersistenceManager(store=get_store())
         assert mgr.last_reattach_summary is None  # not run yet
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
         assert summary == {
             "restored": [],
             "skipped": [],
@@ -1124,6 +2183,161 @@ class TestReattachIdempotent:
         assert "panel:b" in summary["skipped"]
 
 
+class TestPanelsOnOtherShards:
+    """A process restores and sweeps only the panels on the shards it runs.
+
+    Discord sends a guild's clicks to shard ``(guild_id >> 22) % shard_count``,
+    so a panel another process restored would hold a view no click reaches,
+    and its sweep would fetch messages that process already checks.
+    """
+
+    # Guild ids whose shard, out of two, is 0 and 1.
+    SHARD_0 = 2 << 22
+    SHARD_1 = 1 << 22
+
+    @staticmethod
+    def _client(**options):
+        return discord.Client(intents=discord.Intents.none(), **options)
+
+    @staticmethod
+    def _auto(**options):
+        return discord.AutoShardedClient(intents=discord.Intents.none(), **options)
+
+    def test_a_bot_running_one_shard_owns_only_its_guilds(self):
+        from cascadeui.persistence.manager import _on_other_shard
+
+        bot = self._client(shard_id=0, shard_count=2)
+        assert _on_other_shard(bot, self.SHARD_1) is True
+        assert _on_other_shard(bot, self.SHARD_0) is False
+        assert _on_other_shard(bot, str(self.SHARD_1)) is True
+        # A DM panel belongs to shard 0.
+        assert _on_other_shard(bot, None) is False
+        assert _on_other_shard(self._client(shard_id=1, shard_count=2), None) is True
+
+    def test_an_auto_sharded_bot_owns_the_shards_it_was_given(self):
+        from cascadeui.persistence.manager import _on_other_shard
+
+        bot = self._auto(shard_ids=[1], shard_count=2)
+        assert _on_other_shard(bot, self.SHARD_1) is False
+        assert _on_other_shard(bot, self.SHARD_0) is True
+
+    def test_a_bot_running_every_shard_owns_every_panel(self):
+        from cascadeui.persistence.manager import _on_other_shard
+
+        unsharded = self._client()
+        # An auto-sharded bot after it connected: discord.py fills shard_count
+        # and leaves shard_ids None when it runs them all.
+        everything = self._auto()
+        everything.shard_count = 4
+        for bot in (
+            unsharded,
+            self._client(shard_id=0, shard_count=1),
+            self._auto(),
+            everything,
+            MagicMock(),
+        ):
+            assert _on_other_shard(bot, self.SHARD_1) is False
+        # An id that is no number cannot name a shard, and a count of zero
+        # names none; the panel is kept here.
+        assert _on_other_shard(self._client(shard_id=0, shard_count=2), "abc") is False
+        assert _on_other_shard(self._client(shard_id=0, shard_count=0), self.SHARD_1) is False
+
+    def _row(self, key, guild_id, view_class="Unregistered", stamp=None):
+        return {
+            "persistence_key": key,
+            "view_class": view_class,
+            "custom_id": None,
+            "message_id": 1,
+            "channel_id": 2,
+            "guild_id": guild_id,
+            "user_id": 4,
+            "session_id": "s",
+            "init_kwargs": "{}",
+            "kwargs_schema_version": 1,
+            "schema_version": 2,
+            "created_at": 1,
+            "updated_at": 1,
+            "first_unreachable_at": stamp,
+        }
+
+    async def test_the_restore_leaves_another_shards_panel_alone(self):
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _ShardPanel(PersistentLayoutView):
+            pass
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _ShardPanel)
+        fetched = []
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            fetched.append(row["persistence_key"])
+            unreachable.append(row["persistence_key"])
+            return None
+
+        async def _run(bot):
+            mgr = PersistenceManager(store=get_store())
+            mgr._bot = bot
+            mgr._fetch_restore_message = _fetch
+            mgr._registry_rows = [
+                self._row("here", self.SHARD_0, name),
+                self._row("there", self.SHARD_1, name),
+            ]
+            return await mgr.reattach()
+
+        summary = await _run(self._client(shard_id=0, shard_count=2))
+        assert fetched == ["here"]
+        assert summary["unreachable"] == ["here"]
+        assert "there" not in [k for bucket in summary.values() for k in bucket]
+
+        # The same rows on a bot running every shard: both are restored.
+        fetched.clear()
+        summary = await _run(self._client())
+        assert sorted(fetched) == ["here", "there"]
+
+    async def test_the_sweep_leaves_another_shards_panel_alone(self):
+        now = int(time.time())
+        aged = now - 40 * 86400
+        checked = []
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            checked.append(row["persistence_key"])
+            removed.append(row["persistence_key"])
+            return None
+
+        async def _run(bot):
+            backend = InMemoryBackend()
+            await backend.initialize()
+            rows = [
+                self._row("here", self.SHARD_0, stamp=aged),
+                self._row("there", self.SHARD_1, stamp=aged),
+            ]
+            rows[1]["message_id"] = 5
+            for r in rows:
+                await backend.row_upsert(TABLE_PERSISTENT_VIEWS, r, ["persistence_key"])
+            mgr = PersistenceManager(
+                store=get_store(), registry=RegistryPersistence(backend=backend), bot=bot
+            )
+            mgr._registry_rows = [dict(r) for r in rows]
+            mgr._fetch_restore_message = _fetch
+            summary = await mgr.prune_unreachable(older_than_days=30)
+            left = sorted(
+                r["persistence_key"] for r in await backend.row_select(TABLE_PERSISTENT_VIEWS)
+            )
+            return summary, left
+
+        summary, left = await _run(self._client(shard_id=0, shard_count=2))
+        assert checked == ["here"]
+        assert summary["gone"] == ["here"]
+        assert "there" not in [k for v in summary.values() if isinstance(v, list) for k in v]
+        assert left == ["there"]
+
+        # The same rows on a bot running every shard: both are checked.
+        checked.clear()
+        summary, left = await _run(self._client())
+        assert sorted(checked) == ["here", "there"]
+        assert left == []
+
+
 class TestBootMirrorForgetsDeletedRows:
     """Every pass walks the mirror filled at rehydrate, so a row this process
     deleted afterwards is still a reattach candidate until the mirror drops it.
@@ -1169,7 +2383,7 @@ class TestBootMirrorForgetsDeletedRows:
         await panel._register_state()
         await panel._register_persistent(panel._message)
         await panel.exit(delete_message=False)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         mgr._bot = MagicMock()
         fetched = []
@@ -1214,10 +2428,10 @@ class TestBootMirrorForgetsDeletedRows:
         store._register_view(new)
         await new._register_state()
         await new._register_persistent(new._message)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         await old.exit(delete_message=False)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         rows = await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "swap"})
         # The row stores ids as ints for its BIGINT columns; the mirror keeps
@@ -1291,7 +2505,7 @@ class TestRegistryRoutingUnderForeignMiddleware:
             await panel._register_state()
             await panel._register_persistent(panel._message)
             panels.append(panel)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         # The superseded panel's refused unregister is in flight while an
         # unrelated action commits.
@@ -1299,7 +2513,7 @@ class TestRegistryRoutingUnderForeignMiddleware:
             panels[0].exit(delete_message=False),
             store.dispatch("PROBE_COMMIT"),
         )
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         rows = await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "raced"})
         assert [str(r["message_id"]) for r in rows] == ["222"]
@@ -1338,10 +2552,10 @@ class TestRegistryRoutingUnderForeignMiddleware:
             await panel._register_state()
             await panel._register_persistent(panel._message)
             panels.append(panel)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         await panels[0].exit(delete_message=False)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         rows = await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "swap"})
         assert [str(r["message_id"]) for r in rows] == ["222"], shape
@@ -1387,7 +2601,7 @@ class TestTotalReattachSummary:
         mgr._migrate_init_kwargs = migrate
 
         with caplog.at_level("ERROR", logger="cascadeui"):
-            summary = await mgr.reattach_persistent_views()
+            summary = await mgr._reattach_persistent_views()
 
         errors = [r for r in caplog.records if r.name.startswith("cascadeui")]
         assert summary["failed"] == (["closing"] if own_error else [])
@@ -1418,9 +2632,9 @@ class TestTotalReattachSummary:
 
         mgr._fetch_restore_message = _fetch
         mgr.prune_registry = AsyncMock(return_value=1)
-        mgr._confirm_unchanged = AsyncMock(return_value=(["gone"], [], []))
+        mgr._confirm_unchanged = AsyncMock(return_value=(["gone"], [], [], []))
 
-        first = await mgr.reattach_persistent_views()
+        first = await mgr._reattach_persistent_views()
         assert first["removed"] == ["gone"]
 
         # The re-drive the guide recommends after late cogs load. The row it
@@ -1475,7 +2689,7 @@ class TestTotalReattachSummary:
 
         store.on("registry_pruned", _on_pruned)
         try:
-            summary = await mgr.reattach_persistent_views()
+            summary = await mgr._reattach_persistent_views()
         finally:
             store.off("registry_pruned", _on_pruned)
 
@@ -1542,13 +2756,16 @@ class TestTotalReattachSummary:
 
         if failure is asyncio.CancelledError:
             with pytest.raises(asyncio.CancelledError):
-                await mgr.reattach_persistent_views()
+                await mgr._reattach_persistent_views()
         else:
-            summary = await mgr.reattach_persistent_views()
+            summary = await mgr._reattach_persistent_views()
             assert summary["failed"] == ["panel:second"]
 
         assert mgr.last_reattach_summary["removed"] == ["panel:first"]
         assert mgr.total_reattach_summary["removed"] == ["panel:first"]
+        assert mgr.reattach_removed_messages == {
+            "panel:first": {"message_id": "2", "channel_id": "1"}
+        }
 
     async def test_a_pass_whose_prune_announcement_fails_says_the_rows_went(self, caplog):
         """A prune whose rows were all deleted but whose REGISTRY_PRUNED
@@ -1596,13 +2813,13 @@ class TestTotalReattachSummary:
         mgr._fetch_restore_message = _fetch
 
         with caplog.at_level(logging.WARNING, logger="cascadeui"):
-            summary = await mgr.reattach_persistent_views()
+            summary = await mgr._reattach_persistent_views()
 
         assert summary["removed"] == ["panel:announced"]
         assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
         messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
-        assert not any("stay on disk" in m for m in messages), messages
-        assert any("announcing them failed" in m for m in messages), messages
+        assert not any("were not pruned" in m for m in messages), messages
+        assert any("the prune then raised" in m for m in messages), messages
 
     async def test_a_prune_registry_override_sees_a_pass_removal(self):
         """A pass pruned through a private method, so a manager subclass whose
@@ -1657,7 +2874,7 @@ class TestTotalReattachSummary:
 
         store.on("registry_pruned", _on_pruned)
         try:
-            await mgr.reattach_persistent_views()
+            await mgr._reattach_persistent_views()
         finally:
             store.off("registry_pruned", _on_pruned)
 
@@ -1671,7 +2888,7 @@ class TestTotalReattachSummary:
         row = {"persistence_key": "late", "view_class": "Unregistered", "channel_id": 1}
         mgr._registry_rows = [dict(row, message_id=2)]
 
-        await mgr.reattach_persistent_views()
+        await mgr._reattach_persistent_views()
         assert mgr.total_reattach_summary["skipped"] == ["late"]
 
         # The class imports and the next pass restores it. The pass itself
@@ -1692,6 +2909,1204 @@ class TestTotalReattachSummary:
         totals = mgr.total_reattach_summary
         assert totals["restored"] == ["late"]
         assert totals["skipped"] == []
+
+
+class TestReattachRemovedMessages:
+    """``reattach_removed_messages`` names the message each removed key was on.
+
+    A reconcile reading ``total_reattach_summary["removed"]`` after startup
+    learned which keys went but not which post they named, so a key reused
+    across posts could not be checked against the message a record stores.
+    """
+
+    @staticmethod
+    def _row(key, class_name, message_id):
+        return {
+            "persistence_key": key,
+            "view_class": class_name,
+            "custom_id": None,
+            "message_id": message_id,
+            "channel_id": 1,
+            "guild_id": None,
+            "user_id": None,
+            "session_id": None,
+            "init_kwargs": "{}",
+            "kwargs_schema_version": 1,
+            "schema_version": 1,
+            "created_at": 1,
+            "updated_at": 1,
+        }
+
+    @staticmethod
+    async def _mgr(*, on_disk, mirror, manager=PersistenceManager):
+        backend = InMemoryBackend()
+        await backend.initialize()
+        for row in on_disk:
+            await backend.row_upsert(TABLE_PERSISTENT_VIEWS, row, ["persistence_key"])
+        mgr = manager(store=get_store(), registry=RegistryPersistence(backend=backend))
+        mgr._bot = MagicMock()
+        mgr._registry_rows = [dict(r) for r in mirror]
+
+        async def _gone(row, removed, unreachable):
+            removed.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _gone
+        return mgr
+
+    async def test_each_key_names_the_message_its_prune_announced(self):
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _AnnouncedGonePanel(PersistentLayoutView):
+            pass
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _AnnouncedGonePanel)
+        row = self._row("gone", name, 7)
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append(action["payload"]["messages"])
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        expected = {"gone": {"message_id": "7", "channel_id": "1"}}
+        assert announced == [expected]
+        assert mgr.reattach_removed_messages == expected
+
+    async def test_a_removal_keeps_its_message_until_a_later_pass_reports_the_key_otherwise(self):
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _ReportedGonePanel(PersistentLayoutView):
+            pass
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _ReportedGonePanel)
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+
+        await mgr._reattach_persistent_views()
+        expected = {"gone": {"message_id": "2", "channel_id": "1"}}
+        assert mgr.reattach_removed_messages == expected
+
+        # The re-drive after late cogs load verdicts other rows and removes none.
+        mgr._registry_rows = [self._row("other", "NotImportedPanel", 3)]
+        await mgr.reattach()
+        assert mgr.last_reattach_summary["skipped"] == ["other"]
+        assert mgr.last_reattach_summary["removed"] == []
+        assert mgr.reattach_removed_messages == expected
+
+        # The key is posted again, and a later pass cannot reach its new message.
+        async def _unreachable(row, removed, unreachable):
+            unreachable.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _unreachable
+        mgr._registry_rows = [self._row("gone", name, 5)]
+        await mgr.reattach()
+        assert mgr.total_reattach_summary["unreachable"] == ["gone"]
+        assert mgr.reattach_removed_messages == {}
+
+    async def test_a_prune_override_that_deletes_on_its_own_still_names_each_message(self):
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _OwnPrunePanel(PersistentLayoutView):
+            pass
+
+        class _OwnPrune(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                return len(persistence_keys)
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _OwnPrunePanel)
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=_OwnPrune)
+
+        summary = await mgr._reattach_persistent_views()
+
+        assert summary["removed"] == ["gone"]
+        assert mgr.reattach_removed_messages == {"gone": {"message_id": "2", "channel_id": "1"}}
+
+    async def test_an_override_that_returns_without_deleting_reports_the_row_failed(self, caplog):
+        """The pass took the override's return as proof and reported a row it
+        never deleted as removed; the row was still on disk."""
+        name = self._panel_class()
+
+        class _Pretends(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                return len(persistence_keys)
+
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=_Pretends)
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+
+        summary = await mgr._reattach_persistent_views()
+
+        assert summary["removed"] == []
+        assert summary["failed"] == ["gone"]
+        assert mgr.reattach_removed_messages == {}
+        messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert any("although prune_registry() returned" in m for m in messages), messages
+
+    async def test_an_override_that_prunes_key_by_key_keeps_the_pass_source(self):
+        """The caller was cleared on the first super() call, so the second
+        deletion was announced as "prune_registry" and missed the collector."""
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _KeyByKeyPanel(PersistentLayoutView):
+            pass
+
+        class _KeyByKey(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                deleted = 0
+                for key in persistence_keys:
+                    deleted += await super().prune_registry(persistence_keys=[key], reason=reason)
+                return deleted
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _KeyByKeyPanel)
+        rows = [self._row("a", name, 2), self._row("b", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_KeyByKey)
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert announced == [(["a"], "reattach"), (["b"], "reattach")]
+        assert mgr.reattach_removed_messages == {
+            "a": {"message_id": "2", "channel_id": "1"},
+            "b": {"message_id": "2", "channel_id": "1"},
+        }
+
+    async def test_an_override_that_prunes_another_key_labels_it_as_its_own(self):
+        """Every prune made while the pass's caller was set took the pass's
+        source, so a companion row the override deleted read as a reattach
+        removal, and a consumer skipping those never reconciled it."""
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _CompanionPanel(PersistentLayoutView):
+            pass
+
+        class _WithCompanion(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                deleted = await super().prune_registry(
+                    persistence_keys=persistence_keys, reason=reason
+                )
+                companions = [key + ":companion" for key in persistence_keys]
+                await super().prune_registry(persistence_keys=companions)
+                return deleted
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _CompanionPanel)
+        mgr = await self._mgr(
+            on_disk=[self._row("gone", name, 2), self._row("gone:companion", name, 3)],
+            mirror=[self._row("gone", name, 2)],
+            manager=_WithCompanion,
+        )
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert announced == [(["gone"], "reattach"), (["gone:companion"], "prune_registry")]
+        assert mgr.reattach_removed_messages == {"gone": {"message_id": "2", "channel_id": "1"}}
+
+    @staticmethod
+    def _panel_class():
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _LabelPanel(PersistentLayoutView):
+            pass
+
+        return next(k for k, v in _persistent_view_classes.items() if v is _LabelPanel)
+
+    async def _announced_during(self, mgr):
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+        finally:
+            store.off("registry_pruned", _on_pruned)
+        return announced
+
+    async def test_an_override_that_passes_a_generator_still_deletes_the_rows(self):
+        """The label check read the keys before the delete did, so a one-pass
+        iterable reached the delete empty: nothing went, and the pass still
+        reported every key removed."""
+        name = self._panel_class()
+
+        class _Generator(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                keys = (key for key in persistence_keys)
+                return await super().prune_registry(persistence_keys=keys, reason=reason)
+
+        rows = [self._row("a", name, 2), self._row("b", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Generator)
+
+        announced = await self._announced_during(mgr)
+
+        assert announced == [(["a", "b"], "reattach")]
+        assert await mgr.registry.backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_an_override_that_drains_its_list_still_reports_each_removal(self):
+        """The pass handed an override its own list, so an override that
+        popped keys off it left the pass reading an empty list: the rows went
+        and none was reported removed."""
+        name = self._panel_class()
+
+        class _Draining(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                deleted = 0
+                while persistence_keys:
+                    key = persistence_keys.pop()
+                    deleted += await super().prune_registry(persistence_keys=[key], reason=reason)
+                return deleted
+
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Draining)
+
+        summary = await mgr._reattach_persistent_views()
+
+        assert sorted(summary["removed"]) == ["a", "b"]
+        assert mgr.reattach_removed_messages == {
+            "a": {"message_id": "2", "channel_id": "1"},
+            "b": {"message_id": "3", "channel_id": "1"},
+        }
+        assert await mgr.registry.backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_a_panel_posted_again_during_the_prune_keeps_its_row(self):
+        """The pass deleted by key, so a panel posted again under the key after
+        the pass checked its row lost its registration, kept working until the
+        next restart, and then came back dead; the pass reported its
+        predecessor removed."""
+        name = self._panel_class()
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+        backend = mgr.registry.backend
+        delete = backend.row_delete
+
+        async def _posted_again(table, where):
+            await backend.row_upsert(table, {**row, "message_id": 7}, ["persistence_key"])
+            return await delete(table, where)
+
+        backend.row_delete = _posted_again
+
+        announced = await self._announced_during(mgr)
+
+        stored = await backend.row_select(TABLE_PERSISTENT_VIEWS)
+        assert [r["message_id"] for r in stored] == [7]
+        assert mgr.last_reattach_summary["removed"] == []
+        assert mgr.last_reattach_summary["unreachable"] == ["gone"]
+        assert mgr.reattach_removed_messages == {}
+        assert all("gone" not in keys for keys, _source in announced)
+        # The next pass fetches the message the row names now.
+        assert [r["message_id"] for r in mgr._registry_rows] == [7]
+
+    async def test_a_cancel_during_the_read_back_still_reports_the_rows_pruned(self, monkeypatch):
+        """Only the prune call was covered, so a cancel while the pass read
+        its other keys back dropped the row the prune had deleted from the
+        summary, and the mirror had already forgotten it."""
+        from cascadeui.persistence import manager as manager_module
+
+        # The read below never returns; the read-back's bound ends it.
+        monkeypatch.setattr(manager_module, "_READ_BACK_SECONDS", 0.5)
+        name = self._panel_class()
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows)
+        backend = mgr.registry.backend
+        delete, select = backend.row_delete, backend.row_select
+        reading = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+        pruned = []
+
+        async def _b_posted_again(table, where):
+            if where["persistence_key"] == "b":
+                await backend.row_upsert(table, {**rows[1], "message_id": 9}, ["persistence_key"])
+            deleted = await delete(table, where)
+            pruned.append(where["persistence_key"])
+            return deleted
+
+        async def _read_hangs_after_the_prune(table, where=None):
+            if len(pruned) == 2:
+                reading.set()
+                await never
+            return await select(table, where)
+
+        backend.row_delete = _b_posted_again
+        backend.row_select = _read_hangs_after_the_prune
+        task = asyncio.ensure_future(mgr.reattach())
+        await until(reading.is_set)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert mgr.total_reattach_summary["removed"] == ["a"]
+        assert mgr.reattach_removed_messages == {"a": {"message_id": "2", "channel_id": "1"}}
+
+    async def test_a_cancel_during_the_read_back_reports_a_row_an_override_deleted(
+        self, monkeypatch
+    ):
+        """The read-back took the report of a row it found gone and announced
+        it only after reading every key back, so a cancel during a later
+        key's read left the row listed removed with no REGISTRY_PRUNED, and
+        no other prune would report it."""
+        from cascadeui.persistence import manager as manager_module
+
+        # The read of "b" below never returns; the read-back's bound ends it.
+        monkeypatch.setattr(manager_module, "_READ_BACK_SECONDS", 0.5)
+        name = self._panel_class()
+        armed = []
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+
+        class _DeletesOneItself(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                await self.registry.backend.row_delete(
+                    TABLE_PERSISTENT_VIEWS, {"persistence_key": "a"}
+                )
+                armed.append(True)
+                return 1
+
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_DeletesOneItself)
+        backend = mgr.registry.backend
+        select = backend.row_select
+        reading = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+
+        async def _read_of_b_hangs(table, where=None):
+            if armed and where and where.get("persistence_key") == "b":
+                reading.set()
+                await never
+            return await select(table, where)
+
+        backend.row_select = _read_of_b_hangs
+        task = asyncio.ensure_future(mgr.reattach())
+        try:
+            await until(reading.is_set)
+            task.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert mgr.total_reattach_summary["removed"] == ["a"]
+        assert announced == [(["a"], "reattach")]
+        assert [r["persistence_key"] for r in mgr._registry_rows] == ["b"]
+
+    async def test_a_super_call_finishing_after_the_pass_returns_is_its_own(self):
+        """A labeled super() call that outlived the pass's call announced its
+        deletion as the pass's, though the pass had already reported the key
+        failed, so a consumer skipping reattach events never reconciled it."""
+        name = self._panel_class()
+
+        _Gathered = self._gathering()
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Gathered)
+        backend = mgr.registry.backend
+        delete = backend.row_delete
+        pass_returned = asyncio.Event()
+        a_deleted = asyncio.Event()
+
+        async def _b_fails_a_lags(table, where):
+            if where["persistence_key"] == "b":
+                raise RuntimeError("backend down")
+            # Held until the pass has returned: a count of loop ticks lands
+            # before the pass's read-back on 3.10 and 3.11, which take more
+            # hops through the bounded waits than 3.12 does.
+            await pass_returned.wait()
+            deleted = await delete(table, where)
+            a_deleted.set()
+            return deleted
+
+        backend.row_delete = _b_fails_a_lags
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            summary = await mgr.reattach()
+            pass_returned.set()
+            await until(a_deleted.is_set)
+            await until(lambda: announced)
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert summary["failed"] == ["a", "b"]
+        assert announced == [(["a"], "prune_registry")]
+        assert mgr.reattach_removed_messages == {}
+
+    async def test_a_late_super_calls_hooks_are_not_the_passs_own(self):
+        """A labeled call still running after the pass's call returned kept
+        acting for the pass, so a hook on its announcement that re-drove the
+        pass was refused as re-entry, though the pass waits on no such hook."""
+        name = self._panel_class()
+
+        _Gathered = self._gathering()
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Gathered)
+        backend = mgr.registry.backend
+        delete, select = backend.row_delete, backend.row_select
+        b_failed, a_go, pass_go = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def _b_fails_a_waits(table, where):
+            if where["persistence_key"] == "b":
+                b_failed.set()
+                raise RuntimeError("backend down")
+            await a_go.wait()
+            return await delete(table, where)
+
+        async def _read_back_waits(table, where=None):
+            # The pass's read-back of "a" runs once the gather raised: the
+            # late call deletes and announces while the pass waits here.
+            if b_failed.is_set() and where and where.get("persistence_key") == "a":
+                a_go.set()
+                await pass_go.wait()
+            return await select(table, where)
+
+        backend.row_delete = _b_fails_a_waits
+        backend.row_select = _read_back_waits
+        store = get_store()
+        hooked = asyncio.Event()
+        redriven = []
+
+        async def _on_pruned(action, state):
+            if action["payload"]["source"] != "prune_registry":
+                return
+            hooked.set()
+            try:
+                redriven.append(await mgr.reattach())
+            except RuntimeError as exc:
+                redriven.append(exc)
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            walk = asyncio.create_task(mgr.reattach())
+            # The hook re-drives while the pass still waits in its read-back.
+            await until(hooked.is_set)
+            assert not walk.done()
+            pass_go.set()
+            await walk
+            await until(lambda: redriven)
+        finally:
+            pass_go.set()
+            a_go.set()
+            store.off("registry_pruned", _on_pruned)
+
+        assert isinstance(redriven[0], dict), redriven
+
+    async def test_a_super_call_started_after_the_pass_returns_prunes_by_key(self):
+        """A prune a task of the override's started after the pass returned is
+        the override's own: it deletes whatever holds the key, as
+        prune_registry does, and names that row. Taking the pass's verified
+        row instead, it deleted nothing once the key was posted again."""
+        name = self._panel_class()
+        pass_returned = asyncio.Event()
+        deferred = []
+
+        class _Deferred(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                keys = list(persistence_keys)
+
+                async def _later():
+                    await pass_returned.wait()
+                    return await super(_Deferred, self).prune_registry(
+                        persistence_keys=keys, reason=reason
+                    )
+
+                deferred.append(asyncio.ensure_future(_later()))
+                return 0
+
+        rows = [self._row("a", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Deferred)
+        backend = mgr.registry.backend
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["messages"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr.reattach()
+            await backend.row_upsert(
+                TABLE_PERSISTENT_VIEWS, self._row("a", name, 9), ["persistence_key"]
+            )
+            pass_returned.set()
+            assert await deferred[0] == 1
+        finally:
+            pass_returned.set()
+            store.off("registry_pruned", _on_pruned)
+
+        assert await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "a"}) == []
+        assert announced == [({"a": {"message_id": "9", "channel_id": "1"}}, "prune_registry")]
+
+    async def test_a_late_call_whose_delete_landed_before_the_read_back_is_reported_by_both(
+        self,
+    ):
+        """The pass's read-back finds the row a call still running deleted, so
+        the pass reports it and lists it removed; the call reports its own
+        delete when it returns. Each deletion is reported at least once."""
+        name = self._panel_class()
+        landed = asyncio.Event()
+        pass_returned = asyncio.Event()
+        late_call_done = asyncio.Event()
+
+        _Gathered = self._gathering()
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Gathered)
+        backend = mgr.registry.backend
+        delete = backend.row_delete
+
+        async def _b_fails_once_a_has_landed(table, where):
+            if where["persistence_key"] == "b":
+                await landed.wait()
+                raise RuntimeError("backend down")
+            deleted = await delete(table, where)
+            landed.set()
+            await pass_returned.wait()
+            # The call decides on the reply without suspending again, so it
+            # has decided by the time a waiter on this event resumes.
+            late_call_done.set()
+            return deleted
+
+        backend.row_delete = _b_fails_once_a_has_landed
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            summary = await mgr.reattach()
+            pass_returned.set()
+            await asyncio.wait_for(late_call_done.wait(), 5)
+            await asyncio.sleep(0)
+        finally:
+            pass_returned.set()
+            store.off("registry_pruned", _on_pruned)
+
+        assert summary["removed"] == ["a"]
+        assert summary["failed"] == ["b"]
+        assert sorted(mgr.reattach_removed_messages) == ["a"]
+        assert announced == [(["a"], "reattach"), (["a"], "prune_registry")]
+
+    async def test_a_row_a_hook_prunes_during_the_pass_is_reported_by_both(self):
+        """A REGISTRY_PRUNED hook that prunes another of the pass's keys
+        announces it, and the pass's read-back finds the row gone, reports it
+        too, and lists it removed rather than failed, which would mean it is
+        still stored."""
+        name = self._panel_class()
+
+        class _OneByOne(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                total = 0
+                for key in persistence_keys:
+                    total += await super().prune_registry(persistence_keys=[key], reason=reason)
+                return total
+
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_OneByOne)
+        store = get_store()
+        announced = []
+
+        async def _prunes_b_after_a(action, state):
+            keys = action["payload"]["keys"]
+            announced.append((keys, action["payload"]["source"]))
+            if keys == ["a"]:
+                await mgr.prune_registry(persistence_keys=["b"])
+
+        store.on("registry_pruned", _prunes_b_after_a)
+        try:
+            summary = await mgr.reattach()
+        finally:
+            store.off("registry_pruned", _prunes_b_after_a)
+
+        assert summary["removed"] == ["a", "b"]
+        assert summary["failed"] == []
+        assert sorted(mgr.reattach_removed_messages) == ["a", "b"]
+        assert announced == [
+            (["a"], "reattach"),
+            (["b"], "prune_registry"),
+            (["b"], "reattach"),
+        ]
+
+    @staticmethod
+    def _records(store):
+        """Subscribe to REGISTRY_PRUNED; returns the (keys, source, reason) list and the hook."""
+        announced = []
+
+        async def _on_pruned(action, state):
+            payload = action["payload"]
+            announced.append((payload["keys"], payload["source"], payload["reason"]))
+
+        store.on("registry_pruned", _on_pruned)
+        return announced, _on_pruned
+
+    @staticmethod
+    def _deleting_itself():
+        """An override that deletes each row through the backend, as another worker would."""
+
+        class _DeletesItself(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                return len(persistence_keys)
+
+        return _DeletesItself
+
+    async def test_a_row_deleted_while_another_prune_still_reads_it_is_reported(self):
+        """A prune of the key in another task, still reading the row, was taken
+        to mean that prune would announce it. It found nothing, so the deletion
+        was reported nowhere and the pass listed the row failed."""
+        name = self._panel_class()
+        row = self._row("a", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=self._deleting_itself())
+        backend = mgr.registry.backend
+        select = backend.row_select
+        reading = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _held_for_the_other_task(table, where=None):
+            if asyncio.current_task().get_name() == "other":
+                reading.set()
+                await release.wait()
+            return await select(table, where)
+
+        backend.row_select = _held_for_the_other_task
+        store = get_store()
+        announced, hook = self._records(store)
+        other = asyncio.create_task(
+            PersistenceManager.prune_registry(mgr, persistence_keys=["a"]), name="other"
+        )
+        try:
+            await asyncio.wait_for(reading.wait(), 5)
+            summary = await mgr.reattach()
+        finally:
+            release.set()
+            await other
+            store.off("registry_pruned", hook)
+
+        assert summary["removed"] == ["a"]
+        assert summary["failed"] == []
+        assert sorted(mgr.reattach_removed_messages) == ["a"]
+        assert announced == [(["a"], "reattach", "gone")]
+        assert mgr._registry_rows == []
+
+    async def test_a_prune_between_the_re_read_and_the_pass_prune_is_reported_by_both(self):
+        """A prune that lands after the pass re-read a row and before its prune
+        runs announces the row; the pass's read-back finds it gone, reports it
+        too, and lists it removed."""
+        name = self._panel_class()
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows)
+        backend = mgr.registry.backend
+        select = backend.row_select
+        rereading_b = asyncio.Event()
+        release = asyncio.Event()
+        confirming = []
+        confirm = mgr._confirm_unchanged
+
+        async def _confirm(keys, verdicted):
+            confirming.append(True)
+            try:
+                return await confirm(keys, verdicted)
+            finally:
+                confirming.pop()
+
+        async def _held_on_b(table, where=None):
+            if confirming and where and where.get("persistence_key") == "b":
+                rereading_b.set()
+                await release.wait()
+            return await select(table, where)
+
+        mgr._confirm_unchanged = _confirm
+        backend.row_select = _held_on_b
+        store = get_store()
+        announced, hook = self._records(store)
+        try:
+            walk = asyncio.create_task(mgr.reattach())
+            await asyncio.wait_for(rereading_b.wait(), 5)
+            await mgr.prune_registry(persistence_keys=["a"])
+            release.set()
+            summary = await walk
+        finally:
+            release.set()
+            store.off("registry_pruned", hook)
+
+        assert announced == [
+            (["a"], "prune_registry", "explicit"),
+            (["b"], "reattach", "gone"),
+            (["a"], "reattach", "gone"),
+        ]
+        assert summary["removed"] == ["a", "b"]
+        assert summary["failed"] == []
+        assert sorted(mgr.reattach_removed_messages) == ["a", "b"]
+
+    async def test_a_pass_delete_that_fails_on_a_row_another_prune_took_reports_it(self):
+        """The pass's own delete of a row fails after another prune deleted and
+        reported it; the pass reads the row back, finds it gone, and reports it
+        with the rows it deleted, so the deletion is reported at least once."""
+        name = self._panel_class()
+        rows = [self._row("a", name, 10), self._row("c", name, 12)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows)
+        backend = mgr.registry.backend
+        delete = backend.row_delete
+        go = asyncio.Event()
+        done = asyncio.Event()
+
+        async def _another_prune():
+            # Started before the pass, so it is not the pass's call.
+            await go.wait()
+            await mgr.prune_registry(persistence_keys=["c"])
+            done.set()
+
+        async def _another_prune_takes_c_then_c_fails(table, where):
+            # Told apart by name, which the task carries before its body runs.
+            if asyncio.current_task().get_name() == "walking":
+                if where["persistence_key"] == "a":
+                    removed = await delete(table, where)
+                    go.set()
+                    await done.wait()
+                    return removed
+                raise ConnectionError("connection reset before the statement ran")
+            return await delete(table, where)
+
+        backend.row_delete = _another_prune_takes_c_then_c_fails
+        store = get_store()
+        announced, hook = self._records(store)
+        other = asyncio.create_task(_another_prune())
+        try:
+            summary = await asyncio.create_task(mgr.reattach(), name="walking")
+        finally:
+            go.set()
+            await other
+            store.off("registry_pruned", hook)
+
+        assert announced == [
+            (["c"], "prune_registry", "explicit"),
+            (["a", "c"], "reattach", "gone"),
+        ]
+        assert summary["removed"] == ["a", "c"]
+        assert summary["failed"] == []
+
+    async def test_a_row_an_override_deleted_itself_is_announced_and_leaves_the_mirror(self):
+        """The read-back reported such a row removed but dispatched nothing, so
+        the store's mirror kept the entry and a hook never heard of it."""
+        name = self._panel_class()
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=self._deleting_itself())
+        await mgr.rehydrate()
+        store = get_store()
+        assert "gone" in store.state["persistent_views"]
+        announced, hook = self._records(store)
+        try:
+            summary = await mgr.reattach()
+        finally:
+            store.off("registry_pruned", hook)
+
+        assert summary["removed"] == ["gone"]
+        assert announced == [(["gone"], "reattach", "gone")]
+        assert "gone" not in store.state["persistent_views"]
+
+    async def test_a_pass_call_that_deletes_nothing_announces_nothing(self):
+        """A row posted again after the pass checked it is not the pass's to
+        delete; its call deleted nothing and still announced an empty prune."""
+        name = self._panel_class()
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+        backend = mgr.registry.backend
+        delete = backend.row_delete
+
+        async def _posted_again_first(table, where):
+            await backend.row_upsert(table, {**row, "message_id": 7}, ["persistence_key"])
+            return await delete(table, where)
+
+        backend.row_delete = _posted_again_first
+        store = get_store()
+        announced, hook = self._records(store)
+        try:
+            summary = await mgr.reattach()
+        finally:
+            store.off("registry_pruned", hook)
+
+        assert announced == []
+        assert summary["unreachable"] == ["gone"]
+
+    async def test_an_override_naming_no_reason_keeps_the_pass_reason(self):
+        """A super() call that passed no reason was announced as "explicit",
+        though the pass prunes rows that are gone."""
+        name = self._panel_class()
+
+        class _NoReason(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                return await super().prune_registry(persistence_keys=persistence_keys)
+
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=_NoReason)
+        store = get_store()
+        announced, hook = self._records(store)
+        try:
+            await mgr.reattach()
+        finally:
+            store.off("registry_pruned", hook)
+
+        assert announced == [(["gone"], "reattach", "gone")]
+
+    async def test_a_read_back_keeps_the_mirror_entry_of_a_panel_posted_again(self):
+        """The read-back dropped the key's boot mirror entry by key, which by
+        then named a panel posted again with its write still queued, so a later
+        reattach never saw that panel."""
+        name = self._panel_class()
+        row = self._row("k", name, 2)
+        reposted = {**row, "message_id": 777}
+
+        class _DeletesThenReposts(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                # As the middleware records a registration it has queued.
+                self._remember_registry_row("k", reposted)
+                return len(persistence_keys)
+
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=_DeletesThenReposts)
+        summary = await mgr.reattach()
+
+        assert summary["removed"] == ["k"]
+        assert mgr._registry_rows == [reposted]
+
+    async def test_a_row_gone_before_the_re_read_keeps_the_entry_of_a_panel_posted_again(self):
+        """The re-read dropped a vanished key's boot mirror entry by key, which
+        by then named a panel posted again with its write still queued. The
+        vanished row is reported removed under the message the pass checked."""
+        name = self._panel_class()
+        row = self._row("k", name, 2)
+        reposted = {**row, "message_id": 777}
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+        backend = mgr.registry.backend
+
+        async def _gone_and_posted_again(fetched, removed, unreachable):
+            await backend.row_delete(TABLE_PERSISTENT_VIEWS, {"persistence_key": "k"})
+            mgr._remember_registry_row("k", reposted)
+            removed.append(fetched["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _gone_and_posted_again
+        summary = await mgr.reattach()
+
+        assert summary["removed"] == ["k"]
+        assert mgr.reattach_removed_messages["k"]["message_id"] == "2"
+        assert mgr._registry_rows == [reposted]
+
+    async def test_a_gathered_fan_out_keeps_the_pass_source(self):
+        name = self._panel_class()
+
+        _Gathered = self._gathering()
+        rows = [self._row("a", name, 2), self._row("b", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_Gathered)
+
+        announced = await self._announced_during(mgr)
+
+        assert sorted(announced) == [(["a"], "reattach"), (["b"], "reattach")]
+
+    @staticmethod
+    def _gathering():
+        """An override pruning each key through its own ``super()`` call, gathered."""
+
+        class _Gathered(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                counts = await asyncio.gather(
+                    *(
+                        super(_Gathered, self).prune_registry(persistence_keys=[key], reason=reason)
+                        for key in persistence_keys
+                    )
+                )
+                return sum(counts)
+
+        return _Gathered
+
+    async def test_a_hook_re_entering_through_a_gathered_fan_out_is_refused(self):
+        """The announcement acted only for the task that pruned, a gather
+        child the walk awaits, so a hook's reattach() waited on the walk
+        forever instead of raising."""
+        name = self._panel_class()
+        rows = [self._row("a", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=self._gathering())
+        store = get_store()
+        outcome = []
+
+        async def _re_drives(action, state):
+            try:
+                await mgr.reattach()
+            except RuntimeError as exc:
+                outcome.append(str(exc))
+
+        store.on("registry_pruned", _re_drives)
+        await asyncio.wait_for(mgr.reattach(), 5)
+
+        assert len(outcome) == 1 and "from inside a running" in outcome[0]
+
+    @needs_eager_tasks
+    async def test_a_hook_re_entering_the_pass_is_refused_with_eager_tasks(self):
+        """Under an eager task factory the announcement ran its hooks inside
+        ensure_future, before it was recorded as acting for the walk, so a
+        hook's reattach() waited on the walk forever."""
+        name = self._panel_class()
+        rows = [self._row("a", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows)
+        store = get_store()
+        outcome = []
+
+        async def _re_drives(action, state):
+            try:
+                await mgr.reattach()
+            except RuntimeError:
+                outcome.append("refused")
+
+        store.on("registry_pruned", _re_drives)
+        with eager_tasks():
+            await asyncio.wait_for(mgr.reattach(), 5)
+
+        assert outcome == ["refused"]
+
+    async def test_a_row_another_prune_deleted_mid_pass_is_listed_and_dispatched(self):
+        """A row another prune deleted while the pass fetched vanished before
+        the pass's re-read, which listed it in no bucket, so the totals still
+        named it unreachable from the pass before."""
+        name = self._panel_class()
+        rows = [self._row("a", name, 2), self._row("b", name, 3)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows)
+        store = get_store()
+        announced, hook = self._records(store)
+        gone = False
+
+        async def _fetch(row, removed, unreachable):
+            key = row["persistence_key"]
+            if not gone:
+                unreachable.append(key)
+            else:
+                removed.append(key)
+                if key == "a":
+                    await mgr.prune_registry(persistence_keys=["a"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+        try:
+            await mgr.reattach()
+            gone = True
+            summary = await mgr.reattach()
+        finally:
+            store.off("registry_pruned", hook)
+
+        assert summary["removed"] == ["a", "b"]
+        assert mgr.total_reattach_summary["unreachable"] == []
+        assert mgr.reattach_removed_messages["a"]["message_id"] == "2"
+        assert (["a"], "reattach", "gone") in announced
+
+    async def test_an_override_cut_off_after_deleting_its_own_way_reports_the_row(self):
+        """A cancel landing while an override that deleted rows its own way
+        was still running left the walk reading nothing back: the row was
+        gone, nothing announced it, and the store mirror kept the key."""
+        name = self._panel_class()
+        deleted = asyncio.Event()
+
+        class _OwnWay(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                deleted.set()
+                await asyncio.Event().wait()
+
+        rows = [self._row("a", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_OwnWay)
+        store = get_store()
+        store.state["persistent_views"]["a"] = {
+            "view_class": name,
+            "message_id": "2",
+            "channel_id": "1",
+        }
+        announced, hook = self._records(store)
+        try:
+            walk = asyncio.ensure_future(mgr.reattach())
+            await until(deleted.is_set)
+            walk.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(walk, 5)
+        finally:
+            store.off("registry_pruned", hook)
+
+        assert announced == [(["a"], "reattach", "gone")]
+        assert "a" not in store.state["persistent_views"]
+        assert mgr.total_reattach_summary["removed"] == ["a"]
+
+    async def test_a_prune_a_hook_makes_of_the_pass_keys_is_its_own(self):
+        """With the label unset only by key, a hook pruning the pass's next
+        key during a per-key override took the pass's source."""
+        name = self._panel_class()
+
+        class _KeyByKey(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                deleted = 0
+                for key in persistence_keys:
+                    deleted += await super().prune_registry(persistence_keys=[key], reason=reason)
+                return deleted
+
+        rows = [self._row("a", name, 2), self._row("b", name, 2)]
+        mgr = await self._mgr(on_disk=rows, mirror=rows, manager=_KeyByKey)
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            payload = action["payload"]
+            announced.append((payload["keys"], payload["source"]))
+            if payload["keys"] == ["a"]:
+                await mgr.prune_registry(persistence_keys=["b"])
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert announced[:2] == [(["a"], "reattach"), (["b"], "prune_registry")]
+
+    async def test_a_prune_from_a_task_a_hook_started_is_its_own(self):
+        """A task started during the pass's dispatch copied the pass's label
+        and kept it after the pass returned, so its later prune of a key the
+        pass had held was announced as a reattach removal."""
+        name = self._panel_class()
+        row = self._row("a", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+        store = get_store()
+        announced, later = [], []
+
+        async def _prune_later():
+            await mgr.registry.backend.row_upsert(
+                TABLE_PERSISTENT_VIEWS, self._row("a", name, 9), ["persistence_key"]
+            )
+            await mgr.prune_registry(persistence_keys=["a"])
+
+        async def _on_pruned(action, state):
+            announced.append(action["payload"]["source"])
+            if not later:
+                later.append(asyncio.ensure_future(_prune_later()))
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+            await later[0]
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert announced == ["reattach", "prune_registry"]
+
+    async def test_a_prune_from_a_task_an_override_started_is_its_own_once_the_call_returns(self):
+        """A task started inside the pass's call copied the pass's label and
+        kept it, so a prune it made after the pass returned took the pass's
+        source."""
+        name = self._panel_class()
+        later = []
+
+        class _StartsTask(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                deleted = await super().prune_registry(
+                    persistence_keys=persistence_keys, reason=reason
+                )
+                gate = asyncio.Event()
+
+                async def _prune_after_the_pass():
+                    await gate.wait()
+                    await self.registry.backend.row_upsert(
+                        TABLE_PERSISTENT_VIEWS, row, ["persistence_key"]
+                    )
+                    await super(_StartsTask, self).prune_registry(persistence_keys=["a"])
+
+                later.append((asyncio.ensure_future(_prune_after_the_pass()), gate))
+                return deleted
+
+        row = self._row("a", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row], manager=_StartsTask)
+        store = get_store()
+        announced = []
+
+        async def _on_pruned(action, state):
+            announced.append(action["payload"]["source"])
+
+        store.on("registry_pruned", _on_pruned)
+        try:
+            await mgr._reattach_persistent_views()
+            task, gate = later[0]
+            gate.set()
+            await task
+        finally:
+            store.off("registry_pruned", _on_pruned)
+
+        assert announced == ["reattach", "prune_registry"]
+
+    async def test_changing_the_announced_or_returned_ids_leaves_the_map_alone(self):
+        from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        class _ConvertedGonePanel(PersistentLayoutView):
+            pass
+
+        name = next(k for k, v in _persistent_view_classes.items() if v is _ConvertedGonePanel)
+        row = self._row("gone", name, 2)
+        mgr = await self._mgr(on_disk=[row], mirror=[row])
+        store = get_store()
+
+        async def _to_int(action, state):
+            for message in action["payload"]["messages"].values():
+                message["message_id"] = int(message["message_id"])
+
+        store.on("registry_pruned", _to_int)
+        try:
+            await mgr._reattach_persistent_views()
+        finally:
+            store.off("registry_pruned", _to_int)
+        mgr.reattach_removed_messages["gone"]["message_id"] = None
+
+        assert mgr.reattach_removed_messages == {"gone": {"message_id": "2", "channel_id": "1"}}
 
 
 class TestManagerReattachInitKwargsDuplicate:
@@ -1777,6 +4192,88 @@ class TestManagerReattachInitKwargsDuplicate:
         assert outcome == "restored"
         assert captured_view["view"].persistence_key == "panel:dup"
 
+    async def test_reattach_draws_a_panel_its_init_never_drew(self):
+        """A V2 panel that draws only in build_ui() was restored with no items, so
+        discord.py routed the message's clicks to nothing; its send now draws
+        it, and the restore draws it the same way."""
+        from cascadeui import StatefulButton
+        from cascadeui.components.patterns.v2 import card
+        from cascadeui.views.persistent import PersistentLayoutView
+
+        drawn = []
+
+        class _DrawnPanel(PersistentLayoutView):
+            def build_ui(self):
+                drawn.append(True)
+                self.clear_items()
+                self.add_item(card("Tickets"))
+                self.add_item(
+                    discord.ui.ActionRow(
+                        StatefulButton(label="Open", custom_id="drawn:open", callback=self.on_open)
+                    )
+                )
+
+            async def on_open(self, interaction):
+                pass
+
+        be = InMemoryBackend()
+        await be.initialize()
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "panel:drawn",
+                "view_class": _DrawnPanel.__qualname__,
+                "custom_id": None,
+                "message_id": 1,
+                "channel_id": 2,
+                "guild_id": None,
+                "user_id": None,
+                "session_id": None,
+                "init_kwargs": json.dumps({}),
+                "kwargs_schema_version": 1,
+                "schema_version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            ["persistence_key"],
+        )
+        mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
+        await mgr.rehydrate()
+
+        captured = {}
+
+        class _Msg:
+            id = 1
+
+        async def _fake_register(self):
+            pass
+
+        async def _fake_update(self, message):
+            pass
+
+        _DrawnPanel._register_state = _fake_register
+        _DrawnPanel._update_message_state = _fake_update
+
+        class _FakeBot:
+            def add_view(self, view, message_id):
+                captured["custom_ids"] = [
+                    c.custom_id for c in view.walk_children() if getattr(c, "custom_id", None)
+                ]
+
+        mgr._bot = _FakeBot()
+        outcome = await mgr._reattach_one(
+            row=mgr._registry_rows[0],
+            view_cls=_DrawnPanel,
+            init_kwargs={},
+            message=_Msg(),
+            class_name=_DrawnPanel.__qualname__,
+            restored_views=[],
+        )
+
+        assert outcome == "restored"
+        assert drawn == [True]
+        assert captured["custom_ids"] == ["drawn:open"]
+
     async def test_reattach_strips_theme_kwarg(self):
         # ``theme`` shares the same capture+re-injection shape as
         # ``persistence_key``: ``__init_subclass__`` snapshots it,
@@ -1860,6 +4357,71 @@ class TestManagerReattachInitKwargsDuplicate:
         # constructor -- the class-level ``theme`` (None by default) wins.
         assert view.theme is None
 
+    async def test_reattach_strips_a_stored_timeout(self):
+        """A persistent view refuses a timeout, and a row an older release
+        wrote holds the one its panel was constructed with (a value that was
+        then ignored), so the restore would raise and leave the panel dead."""
+        from cascadeui.views.persistent import PersistentLayoutView
+
+        class _TimedPanel(PersistentLayoutView):
+            pass
+
+        be = InMemoryBackend()
+        await be.initialize()
+        init_kwargs = json.dumps({"persistence_key": "panel:timed", "timeout": 300})
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "panel:timed",
+                "view_class": _TimedPanel.__qualname__,
+                "custom_id": None,
+                "message_id": 1,
+                "channel_id": 2,
+                "guild_id": None,
+                "user_id": None,
+                "session_id": None,
+                "init_kwargs": init_kwargs,
+                "kwargs_schema_version": 1,
+                "schema_version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            ["persistence_key"],
+        )
+        mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
+        await mgr.rehydrate()
+        captured_view = {}
+
+        class _Msg:
+            id = 1
+
+        async def _fake_register(self):
+            pass
+
+        async def _fake_update(self, message):
+            pass
+
+        _TimedPanel._register_state = _fake_register
+        _TimedPanel._update_message_state = _fake_update
+        _TimedPanel._validate_custom_ids = lambda self: None
+
+        class _FakeBot:
+            def add_view(self, view, message_id):
+                captured_view["view"] = view
+
+        mgr._bot = _FakeBot()
+        outcome = await mgr._reattach_one(
+            row=mgr._registry_rows[0],
+            view_cls=_TimedPanel,
+            init_kwargs=json.loads(init_kwargs),
+            message=_Msg(),
+            class_name=_TimedPanel.__qualname__,
+            restored_views=[],
+        )
+
+        assert outcome == "restored"
+        assert captured_view["view"].timeout is None
+
 
 # // ========================================( Reattach Session Id )======================================== // #
 
@@ -1937,11 +4499,25 @@ class TestReattachSessionId:
         assert view.session_id == "MyPanel:user_42:abcd1234"
 
     async def test_derives_when_row_lacks_session_id(self):
-        """A row written before the column was persisted (None) falls back
-        to deriving from the restored user_id.
+        """A row written before the column was persisted (None) derives from
+        the restored user_id, with an open's own suffix: the bare key made
+        every such panel of one user share a session.
         """
         cls, view = await self._reattach(None, 42)
-        assert view.session_id == f"{cls._class_session_key()}:user_42"
+        prefix = f"{cls._class_session_key()}:user_42:"
+        assert view.session_id.startswith(prefix)
+        assert len(view.session_id) == len(prefix) + 8
+
+    async def test_a_row_owned_by_user_zero_derives_that_owner(self):
+        """``user_id = 0`` is a value, not an absent id."""
+        cls, view = await self._reattach(None, 0)
+        assert view.session_id.startswith(f"{cls._class_session_key()}:user_0:")
+
+    async def test_a_row_with_no_owner_restores_with_a_session(self):
+        cls, view = await self._reattach(None, None)
+        assert view.user_id is None
+        assert view.session_id.startswith(f"{cls._class_session_key()}:")
+        assert ":user_" not in view.session_id
 
 
 # // ========================================( Reattach on_bind )======================================== // #
@@ -2106,10 +4682,10 @@ class TestReattachOnBind:
         assert outcome == "restored"
         assert captured["view"].db == "POOL"
 
-    async def test_a_bind_that_raises_takes_the_view_out_of_routing(self):
-        """bot.add_view() had handed the message's clicks to the view before
-        on_bind raised, and the rollback never stopped it, so every click ran
-        its callback on a torn-down view that rendered nothing."""
+    async def test_a_bind_that_raises_never_routes_the_view(self):
+        """A view whose on_bind raised once routed every click to a torn-down
+        view that rendered nothing; discord.py is now handed it only after
+        on_bind returns, and the rollback stops it."""
         from cascadeui.views.persistent import PersistentLayoutView
 
         class _BadBindPanel(PersistentLayoutView):
@@ -2139,7 +4715,42 @@ class TestReattachOnBind:
         )
 
         assert outcome == "failed"
-        assert captured["view"].is_finished()
+        assert captured == {}
+
+    async def test_clicks_reach_a_restored_panel_only_after_on_bind(self):
+        """discord.py was handed the view before on_bind ran, so at a reattach()
+        while the bot is connected a click could run before on_bind set what its
+        callback reads."""
+        from cascadeui.views.persistent import PersistentLayoutView
+
+        events = []
+
+        class _SlowBindPanel(PersistentLayoutView):
+            async def on_bind(self, bot):
+                await asyncio.sleep(0)
+                events.append("bound")
+
+        self._stub_seams(_SlowBindPanel)
+        mgr = await self._row("panel:slowbind", _SlowBindPanel)
+
+        class _Msg:
+            id = 1
+
+        class _FakeBot:
+            def add_view(self, view, message_id):
+                events.append("routed")
+
+        mgr._bot = _FakeBot()
+        outcome = await mgr._reattach_one(
+            row=mgr._registry_rows[0],
+            view_cls=_SlowBindPanel,
+            init_kwargs={"persistence_key": "panel:slowbind"},
+            message=_Msg(),
+            class_name=_SlowBindPanel.__qualname__,
+            restored_views=[],
+        )
+        assert outcome == "restored"
+        assert events == ["bound", "routed"]
 
 
 class TestReattachBaselineDigest:
@@ -2409,13 +5020,13 @@ class TestReattachBaselineDigest:
 
     async def test_override_that_freezes_first_still_reads_as_untouched(self):
         """Disabling components is not new content: an override that calls
-        ``_freeze_components()`` before delegating still freezes the on-screen
+        ``freeze_components()`` before delegating still freezes the on-screen
         panel instead of shipping its own ``__init__`` tree."""
         base = self._panel_with_close_button()
 
         class _FreezesFirst(base):
             async def exit(self, delete_message=None):
-                self._freeze_components()
+                self.freeze_components()
                 return await super().exit(delete_message=delete_message)
 
         view, message = await self._reattach(
@@ -2487,7 +5098,7 @@ class TestReattachBaselineDigest:
 
         view, message = await self._reattach(_EmptiesTree, "baseline:emptied", self._on_screen())
 
-        with caplog.at_level(logging.WARNING, logger="cascadeui.views.base"):
+        with caplog.at_level(logging.WARNING, logger="cascadeui.views._closing"):
             await view.exit(delete_message=False)
 
         assert self._labels_and_states(message.edited_with["view"]) == [("Join", True)]
@@ -2534,7 +5145,7 @@ class TestReattachBaselineDigest:
             self._on_screen_with_a_container_emptied_by_an_unknown_type(),
         )
 
-        with caplog.at_level(logging.WARNING, logger="cascadeui.views.base"):
+        with caplog.at_level(logging.WARNING, logger="cascadeui.views._tree"):
             await view.exit(delete_message=False)
 
         assert not hasattr(message, "edited_with")
@@ -3291,8 +5902,54 @@ class TestPostReadyRestore:
         assert sentinel_task in mgr._post_ready_restore_tasks  # untouched
 
 
+class TestRemovedManagerMethods:
+    """The restore pass and the mirror re-seed are private, called only by the
+    library; a subclass still defining an old public name would never run."""
+
+    def test_the_old_names_are_gone(self):
+        assert not hasattr(PersistenceManager, "reattach_persistent_views")
+        assert not hasattr(PersistenceManager, "reseed_registry_mirror")
+
+    def test_a_subclass_defining_the_old_restore_name_is_refused(self):
+        with pytest.raises(
+            TypeError,
+            match=r"(?s)_Legacy defines reattach_persistent_views\(\).*reattach\(\) returns",
+        ):
+
+            class _Legacy(PersistenceManager):
+                async def reattach_persistent_views(self):
+                    return {}
+
+    def test_a_subclass_defining_the_old_reseed_name_is_refused(self):
+        with pytest.raises(TypeError, match=r"_Legacy defines reseed_registry_mirror\(\)"):
+
+            class _Legacy(PersistenceManager):
+                def reseed_registry_mirror(self):
+                    return 0
+
+    def test_a_mixin_defining_an_old_name_is_named(self):
+        class _Mixin:
+            async def reattach_persistent_views(self):
+                return {}
+
+        with pytest.raises(TypeError, match=r"_Mixin defines reattach_persistent_views"):
+
+            class _Manager(_Mixin, PersistenceManager):
+                pass
+
+    def test_a_subclass_overriding_the_public_methods_is_built(self):
+        class _Custom(PersistenceManager):
+            async def reattach(self):
+                return await super().reattach()
+
+            async def prune_registry(self, **kwargs):
+                return await super().prune_registry(**kwargs)
+
+        assert issubclass(_Custom, PersistenceManager)
+
+
 class TestReattachConcurrency:
-    """reattach_persistent_views prepares (resolve class, migrate kwargs,
+    """The restore pass prepares (resolve class, migrate kwargs,
     fetch the Discord message) concurrently under a bounded semaphore, then
     registers each view serially. The split preserves correctness and bounds
     the fetch fan-out to restore_concurrency.
@@ -3356,7 +6013,7 @@ class TestReattachConcurrency:
         mgr._fetch_restore_message = _fake_fetch
         mgr._reattach_one = _fake_reattach
 
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
         assert sorted(summary["restored"]) == ["panel:0", "panel:1", "panel:2", "panel:3"]
         # gather preserves input order, so phase 2 registers in row order.
@@ -3395,7 +6052,7 @@ class TestReattachConcurrency:
         mgr._fetch_restore_message = _fake_fetch
         mgr._reattach_one = _fake_reattach
 
-        await mgr.reattach_persistent_views()
+        await mgr._reattach_persistent_views()
 
         # 5 rows, cap 2 -> never more than 2 fetches in flight at once.
         assert tracker["max"] == 2
@@ -3433,7 +6090,7 @@ class TestReattachConcurrency:
         mgr._fetch_restore_message = _fake_fetch
         mgr._reattach_one = _fake_reattach
 
-        await mgr.reattach_persistent_views()
+        await mgr._reattach_persistent_views()
 
         # Registration mutates shared registries -- it must stay serial even
         # when the fetch phase runs many rows concurrently.
@@ -3471,7 +6128,7 @@ class TestReattachConcurrency:
         mgr._reattach_one = _fake_reattach
 
         # Must not raise despite the malformed row.
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
         assert sorted(summary["restored"]) == ["panel:0", "panel:1"]
         assert summary["failed"] == ["panel:bad"]
@@ -3507,13 +6164,15 @@ class TestReattachConcurrency:
         await mgr.rehydrate()
 
         with caplog.at_level(logging.DEBUG, logger="cascadeui.persistence.manager"):
-            summary = await mgr.reattach_persistent_views()
+            summary = await mgr._reattach_persistent_views()
 
         assert summary["skipped"] == ["panel:unknown"]
         # Reported, but at debug: a class not imported on the first pass is
         # what reattach() exists to pick up, so it is not a fault yet.
         assert any("not imported yet" in r.getMessage() for r in caplog.records)
-        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        assert not [
+            r for r in caplog.records if r.levelname == "WARNING" and r.name.startswith("cascadeui")
+        ]
 
 
 class TestRestoreConcurrencyValidation:
@@ -3528,16 +6187,24 @@ class TestRestoreConcurrencyValidation:
             PersistenceMiddleware(restore_concurrency=-1)
 
     def test_bool_raises(self):
-        with pytest.raises(ValueError, match="positive int"):
+        with pytest.raises(TypeError, match="positive int"):
             PersistenceMiddleware(restore_concurrency=True)
 
     def test_string_raises(self):
-        with pytest.raises(ValueError, match="positive int"):
+        with pytest.raises(TypeError, match="positive int"):
             PersistenceMiddleware(restore_concurrency="8")
 
     def test_valid_value_passes(self):
         mw = PersistenceMiddleware(backend=InMemoryBackend(), restore_concurrency=4)
         assert mw is not None
+
+    @pytest.mark.parametrize("bad, error", [(0, ValueError), ("8", TypeError)])
+    def test_a_manager_built_directly_is_checked_too(self, bad, error):
+        """A manager handed to PersistenceMiddleware(manager=) skipped the
+        middleware's check: zero hung the first restore, and a str raised from
+        inside it naming neither the parameter nor the fix."""
+        with pytest.raises(error, match=r"PersistenceManager restore_concurrency= must be"):
+            PersistenceManager(store=get_store(), restore_concurrency=bad)
 
 
 class TestMigratorsWiring:
@@ -3561,20 +6228,27 @@ class TestMigratorsWiring:
         finally:
             _KWARGS_MIGRATORS.pop(key, None)
 
-    def test_register_migrators_schema(self):
+    def test_register_migrators_schema(self, monkeypatch):
         from cascadeui.persistence.migrations import get_schema_migrator
 
         async def _mig(backend):
             pass
 
-        key = ("test_table_schema", 1)
+        # The library holds the only step this release takes, so the version
+        # is raised to give the test one of its own.
+        monkeypatch.setitem(CURRENT_SCHEMA_VERSIONS, TABLE_PERSISTENT_VIEWS, 3)
+        key = (TABLE_PERSISTENT_VIEWS, 2)
         try:
             PersistenceMiddleware._register_migrators({"schema": {key: _mig}})
             assert get_schema_migrator(*key) is _mig
+            # A second construction with the same migrator skips it.
+            PersistenceMiddleware._register_migrators({"schema": {key: _mig}})
         finally:
             _MIGRATORS.pop(key, None)
 
-    def test_register_migrators_idempotent(self):
+    def test_register_migrators_idempotent(self, caplog):
+        """The same migrator passed again, or one the decorator registered,
+        is skipped quietly; it warned that the one passed was ignored."""
         from cascadeui.persistence.migrations import get_kwargs_migrator
 
         async def _mig(kwargs):
@@ -3582,10 +6256,31 @@ class TestMigratorsWiring:
 
         key = ("test.module.PanelIdem", 1)
         try:
-            PersistenceMiddleware._register_migrators({"kwargs": {key: _mig}})
-            # Re-registering the same key is a no-op, not a ValueError.
-            PersistenceMiddleware._register_migrators({"kwargs": {key: _mig}})
+            register_kwargs_migrator(*key)(_mig)
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                PersistenceMiddleware._register_migrators({"kwargs": {key: _mig}})
+                PersistenceMiddleware._register_migrators({"kwargs": {key: _mig}})
             assert get_kwargs_migrator(*key) is _mig
+            assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+        finally:
+            _KWARGS_MIGRATORS.pop(key, None)
+
+    def test_another_kwargs_migrator_for_a_held_key_warns(self, caplog):
+        from cascadeui.persistence.migrations import get_kwargs_migrator
+
+        async def _first(kwargs):
+            return kwargs
+
+        async def _second(kwargs):
+            return kwargs
+
+        key = ("test.module.PanelHeld", 1)
+        try:
+            register_kwargs_migrator(*key)(_first)
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                PersistenceMiddleware._register_migrators({"kwargs": {key: _second}})
+            assert get_kwargs_migrator(*key) is _first
+            assert [r for r in caplog.records if "already registered" in r.getMessage()]
         finally:
             _KWARGS_MIGRATORS.pop(key, None)
 
@@ -3651,8 +6346,9 @@ class TestPersistenceMiddlewareSetup:
         # Asserted positively: the wrong name this once carried
         # ("cascadeui[sqlite]") is a substring of the right one, so a
         # "not in" check would pass on the broken message and fail on the
-        # fixed one.
-        assert "pip install 'pycascadeui[sqlite]'" in str(excinfo.value)
+        # fixed one. Double quotes, since cmd passes single quotes to pip as
+        # part of the name and zsh reads unquoted brackets as a glob.
+        assert 'pip install "pycascadeui[sqlite]"' in str(excinfo.value)
 
     async def test_shorthand_fills_all_namespaces(self):
         be = InMemoryBackend()
@@ -3664,7 +6360,7 @@ class TestPersistenceMiddlewareSetup:
         # The reattach summary is available on demand via the manager;
         # initialize() does not stash it because a data-only setup
         # (no bot) has no views to reattach.
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
         assert summary == {
             "restored": [],
             "skipped": [],
@@ -3765,15 +6461,106 @@ class TestPersistenceMiddlewareSetup:
         assert store.persistence_manager is mgr
 
 
+class TestABotlessStartNamesWhatWillNotComeBack:
+    """A start without ``bot=`` warns about the panels and buttons that will not come back.
+
+    Importing the library registers its own persistent bases and the roles button
+    class, so every start without a bot warned, naming them, even with nothing
+    persistent of the bot's own.
+    """
+
+    @pytest.fixture
+    def library_only(self, monkeypatch):
+        """Leave only the library's own classes registered, as in a bot that defines none."""
+        from cascadeui.components import base as components_base
+        from cascadeui.views import persistent as persistent_module
+
+        def ours(registry):
+            return {k: v for k, v in registry.items() if v.__module__.startswith("cascadeui.")}
+
+        panels = ours(persistent_module._persistent_view_classes)
+        buttons = ours(components_base._dynamic_button_classes)
+        assert panels and buttons, "the library registers classes of its own at import"
+        monkeypatch.setattr(persistent_module, "_persistent_view_classes", panels)
+        monkeypatch.setattr(components_base, "_dynamic_button_classes", buttons)
+        return panels, buttons
+
+    @staticmethod
+    async def warnings_of(caplog, backend=None):
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        await setup_middleware(PersistenceMiddleware(backend=backend or InMemoryBackend()))
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and "without bot=" in r.getMessage()
+        ]
+
+    async def test_nothing_persistent_of_the_bots_own_logs_nothing(self, caplog, library_only):
+        assert await self.warnings_of(caplog) == []
+
+    async def test_the_bots_own_classes_are_named_and_the_librarys_are_not(
+        self, caplog, library_only
+    ):
+        from cascadeui import DynamicPersistentButton, PersistentLayoutView
+
+        class Desk(PersistentLayoutView):
+            pass
+
+        class Close(DynamicPersistentButton, template=r"botless:close:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Close", custom_id=f"botless:close:{n}"))
+
+        panels, buttons = library_only
+        name = f"{Desk.__module__}.{Desk.__qualname__}"
+        panels[name] = Desk
+        buttons[f"{Close.__module__}.{Close.__qualname__}"] = Close
+        warnings = await self.warnings_of(caplog)
+
+        assert len(warnings) == 2, warnings
+        assert "Desk" in warnings[0] and "Close" in warnings[1]
+        assert not any("cascadeui." in w for w in warnings), warnings
+
+    async def test_a_saved_panel_of_a_library_class_is_named(self, caplog, library_only):
+        be = InMemoryBackend()
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "board",
+                "view_class": "cascadeui.views.patterns.leaderboard.PersistentLeaderboardLayoutView",
+                "custom_id": None,
+                "message_id": 1,
+                "channel_id": 2,
+                "guild_id": None,
+                "user_id": None,
+                "session_id": None,
+                "init_kwargs": json.dumps({}),
+                "kwargs_schema_version": 1,
+                "schema_version": 2,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            ["persistence_key"],
+        )
+        warnings = await self.warnings_of(caplog, be)
+
+        assert len(warnings) == 1, warnings
+        assert "PersistentLeaderboardLayoutView" in warnings[0]
+
+
 # // ========================================( Migrator registries )======================================== // #
 
 
 class TestMigratorRegistries:
     """register_migrator / register_kwargs_migrator collision and lookup."""
 
-    # A fake table, because the library now ships its own migrator for
-    # cascadeui_persistent_views v1 and these tests would collide with it.
-    TABLE = "_test_migrator_table"
+    # The library holds the only step this release takes (from version 1), so
+    # the table's version is raised to give these tests a step of their own.
+    TABLE = TABLE_PERSISTENT_VIEWS
+    STEP = 2
+
+    @pytest.fixture
+    def free_step(self, monkeypatch):
+        monkeypatch.setitem(CURRENT_SCHEMA_VERSIONS, self.TABLE, 3)
 
     def setup_method(self, method):
         # Snapshot rather than clear: the registries are module-level, so
@@ -3788,21 +6575,21 @@ class TestMigratorRegistries:
         _KWARGS_MIGRATORS.clear()
         _KWARGS_MIGRATORS.update(self._kwargs_snapshot)
 
-    def test_register_migrator_stores_callable(self):
-        @register_migrator(self.TABLE, 1)
+    def test_register_migrator_stores_callable(self, free_step):
+        @register_migrator(self.TABLE, self.STEP)
         async def migrator(backend):
             pass
 
-        assert (self.TABLE, 1) in _MIGRATORS
+        assert (self.TABLE, self.STEP) in _MIGRATORS
 
-    def test_duplicate_migrator_raises(self):
-        @register_migrator(self.TABLE, 1)
+    def test_duplicate_migrator_raises(self, free_step):
+        @register_migrator(self.TABLE, self.STEP)
         async def first(backend):
             pass
 
         with pytest.raises(ValueError, match="already registered"):
 
-            @register_migrator(self.TABLE, 1)
+            @register_migrator(self.TABLE, self.STEP)
             async def second(backend):
                 pass
 
@@ -3856,6 +6643,262 @@ class TestMigratorRegistries:
             )
         assert ("persistent_views", 5) not in _MIGRATORS
 
+    @pytest.mark.parametrize("kind", ["schema", "kwargs"])
+    @pytest.mark.parametrize("fn", [lambda: None, lambda a, b: a, "not callable"])
+    def test_a_migrator_that_cannot_take_its_argument_is_refused(self, kind, fn, free_step):
+        """A migrator runs at a later start or once per restored row, so a
+        wrong one failed there, every time, far from the line that
+        registered it."""
+        if kind == "schema":
+            register, call = register_migrator(self.TABLE, self.STEP), r"\(backend\)"
+        else:
+            register, call = register_kwargs_migrator("MyView", 1), r"\(kwargs\)"
+
+        with pytest.raises(TypeError, match=call):
+            register(fn)
+        assert (self.TABLE, self.STEP) not in _MIGRATORS
+        assert ("MyView", 1) not in _KWARGS_MIGRATORS
+
+    def test_the_bulk_migrators_path_checks_the_callable_too(self):
+        with pytest.raises(TypeError, match=r"\(kwargs\)"):
+            PersistenceMiddleware._register_migrators({"kwargs": {("MyView", 1): lambda: {}}})
+        assert ("MyView", 1) not in _KWARGS_MIGRATORS
+
+    async def test_a_plain_def_kwargs_migrator_migrates_the_row(self):
+        """The restore awaited the migrator's result, so a plain def put every
+        row it should migrate in failed with "'dict' object can't be
+        awaited"."""
+        from cascadeui.views.persistent import PersistentLayoutView
+
+        class _MigratedPanel(PersistentLayoutView):
+            kwargs_schema_version = 2
+
+        name = _MigratedPanel._class_session_key()
+
+        @register_kwargs_migrator(name, 1)
+        def rename(kwargs):
+            kwargs["channel_id"] = kwargs.pop("target_channel_id")
+            return kwargs
+
+        mgr = PersistenceManager(get_store(), bot=MagicMock())
+        summary = {"failed": [], "skipped": []}
+        row = {
+            "persistence_key": "k",
+            "view_class": name,
+            "init_kwargs": json.dumps({"target_channel_id": 5}),
+            "kwargs_schema_version": 1,
+        }
+
+        migrated = await mgr._migrate_init_kwargs(row, _MigratedPanel, summary)
+
+        assert migrated == {"channel_id": 5}
+        assert summary == {"failed": [], "skipped": []}
+
+    async def test_a_plain_def_schema_migrator_runs_and_advances(self):
+        backend = InMemoryBackend()
+        await backend.initialize()
+        await backend.set_schema_version(TABLE_PERSISTENT_VIEWS, 1)
+        ran = []
+
+        def step(received):
+            ran.append(received)
+
+        _MIGRATORS[(TABLE_PERSISTENT_VIEWS, 1)] = step
+        mgr = PersistenceManager(
+            store=get_store(),
+            registry=RegistryPersistence(backend=backend),
+            bot=MagicMock(),
+        )
+
+        await mgr.apply_migrations()
+
+        assert ran == [backend]
+        assert (
+            await backend.get_schema_version(TABLE_PERSISTENT_VIEWS)
+            == CURRENT_SCHEMA_VERSIONS[TABLE_PERSISTENT_VIEWS]
+        )
+
+
+class TestSchemaStepsThatNeverRun:
+    """A schema migrator the migration never reaches is refused where it is registered.
+
+    The migration walks the registry and slots tables one step at a time from the
+    stored version (1 or more) up to the table's version in this release, so a
+    migrator for any other table, or from any other version, was accepted and
+    never ran.
+    """
+
+    @staticmethod
+    async def step(backend):
+        pass
+
+    def setup_method(self, method):
+        self._schema_snapshot = dict(_MIGRATORS)
+
+    def teardown_method(self, method):
+        _MIGRATORS.clear()
+        _MIGRATORS.update(self._schema_snapshot)
+
+    @pytest.mark.parametrize("table", ["tickets", "cascadeui_kv", "cascadeui_schema"])
+    def test_a_table_the_migration_does_not_walk_is_refused(self, table):
+        with pytest.raises(
+            ValueError,
+            match=rf"register_migrator\('{table}', 1\) would never run: only "
+            r"cascadeui_persistent_views and cascadeui_application_slots are migrated",
+        ):
+            register_migrator(table, 1)(self.step)
+        assert (table, 1) not in _MIGRATORS
+
+    @pytest.mark.parametrize("version", [0, 2, 5])
+    def test_a_step_outside_the_tables_versions_is_refused(self, version):
+        with pytest.raises(
+            ValueError,
+            match=r"would never run: cascadeui_persistent_views is at version 2 in this "
+            r"release, so a step runs only from version 1\.",
+        ):
+            register_migrator(TABLE_PERSISTENT_VIEWS, version)(self.step)
+        assert (TABLE_PERSISTENT_VIEWS, version) not in _MIGRATORS
+
+    def test_a_table_at_its_first_version_takes_no_step(self):
+        with pytest.raises(ValueError, match=r"at version 1 in this release, its first"):
+            register_migrator(TABLE_APPLICATION_SLOTS, 1)(self.step)
+
+    def test_the_range_reads_the_tables_version_when_registered(self, monkeypatch):
+        monkeypatch.setitem(CURRENT_SCHEMA_VERSIONS, TABLE_PERSISTENT_VIEWS, 4)
+        with pytest.raises(ValueError, match=r"so a step runs only from version 1 to 3\."):
+            register_migrator(TABLE_PERSISTENT_VIEWS, 4)(self.step)
+        register_migrator(TABLE_PERSISTENT_VIEWS, 3)(self.step)
+        assert _MIGRATORS[(TABLE_PERSISTENT_VIEWS, 3)] is self.step
+
+    @pytest.mark.parametrize(
+        "table, version, named",
+        [
+            (TABLE_PERSISTENT_VIEWS, "1", "from_version"),
+            (TABLE_PERSISTENT_VIEWS, True, "from_version"),
+            (None, 1, "table"),
+        ],
+    )
+    def test_a_key_of_the_wrong_type_is_refused(self, table, version, named):
+        with pytest.raises(TypeError, match=rf"{named} must be"):
+            register_migrator(table, version)(self.step)
+
+    def test_construction_refuses_a_step_that_never_runs(self):
+        with pytest.raises(
+            ValueError, match=r"migrators\['schema'\] \('tickets', 1\) would never run"
+        ):
+            PersistenceMiddleware(migrators={"schema": {("tickets", 1): self.step}})
+        assert ("tickets", 1) not in _MIGRATORS
+
+    def test_construction_refuses_a_step_the_library_already_takes(self):
+        with pytest.raises(
+            ValueError, match=r"already registered for cascadeui_persistent_views v1"
+        ):
+            PersistenceMiddleware(migrators={"schema": {(TABLE_PERSISTENT_VIEWS, 1): self.step}})
+
+    def test_construction_accepts_the_librarys_own_step(self):
+        library_step = _MIGRATORS[(TABLE_PERSISTENT_VIEWS, 1)]
+        PersistenceMiddleware(migrators={"schema": {(TABLE_PERSISTENT_VIEWS, 1): library_step}})
+        PersistenceMiddleware._register_migrators(
+            {"schema": {(TABLE_PERSISTENT_VIEWS, 1): library_step}}
+        )
+        assert _MIGRATORS[(TABLE_PERSISTENT_VIEWS, 1)] is library_step
+
+    def test_the_bulk_path_refuses_a_step_the_library_already_takes(self):
+        """It kept the library's migrator and logged a WARNING, so the one passed
+        never ran; the decorator raised for the same collision."""
+        library_step = _MIGRATORS[(TABLE_PERSISTENT_VIEWS, 1)]
+        with pytest.raises(ValueError, match="already registered"):
+            PersistenceMiddleware._register_migrators(
+                {"schema": {(TABLE_PERSISTENT_VIEWS, 1): self.step}}
+            )
+        assert _MIGRATORS[(TABLE_PERSISTENT_VIEWS, 1)] is library_step
+
+    @pytest.mark.parametrize("kind", ["schema", "kwargs"])
+    def test_construction_refuses_a_key_that_is_not_a_pair(self, kind):
+        with pytest.raises(TypeError, match=rf"migrators\['{kind}'\] keys are"):
+            PersistenceMiddleware(migrators={kind: {"just-a-name": self.step}})
+
+    @pytest.mark.parametrize("kind", ["schema", "kwargs"])
+    def test_construction_refuses_steps_that_are_not_a_mapping(self, kind):
+        with pytest.raises(TypeError, match=rf"migrators\['{kind}'\] must be a dict"):
+            PersistenceMiddleware(migrators={kind: [("x", 1)]})
+
+    async def test_the_migration_walks_exactly_the_migrated_tables(self):
+        asked = []
+
+        class Recording(InMemoryBackend):
+            async def get_schema_version(self, table):
+                asked.append(table)
+                return await super().get_schema_version(table)
+
+        mgr = PersistenceManager(
+            store=get_store(),
+            registry=RegistryPersistence(backend=Recording()),
+            application=ApplicationPersistence(backend=Recording()),
+        )
+        await mgr.initialize_backends()
+        await mgr.apply_migrations()
+        assert set(asked) == set(MIGRATED_TABLES)
+
+
+class TestKwargsStepsNoRowFinds:
+    """A kwargs migrator no saved row can look up is refused where it is registered.
+
+    The restore looks one up by the row's ``view_class`` text and its
+    ``kwargs_schema_version``, a positive int. ``"1"`` or ``0`` was accepted, never
+    ran, and the next start logged that no migrator was registered.
+    """
+
+    @staticmethod
+    async def step(kwargs):
+        return kwargs
+
+    def setup_method(self, method):
+        self._kwargs_snapshot = dict(_KWARGS_MIGRATORS)
+
+    def teardown_method(self, method):
+        _KWARGS_MIGRATORS.clear()
+        _KWARGS_MIGRATORS.update(self._kwargs_snapshot)
+
+    @pytest.mark.parametrize(
+        "name, version, error, named",
+        [
+            ("bot.Panel", "1", TypeError, "from_version"),
+            ("bot.Panel", True, TypeError, "from_version"),
+            ("bot.Panel", 1.0, TypeError, "from_version"),
+            ("bot.Panel", 0, ValueError, "from_version"),
+            (None, 1, TypeError, "view_class_qualname"),
+            (5, 1, TypeError, "view_class_qualname"),
+            ("", 1, ValueError, "view_class_qualname"),
+        ],
+    )
+    def test_a_key_no_row_finds_is_refused(self, name, version, error, named):
+        with pytest.raises(error, match=rf"register_kwargs_migrator\(.*\): {named}"):
+            register_kwargs_migrator(name, version)(self.step)
+        assert (name, version) not in _KWARGS_MIGRATORS
+
+    def test_construction_refuses_a_kwargs_key_no_row_finds(self):
+        with pytest.raises(
+            ValueError, match=r"migrators\['kwargs'\] \('bot\.Panel', 0\): from_version"
+        ):
+            PersistenceMiddleware(migrators={"kwargs": {("bot.Panel", 0): self.step}})
+
+    @pytest.mark.parametrize("kind", ["kwargs", "schema"])
+    @pytest.mark.parametrize("bad", ["not a function", lambda: None], ids=["str", "no-arg"])
+    def test_construction_refuses_a_migrator_that_cannot_be_called(self, kind, bad):
+        """The function was checked only at setup_middleware(), which named
+        register_kwargs_migrator() and had already registered the entries before
+        it."""
+        key = ("bot.Panel", 1) if kind == "kwargs" else ("cascadeui_persistent_views", 1)
+        with pytest.raises(TypeError, match=rf"migrators\['{kind}'\] .*cannot be called"):
+            PersistenceMiddleware(migrators={kind: {key: bad}})
+        assert key not in _KWARGS_MIGRATORS
+
+    def test_a_key_a_row_finds_registers(self):
+        register_kwargs_migrator("bot.Panel", 1)(self.step)
+        PersistenceMiddleware(migrators={"kwargs": {("bot.Panel", 2): self.step}})
+        assert _KWARGS_MIGRATORS[("bot.Panel", 1)] is self.step
+
 
 class TestManagerMiddlewareWiring:
     """``manager.flush_all()`` must reach the middleware's debounce buffers.
@@ -3887,11 +6930,11 @@ class TestManagerMiddlewareWiring:
         store = get_store()
         middleware = PersistenceMiddleware(backend=InMemoryBackend())
         await middleware.initialize(store)
-        middleware.flush_all = AsyncMock()
+        middleware._flush_all = AsyncMock()
 
         await store.persistence_manager.flush_all()
 
-        assert middleware.flush_all.await_count == 1
+        assert middleware._flush_all.await_count == 1
 
 
 class TestFalsyUserIdOnRestore:
@@ -3910,14 +6953,6 @@ class TestFalsyUserIdOnRestore:
         src = inspect.getsource(_PersistentMixin._register_persistent)
         assert "self.user_id is not None" in src
         assert "if self.user_id else None" not in src
-
-    def test_session_rederivation_gate_uses_is_not_none(self):
-        import inspect
-
-        from cascadeui.persistence.manager import PersistenceManager
-
-        src = inspect.getsource(PersistenceManager._reattach_one)
-        assert "elif view.user_id is not None:" in src
 
 
 class TestReattachLogLevels:
@@ -3960,16 +6995,18 @@ class TestReattachLogLevels:
         mgr = self._manager(self._rows(12))
 
         with caplog.at_level("DEBUG", logger="cascadeui.persistence.manager"):
-            summary = await mgr.reattach_persistent_views()
+            summary = await mgr._reattach_persistent_views()
 
         assert len(summary["skipped"]) == 12
-        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        assert not [
+            r for r in caplog.records if r.levelname == "WARNING" and r.name.startswith("cascadeui")
+        ]
 
     async def test_first_pass_keeps_the_detail_at_debug(self, caplog):
         mgr = self._manager(self._rows(3))
 
         with caplog.at_level("DEBUG", logger="cascadeui.persistence.manager"):
-            await mgr.reattach_persistent_views()
+            await mgr._reattach_persistent_views()
 
         debug = [
             r for r in caplog.records if r.levelname == "DEBUG" and "not imported yet" in r.message
@@ -3980,12 +7017,14 @@ class TestReattachLogLevels:
         """By the second pass the caller has had its chance to import, so a
         class still missing is a real problem -- reported once, not per row."""
         mgr = self._manager(self._rows(12))
-        await mgr.reattach_persistent_views()
+        await mgr._reattach_persistent_views()
 
         with caplog.at_level("DEBUG", logger="cascadeui.persistence.manager"):
             await mgr.reattach()
 
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r for r in caplog.records if r.levelname == "WARNING" and r.name.startswith("cascadeui")
+        ]
         assert len(warnings) == 1
         assert "12 persistent view row(s)" in warnings[0].message
         assert "a reattach pass after the first" in warnings[0].message
@@ -3998,12 +7037,14 @@ class TestReattachLogLevels:
         count meant raising the log level and restarting a third time.
         """
         mgr = self._manager(self._rows(12))
-        await mgr.reattach_persistent_views()
+        await mgr._reattach_persistent_views()
 
         with caplog.at_level("DEBUG", logger="cascadeui.persistence.manager"):
             await mgr.reattach()
 
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r for r in caplog.records if r.levelname == "WARNING" and r.name.startswith("cascadeui")
+        ]
         assert len(warnings) == 1
         assert "cogs.later.LatePanel (12 rows)" in warnings[0].message
         assert "session_class_key" in warnings[0].message
@@ -4034,7 +7075,7 @@ class TestReattachLogLevels:
             for i in range(4)
         ]
         mgr = self._manager(rows)
-        await mgr.reattach_persistent_views()
+        await mgr._reattach_persistent_views()
 
         with caplog.at_level("DEBUG", logger="cascadeui.persistence.manager"):
             summary = await mgr.reattach()
@@ -4055,7 +7096,7 @@ class TestReattachLogLevels:
         mgr = self._manager(self._rows(2))
 
         with caplog.at_level("DEBUG", logger="cascadeui.persistence.manager"):
-            await mgr.reattach_persistent_views()
+            await mgr._reattach_persistent_views()
 
         assert "before PersistenceMiddleware.initialize()" not in caplog.text
 
@@ -4139,6 +7180,58 @@ class TestUnreachableStampLifecycle:
         await mgr._write_unreachable_stamps(["a"], 1234)
 
         assert await self._stamp_of(backend, "a") is None
+
+    async def test_a_raw_sql_backend_in_another_dialect_is_stamped_through_rows(self):
+        """The stamp's own SQL uses SQLite's or PostgreSQL's placeholders; a raw-SQL
+        backend in another dialect was sent ``$1``, the write failed, and its
+        unreachable rows were never stamped, so the sweep never saw them."""
+        sent = []
+
+        class _OtherDialect(InMemoryBackend):
+            capabilities = InMemoryBackend.capabilities | Capability.RAW_SQL
+            placeholder_style = "format"
+
+            async def execute(self, sql, *args):
+                sent.append(sql)
+                raise RuntimeError("syntax error near '$1'")
+
+        backend = _OtherDialect()
+        await backend.initialize()
+        await backend.row_upsert(TABLE_PERSISTENT_VIEWS, self._row("a"), ["persistence_key"])
+        mgr = PersistenceManager(
+            store=get_store(), registry=RegistryPersistence(backend=backend), bot=MagicMock()
+        )
+        mgr._registry_rows = [self._row("a")]
+        await mgr._write_unreachable_stamps(["a"], 1234)
+        assert sent == []
+        assert await self._stamp_of(backend, "a") == 1234
+
+    async def test_a_backend_without_raw_sql_needs_no_placeholder_style(self):
+        """The Protocol makes placeholder_style meaningful only with RAW_SQL, and the
+        stamp write reads it only behind that flag."""
+
+        class _NoPlaceholderStyle:
+            """An in-memory backend whose class never defines placeholder_style."""
+
+            capabilities = InMemoryBackend.capabilities
+
+            def __init__(self):
+                self._inner = InMemoryBackend()
+
+            def __getattr__(self, name):
+                if name == "placeholder_style":
+                    raise AttributeError(name)
+                return getattr(self._inner, name)
+
+        backend = _NoPlaceholderStyle()
+        await backend.initialize()
+        await backend.row_upsert(TABLE_PERSISTENT_VIEWS, self._row("a"), ["persistence_key"])
+        mgr = PersistenceManager(
+            store=get_store(), registry=RegistryPersistence(backend=backend), bot=MagicMock()
+        )
+        mgr._registry_rows = [self._row("a")]
+        await mgr._write_unreachable_stamps(["a"], 1234)
+        assert await self._stamp_of(backend, "a") == 1234
 
     async def test_unreachable_since_reports_only_stamped_rows(self):
         mgr, _ = await self._mgr([self._row("a", stamp=1000), self._row("b")])
@@ -4285,7 +7378,7 @@ class TestStampClearsOnFetchNotOnRestore:
 
         mgr._fetch_restore_message = _fetch
 
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
         assert "panel:a" in summary["failed"], "construction failed, so it is not restored"
         found = await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:a"})
@@ -4318,7 +7411,7 @@ class TestStampClearsOnFetchNotOnRestore:
         )
         mgr._registry_rows = [dict(row)]
 
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
         assert "panel:b" in summary["skipped"]
         found = await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "panel:b"})
@@ -4410,6 +7503,302 @@ class TestPruneUnreachable:
         ]
         assert sources == ["prune_unreachable", "prune_unreachable"]
 
+    async def test_a_candidate_another_prune_deleted_mid_sweep_is_listed_pruned(self):
+        """A candidate another prune deleted while the sweep fetched vanished
+        before the sweep's re-read, which listed it in no bucket."""
+        now = int(time.time())
+        rows = [self._row("a", now - 40 * 86400), self._row("b", now - 40 * 86400)]
+        rows[1]["message_id"] = 5
+        mgr, _ = await self._mgr(rows)
+        announced = []
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            if row["persistence_key"] == "a":
+                await mgr.prune_registry(persistence_keys=["a"])
+            return None
+
+        async def record(action, state):
+            payload = action["payload"]
+            announced.append((payload["keys"], payload["source"]))
+
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", record)
+        try:
+            summary = await mgr.prune_unreachable(older_than_days=30)
+        finally:
+            get_store().off("registry_pruned", record)
+
+        assert summary["pruned"] == ["a", "b"]
+        assert summary["gone"] == ["a", "b"]
+        assert summary["messages"]["a"]["message_id"] == "1"
+        assert (["a"], "prune_unreachable") in announced
+
+    async def test_a_cancel_during_one_groups_prune_still_reports_the_others_vanished_row(self):
+        """The sweep reported each group's vanished rows just before that
+        group's prune, so a cancel during the gone group's delete left an aged
+        row another hand had deleted unannounced, and no later walk can find a
+        row already off disk."""
+        now = int(time.time())
+        rows = [self._row("gone", now - 40 * 86400), self._row("aged", now - 40 * 86400)]
+        rows[1]["message_id"] = 5
+        mgr, backend = await self._mgr(rows)
+        delete = backend.row_delete
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def _held_delete(table, where):
+            if where.get("persistence_key") == "gone":
+                held.set()
+                await release.wait()
+            return await delete(table, where)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            if row["persistence_key"] == "aged":
+                # Deleted by another hand while the sweep fetched.
+                await delete(TABLE_PERSISTENT_VIEWS, {"persistence_key": "aged"})
+                unreachable.append("aged")
+            else:
+                removed.append(row["persistence_key"])
+            return None
+
+        announced = []
+
+        async def record(action, state):
+            announced.extend(action["payload"]["keys"])
+
+        backend.row_delete = _held_delete
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", record)
+        try:
+            sweep = asyncio.create_task(mgr.prune_unreachable(older_than_days=30))
+            await until(held.is_set)
+            sweep.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sweep
+        finally:
+            release.set()
+            get_store().off("registry_pruned", record)
+
+        assert "aged" in announced
+
+    async def test_a_cancel_during_one_groups_report_still_reports_the_others(self):
+        """Both reason groups held a row another hand deleted; a cancel while
+        the first group's announcement ran ended the sweep before the second
+        group's went out."""
+        now = int(time.time())
+        rows = [self._row("gone", now - 40 * 86400), self._row("aged", now - 40 * 86400)]
+        rows[1]["message_id"] = 5
+        mgr, backend = await self._mgr(rows)
+        delete = backend.row_delete
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            # Both rows deleted by another hand while the sweep fetched.
+            key = row["persistence_key"]
+            await delete(TABLE_PERSISTENT_VIEWS, {"persistence_key": key})
+            (removed if key == "gone" else unreachable).append(key)
+            return None
+
+        hooked, release = asyncio.Event(), asyncio.Event()
+        announced = []
+
+        async def record(action, state):
+            keys = action["payload"]["keys"]
+            announced.extend(keys)
+            if keys == ["gone"]:
+                hooked.set()
+                await release.wait()
+
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", record)
+        try:
+            sweep = asyncio.create_task(mgr.prune_unreachable(older_than_days=30))
+            await until(hooked.is_set)
+            sweep.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await sweep
+        finally:
+            release.set()
+            get_store().off("registry_pruned", record)
+
+        assert announced == ["gone", "aged"]
+
+    async def test_an_override_cut_off_after_deleting_its_own_way_reports_the_row(self):
+        """The sweep had no cancel handler around its prune, so an override
+        that deleted a row its own way and was then cut off by the bot's
+        close left the row unannounced."""
+        deleted = asyncio.Event()
+
+        class _OwnWay(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                deleted.set()
+                await asyncio.Event().wait()
+
+        now = int(time.time())
+        mgr, backend = await self._mgr([self._row("a", now - 40 * 86400)], cls=_OwnWay)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        announced = []
+
+        async def record(action, state):
+            payload = action["payload"]
+            announced.append((payload["keys"], payload["source"], payload["reason"]))
+
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", record)
+        try:
+            sweep = asyncio.ensure_future(mgr.prune_unreachable(older_than_days=30))
+            await until(deleted.is_set)
+            sweep.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(sweep, 5)
+        finally:
+            get_store().off("registry_pruned", record)
+
+        assert announced == [(["a"], "prune_unreachable", "gone")]
+
+    async def test_close_names_no_dispatch_the_sweep_waited_for(self, caplog, monkeypatch):
+        """close() counted dispatches still running at its deadline and then
+        waited for the sweep cut during its read-back, which waits for its own
+        dispatch: the warning named a dispatch that finished before the
+        backends closed."""
+        from cascadeui.persistence import manager as manager_module
+
+        # The dispatch starts 0.6s into the close and runs 0.6s: still running
+        # at the close's 1.0s deadline, finished well inside the sweep's own
+        # 1.0s hold, which the close then waits out.
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 1.0)
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+
+        class _OwnWay(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                return len(persistence_keys)
+
+        now = int(time.time())
+        mgr, backend = await self._mgr([self._row("a", now - 40 * 86400)], cls=_OwnWay)
+        select = backend.row_select
+        reading, deleted = asyncio.Event(), []
+        delete = backend.row_delete
+
+        async def _deletes(table, where):
+            removed = await delete(table, where)
+            deleted.append(True)
+            return removed
+
+        async def _slow_read_back(table, where=None):
+            # The read-back after the override's own delete.
+            if deleted and where and not reading.is_set():
+                reading.set()
+                await asyncio.sleep(0.6)
+            return await select(table, where)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        hook_done = []
+
+        async def _slow_hook(action, state):
+            await asyncio.sleep(0.6)
+            hook_done.append(True)
+
+        backend.row_delete = _deletes
+        backend.row_select = _slow_read_back
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", _slow_hook)
+        try:
+            mgr._unreachable_sweeper_task = asyncio.ensure_future(
+                mgr.prune_unreachable(older_than_days=0)
+            )
+            await until(reading.is_set)
+            await asyncio.wait_for(mgr.close(), 5)
+        finally:
+            get_store().off("registry_pruned", _slow_hook)
+
+        assert hook_done == [True]
+        # The close's own warning, not the sweep's hold running out, which a
+        # stalled loop can bring about without the defect.
+        assert not any(
+            "dispatch(es) still running after" in r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui")
+        )
+
+    async def test_a_cancel_during_the_read_back_announces_a_row_already_found_gone(
+        self, monkeypatch
+    ):
+        """The sweep's read-back took the report of a row it found gone and
+        announced it only after reading every key back, so a cancel during a
+        later key's read left that deletion unannounced for good."""
+        from cascadeui.persistence import manager as manager_module
+
+        # The read of "b" below never returns; the read-back's bound ends it.
+        monkeypatch.setattr(manager_module, "_READ_BACK_SECONDS", 0.5)
+        armed = []
+
+        class _DeletesOneItself(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                await self.registry.backend.row_delete(
+                    TABLE_PERSISTENT_VIEWS, {"persistence_key": "a"}
+                )
+                armed.append(True)
+                return 1
+
+        now = int(time.time())
+        mgr, backend = await self._mgr(
+            [self._row("a", now - 40 * 86400), self._row("b", now - 40 * 86400)],
+            cls=_DeletesOneItself,
+        )
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+        select = backend.row_select
+        reading = asyncio.Event()
+        never = asyncio.get_running_loop().create_future()
+
+        async def _read_of_b_hangs(table, where=None):
+            if armed and where and where.get("persistence_key") == "b":
+                reading.set()
+                await never
+            return await select(table, where)
+
+        backend.row_select = _read_of_b_hangs
+        announced = []
+
+        async def record(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        store = get_store()
+        store.on("registry_pruned", record)
+        task = asyncio.ensure_future(mgr.prune_unreachable(older_than_days=30))
+        try:
+            await until(reading.is_set)
+            task.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            store.off("registry_pruned", record)
+
+        assert announced == [(["a"], "prune_unreachable")]
+        assert [r["persistence_key"] for r in mgr._registry_rows] == ["b"]
+
     async def test_a_prune_a_hook_makes_during_the_sweep_names_itself(self):
         """A REGISTRY_PRUNED hook runs inside the sweep's prune, so a prune it
         makes there would otherwise read the sweep's source."""
@@ -4484,6 +7873,113 @@ class TestPruneUnreachable:
             r["persistence_key"] for r in await backend.row_select(TABLE_PERSISTENT_VIEWS)
         )
         assert left == ["recovers", "young"]
+
+    async def test_each_pruned_key_names_the_message_its_prune_announced(self):
+        now = int(time.time())
+        mgr, backend = await self._mgr(
+            [self._row("gone", now - 40 * 86400), self._row("old", now - 40 * 86400)]
+        )
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            target = removed if row["persistence_key"] == "gone" else unreachable
+            target.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+        announced = {}
+
+        async def record(action, state):
+            announced.update(action["payload"]["messages"])
+
+        get_store().on("registry_pruned", record)
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        expected = {
+            "gone": {"message_id": "1", "channel_id": "2"},
+            "old": {"message_id": "1", "channel_id": "2"},
+        }
+        assert announced == expected
+        assert result["messages"] == expected
+
+    async def test_a_prune_override_that_deletes_on_its_own_still_names_each_message(self):
+        class _OwnPrune(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                for key in persistence_keys:
+                    await self.registry.backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                    )
+                return len(persistence_keys)
+
+        now = int(time.time())
+        mgr, _ = await self._mgr([self._row("gone", now - 40 * 86400)], cls=_OwnPrune)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == ["gone"]
+        assert result["messages"] == {"gone": {"message_id": "1", "channel_id": "2"}}
+
+    async def test_an_override_that_drains_its_list_still_reports_each_prune(self):
+        class _Draining(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                deleted = 0
+                while persistence_keys:
+                    key = persistence_keys.pop()
+                    deleted += await super().prune_registry(persistence_keys=[key], reason=reason)
+                return deleted
+
+        now = int(time.time())
+        mgr, backend = await self._mgr([self._row("gone", now - 40 * 86400)], cls=_Draining)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == ["gone"]
+        assert result["gone"] == ["gone"]
+        assert result["messages"] == {"gone": {"message_id": "1", "channel_id": "2"}}
+        assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_a_panel_posted_again_during_the_prune_keeps_its_row(self):
+        """The sweep deleted by key, so a panel posted again under the key after
+        the sweep checked its row lost its registration."""
+        now = int(time.time())
+        row = self._row("gone", now - 40 * 86400)
+        mgr, backend = await self._mgr([row])
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        delete = backend.row_delete
+
+        async def _posted_again(table, where):
+            await backend.row_upsert(
+                table, {**row, "message_id": 7, "first_unreachable_at": None}, ["persistence_key"]
+            )
+            return await delete(table, where)
+
+        mgr._fetch_restore_message = _fetch
+        backend.row_delete = _posted_again
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == []
+        assert result["gone"] == []
+        assert result["messages"] == {}
+        assert result["kept"] == ["gone"]
+        stored = await backend.row_select(TABLE_PERSISTENT_VIEWS)
+        assert [r["message_id"] for r in stored] == [7]
 
     async def test_a_panel_found_reachable_again_is_restored(self):
         """The sweep cleared a recovered row's stamp and left its panel dead
@@ -4773,26 +8269,338 @@ class TestPruneUnreachable:
         assert result["pruned"] == ["aged"]
         assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
 
-    async def test_a_failed_prune_still_restores_the_recovered_panels(self):
+    async def test_a_failed_prune_still_restores_the_recovered_panels(self, caplog):
         """A deletion that raised before the restore would leave the panels the
         sweep found reachable again dead until the next sweep."""
+        caplog.set_level(logging.WARNING, logger="cascadeui")
         mgr, restored = await self._failed_prune()
 
-        with pytest.raises(RuntimeError, match="backend down"):
-            await mgr.prune_unreachable(older_than_days=30)
+        result = await mgr.prune_unreachable(older_than_days=30)
 
         assert restored == ["recovers"]
+        assert result["pruned"] == []
+        assert "old" in result["kept"]
+        messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert any("1 of 1 aged row(s) were not pruned" in m for m in messages), messages
 
     async def test_a_failed_prune_is_logged_when_the_restore_is_cancelled(self, caplog):
-        """The deletion's error waits for the restore, and a cancel there
-        replaces it; without a log line it would vanish."""
+        """A cancel in the restore ends the sweep; the deletion's failure is
+        logged before it, so the cancel cannot hide it."""
         caplog.set_level(logging.WARNING, logger="cascadeui")
         mgr, _ = await self._failed_prune(cancel=True)
 
         with pytest.raises(asyncio.CancelledError):
             await mgr.prune_unreachable(older_than_days=30)
 
-        assert any("after a deletion failed" in r.getMessage() for r in caplog.records)
+        assert any("row(s) were not pruned" in r.getMessage() for r in caplog.records)
+
+    async def test_a_prune_that_fails_part_way_reports_the_rows_it_deleted(self):
+        """The sweep raised, so the rows deleted before the failure, and the
+        messages they named, were reported nowhere in its result."""
+        now = int(time.time())
+        mgr, backend = await self._mgr(
+            [self._row("gone", now - 40 * 86400), self._row("old", now - 40 * 86400)]
+        )
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            target = removed if row["persistence_key"] == "gone" else unreachable
+            target.append(row["persistence_key"])
+            return None
+
+        delete = backend.row_delete
+
+        async def _fails_on_old(table, key_values):
+            if key_values["persistence_key"] == "old":
+                raise RuntimeError("backend down")
+            return await delete(table, key_values)
+
+        mgr._fetch_restore_message = _fetch
+        backend.row_delete = _fails_on_old
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == ["gone"]
+        assert result["gone"] == ["gone"]
+        assert result["messages"] == {"gone": {"message_id": "1", "channel_id": "2"}}
+        assert result["kept"] == ["old"]
+        left = [r["persistence_key"] for r in await backend.row_select(TABLE_PERSISTENT_VIEWS)]
+        assert left == ["old"]
+
+    async def test_a_failed_prune_of_gone_rows_still_prunes_the_aged_ones(self):
+        """Both groups shared one try, so a failure deleting the gone rows left
+        the aged rows unattempted until the next sweep."""
+        now = int(time.time())
+        mgr, backend = await self._mgr(
+            [self._row("gone", now - 40 * 86400), self._row("old", now - 40 * 86400)]
+        )
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            target = removed if row["persistence_key"] == "gone" else unreachable
+            target.append(row["persistence_key"])
+            return None
+
+        delete = backend.row_delete
+
+        async def _fails_on_gone(table, key_values):
+            if key_values["persistence_key"] == "gone":
+                raise RuntimeError("backend down")
+            return await delete(table, key_values)
+
+        mgr._fetch_restore_message = _fetch
+        backend.row_delete = _fails_on_gone
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == ["old"]
+        assert result["kept"] == ["gone"]
+        left = [r["persistence_key"] for r in await backend.row_select(TABLE_PERSISTENT_VIEWS)]
+        assert left == ["gone"]
+
+    async def test_a_row_an_override_deleted_through_its_own_call_is_reported_by_both(self):
+        """A super() call with a key outside the sweep's group is not the
+        sweep's own: it announces what it deletes as ``prune_registry``. The
+        sweep's read-back finds the row gone, reports it as well, and lists it
+        pruned rather than kept, which would mean it is still stored."""
+
+        class _MixedThenRaise(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                await super().prune_registry(persistence_keys=[*persistence_keys, "extra"])
+                raise RuntimeError("override failed")
+
+        now = int(time.time())
+        mgr, backend = await self._mgr([self._row("old", now - 40 * 86400)], cls=_MixedThenRaise)
+        announced = []
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            unreachable.append(row["persistence_key"])
+            return None
+
+        async def _on_pruned(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", _on_pruned)
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert announced == [(["old"], "prune_registry"), (["old"], "prune_unreachable")]
+        assert result["pruned"] == ["old"]
+        assert sorted(result["messages"]) == ["old"]
+        assert result["kept"] == []
+        assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_a_hook_pruning_a_row_of_the_other_group_is_reported_by_both(self):
+        """A hook on the gone group's prune that prunes a row of the aged group
+        announces it, and the aged group's read-back finds it gone, reports it
+        too, and lists it pruned."""
+        now = int(time.time())
+        aged = now - 40 * 86400
+        rows = [self._row("gone", aged), {**self._row("old", aged), "message_id": 5}]
+        mgr, backend = await self._mgr(rows)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            key = row["persistence_key"]
+            (removed if key == "gone" else unreachable).append(key)
+            return None
+
+        mgr._fetch_restore_message = _fetch
+        store = get_store()
+        announced = []
+
+        async def _prunes_old_after_gone(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+            if action["payload"]["keys"] == ["gone"]:
+                await mgr.prune_registry(persistence_keys=["old"])
+
+        store.on("registry_pruned", _prunes_old_after_gone)
+        try:
+            result = await mgr.prune_unreachable(older_than_days=30)
+        finally:
+            store.off("registry_pruned", _prunes_old_after_gone)
+
+        assert announced == [
+            (["gone"], "prune_unreachable"),
+            (["old"], "prune_registry"),
+            (["old"], "prune_unreachable"),
+        ]
+        assert result["pruned"] == ["gone", "old"]
+        assert sorted(result["messages"]) == ["gone", "old"]
+        assert result["kept"] == []
+        assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+
+    async def test_a_hook_pruning_a_row_whose_sweep_delete_then_fails_is_reported_by_both(
+        self,
+    ):
+        """A hook prunes the aged row and the sweep's own delete of it then
+        fails; the sweep reads the row back, finds it gone, and reports it, so
+        the deletion is reported at least once and listed pruned."""
+        now = int(time.time())
+        aged = now - 40 * 86400
+        rows = [self._row("gone", aged), {**self._row("old", aged), "message_id": 5}]
+        mgr, backend = await self._mgr(rows)
+        delete = backend.row_delete
+        sweeping = {}
+
+        async def _sweep_delete_of_old_fails(table, where):
+            if asyncio.current_task() is sweeping.get("task") and where["persistence_key"] == "old":
+                raise ConnectionError("connection reset before the statement ran")
+            return await delete(table, where)
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            key = row["persistence_key"]
+            (removed if key == "gone" else unreachable).append(key)
+            return None
+
+        backend.row_delete = _sweep_delete_of_old_fails
+        mgr._fetch_restore_message = _fetch
+        store = get_store()
+        announced = []
+
+        async def _prunes_old_after_gone(action, state):
+            announced.append((action["payload"]["keys"], action["payload"]["source"]))
+            if action["payload"]["keys"] == ["gone"]:
+                await asyncio.create_task(mgr.prune_registry(persistence_keys=["old"]))
+
+        store.on("registry_pruned", _prunes_old_after_gone)
+        try:
+            sweeping["task"] = asyncio.create_task(mgr.prune_unreachable(older_than_days=30))
+            result = await sweeping["task"]
+        finally:
+            store.off("registry_pruned", _prunes_old_after_gone)
+
+        assert announced == [
+            (["gone"], "prune_unreachable"),
+            (["old"], "prune_registry"),
+            (["old"], "prune_unreachable"),
+        ]
+        assert result["pruned"] == ["gone", "old"]
+        assert result["kept"] == []
+
+    async def test_a_row_whose_read_back_fails_is_kept(self):
+        """A key the prune did not record is read back; a read that fails says
+        nothing about the row, so it is kept, not reported gone."""
+        from cascadeui.persistence.manager import _PruneCaller
+
+        now = int(time.time())
+        row = self._row("old", now - 40 * 86400)
+        mgr, backend = await self._mgr([row])
+        backend.row_select = AsyncMock(side_effect=OSError("database is locked"))
+
+        left = await mgr._what_the_prune_left(
+            ["old"], {"old": row}, _PruneCaller("t", {"old": row}, "unreachable")
+        )
+
+        assert left == ([], [], ["old"])
+
+    async def test_a_cancel_during_the_read_back_still_reports_a_row_found_gone(self):
+        """A cancel cut the read-back of a key the prune did not record, so a
+        row deleted some other way was never reported and the boot mirror
+        kept it."""
+        from cascadeui.persistence.manager import _PruneCaller
+
+        now = int(time.time())
+        row = self._row("old", now - 40 * 86400)
+        mgr, backend = await self._mgr([row])
+        await backend.row_delete(TABLE_PERSISTENT_VIEWS, {"persistence_key": "old"})
+        select = backend.row_select
+        reading = asyncio.Event()
+        reply = asyncio.Event()
+
+        async def _slow_read(table, where=None):
+            reading.set()
+            await reply.wait()
+            return await select(table, where)
+
+        backend.row_select = _slow_read
+        announced = []
+        store = get_store()
+        store.on("registry_pruned", lambda action, state: announced.append(action["payload"]))
+        caller = _PruneCaller("t", {"old": row}, "unreachable")
+        walk = asyncio.ensure_future(mgr._what_the_prune_left(["old"], {"old": row}, caller))
+        await until(reading.is_set)
+        walk.cancel()
+        await asyncio.sleep(0)
+        reply.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await walk
+
+        assert [p["keys"] for p in announced] == [["old"]]
+        assert "old" in caller.deleted
+        assert mgr._registry_rows == []
+
+    async def test_a_row_the_prune_announced_is_pruned_though_its_read_back_fails(self):
+        """The sweep read every row back after a failed prune, so a row whose
+        deletion REGISTRY_PRUNED had announced was reported kept when that read
+        failed, and the event and the result disagreed."""
+
+        class _AnnouncesThenRaises(PersistenceManager):
+            async def prune_registry(self, *, persistence_keys=None, reason=None):
+                await super().prune_registry(persistence_keys=persistence_keys, reason=reason)
+                self.registry.backend.row_select = AsyncMock(side_effect=OSError("locked"))
+                raise RuntimeError("override failed")
+
+        now = int(time.time())
+        mgr, _ = await self._mgr([self._row("old", now - 40 * 86400)], cls=_AnnouncesThenRaises)
+        announced = []
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            unreachable.append(row["persistence_key"])
+            return None
+
+        async def _on_pruned(action, state):
+            announced.extend(action["payload"]["keys"])
+
+        mgr._fetch_restore_message = _fetch
+        get_store().on("registry_pruned", _on_pruned)
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert announced == ["old"]
+        assert result["pruned"] == ["old"]
+        assert result["kept"] == []
+
+    async def test_pruned_keys_keep_the_row_order(self):
+        now = int(time.time())
+        keys = ["u1", "g1", "u2", "g2"]
+        mgr, _ = await self._mgr([self._row(key, now - 40 * 86400) for key in keys])
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            key = row["persistence_key"]
+            (removed if key.startswith("g") else unreachable).append(key)
+            return None
+
+        mgr._fetch_restore_message = _fetch
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == keys
+
+    async def test_a_prune_whose_announcement_fails_still_reports_the_row(self, caplog):
+        class _RefusePruned:
+            async def __call__(self, action, state, next_fn):
+                if action["type"] == "REGISTRY_PRUNED":
+                    raise RuntimeError("middleware down")
+                return await next_fn(action, state)
+
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        now = int(time.time())
+        mgr, backend = await self._mgr([self._row("gone", now - 40 * 86400)])
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+        get_store()._add_middleware(_RefusePruned())
+
+        result = await mgr.prune_unreachable(older_than_days=30)
+
+        assert result["pruned"] == ["gone"]
+        assert result["messages"] == {"gone": {"message_id": "1", "channel_id": "2"}}
+        assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
+        messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert any("the prune then raised" in m for m in messages), messages
 
     async def _failed_prune(self, cancel=False):
         now = int(time.time())
@@ -4904,12 +8712,16 @@ class TestPruneUnreachable:
         # The restore never reached it, so its stamp stays for the next sweep.
         assert "second" in mgr.unreachable_since
 
-    async def test_a_cancel_after_the_restores_still_finishes_the_pass(self):
+    async def test_a_cancel_after_the_restores_still_finishes_the_pass(self, monkeypatch):
         """The cancel lands while the pass prunes a gone row, after the live
         panel is restored. Finishing the pass only at its end would leave the
         restored panel live but never repainted or recorded, and a later
         reattach() skips a key a live view holds."""
+        from cascadeui.persistence import manager as manager_module
         from cascadeui.views.persistent import PersistentLayoutView, _persistent_view_classes
+
+        # The hook below never returns; the announcement hold ends the cancel's wait for it.
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.05)
 
         repainted = []
 
@@ -4941,7 +8753,7 @@ class TestPruneUnreachable:
 
         mgr._fetch_restore_message = _fetch
         get_store().on("REGISTRY_PRUNED", hold)
-        task = asyncio.create_task(mgr.reattach_persistent_views())
+        task = asyncio.create_task(mgr._reattach_persistent_views())
         await until(pruning.is_set)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -5010,11 +8822,34 @@ class TestPruneUnreachable:
         assert mgr._registry_rows == []
         assert mgr.unreachable_since == {}
 
-    @pytest.mark.parametrize("bad", [True, -1, "30", 1.5])
-    async def test_it_rejects_a_bad_cutoff(self, bad):
+    @pytest.mark.parametrize(
+        ("bad", "error", "says"),
+        [
+            (True, TypeError, "must be an int or a float"),
+            ("30", TypeError, "must be an int or a float"),
+            (-1, ValueError, "must be a finite number, zero or greater"),
+            (float("nan"), ValueError, "must be a finite number, zero or greater"),
+            (float("inf"), ValueError, "must be a finite number, zero or greater"),
+        ],
+        ids=["bool", "str", "negative", "nan", "inf"],
+    )
+    async def test_it_rejects_a_bad_cutoff(self, bad, error, says):
         mgr, _ = await self._mgr([])
-        with pytest.raises(ValueError):
+        with pytest.raises(error, match=f"prune_unreachable older_than_days {says}"):
             await mgr.prune_unreachable(older_than_days=bad)
+
+    async def test_a_fraction_of_a_day_is_a_cutoff(self):
+        now = int(time.time())
+        mgr, _ = await self._mgr([self._row("two", now - 2 * 86400), self._row("one", now - 86400)])
+
+        async def _fetch(row, removed, unreachable, unanswered=None):
+            unreachable.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _fetch
+        result = await mgr.prune_unreachable(older_than_days=1.5)
+        assert result["pruned"] == ["two"]
+        assert result["kept"] == ["one"]
 
     async def test_it_requires_a_bot(self):
         mgr, _ = await self._mgr([self._row("a", 1)], bot=False)
@@ -5028,6 +8863,7 @@ class TestPruneUnreachable:
             "gone": [],
             "recovered": [],
             "kept": [],
+            "messages": {},
         }
 
     async def test_a_row_a_live_panel_holds_is_kept_without_a_fetch(self):
@@ -5053,7 +8889,13 @@ class TestPruneUnreachable:
 
         result = await mgr.prune_unreachable(older_than_days=30)
 
-        assert result == {"pruned": [], "gone": [], "recovered": [], "kept": ["live"]}
+        assert result == {
+            "pruned": [],
+            "gone": [],
+            "recovered": [],
+            "kept": ["live"],
+            "messages": {},
+        }
         assert fetched == []
         assert await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "live"})
 
@@ -5094,8 +8936,8 @@ class TestUnreachableSweeper:
             await self.ready.wait()
 
     async def test_a_walk_re_entered_from_its_own_task_raises_instead_of_hanging(self):
-        """A REGISTRY_PRUNED hook runs inline, inside the walk that fired it,
-        so a second walk there would wait forever on its own caller."""
+        """A second walk started from the running walk's task would wait
+        forever on its own caller."""
         mgr = PersistenceManager(
             store=get_store(),
             registry=RegistryPersistence(backend=InMemoryBackend()),
@@ -5105,9 +8947,201 @@ class TestUnreachableSweeper:
         async def _nested():
             return await mgr.prune_unreachable(older_than_days=30)
 
-        with pytest.raises(RuntimeError, match="in the same task"):
-            await asyncio.wait_for(mgr._serialized_walk("reattach_persistent_views", _nested), 2)
+        with pytest.raises(RuntimeError, match="from inside a running reattach pass"):
+            await asyncio.wait_for(mgr._serialized_walk("reattach", _nested), 2)
         assert not mgr._loop_lock("registry_walk").locked()
+
+    async def _sweep_over_a_gone_row(self):
+        """A manager whose sweep finds one stored row's message gone."""
+        backend = InMemoryBackend()
+        await backend.initialize()
+        await backend.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "panel:a",
+                "view_class": "V",
+                "custom_id": None,
+                "message_id": 11,
+                "channel_id": 2,
+                "guild_id": None,
+                "user_id": None,
+                "session_id": None,
+                "init_kwargs": "{}",
+                "kwargs_schema_version": 1,
+                "schema_version": 2,
+                "created_at": 1,
+                "updated_at": 1,
+                "first_unreachable_at": int(time.time()) - 10 * 86400,
+            },
+            ["persistence_key"],
+        )
+        bot = self._Bot()
+        bot.ready.set()
+        mgr = PersistenceManager(
+            store=get_store(),
+            registry=RegistryPersistence(backend=backend),
+            bot=bot,
+            prune_unreachable_after_days=1,
+        )
+        await mgr.rehydrate()
+
+        async def _gone(row, removed, unreachable, unanswered=None):
+            removed.append(row["persistence_key"])
+            return None
+
+        mgr._fetch_restore_message = _gone
+        return mgr
+
+    async def test_a_hook_re_entering_the_walk_from_its_announcement_raises(self, monkeypatch):
+        """REGISTRY_PRUNED runs on a task of its own, which the walk awaits: a
+        hook's reattach() there must be refused as the walk's own task's is,
+        not left to wait on the walk forever."""
+        from cascadeui.persistence import manager as manager_module
+
+        # Only a failing run reaches the hold: the bound below cancels a walk
+        # stuck on its hook.
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.1)
+        mgr = await self._sweep_over_a_gone_row()
+        errors = []
+
+        async def _re_enter(action, state):
+            try:
+                await mgr.reattach()
+            except Exception as exc:
+                errors.append(exc)
+
+        get_store().on("registry_pruned", _re_enter)
+        result = await asyncio.wait_for(mgr.prune_unreachable(older_than_days=1), 3)
+
+        assert result["pruned"] == ["panel:a"]
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+        assert "from inside a running reattach pass" in str(errors[0])
+
+    async def test_close_waits_for_the_announcement_of_a_sweep_it_cuts(self):
+        """close() cancels the sweeper; a cancel landing while a REGISTRY_PRUNED
+        hook awaited cut the dispatch, so the hooks after it never heard of a
+        row the sweep had already deleted."""
+        mgr = await self._sweep_over_a_gone_row()
+        in_first, release = asyncio.Event(), asyncio.Event()
+        heard = []
+
+        async def _first(action, state):
+            in_first.set()
+            await release.wait()
+
+        async def _after(action, state):
+            heard.append(action["payload"]["keys"])
+
+        get_store().on("registry_pruned", _first)
+        get_store().on("registry_pruned", _after)
+        mgr._start_sweepers()
+        await until(in_first.is_set)
+        asyncio.get_running_loop().call_later(0.05, release.set)
+        await asyncio.wait_for(mgr.close(), 5)
+
+        assert heard == [["panel:a"]]
+        assert get_store().state["persistent_views"] == {}
+
+    async def test_a_hook_that_closes_persistence_does_not_wait_on_itself(self, monkeypatch):
+        """close() waits for announcements still running, but not for the one
+        whose hook called it, which cannot end before close() returns."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 3.0)
+        mgr = await self._sweep_over_a_gone_row()
+        closed = []
+
+        async def _closes(action, state):
+            await mgr.close()
+            closed.append(mgr._closed)
+
+        get_store().on("registry_pruned", _closes)
+        assert await asyncio.wait_for(mgr.prune_registry(persistence_keys=["panel:a"]), 2) == 1
+        assert closed == [True]
+
+    async def test_a_sweeps_hook_that_closes_persistence_does_not_wait_on_the_sweep(
+        self, monkeypatch
+    ):
+        """close() settled the cancelled sweeper first, and a sweeper whose
+        REGISTRY_PRUNED hook made the call waits on that hook: the close sat
+        out a whole hold, then warned about the dispatch it ran inside."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 30.0)
+        mgr = await self._sweep_over_a_gone_row()
+        closed = []
+
+        async def _closes(action, state):
+            await mgr.close()
+            closed.append(mgr._closed)
+
+        get_store().on("registry_pruned", _closes)
+        mgr._start_sweepers()
+        await until(lambda: closed, timeout=5)
+
+        assert closed == [True]
+
+    async def test_close_during_a_sweeps_announcement_waits_one_hold(self, monkeypatch):
+        """close() settled the cancelled sweeper, which held its cancel for a
+        whole hold, and only then waited for the dispatch for another: twice
+        the wait close() states."""
+        from cascadeui.persistence import manager as manager_module
+
+        hold = 1.0
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", hold)
+        mgr = await self._sweep_over_a_gone_row()
+        in_hook, release = asyncio.Event(), asyncio.Event()
+
+        async def _slow(action, state):
+            in_hook.set()
+            await release.wait()
+
+        get_store().on("registry_pruned", _slow)
+        mgr._start_sweepers()
+        await until(in_hook.is_set)
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        try:
+            await asyncio.wait_for(mgr.close(), 5)
+        finally:
+            release.set()
+        # Both holds start at the cancel, so the close ends after one of them;
+        # waiting them in turn took two.
+        assert loop.time() - began < 1.5 * hold
+
+    async def test_a_hook_closing_during_a_close_that_cut_a_delete_does_not_hang(self, monkeypatch):
+        """close() cut the sweep while its delete's reply was in flight, so the
+        sweep's dispatch ran with no hold; its hook's own close() waited for the
+        outer one, which waited for the sweep, which waited for the hook."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ANNOUNCE_HOLD_SECONDS", 0.1)
+        mgr = await self._sweep_over_a_gone_row()
+        backend = mgr.registry.backend
+        delete, deleted, reply = backend.row_delete, asyncio.Event(), asyncio.Event()
+        closed = []
+
+        async def _slow_reply(table, where):
+            removed = await delete(table, where)
+            deleted.set()
+            await reply.wait()
+            return removed
+
+        async def _closes(action, state):
+            await mgr.close()
+            closed.append(mgr._closed)
+
+        backend.row_delete = _slow_reply
+        get_store().on("registry_pruned", _closes)
+        mgr._start_sweepers()
+        await until(deleted.is_set)
+        try:
+            await asyncio.wait_for(mgr.close(), 5)
+        finally:
+            reply.set()
+        await until(lambda: closed)
+
+        assert mgr._closed and closed == [True]
 
     async def test_a_long_wait_for_a_running_walk_warns(self, caplog, monkeypatch):
         """A walk awaiting a task that starts another walk (asyncio.gather from
@@ -5150,12 +9184,36 @@ class TestUnreachableSweeper:
         assert await mgr._serialized_walk("reattach", _walk) == "done"
         assert not any("has waited" in r.getMessage() for r in caplog.records)
 
-    @pytest.mark.parametrize("bad", [0, -1, True, "30", 1.5])
-    def test_a_bad_cutoff_is_refused_at_construction(self, bad):
-        with pytest.raises(ValueError, match="prune_unreachable_after_days"):
+    @pytest.mark.parametrize(
+        ("bad", "error", "says"),
+        [
+            (0, ValueError, "1 or more"),
+            (-1, ValueError, "1 or more"),
+            (0.5, ValueError, "1 or more"),
+            (0.999, ValueError, "1 or more"),
+            (math.nan, ValueError, "finite"),
+            (math.inf, ValueError, "finite"),
+            (True, TypeError, "an int or a float"),
+            ("30", TypeError, "an int or a float"),
+        ],
+        ids=["zero", "negative", "half", "under-one", "nan", "inf", "bool", "str"],
+    )
+    def test_a_bad_cutoff_is_refused_at_construction(self, bad, error, says):
+        with pytest.raises(error, match=f"prune_unreachable_after_days= must be .*{says}"):
             PersistenceMiddleware(bot=self._Bot(), prune_unreachable_after_days=bad)
-        with pytest.raises(ValueError, match="prune_unreachable_after_days"):
+        with pytest.raises(error, match=f"prune_unreachable_after_days= must be .*{says}"):
             PersistenceManager(store=get_store(), bot=MagicMock(), prune_unreachable_after_days=bad)
+
+    @pytest.mark.parametrize("days", [1, 1.5, 30], ids=["one", "one-and-a-half", "thirty"])
+    def test_a_day_or_more_is_accepted_a_fraction_included(self, days):
+        """The setting takes days as prune_unreachable() does, with a floor of
+        one day, since the sweep deletes unattended."""
+        mw = PersistenceMiddleware(bot=self._Bot(), prune_unreachable_after_days=days)
+        assert mw is not None
+        mgr = PersistenceManager(
+            store=get_store(), bot=MagicMock(), prune_unreachable_after_days=days
+        )
+        assert mgr.prune_unreachable_after_days == days
 
     def test_the_sweep_is_refused_without_a_bot(self):
         with pytest.raises(ValueError, match="needs bot="):
@@ -5174,7 +9232,7 @@ class TestUnreachableSweeper:
             mgr._start_sweepers()
             assert mgr._unreachable_sweeper_task is None
 
-    async def _sweeping_manager(self, monkeypatch):
+    async def _sweeping_manager(self, monkeypatch, days=30):
         import cascadeui.persistence.manager as manager_module
 
         bot = self._Bot()
@@ -5182,7 +9240,7 @@ class TestUnreachableSweeper:
             store=get_store(),
             registry=RegistryPersistence(backend=InMemoryBackend()),
             bot=bot,
-            prune_unreachable_after_days=30,
+            prune_unreachable_after_days=days,
         )
         sleeps = []
         release = asyncio.Event()
@@ -5216,6 +9274,20 @@ class TestUnreachableSweeper:
 
         mgr.prune_unreachable.assert_awaited_once_with(older_than_days=30)
         assert sleeps == [86400]
+        await mgr.close()
+
+    async def test_a_fraction_of_a_day_reaches_the_daily_prune(self, monkeypatch):
+        """1.5 is passed to prune_unreachable() as it is, whose cutoff takes a
+        fraction (TestPruneUnreachable.test_a_fraction_of_a_day_is_a_cutoff)."""
+        mgr, bot, _, _ = await self._sweeping_manager(monkeypatch, days=1.5)
+        mgr.prune_unreachable = AsyncMock(return_value={})
+        bot.ready.set()
+
+        mgr._start_sweepers()
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        mgr.prune_unreachable.assert_awaited_once_with(older_than_days=1.5)
         await mgr.close()
 
     async def test_a_raising_pass_is_logged_and_the_loop_continues(self, monkeypatch, caplog):
@@ -5272,8 +9344,8 @@ class TestUnreachableSweeper:
         mgr._reattach_pass = _slow_pass
         backend.row_select = _select
 
-        reattach = asyncio.create_task(mgr.reattach_persistent_views())
-        await inside.wait()
+        reattach = asyncio.create_task(mgr._reattach_persistent_views())
+        await asyncio.wait_for(inside.wait(), 5)
         prune = asyncio.create_task(mgr.prune_unreachable(older_than_days=30))
         for _ in range(3):
             await asyncio.sleep(0)
@@ -5310,7 +9382,7 @@ class TestRegistrySchemaMigration:
     async def test_the_summary_keys_do_not_shift(self):
         """A consumer keying a boot-log assertion on these already shifted once."""
         mgr = PersistenceManager(store=get_store(), bot=MagicMock())
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
         assert set(summary) == {"restored", "skipped", "failed", "removed", "unreachable"}
 
     async def test_the_migrator_is_a_no_op_on_open_rows(self):
@@ -5680,7 +9752,7 @@ class TestConfirmReReadFailureNeverDeletesOrAborts:
         mgr._fetch_restore_message = _fetch
         real_select = self._flaky_filtered_select(backend)
 
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
         assert summary["failed"] == ["panel:h"], "an unverified verdict is a failure, not a delete"
         assert summary["removed"] == []
@@ -5779,7 +9851,7 @@ class TestRewrittenRowRefreshesTheMirrorAndTheSummary:
 
         mgr._fetch_restore_message = _fetch
 
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
         assert summary["removed"] == []
         assert summary["unreachable"] == ["panel:r"], "a rewritten row owes the summary a fate"
@@ -5826,12 +9898,13 @@ class TestRewrittenRowRefreshesTheMirrorAndTheSummary:
 
         mgr._fetch_restore_message = _fetch
 
-        summary = await mgr.reattach_persistent_views()
+        summary = await mgr._reattach_persistent_views()
 
-        # The deletion it was headed for already happened by another hand,
-        # and that hand did its own bookkeeping: no bucket claims it.
-        all_keys = [k for bucket in summary.values() for k in bucket]
-        assert "panel:v" not in all_keys
+        # The deletion it was headed for already happened by another hand;
+        # the pass lists it removed, as it lists a row its read-back finds gone.
+        assert summary["removed"] == ["panel:v"]
+        others = [k for name, bucket in summary.items() if name != "removed" for k in bucket]
+        assert "panel:v" not in others
         assert (
             mgr._registry_rows == []
         ), "a vanished row left in the mirror is re-fetched on every re-drive"
@@ -5947,7 +10020,7 @@ class TestRestoredViewRegistryMirror:
         _, backend, middleware, _, view = await self._restore()
 
         await view.exit(delete_message=False)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert await backend.row_select(TABLE_PERSISTENT_VIEWS) == []
 
@@ -5959,7 +10032,7 @@ class TestRestoredViewRegistryMirror:
         store._register_view(fresh)
 
         await fresh._register_persistent(self._message(99))
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert restored.is_finished(), "the restored panel must be exited, not left live"
         assert store.state["persistent_views"][self.KEY]["message_id"] == "99"
@@ -5977,7 +10050,7 @@ class TestRestoredViewRegistryMirror:
         await fresh._register_persistent(self._message(99))
 
         await restored.on_message_delete()
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert restored.is_finished()
         assert store.state["persistent_views"][self.KEY]["message_id"] == "99"
@@ -6096,7 +10169,7 @@ class TestRedriveSkipsKeysHeldByLivePanels:
         live._message = message(999)
         store._register_view(live)
         await live._register_persistent(live._message)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         async def old_gone_new_present(row, removed, unreachable):
             if int(row["message_id"]) == 111:
@@ -6108,7 +10181,7 @@ class TestRedriveSkipsKeysHeldByLivePanels:
         mgr._fetch_restore_message = old_gone_new_present
         for _ in range(2):
             await mgr.reattach()
-            await middleware.flush_all()
+            await middleware._flush_all()
 
         holders = [
             v

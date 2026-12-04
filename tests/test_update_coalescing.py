@@ -206,7 +206,9 @@ class TestUpdateCoalescing:
     async def test_a_render_closed_from_another_context_raises_nothing(self):
         """A pending render the garbage collector finalizes closes in a context
         other than the one it began in, and the reset of its lineage mark
-        raised ValueError there."""
+        raised ValueError there. A destroyed render runs no cleanup: its task
+        is held by its view, so it is only destroyed with the view or its
+        loop, and the view's render state is left as it was."""
         store = StateStore()
         release = asyncio.Event()
 
@@ -220,8 +222,8 @@ class TestUpdateCoalescing:
 
         render.close()
 
-        assert view._render_task is None
-        assert view._render_idle.is_set()
+        assert view._render_task is not None
+        assert view._render_rounds_done < view._render_rounds
 
 
 # // ========================================( ViewStore Preservation )======================================== // #

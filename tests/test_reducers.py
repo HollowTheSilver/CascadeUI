@@ -7,7 +7,6 @@ import pytest
 from cascadeui.state.reducers import (
     reduce_component_interaction,
     reduce_modal_submitted,
-    reduce_navigation_replace,
     reduce_persistent_view_registered,
     reduce_persistent_view_unregistered,
     reduce_redo,
@@ -99,7 +98,6 @@ class TestViewReducers:
             "id": "s1",
             "user_id": 456,
             "members": ["v1"],
-            "history": [],
             "shared_data": {},
         }
         state["views"]["v1"] = {"id": "v1", "session_id": "s1"}
@@ -115,7 +113,6 @@ class TestViewReducers:
             "id": "s1",
             "user_id": 456,
             "members": ["v1"],
-            "history": [{"some": "event"}],
             "shared_data": {"counter": 5},
         }
         state["views"]["v1"] = {"id": "v1", "session_id": "s1"}
@@ -129,7 +126,6 @@ class TestViewReducers:
             "id": "s1",
             "user_id": 456,
             "members": ["v1", "v2"],
-            "history": [],
             "shared_data": {},
         }
         state["views"]["v1"] = {"id": "v1", "session_id": "s1"}
@@ -167,7 +163,7 @@ class TestViewReducers:
 
     async def test_view_destroyed_empties_but_keeps_components_key(self):
         """When all component entries belong to the destroyed view,
-        the ``components`` key itself is removed from state."""
+        ``components`` is left as an empty dict."""
         state = base_state()
         state["views"]["v1"] = {"id": "v1", "session_id": None}
         state["components"] = {
@@ -175,10 +171,21 @@ class TestViewReducers:
         }
         action = make_action("VIEW_DESTROYED", {"view_id": "v1"})
         result = await reduce_view_destroyed(action, state)
-        # Emptied, not removed. ``components`` is one of the four keys
+        # Emptied, not removed. ``components`` is one of the keys
         # _build_initial_state establishes, so a subscriber indexing it
         # must not start raising the first time a view is destroyed.
         assert result["components"] == {}
+
+    async def test_view_destroyed_empties_but_keeps_modals_key(self):
+        """When all modal entries belong to the destroyed view, ``modals`` is
+        left as an empty dict, as ``components`` is: code reading
+        ``state["modals"]`` raised KeyError once the last one went."""
+        state = base_state()
+        state["views"]["v1"] = {"id": "v1", "session_id": None}
+        state["modals"] = {"v1": {"submissions": [{"user_id": 1, "values": {}}]}}
+        action = make_action("VIEW_DESTROYED", {"view_id": "v1"})
+        result = await reduce_view_destroyed(action, state)
+        assert result["modals"] == {}
 
 
 class TestSessionReducers:
@@ -470,12 +477,17 @@ class TestShallowSpreadInvariants:
             (reduce_modal_submitted, make_action("MODAL_SUBMITTED", {})),
             (reduce_persistent_view_registered, make_action("PERSISTENT_VIEW_REGISTERED", {})),
             (reduce_persistent_view_unregistered, make_action("PERSISTENT_VIEW_UNREGISTERED", {})),
-            (reduce_scoped_update, make_action("SCOPED_UPDATE", {})),
-            (reduce_navigation_replace, make_action("NAVIGATION_REPLACE", {})),
         ]
         for reducer, action in cases:
             result = await reducer(action, state)
             assert result is state, f"{reducer.__name__} did not preserve state identity on no-op"
+
+    async def test_a_scoped_update_with_no_scope_raises(self):
+        """SCOPED_UPDATE is dispatched from user code, so a malformed payload
+        raises as get_scoped() does for the same scope; the store logs it."""
+        state = base_state()
+        with pytest.raises(ValueError, match="Unknown scope: None"):
+            await reduce_scoped_update(make_action("SCOPED_UPDATE", {}), state)
 
     async def test_duplicate_session_created_preserves_identity(self):
         """Dispatching SESSION_CREATED for an existing session returns the
@@ -536,7 +548,7 @@ class TestUndoRedoReducers:
             "id": "v1",
             "session_id": "s1",
             "undo_stack": [
-                {"application_slots": {"counter": 4}, "shared_data": {}},
+                {"application_slots": {"counter": 4}},
             ],
             "redo_stack": [],
         }
@@ -572,7 +584,7 @@ class TestUndoRedoReducers:
             "session_id": "s1",
             "undo_stack": [],
             "redo_stack": [
-                {"application_slots": {"counter": 5}, "shared_data": {}},
+                {"application_slots": {"counter": 5}},
             ],
         }
         state["sessions"]["s1"] = {"id": "s1", "shared_data": {}, "members": ["v1"]}
@@ -599,10 +611,10 @@ class TestUndoRedoReducers:
         result = await reduce_undo(action, state)
         assert result is state
 
-    async def test_undo_preserves_shared_data_restoration(self):
-        """UNDO restores both the slot-diff and shared_data, and captures
-        the live shared_data into the redo snapshot."""
-        from cascadeui.state.middleware.undo import _MISSING
+    async def test_undo_puts_back_only_the_session_keys_its_step_changed(self):
+        """UNDO restores the slot and the session keys the step names, keeps
+        the session's other keys, and the redo entry names the same keys."""
+        from cascadeui.state.middleware.undo import _MISSING, _KeyedDiff, _SessionData
 
         state = base_state()
         state["application"] = {"val": "new"}
@@ -611,15 +623,17 @@ class TestUndoRedoReducers:
             "session_id": "s1",
             "undo_stack": [
                 {
-                    "application_slots": {"val": "old"},
-                    "shared_data": {"theme": "dark"},
+                    "application_slots": {
+                        "val": "old",
+                        _SessionData("s1"): _KeyedDiff({"theme": "dark"}),
+                    },
                 },
             ],
             "redo_stack": [],
         }
         state["sessions"]["s1"] = {
             "id": "s1",
-            "shared_data": {"theme": "light"},
+            "shared_data": {"theme": "light", "volume": 3},
             "members": ["v1"],
         }
 
@@ -630,14 +644,17 @@ class TestUndoRedoReducers:
         )
         result = await reduce_undo(action, state)
 
-        assert result["application"]["val"] == "old"
-        assert result["sessions"]["s1"]["shared_data"] == {"theme": "dark"}
+        assert result["application"] == {"val": "old"}
+        assert result["sessions"]["s1"]["shared_data"] == {"theme": "dark", "volume": 3}
 
         redo_top = result["views"]["v1"]["redo_stack"][-1]
-        assert redo_top["application_slots"] == {"val": "new"}
-        assert redo_top["shared_data"] == {"theme": "light"}
-        # Identity sentinel is not in play for this case (value existed pre)
+        assert redo_top["application_slots"] == {
+            "val": "new",
+            _SessionData("s1"): {"theme": "light"},
+        }
         assert _MISSING not in redo_top["application_slots"].values()
+        # The input state is left as it was.
+        assert state["sessions"]["s1"]["shared_data"] == {"theme": "light", "volume": 3}
 
     async def test_undo_with_missing_sentinel_deletes_slot(self):
         """``_MISSING`` in a diff tells UNDO to pop the slot entirely,
@@ -650,7 +667,7 @@ class TestUndoRedoReducers:
             "id": "v1",
             "session_id": "s1",
             "undo_stack": [
-                {"application_slots": {"fresh": _MISSING}, "shared_data": {}},
+                {"application_slots": {"fresh": _MISSING}},
             ],
             "redo_stack": [],
         }

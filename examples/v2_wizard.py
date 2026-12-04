@@ -23,7 +23,7 @@ flow:
     - Navigation-button customization via the
       ``back/next/finish_button_{label,emoji,style}`` triples
     - ``on_finish`` as a method hook that posts the finished sheet
-    - A Cancel button added once through ``_build_extra_items``, kept on
+    - A Cancel button added once through ``build_extra_items``, kept on
       every step
 
 Commands:
@@ -163,7 +163,7 @@ class CharacterCreatorView(WizardLayoutView):
         6. Review       -- Full character sheet summary
     """
 
-    # // ----( Policy surface )---- // #
+    # // ----( Policies )---- // #
     owner_only = True
     auto_defer = True
     instance_limit = 1
@@ -174,10 +174,10 @@ class CharacterCreatorView(WizardLayoutView):
     # which only the reject path ever reads.
     instance_policy = "reject"
     exit_policy = "delete"
-    # Only clicks on the wizard extend its timeout, not a submitted modal,
-    # and a modal submitted after the timeout reaches a closed wizard. The
-    # backstory modal takes up to 1500 characters, so the default 180s is
-    # too short.
+    # Time spent typing in a modal counts against the timeout, since nothing
+    # reaches the view until it is submitted, and a modal submitted after the
+    # timeout reaches a closed wizard. The backstory takes up to 1500
+    # characters, so the default 180s is too short.
     timeout = 900.0
     # state_scope = None because character sheet state lives on instance
     # attributes (_name, _race, etc.), not the Redux tree.
@@ -191,14 +191,16 @@ class CharacterCreatorView(WizardLayoutView):
     session_ended_message = "This character creator has closed. Run /v2wizard to start again."
 
     # // ----( Progress header )---- // #
-    # ``show_progress_bar = True`` tells ``WizardLayoutView`` to render a
-    # proportional progress bar above every step.
+    # ``show_progress_bar = True`` tells ``WizardLayoutView`` to render each
+    # step's name and a proportional progress bar above it, so the step
+    # cards below carry no title of their own. A step that returns one card
+    # joins this header's card; these steps return two (the sheet and its
+    # controls), so the header keeps a card of its own.
     show_progress_bar = True
 
     # // ----( Navigation-button customization )---- // #
     # Every navigation button on every wizard step is built from these
-    # class attributes. ``step_indicator_label`` renames the step counter
-    # between them.
+    # class attributes.
     back_button_label = "Previous"
     back_button_emoji = "\N{LEFTWARDS BLACK ARROW}\N{VARIATION SELECTOR-16}"
     back_button_style = discord.ButtonStyle.secondary
@@ -230,32 +232,28 @@ class CharacterCreatorView(WizardLayoutView):
         self._languages: list[str] = []
         self._heroic_destiny: bool = False
 
-        # Each step is a ``WizardStep`` dataclass. Builders are passed as
-        # bound-method references (``self.build_identity``, not
-        # ``self.build_identity()``) -- the wizard calls them each time a
-        # step renders, reading whatever the instance attributes above hold
-        # at that moment. An accidental trailing ``()`` raises ``ValueError``
-        # at construction time rather than on the first click. Review has no
-        # validator: every field was checked on an earlier step, and one here
-        # would gate Finish.
+        # Builders are passed uncalled (``self.build_identity``): the wizard
+        # calls one each time its step renders, so it reads the attributes
+        # above as they stand then. Review has no validator: every field was
+        # checked on an earlier step, and one here would gate Finish.
         steps = [
             WizardStep(
-                name="Identity",
+                name="\N{PERFORMING ARTS} Identity",
                 builder=self.build_identity,
                 validator=self.validate_identity,
             ),
             WizardStep(
-                name="Class",
+                name="\N{CROSSED SWORDS}\N{VARIATION SELECTOR-16} Class",
                 builder=self.build_class,
                 validator=self.validate_class,
             ),
             WizardStep(
-                name="Abilities",
-                builder=self.build_abilities,
-                validator=self.validate_abilities,
+                name="\N{BAR CHART} Attributes",
+                builder=self.build_attributes,
+                validator=self.validate_attributes,
             ),
             WizardStep(
-                name="Background",
+                name="\N{SCROLL} Background",
                 builder=self.build_background,
                 validator=self.validate_background,
             ),
@@ -264,15 +262,13 @@ class CharacterCreatorView(WizardLayoutView):
             # are re-evaluated on every navigation, so toggling the flag off
             # hides the step immediately and the step indicator re-flows.
             WizardStep(
-                name="Destiny",
+                name="\N{SPARKLES} Heroic Destiny",
                 builder=self.build_destiny,
                 condition=lambda v: v._heroic_destiny,
             ),
-            WizardStep(name="Review", builder=self.build_review),
+            WizardStep(name="\N{WHITE HEAVY CHECK MARK} Review", builder=self.build_review),
         ]
-        # Per-step analytics counters -- ``on_validation_failed`` records
-        # validator rejections so post-hoc analysis can see which step the
-        # user is repeatedly bouncing off.
+        # Validator rejections per step, counted by on_validation_failed below.
         self._validation_failures: dict[int, int] = {}
         super().__init__(*args, steps=steps, **kwargs)
 
@@ -286,10 +282,7 @@ class CharacterCreatorView(WizardLayoutView):
         Exceptions raised here are logged and do not block navigation.
         """
         logger.info(
-            "Wizard step entered: user=%s step=%s/%s",
-            self.user_id,
-            step_index + 1,
-            self.step_count,
+            f"Wizard step entered: user={self.user_id} step={step_index + 1}/{self.step_count}"
         )
 
     async def on_validation_failed(self, step_index: int, error: str, interaction):
@@ -304,7 +297,7 @@ class CharacterCreatorView(WizardLayoutView):
         self._validation_failures[step_index] = self._validation_failures.get(step_index, 0) + 1
         await super().on_validation_failed(step_index, error, interaction)
 
-    def _build_extra_items(self):
+    def build_extra_items(self):
         # Built once; the wizard keeps it below the navigation row on every step.
         self.add_exit_button(label="Cancel")
 
@@ -384,7 +377,7 @@ class CharacterCreatorView(WizardLayoutView):
         # An uploaded portrait (from the name modal's FileUpload) replaces
         # the generated one the moment it lands.
         portrait = self._portrait or self._portrait_url()
-        children: list = [image_section(f"### \N{SCROLL} {name}", summary, url=portrait)]
+        children: list = [image_section(f"### \N{PAGE FACING UP} {name}", summary, url=portrait)]
         # Only offered for the generated portrait: an uploaded one is the
         # user's own image and re-rolling would discard it.
         if not self._portrait:
@@ -409,7 +402,6 @@ class CharacterCreatorView(WizardLayoutView):
         name_summary = f"**Name:** {self._name}" if self._name else "**Name:** _not set_"
 
         controls = card(
-            "## \N{PERFORMING ARTS} Identity",
             TextDisplay(
                 "Every adventurer starts with a name and a lineage. The "
                 "classes available on the next step depend on the race chosen."
@@ -497,9 +489,8 @@ class CharacterCreatorView(WizardLayoutView):
         dependency chain is obvious.
         """
         children: list = [
-            "## \N{CROSSED SWORDS}\N{VARIATION SELECTOR-16} Class",
             TextDisplay(
-                f"A **{self._race}** can train as any of the classes below. "
+                f"**{self._race}** characters can train as any of the classes below. "
                 "A subclass appears once a class is chosen."
             ),
             divider(),
@@ -540,9 +531,9 @@ class CharacterCreatorView(WizardLayoutView):
             return False, "Choose a subclass before continuing."
         return True, ""
 
-    # // ========================================( Step 3 - Abilities )======================================== // #
+    # // ========================================( Step 3 - Attributes )======================================== // #
 
-    async def build_abilities(self):
+    async def build_attributes(self):
         """Point-pool allocation across six attributes.
 
         The pool is shown as a live ``progress_bar``; the increment select
@@ -576,7 +567,6 @@ class CharacterCreatorView(WizardLayoutView):
         )
 
         controls = card(
-            "## \N{BAR CHART} Attributes",
             TextDisplay(
                 f"Every attribute starts at {STARTING_SCORE}. Spend all {POINT_POOL} "
                 f"points; scores cap at {MAX_SCORE}. Continue unlocks when the pool is empty."
@@ -608,7 +598,7 @@ class CharacterCreatorView(WizardLayoutView):
         self._scores = {a: STARTING_SCORE for a in ABILITIES}
         await self.refresh_content()
 
-    async def validate_abilities(self):
+    async def validate_attributes(self):
         if self._points_remaining != 0:
             return (
                 False,
@@ -624,14 +614,14 @@ class CharacterCreatorView(WizardLayoutView):
         Alignment and languages are ``choice_row``s past the button
         threshold, so both render as dropdowns.
         """
-        if self._backstory:
-            preview = self._backstory[:200] + ("..." if len(self._backstory) > 200 else "")
+        backstory = self._backstory.strip()
+        if backstory:
+            preview = backstory[:200] + ("..." if len(backstory) > 200 else "")
             backstory_summary = f"**Backstory:** {preview}"
         else:
             backstory_summary = "**Backstory:** _not written yet_"
 
         controls = card(
-            "## \N{SCROLL} Background",
             TextDisplay(
                 "Choose an alignment, the languages this character knows, and "
                 "write a backstory to bring them to life."
@@ -702,7 +692,8 @@ class CharacterCreatorView(WizardLayoutView):
         )
 
         async def on_submitted(modal_interaction, values):
-            self._backstory = (backstory_input.value or "").strip()
+            # Kept as typed, so the Edit modal's prefill always fits its min_length.
+            self._backstory = backstory_input.value or ""
             self._origin = origin_input.value or ""
             self._tools = list(tools_input.values or [])
             self._haunted = bool(haunted_input.value)
@@ -732,7 +723,7 @@ class CharacterCreatorView(WizardLayoutView):
         await self.refresh_content()
 
     async def validate_background(self):
-        if len(self._backstory) < 20:
+        if len(self._backstory.strip()) < 20:
             return False, "Write at least 20 characters of backstory before continuing."
         if not self._alignment:
             return False, "Choose an alignment before continuing."
@@ -752,7 +743,6 @@ class CharacterCreatorView(WizardLayoutView):
         return [
             self._build_sheet_preview(),
             card(
-                "## \N{SPARKLES} Heroic Destiny",
                 TextDisplay(
                     f"A prophecy has marked **{self._name}** for greatness. "
                     "When the campaign begins, the DM will consult the "
@@ -771,12 +761,11 @@ class CharacterCreatorView(WizardLayoutView):
         The preview already shows the assembled stats, so review adds the
         full backstory (which the preview truncates) and the finish prompt.
         """
-        backstory = self._backstory
+        backstory = self._backstory.strip()
         if len(backstory) > 600:
             backstory = backstory[:597] + "..."
 
         detail = card(
-            "## \N{WHITE HEAVY CHECK MARK} Review",
             TextDisplay(f"**Backstory**\n> {backstory}"),
             divider(),
             TextDisplay(
@@ -839,7 +828,7 @@ class V2WizardExample(commands.Cog, name="v2_wizard_example"):
     async def v2wizard(self, context: Context) -> None:
         """Open the character creator wizard.
 
-        The steps lead from identity through class, abilities, and background
+        The steps lead from identity through class, attributes, and background
         to a final review card. A live character-sheet preview fills in as
         the flow progresses, and the finish button posts the completed sheet
         back to the invoking user.

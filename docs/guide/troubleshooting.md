@@ -1,0 +1,212 @@
+# Troubleshooting
+
+Find what you saw: something on Discord, a line in the bot's log, or an exception in your code. Each entry says
+what causes it and links the page that explains it in full. The library's quieter lines, such as a dropped click,
+log at `DEBUG`, which [`setup_logging(level="DEBUG")`](../api/utilities.md#logging) shows.
+
+## On Discord { #on-discord }
+
+### "*Your bot* didn't respond in time" { #this-interaction-failed }
+
+Discord shows this in red under the message, with your bot's name, when nothing answers a click within 3 seconds.
+Older versions of Discord said "This interaction failed". CascadeUI answers every click for you: a quick
+callback's redraw is the answer, and a callback still running at 2.5 seconds has its click acknowledged.
+
+![A quick callback's refresh() answers the click in one request. A slow callback is acknowledged at 2.5 seconds, before Discord's 3-second limit, and its edit follows](../assets/guide/views/responding/timeline.svg)
+
+When it still appears, the cause is one of these:
+
+- **`auto_defer = False`.** The 3 seconds belong to your callback, which has to answer. See
+  [Changing the Defaults](views/responding.md#changing-the-defaults).
+- **Code that blocks the event loop**, such as heavy computation or a synchronous database call, holds up the
+  2.5-second timer with everything else. Await the slow call, or set `ack_first = True`. See
+  [Timing Settings](performance.md#timing-and-concurrency-knobs).
+- **Many clicks queued on one view.** Each waits its turn, and an acknowledgement that reaches Discord late
+  still fails, although the callback runs. See the notes under
+  [Changing the Defaults](views/responding.md#changing-the-defaults).
+- **A slow Discord.** When Discord is slow to accept the answer itself, no setting helps. See
+  [When the Answer Is Slow Too](known-limitations.md#when-the-answer-is-slow-too).
+- **A panel nothing runs anymore.** A panel sent before the bot restarted has no view behind it unless it is
+  [persistent](persistence/panels.md): discord.py drops the click, and nothing answers. A private panel whose view
+  closed after its [15 minutes](views/ephemeral.md#ephemeral-editability-expires-after-15-minutes) keeps buttons
+  that fail the same way.
+- **A dynamic button that cannot be rebuilt from its id**, such as one with letters in a group named for an id.
+  discord.py logs the error. See [Template Rules](persistence/dynamic-buttons.md#template-rules).
+
+### A Click That Does Nothing { #a-click-that-does-nothing }
+
+The library answered the click without running its callback, and logged why at `DEBUG`:
+
+```text
+Dropped a click on FleetPanel ('fleet_place'): the view has closed
+```
+
+The click was a second click while the person's first was still running
+([Double Clicks](views/responding.md#double-clicks)), it was sent from an older screen for a control the view has
+since disabled or removed, or the view had closed. A counter that misses quick clicks needs
+`allow_double_click=True`.
+[Where to Look](devtools.md#debugging-tips) shows how to follow a click further.
+
+### "You cannot interact with this." { #you-cannot-interact-with-this }
+
+The panel answers only its owner ([`owner_only`](../api/views.md#shared-class-attributes), on by default) or the people in [`allowed_users`](../api/views.md#shared-class-attributes). Set
+`owner_only = False` to open it to everyone, or list who may click. See [Who May Click](views/access.md#who-may-click),
+and [Changing the Refusal](views/access.md#changing-the-refusal) for other words.
+
+### "This session is full." { #this-session-is-full }
+
+The owner and the players already joined fill [`participant_limit`](../api/views.md#shared-class-attributes). See
+[Capping the Number of Players](views/access.md#capping-the-number-of-players).
+
+### "You already have one of these open. Close it first." { #you-already-have-one-of-these-open }
+
+The view's [`instance_limit`](../api/views.md#shared-class-attributes) refused a new panel: under `instance_policy = "reject"`, or under `"replace"` when the
+panels filling the count are not this person's to replace. The words follow the limit and its scope, such as
+"One of these is already open in this server." See
+[When the Limit Is Reached](views/instances.md#instance-policy).
+
+### The Old Panel Disappeared { #the-old-panel-disappeared }
+
+A view with an `instance_limit` and the default `instance_policy = "replace"` closes the person's oldest panel to
+make room, and the default `replace_policy = "delete"` deletes its message. `"disable"` leaves it in place, closed.
+See [When the Limit Is Reached](views/instances.md#instance-policy).
+
+### "Something went wrong" { #something-went-wrong }
+
+A private red card with this title, reading "An unexpected error occurred while processing your interaction.",
+means the callback raised. The log holds the traceback at `ERROR`, starting `Error in <item> of view <Class>:`.
+See [When a Callback Raises](views/lifecycle.md#when-a-callback-raises).
+
+### The Buttons Turned Grey { #the-buttons-turned-grey }
+
+The view closed. By default it times out 180 seconds after its last click or edit. Set a longer [`timeout`](../api/views.md#timeout), or
+`timeout=None`. See [Timeout](views/lifecycle.md#timeout) and
+[What a Closed Panel Looks Like](views/lifecycle.md#what-a-closed-panel-looks-like).
+
+### Only a Continue Button { #only-a-continue-button }
+
+A private panel meant to outlast Discord's 15-minute limit is replaced by a Continue button once 13.5 minutes
+pass without a click, and a click brings the panel back on the same message. See
+[The Continue Button](views/ephemeral.md#auto-refresh-for-long-lived-ephemerals).
+
+### "This session has ended." { #this-session-has-ended }
+
+A modal was submitted, or a `with_confirmation` Yes clicked, after the view that opened it closed. A submission
+still ran: see [When the View Closes First](components/modals.md#when-the-view-closes-first).
+
+### "Could not refresh this view. Try again, or reopen it from the original command." { #could-not-refresh-this-view }
+
+The panel did not come back at a Continue: `on_load()` or its redraw raised (the log holds the error), or
+Discord refused the edit. The Continue button stays, so clicking it again tries again. See
+[When the Continue Fails](views/ephemeral.md#handling-refresh-failures-on_reopen_failure).
+
+### "This form is no longer open. Please open it again." { #this-form-is-no-longer-open }
+
+A modal opened for one person was submitted by someone else, which modals sharing a fixed `custom_id` allow. See
+[Modals and Inputs](components/modals.md#less-common-cases).
+
+### Buttons Stop Working After a Restart { #buttons-stop-working-after-a-restart }
+
+Only a persistent panel comes back. A click on any other panel sent before the restart fails with "*your bot*
+didn't respond in time". For a persistent panel that still does not answer, check that:
+
+- persistence is installed with `bot=` in `setup_hook` ([Setup](persistence/setup.md#setup))
+- every control has a `custom_id` ([Requirements](persistence/panels.md#requirements))
+- the cog defining the panel's class loads before [`setup_middleware()`](../api/store.md#setup_middleware), or
+  [`get_store().persistence_manager.reattach()`](../api/persistence.md#reattach) runs after it loads
+  ([Panels Loaded Later](persistence/panels.md#re-driving-reattach-after-a-runtime-cog-load))
+
+`/cascadeui unreachable` lists the panels whose message could not be reached ([Where to Look](devtools.md#debugging-tips)).
+
+### An Image Does Not Show { #an-image-does-not-show }
+
+A panel names an upload as `attachment://<name>`, and the file has to travel with every send and edit that names
+it. Discord refuses a request whose components name a missing file, and an embed image naming one shows nothing.
+Return the files from [`get_files()`](../api/views.md#get_files) and every request the library makes carries them. See
+[Uploading a File](components/files.md#uploading-a-file)
+and [Files the View Supplies](components/files.md#files-the-view-supplies).
+
+### The Panel Updates a Moment Late { #the-panel-updates-late }
+
+Discord was slow to accept the redraw, and the library sent it again once the click was acknowledged. See
+[A Click Updates Late](known-limitations.md#fast-path-stall-under-discord-edit-latency).
+
+### A Command Does Not Appear { #a-command-does-not-appear }
+
+A slash command reaches Discord through `await bot.tree.sync()`, as in
+[The Whole File](../learn/first-panel.md#the-whole-file). A typed `!` command needs the message content intent:
+`intents.message_content = True`, with the intent switched on in the Discord Developer Portal
+([Send It From a Command](../learn/first-panel.md#send-it-from-a-command)).
+
+## In the Log { #in-the-log }
+
+### `Dropped a click on ...` { #dropped-a-click-on }
+
+`DEBUG`. See [A Click That Does Nothing](#a-click-that-does-nothing).
+
+### `No reducer found for action type ...` { #no-reducer-found }
+
+`WARNING`. An action was dispatched that no reducer handles and nothing listens for, most often a misspelled
+type. See [Action History](state/store.md#action-history).
+
+### `Overwriting existing reducer for action type ...` { #overwriting-existing-reducer }
+
+`WARNING`. A second [`@cascade_reducer`](../api/store.md#cascade_reducer) for the same type replaced the first. See
+[Custom Reducers](state/store.md#custom-reducers).
+
+### `Acting-view fast path exceeded ...` { #acting-view-fast-path-exceeded }
+
+`INFO`. See [The Panel Updates a Moment Late](#the-panel-updates-late) and
+[Watching for It](known-limitations.md#watching-for-stalls).
+
+### `... attachment reference(s) have no matching discord.File in this send` { #attachment-references-without-a-file }
+
+`WARNING`. See [An Image Does Not Show](#an-image-does-not-show).
+
+### `Error in <item> of view <Class>: ...` { #error-in-item-of-view }
+
+`ERROR`, with the traceback. See ["Something went wrong"](#something-went-wrong).
+
+## In Your Code { #in-your-code }
+
+### `TypeError` or `ValueError` When a Class Is Defined { #when-a-class-is-defined }
+
+A class attribute or argument holds a value the library refuses, such as a misspelled [`instance_policy`](../api/views.md#shared-class-attributes). The
+message names the class, the attribute, and the fix. See [Wrong Input](../api/errors.md#wrong-input).
+
+### `ValueError` at `send()` or `refresh()` { #valueerror-at-send }
+
+The panel's component tree breaks one of Discord's rules, and the library refused it before anything was sent. The
+message names the component and the fix. See [When a Tree Is Refused](components/layout-rules.md#when-a-tree-is-refused).
+
+### `RuntimeError` From a Call { #runtimeerror-from-a-call }
+
+A call was made where it cannot run, such as [`reload()`](../api/views.md#reload) from the view's own [`on_load()`](../api/views.md#on_load). The message names the call
+and the fix. See [Calls From the Wrong Place](../api/errors.md#wrong-place).
+
+### `RuntimeError: ... needs UndoMiddleware` { #needs-undomiddleware }
+
+[`undo()`](../api/views.md#undo) or [`redo()`](../api/views.md#undo) ran with no [`UndoMiddleware`](../api/store.md#undomiddleware) installed. Install it in `setup_hook` with
+`await setup_middleware(UndoMiddleware())`. See [Undo Middleware](state/undo.md#undo-middleware).
+
+### `InstanceLimitError` { #instancelimiterror }
+
+An instance limit refused a view that has no interaction or command to answer, such as one sent to a channel, or
+an [`on_instance_limit()`](../api/views.md#on_instance_limit) override raised it. A view with either replies to the person instead, and [`send()`](../api/views.md#send) returns
+`None`. See [`InstanceLimitError`](../api/errors.md#instancelimiterror).
+
+### `PersistenceInitError` { #persistenceiniterror }
+
+Persistence could not start, for example with `aiosqlite` missing (`pip install "pycascadeui[sqlite]"`). See
+[Persistence Errors](../api/errors.md#persistence-errors).
+
+### `discord.HTTPException` 400 { #discord-httpexception-400 }
+
+Discord refused something no check catches first, and the error names the field. The rows of
+[Discord Limits](../api/discord-limits.md) marked "Discord" are those limits.
+
+## Related
+
+- [DevTools](devtools.md): the commands that look further
+- [Known Limitations](known-limitations.md): what the library cannot change
+- [Reference: Errors](../api/errors.md): every exception the library raises

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 3.x     | Yes       |
-| < 3.0   | No        |
+| 4.x     | Yes       |
+| < 4.0   | No        |
 
 Only the latest release receives security fixes. Upgrade to the current
 version before reporting.
@@ -43,10 +43,11 @@ Security concerns most likely involve:
   forgery, or action-type collisions in user-registered reducers.
 - **Persistence boundaries.** CascadeUI partitions persisted data across
   two namespaces: `registry` (view reattachment metadata) and `application`
-  (app state, with scoped user/guild data riding under it). Nothing persists
-  by default - views opt in per-slot via `persistent_slots`. A vulnerability
-  here would involve data crossing a scope boundary it should not cross
-  (e.g. one user reading another user's scoped state).
+  (app state, with scoped per-user and per-guild data stored under it).
+  Nothing persists by default: a view opts in slot by slot through
+  `persistent_slots`. A vulnerability here would involve data crossing a
+  scope boundary it should not cross, such as one user reading another
+  user's scoped state.
 - **Persistence backends** exposed without access controls.
   `InMemoryBackend` is process-local and `SQLiteBackend` writes to a local
   file, so both inherit the host's filesystem boundary. `PostgresBackend`
@@ -59,9 +60,9 @@ Security concerns most likely involve:
   implementing the `PersistenceBackend` Protocol are outside the library's
   trust boundary: report issues in shipped backends, and issues in
   third-party backends to those projects.
-- **Information leakage** through ephemeral message handling, including
-  token-refresh handoffs, `_reopen_ephemeral` factories, and the
-  armed-refresh-view freeze window.
+- **Information leakage** through ephemeral message handling, including the
+  Continue button that keeps a private panel usable past Discord's 15-minute
+  limit, and the time a panel shows only that button.
 - **Access-control bypass** in `owner_only`, `allowed_users`,
   `interaction_check`, or the participant-registration path.
 

@@ -1,7 +1,7 @@
 """Tests for auto_refresh_ephemeral: button arming, emoji validation, and
 session-limit replace behavior on ephemeral views.
 
-Covers the v2.2.0 fixes:
+Covers:
 - Default refresh_button_emoji is a valid Discord button emoji
 - _arm_refresh_button retries without the emoji if Discord rejects it (50035)
 - Replace-policy session limiting deletes old ephemeral messages instead of
@@ -10,6 +10,7 @@ Covers the v2.2.0 fixes:
 
 import asyncio
 import contextlib
+import datetime
 import importlib
 import logging
 import sys
@@ -87,15 +88,19 @@ async def _tab():
 
 
 class TestRefreshButtonHook:
-    """build_refresh_button() builds the Continue button; the guide taught the
-    private _build_refresh_button(), which keeps working with a warning."""
+    """build_refresh_button() builds the Continue button. The private
+    _build_refresh_button() the guide once taught warned through 3.14.x and is
+    gone; the arming calls only the public name, so a class still defining the
+    old one is refused rather than left with an override that never runs."""
 
     @staticmethod
     async def _armed_labels(view):
         view._message = MagicMock()
         view._message.edit = AsyncMock()
         await view._arm_refresh_button()
-        return [c.label for c in view.walk_children() if isinstance(c, Button)]
+        # The armed panel keeps its content with the controls disabled, so the
+        # button the person can press is the one enabled.
+        return [c.label for c in view.walk_children() if isinstance(c, Button) and not c.disabled]
 
     async def test_an_override_builds_the_armed_button(self):
         # The new name raises no DeprecationWarning, at definition or when armed.
@@ -114,14 +119,33 @@ class TestRefreshButtonHook:
 
         assert labels == ["Keep going"]
 
-    @pytest.mark.parametrize("base_name", ["StatefulLayoutView", "TabLayoutView"])
-    async def test_an_override_of_the_old_name_still_builds_it_and_warns(self, base_name):
+    @pytest.mark.parametrize(
+        "base_name", ["StatefulView", "StatefulLayoutView", "TabLayoutView", "PaginatedView"]
+    )
+    def test_a_subclass_that_overrides_neither_name_draws_no_warning(self, base_name):
+        """The library's own definitions of the renamed methods are not overrides,
+        whichever mixin holds them."""
         import cascadeui
 
         base = getattr(cascadeui, base_name)
-        kwargs = {"tabs": {"A": _tab}} if base_name == "TabLayoutView" else {}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
 
-        with pytest.warns(DeprecationWarning, match="rename it build_refresh_button") as caught:
+            class _Plain(base):
+                pass
+
+    def test_the_old_name_is_gone(self):
+        assert not hasattr(StatefulLayoutView, "_build_refresh_button")
+
+    @pytest.mark.parametrize("base_name", ["StatefulView", "StatefulLayoutView", "TabLayoutView"])
+    def test_a_view_overriding_the_old_name_is_refused(self, base_name):
+        import cascadeui
+
+        base = getattr(cascadeui, base_name)
+        with pytest.raises(
+            TypeError,
+            match=r"(?s)_Legacy defines _build_refresh_button\(\).*rename it build_refresh",
+        ):
 
             class _Legacy(base):
                 auto_refresh_ephemeral = True
@@ -129,31 +153,19 @@ class TestRefreshButtonHook:
                 def _build_refresh_button(self):
                     return StatefulButton(label="Legacy", callback=self._reopen_ephemeral)
 
-        # Attributed to the module defining the class, which is what Python's
-        # default filters decide by; a tab view's own class hook calls the
-        # one that warns, so a fixed stacklevel would name library code there.
-        assert caught[0].filename == __file__
-        view = _Legacy(interaction=_make_interaction(), **kwargs)
-        assert await self._armed_labels(view) == ["Legacy"]
+    def test_an_old_name_on_a_plain_mixin_is_refused_naming_the_mixin(self):
+        class _ContinueMixin:
+            def _build_refresh_button(self):
+                return StatefulButton(label="Resume", callback=self._reopen_ephemeral)
 
-    async def test_super_of_the_old_name_returns_the_default_button(self):
-        with pytest.warns(DeprecationWarning):
+        with pytest.raises(TypeError, match=r"_ContinueMixin defines _build_refresh_button"):
 
-            class _Legacy(StatefulLayoutView):
+            class _View(_ContinueMixin, StatefulLayoutView):
                 auto_refresh_ephemeral = True
 
-                def _build_refresh_button(self):
-                    button = super()._build_refresh_button()
-                    button.label = f"{button.label}!"
-                    return button
-
-        with pytest.warns(DeprecationWarning, match="call build_refresh_button"):
-            labels = await self._armed_labels(_Legacy(interaction=_make_interaction()))
-
-        assert labels == [f"{StatefulLayoutView.refresh_button_label}!"]
-
-    async def test_a_class_defining_both_names_uses_the_new_one(self):
-        with pytest.warns(DeprecationWarning, match="is the one called"):
+    async def test_a_class_defining_both_names_keeps_the_old_one_as_its_own(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
 
             class _Both(StatefulLayoutView):
                 auto_refresh_ephemeral = True
@@ -165,41 +177,6 @@ class TestRefreshButtonHook:
                     return StatefulButton(label="Old", callback=self._reopen_ephemeral)
 
         assert await self._armed_labels(_Both(interaction=_make_interaction())) == ["New"]
-
-    async def test_an_old_name_override_on_a_plain_mixin_is_used(self):
-        """The mapping read only the new class's own body, so an override on a
-        mixin shared by V1 and V2 views was skipped: the default button went up,
-        with no warning, where the old name had always been honoured."""
-
-        class _ContinueMixin:
-            def _build_refresh_button(self):
-                return StatefulButton(label="Resume", callback=self._reopen_ephemeral)
-
-        with pytest.warns(
-            DeprecationWarning, match="_ContinueMixin overrides _build_refresh_button"
-        ):
-
-            class _View(_ContinueMixin, StatefulLayoutView):
-                auto_refresh_ephemeral = True
-
-        assert await self._armed_labels(_View(interaction=_make_interaction())) == ["Resume"]
-
-    async def test_a_subclass_of_a_mapped_view_does_not_warn_again(self):
-        with pytest.warns(DeprecationWarning):
-
-            class _Legacy(StatefulLayoutView):
-                auto_refresh_ephemeral = True
-
-                def _build_refresh_button(self):
-                    return StatefulButton(label="Legacy", callback=self._reopen_ephemeral)
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-
-            class _Child(_Legacy):
-                pass
-
-        assert await self._armed_labels(_Child(interaction=_make_interaction())) == ["Legacy"]
 
     async def test_an_override_that_raises_leaves_the_view_live_and_says_so(self, caplog):
         """The flag was set and the tree cleared before the button was built,
@@ -236,14 +213,18 @@ class TestRefreshButtonHook:
 
         class _View(StatefulLayoutView):
             auto_refresh_ephemeral = True
-            refresh_button_label = "x" * 89 if shape == "long_label" else "Continue"
 
             def build_ui(self):
                 self.clear_items()
                 self.add_item(TextDisplay("live"))
+                self.add_item(ActionRow(StatefulButton(label="go", custom_id="go")))
 
             def build_refresh_button(self):
                 button = super().build_refresh_button()
+                if shape == "long_label":
+                    # The attribute is refused when the class is defined, so a long
+                    # label reaches the arming only from an override.
+                    button.label = "x" * 89
                 return ActionRow(button) if shape == "row" else button
 
         view = _View(interaction=_make_interaction())
@@ -255,9 +236,17 @@ class TestRefreshButtonHook:
             await view._arm_refresh_button()
 
         assert view._refresh_armed is False
-        assert [c.content for c in view.children] == ["live"]
+        assert view.children[0].content == "live"
+        # The arming disables the panel's controls before the swap; a refused
+        # button gives them back enabled.
+        assert view.children[1].children[0].disabled is False
         view._message.edit.assert_not_awaited()
         assert any("not armed" in r.getMessage() for r in caplog.records)
+
+    def test_a_refresh_label_past_eighty_characters_is_refused_with_the_class(self):
+        """It was found only at the arming, 810 seconds into the panel's life."""
+        with pytest.raises(ValueError, match=r"refresh_button_label is 89 characters"):
+            type("_Long", (StatefulLayoutView,), {"refresh_button_label": "x" * 89})
 
     async def test_an_async_override_builds_the_armed_button(self):
         class _View(StatefulLayoutView):
@@ -279,8 +268,8 @@ class TestRefreshButtonHook:
                 [
                     "from cascadeui import StatefulLayoutView",
                     "class Panel(StatefulLayoutView):",
-                    "    def _build_refresh_button(self):",
-                    "        return super()._build_refresh_button()",
+                    "    def _freeze_components(self):",
+                    "        return super()._freeze_components()",
                     "",
                 ]
             )
@@ -474,23 +463,17 @@ class TestArmRefreshButton:
         assert view.children[0].content == "count 1"
         click.response.edit_message.assert_awaited_once()
 
-    async def test_the_emoji_retry_keeps_the_button_while_it_builds(self):
-        """The retry cleared the tree before its build awaited, so a render
-        in that window put the rejected button back and the retry then added
-        its own beside it."""
-        building = asyncio.Event()
-        gate = asyncio.Event()
+    async def test_the_emoji_retry_drops_only_the_emoji(self):
+        """The retry sends the button Discord refused without its emoji; it
+        builds no second button."""
 
         class _View(StatefulLayoutView):
             auto_refresh_ephemeral = True
             refresh_button_emoji = "\N{CLOCKWISE RIGHTWARDS AND LEFTWARDS OPEN CIRCLE ARROWS}"
             builds = 0
 
-            async def build_refresh_button(self):
+            def build_refresh_button(self):
                 self.builds += 1
-                if self.builds == 2:
-                    building.set()
-                    await gate.wait()
                 return super().build_refresh_button()
 
         view = _View()
@@ -499,24 +482,19 @@ class TestArmRefreshButton:
         sent = []
 
         async def edit(**kwargs):
-            emojis = [b.emoji for row in kwargs["view"].children for b in row.children]
-            sent.append(emojis)
-            if any(emojis):
+            buttons = [i for i in kwargs["view"].walk_children() if isinstance(i, Button)]
+            sent.append((list(kwargs["view"].children), [b.emoji for b in buttons]))
+            if any(b.emoji for b in buttons):
                 raise _make_emoji_error()
             return view._message
 
         view._message.edit = edit
-        arming = asyncio.create_task(view._arm_refresh_button())
-        await building.wait()
-        armed_tree = list(view.children)
-        with contextlib.suppress(discord.HTTPException):
-            await view.refresh()  # another task's render while the retry builds
-        gate.set()
-        await arming
+        await view._arm_refresh_button()
 
-        assert len(armed_tree) == 1
-        assert len(view.children) == 1
-        assert sent[-1] == [None]
+        children, emojis = sent[-1]
+        assert view.builds == 1
+        assert len(children) == 1 and isinstance(children[0], ActionRow)
+        assert emojis == [None]
 
     async def test_a_render_after_a_failed_arming_ships_the_continue_button(self):
         """The arming edit never landed, and a caller's render that could
@@ -546,6 +524,121 @@ class TestArmRefreshButton:
         labels = [b.label for row in shipped.children for b in getattr(row, "children", [])]
         assert labels == [view.refresh_button_label]
 
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    async def test_the_arming_replaces_the_panel_with_the_continue_button(self, version):
+        """The armed panel is the Continue button alone; the panel it replaced
+        waits for a send of the view to put it back."""
+        base = StatefulView if version == "v1" else StatefulLayoutView
+
+        class _View(base):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction())
+        go = StatefulButton(label="go", custom_id="go")
+        if version == "v1":
+            view.add_item(go)
+        else:
+            view.add_item(TextDisplay("panel"))
+            view.add_item(ActionRow(go))
+        panel = list(view.children)
+        view._message = MagicMock()
+        await arm(view)
+
+        buttons = [b for b in view.walk_children() if isinstance(b, Button)]
+        assert [b.label for b in buttons] == [view.refresh_button_label]
+        assert view._armed_from == panel
+
+    async def test_the_arming_disables_the_controls_before_its_edit_lands(self):
+        """A click arriving while the arming edit is on its way is dropped as a
+        click on a disabled control, not run for a render the armed view drops."""
+
+        class _View(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction())
+        go = StatefulButton(label="go", custom_id="go")
+        view.add_item(ActionRow(go))
+        view._message = MagicMock()
+        view.refresh = AsyncMock(return_value=RenderOutcome.DEFERRED)
+
+        await view._arm_refresh_button()
+
+        assert view._refresh_armed is True
+        assert go.disabled is True
+
+    async def test_a_view_sent_again_shows_its_own_panel(self):
+        """The send posted the lone Continue button on a message whose token
+        had just begun."""
+
+        class _View(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction())
+        go = StatefulButton(label="go", custom_id="go")
+        view.add_item(TextDisplay("panel"))
+        view.add_item(ActionRow(go))
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock(return_value=view._message)
+        view._message.delete = AsyncMock()
+        await arm(view)
+        view.interaction = _make_interaction()
+        await view.send()
+
+        posted = view.interaction.response.send_message.await_args.kwargs["view"]
+        buttons = [b for b in posted.walk_children() if isinstance(b, Button)]
+        assert [(b.label, b.disabled) for b in buttons] == [("go", False)]
+        assert view._refresh_armed is False
+
+    async def test_the_message_left_keeps_its_continue_button_frozen(self):
+        """The message a re-send leaves showed the Continue button; it was frozen
+        showing the panel the send had just put back for the new message."""
+
+        class _View(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction())
+        view.add_item(TextDisplay("panel"))
+        view.add_item(ActionRow(StatefulButton(label="go", custom_id="go")))
+        await view.send(ephemeral=True)
+        left = view._message
+        await arm(view)
+        again = _make_interaction()
+        posted = MagicMock(id=1234, channel=MagicMock(id=888))
+        posted.edit = AsyncMock(return_value=posted)
+        again.original_response = AsyncMock(return_value=posted)
+        view.interaction = again
+        left.edit.reset_mock()
+
+        await view.send(ephemeral=True)
+
+        await until(lambda: left.edit.await_count == 1)
+        frozen = left.edit.await_args.kwargs["view"]
+        buttons = [b for b in frozen.walk_children() if isinstance(b, Button)]
+        assert [(b.label, b.disabled) for b in buttons] == [(view.refresh_button_label, True)]
+        assert not [t for t in frozen.walk_children() if isinstance(t, TextDisplay)]
+
+    async def test_a_send_that_fails_leaves_the_panel_armed(self):
+        """The message the view stays on still shows the armed panel."""
+
+        class _View(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction())
+        go = StatefulButton(label="go", custom_id="go")
+        view.add_item(ActionRow(go))
+        await view.send(ephemeral=True)
+        await arm(view)
+        armed = list(view.children)
+        view.interaction = _make_interaction()
+        view.interaction.response.send_message.side_effect = _http_error(500)
+
+        with pytest.raises(discord.HTTPException):
+            await view.send()
+
+        assert view._refresh_armed is True
+        assert view.children == armed
+        assert go.disabled is True
+
     async def test_arm_retries_without_emoji_on_50035(self):
         """If Discord rejects the button emoji with error 50035, the
         library should retry the arm once without the emoji and succeed.
@@ -557,13 +650,22 @@ class TestArmRefreshButton:
 
         view = _View(interaction=_make_interaction())
         view._message = MagicMock()
-        # First edit raises the emoji rejection, second edit succeeds
-        view._message.edit = AsyncMock(side_effect=[_make_emoji_error(), None])
+        # Each edit passes the view itself, so the emoji each one carried is
+        # read when it is sent. The first edit raises the emoji rejection.
+        shipped = []
+
+        async def edit(*args, **kwargs):
+            buttons = [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+            shipped.append([str(b.emoji) if b.emoji else None for b in buttons])
+            if len(shipped) == 1:
+                raise _make_emoji_error()
+
+        view._message.edit = AsyncMock(side_effect=edit)
 
         await view._arm_refresh_button()
 
-        # Two edits means the retry path ran
         assert view._message.edit.await_count == 2
+        assert shipped == [["↻"], [None]]
 
     async def test_arm_does_not_retry_on_non_emoji_error(self):
         """A 50035 without 'emoji' in the message should NOT trigger the
@@ -632,6 +734,33 @@ class TestArmedViewFreeze:
         await view._handle_state_notification({}, {"type": "DEMO_ACTION"})
 
         view.on_state_changed.assert_not_awaited()
+
+    async def test_a_tree_whose_items_call_everything_equal_keeps_the_button(self):
+        """The guard compared the trees with ``==``, so an item whose ``__eq__``
+        always answers True passed for the Continue button and replaced it."""
+
+        class Loose(TextDisplay):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = object.__hash__
+
+        class _View(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction())
+        view.add_item(TextDisplay("panel"))
+        await view.send(ephemeral=True)
+        await arm(view)
+        armed = list(view._armed_children)
+
+        view._last_tree_digest = None
+        view.clear_items()
+        view.add_item(Loose("the caller's own tree"))
+        await view.refresh()
+
+        shipped = view._message.edit.await_args.kwargs["view"].children
+        assert len(shipped) == len(armed) and all(a is b for a, b in zip(shipped, armed))
 
     async def test_unarmed_view_still_runs_on_state_changed(self):
         """The guard must only fire when armed; normal flow is preserved."""
@@ -777,6 +906,9 @@ class TestExitPolicy:
         assert singular in InstanceLimitError("MyView", 1, **kwargs).default_message
         assert plural in InstanceLimitError("MyView", 3, **kwargs).default_message
 
+    def test_the_error_names_the_instance_limit(self):
+        assert str(InstanceLimitError("Board", 2)) == "Instance limit (2) reached for Board."
+
     async def test_explicit_argument_overrides_policy(self):
         """An explicit delete_message argument to exit() must override
         whatever exit_policy says.
@@ -811,7 +943,7 @@ class TestExitPolicy:
         response = MagicMock(status=404, reason="Not Found")
         view._message.delete = AsyncMock(side_effect=discord.NotFound(response, "Unknown Message"))
 
-        with caplog.at_level(logging.ERROR, logger="cascadeui.views.base"):
+        with caplog.at_level(logging.ERROR, logger="cascadeui.views._closing"):
             await view.exit()
 
         assert not any("Error cleaning up message" in record.message for record in caplog.records)
@@ -834,7 +966,7 @@ class TestExitPolicy:
             side_effect=discord.HTTPException(response, "Invalid Webhook Token")
         )
 
-        with caplog.at_level(logging.DEBUG, logger="cascadeui.views.base"):
+        with caplog.at_level(logging.DEBUG, logger="cascadeui.views._closing"):
             await view.exit()
 
         error_records = [
@@ -860,7 +992,7 @@ class TestExitPolicy:
             side_effect=discord.HTTPException(response, "Server error")
         )
 
-        with caplog.at_level(logging.ERROR, logger="cascadeui.views.base"):
+        with caplog.at_level(logging.ERROR, logger="cascadeui.views._closing"):
             await view.exit()
 
         assert any(
@@ -1115,21 +1247,97 @@ class TestOnInstanceLimit:
         interaction2.followup.send.assert_called_once()
         interaction2.response.send_message.assert_not_called()
 
+    @staticmethod
+    def _board(limit=1, message=None):
+        class _Board(StatefulView):
+            instance_limit = limit
+            instance_scope = "user"
+            instance_policy = "reject"
+            auto_register_participants = True
+            instance_limit_message = message
 
-# // ========================================( Track Child + Refresh Handoff )======================================== // #
+            def __init__(self, *args, players=(), **kwargs):
+                super().__init__(*args, **kwargs)
+                self.allowed_users = set(players)
+
+        return _Board
+
+    async def test_a_listed_player_refused_on_the_senders_interaction_is_named(self):
+        """A send registering the players it lists answers its sender: the
+        refused player is named, with mentions off, and the sender is not
+        told they are the one taking part."""
+        board = self._board()
+        await board(interaction=_make_interaction(user_id=2001), players={2001, 2002}).send()
+
+        sender = _make_interaction(user_id=2003)
+        result = await board(interaction=sender, players={2003, 2002}).send()
+
+        assert result is None
+        sender.response.send_message.assert_called_once()
+        call = sender.response.send_message.call_args
+        assert call.args == ("<@2002> is already taking part in one of these.",)
+        mentions = call.kwargs["allowed_mentions"]
+        assert (mentions.everyone, mentions.users, mentions.roles) == (False, False, False)
+
+    async def test_a_named_player_reads_the_limit_when_it_is_above_one(self):
+        board = self._board(limit=2)
+        for owner in (2001, 2004):
+            await board(interaction=_make_interaction(user_id=owner), players={owner, 2002}).send()
+
+        sender = _make_interaction(user_id=2003)
+        await board(interaction=sender, players={2003, 2002}).send()
+
+        assert sender.response.send_message.call_args.args == (
+            "<@2002> can only take part in 2 of these at once.",
+        )
+
+    async def test_a_player_refused_on_their_own_click_is_addressed(self):
+        board = self._board()
+        await board(interaction=_make_interaction(user_id=2001), players={2001, 2002}).send()
+        host = board(interaction=_make_interaction(user_id=2003))
+        await host.send()
+
+        joiner = _make_interaction(user_id=2002)
+        assert await host.register_participant(2002, interaction=joiner) is False
+
+        joiner.response.send_message.assert_called_once_with(
+            "You're already taking part in one of these.", ephemeral=True
+        )
+
+    async def test_the_bots_own_message_is_sent_as_written(self):
+        board = self._board(message="Someone here is busy.")
+        await board(interaction=_make_interaction(user_id=2001), players={2001, 2002}).send()
+
+        sender = _make_interaction(user_id=2003)
+        await board(interaction=sender, players={2003, 2002}).send()
+
+        sender.response.send_message.assert_called_once_with(
+            "Someone here is busy.", ephemeral=True
+        )
+
+    async def test_a_command_ctx_names_the_player_to_its_author(self):
+        board = self._board()
+        await board(interaction=_make_interaction(user_id=2001), players={2001, 2002}).send()
+
+        ctx = MagicMock()
+        ctx.author.id = 2003
+        ctx.guild.id = 200
+        ctx.interaction = None
+        ctx.send = AsyncMock()
+        await board(context=ctx, players={2003, 2002}).send()
+
+        ctx.send.assert_called_once()
+        call = ctx.send.call_args
+        assert call.args == ("<@2002> is already taking part in one of these.",)
+        assert call.kwargs["allowed_mentions"].users is False
 
 
-class TestAttachChildRefreshHandoff:
-    """Verify that auto_refresh_ephemeral migrates the tracked-child slot
-    from the old instance to the refreshed one.
+# // ========================================( Attached Views )======================================== // #
 
-    Without this transfer, a parent that called attach_child(old) would
-    still hold a reference to the (about-to-exit) old view after refresh,
-    and its _cleanup_attached_children pass would silently skip the new view --
-    leaving an orphan ephemeral after the parent ends. This was discovered
-    during a live Battleship rematch test where MyShipsView panels lingered
-    after the game finished, but only when both panels had been refreshed
-    past the original 15-minute token window.
+
+class TestAttachChildBookkeeping:
+    """``attach_child()`` records the parent on the child, and the parent's
+    cascade closes its attached views and clears that record.
     """
 
     def test_attach_child_sets_back_pointer(self):
@@ -1154,6 +1362,31 @@ class TestAttachChildRefreshHandoff:
 
         assert parent._attached_children.count(child) == 1
         assert child._attached_to is parent
+
+    async def test_children_their_class_calls_equal_are_each_attached_and_closed(self):
+        """attach_child and the cascade compared children with ``==``, so a
+        view class whose ``__eq__`` compares by value took a second child for
+        the first: it was never attached and outlived its parent."""
+
+        class _Card(StatefulLayoutView):
+            def __eq__(self, other):
+                return isinstance(other, _Card) and other.user_id == self.user_id
+
+            __hash__ = object.__hash__
+
+        parent = StatefulLayoutView(interaction=_make_interaction())
+        first = _Card(interaction=_make_interaction())
+        second = _Card(interaction=_make_interaction())
+        assert first == second
+        for child in (first, second):
+            child._message = MagicMock()
+            child._message.delete = AsyncMock()
+            parent.attach_child(child)
+
+        assert [id(c) for c in parent._attached_children] == [id(first), id(second)]
+        await parent._cleanup_attached_children()
+        assert first.is_finished() and second.is_finished()
+        assert first._attached_to is None and second._attached_to is None
 
     async def test_cleanup_attached_children_clears_back_pointer(self):
         """After cleanup, surviving children should have no dangling
@@ -1184,1732 +1417,691 @@ class TestAttachChildRefreshHandoff:
 
         assert parent._attached_children == []
 
-    async def test_reopen_migrates_tracked_child_slot(self):
-        """The headline regression: after _reopen_ephemeral runs, the
-        parent's tracked-child slot should hold the new view, not the
-        old one. Without the migration, _cleanup_attached_children silently
-        skips the new view because it was never tracked.
-        """
 
-        class _Refreshable(StatefulLayoutView):
+# // ========================================( Continue )======================================== // #
+
+
+def _continue_button(view):
+    """The Continue button on an armed view."""
+    return next(
+        item
+        for item in view.walk_children()
+        if isinstance(item, Button) and item.label == view.refresh_button_label
+    )
+
+
+def _texts(view):
+    return [item.content for item in view.walk_children() if isinstance(item, TextDisplay)]
+
+
+async def _armed(cls):
+    """Send ``cls`` privately for user 1, then arm its Continue button."""
+    view = cls(interaction=_make_interaction(user_id=1))
+    await view.send(ephemeral=True)
+    await arm(view)
+    return view
+
+
+class TestContinueResumesThePanel:
+    """The Continue button resumes the same view on the message it is on.
+
+    The click's own token reaches the message for fifteen minutes more, so
+    the panel comes back in place: no second message, no second view, and
+    nothing of the view's to carry anywhere.
+    """
+
+    async def test_the_continue_resumes_the_same_view_on_its_message(self):
+        loads = []
+
+        class _View(RenderableLayoutView):
             auto_refresh_ephemeral = True
 
-        parent = StatefulLayoutView(interaction=_make_interaction())
-        old_child = _Refreshable(interaction=_make_interaction())
-        old_child._message = MagicMock()
-        old_child._message.delete = AsyncMock()
-        old_child._message.edit = AsyncMock()
+            async def on_load(self):
+                loads.append(1)
 
-        parent.attach_child(old_child)
+        view = await _armed(_View)
+        message = view._message
+        loads.clear()
+        click = _make_interaction(user_id=1, message=message)
 
-        # build_reopen_view hands a pre-built replacement to the refresh
-        # path without exercising __init__ kwarg snapshotting.
-        new_child = _Refreshable(interaction=_make_interaction())
-        old_child.build_reopen_view = lambda interaction: new_child
+        try:
+            await view._scheduled_task(_continue_button(view), click)
 
-        # Mock send -- no working channel/webhook in test context.
-        new_child.send = AsyncMock()
-        # Mock self.exit so the old view's exit doesn't try to dispatch.
-        old_child.exit = AsyncMock()
+            assert view.current_view is view
+            assert not view.is_finished()
+            assert view._refresh_armed is False
+            assert view._message is message
+            assert loads == [1]
+            click.response.edit_message.assert_awaited_once()
+            assert click.response.edit_message.await_args.kwargs["view"] is view
+            click.response.send_message.assert_not_awaited()
+            assert _texts(view) == ["test content"]
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-        refresh_interaction = _make_interaction()
-        await old_child._reopen_ephemeral(refresh_interaction)
-
-        # The slot must now hold the new view, not the old one.
-        assert new_child in parent._attached_children
-        assert old_child not in parent._attached_children
-        assert new_child._attached_to is parent
-        assert old_child._attached_to is None
-
-    async def test_reopen_rebuilds_a_child_that_reads_its_parent_while_built(self):
-        """The kwargs path strips parent= with the other framework-managed
-        kwargs, so a child that read its parent in __init__ raised on every
-        Continue and the user got the reopen-failure message.
-        """
-
-        class _Parent(RenderableLayoutView):
-            ships = "fleet"
-
-        class _Child(StatefulLayoutView):
+    async def test_a_change_made_while_armed_shows_once_resumed(self):
+        class _View(StatefulLayoutView):
             auto_refresh_ephemeral = True
+            label = "before"
 
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self.label = self.parent.ships
+            def build_ui(self):
+                self.clear_items()
                 self.add_item(TextDisplay(self.label))
 
-        parent = _Parent(interaction=_make_interaction())
-        await parent.send()
-        child = _Child(interaction=_make_interaction(), parent=parent)
-        await child.send(ephemeral=True)
+        view = await _armed(_View)
+        view.label = "after"
+        click = _make_interaction(user_id=1, message=view._message)
+        shown = []
+        answered = click.response.edit_message.side_effect
 
-        await child._reopen_ephemeral(_make_interaction())
+        def record(*args, **kwargs):
+            shown.append(_texts(kwargs["view"]))
+            answered(*args, **kwargs)
 
-        assert child._torn_down(), "the reopen went through"
-        (replacement,) = parent._attached_children
-        assert isinstance(replacement, _Child) and replacement is not child
-        assert replacement.label == "fleet"
-        assert replacement.parent is parent
+        click.response.edit_message.side_effect = record
 
-    async def test_reopen_under_a_closed_parent_still_continues(self):
-        """A parent stopped without closing its children leaves the child
-        live. Handing that parent to the replacement made its send close the
-        replacement straight away, and the old panel stayed on a Continue
-        button that could never go anywhere.
-        """
+        try:
+            await view._scheduled_task(_continue_button(view), click)
 
-        class _Child(StatefulLayoutView):
+            assert shown == [["after"]]
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_failing_load_keeps_the_continue_button_and_says_so(self, caplog):
+        failures = []
+
+        class _View(RenderableLayoutView):
             auto_refresh_ephemeral = True
+            broken = False
 
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self.add_item(TextDisplay("fleet"))
-
-        parent = RenderableLayoutView(interaction=_make_interaction())
-        await parent.send()
-        child = _Child(interaction=_make_interaction(), parent=parent)
-        await child.send(ephemeral=True)
-        parent.stop()
-
-        await child._reopen_ephemeral(_make_interaction())
-
-        assert child._torn_down(), "the reopen went through"
-        replacements = [
-            v
-            for v in child.state_store._active_views.values()
-            if type(v) is _Child and v is not child
-        ]
-        assert len(replacements) == 1 and not replacements[0]._torn_down()
-
-    async def test_reopen_skips_migration_when_parent_finished(self):
-        """If the parent already exited while the child was waiting on
-        a refresh click, the migration should silently no-op rather than
-        re-adding the child to a dead parent's list.
-        """
-
-        class _Refreshable(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-
-        parent = StatefulLayoutView(interaction=_make_interaction())
-        old_child = _Refreshable(interaction=_make_interaction())
-        old_child._message = MagicMock()
-        old_child._message.delete = AsyncMock()
-
-        parent.attach_child(old_child)
-        parent.stop()  # parent ends before child refresh fires
-
-        new_child = _Refreshable(interaction=_make_interaction())
-        old_child.build_reopen_view = lambda interaction: new_child
-        new_child.send = AsyncMock()
-        old_child.exit = AsyncMock()
-
-        refresh_interaction = _make_interaction()
-        await old_child._reopen_ephemeral(refresh_interaction)
-
-        # Parent's list is untouched (cleanup will run on its own exit
-        # path), but the back-pointer is cleared so the new child
-        # doesn't think it's still parented.
-        assert new_child._attached_to is None
-        assert new_child not in parent._attached_children
-
-    async def test_reopen_reparents_own_children_instead_of_deleting(self):
-        """The reopening view's OWN attached children survive the handoff.
-
-        exit() at the end of _reopen_ephemeral cascades into
-        _cleanup_attached_children, which exits every still-tracked child
-        with delete_message=True. Children must be re-parented onto the
-        replacement first so the exit cascade finds nothing to delete.
-        """
-
-        class _Refreshable(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-
-        old_parent = _Refreshable(interaction=_make_interaction())
-        old_parent._message = MagicMock()
-        old_parent._message.delete = AsyncMock()
-        old_parent._message.edit = AsyncMock()
-
-        child = StatefulLayoutView(interaction=_make_interaction())
-        old_parent.attach_child(child)
-
-        new_parent = _Refreshable(interaction=_make_interaction())
-        old_parent.build_reopen_view = lambda interaction: new_parent
-        new_parent.send = AsyncMock()
-
-        # exit() runs for real so the cascade is exercised; only the
-        # child's exit is spied to prove it never fires.
-        with patch.object(child, "exit", new=AsyncMock()) as child_exit:
-            await old_parent._reopen_ephemeral(_make_interaction())
-            child_exit.assert_not_awaited()
-
-        assert child in new_parent._attached_children
-        assert child._attached_to is new_parent
-        assert old_parent._attached_children == []
-
-
-# // ========================================( on_reopen_failure Hook )======================================== // #
-
-
-class TestOnReopenFailure:
-    """Verify that the on_reopen_failure hook fires when _reopen_ephemeral
-    cannot construct a replacement view, and that the default implementation
-    sends the class-level reopen_failure_message as an ephemeral.
-    """
-
-    async def test_factory_error_sends_reopen_failure_message(self):
-        """When the reopen factory raises, the default on_reopen_failure
-        should send reopen_failure_message as an ephemeral.
-        """
-
-        class _View(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-
-        view = _View(interaction=_make_interaction())
-        view._message = MagicMock()
-        view._message.delete = AsyncMock()
-        view.build_reopen_view = lambda interaction: (_ for _ in ()).throw(RuntimeError("boom"))
-
-        refresh_interaction = _make_interaction()
-        await view._reopen_ephemeral(refresh_interaction)
-
-        refresh_interaction.response.send_message.assert_called_once_with(
-            view.reopen_failure_message, ephemeral=True
-        )
-
-    async def test_factory_none_sends_session_ended(self):
-        """When the reopen factory returns None, the default
-        on_reopen_failure should send "This session has ended." and
-        call exit().
-        """
-
-        class _View(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-
-        view = _View(interaction=_make_interaction())
-        view._message = MagicMock()
-        view._message.delete = AsyncMock()
-        view.build_reopen_view = lambda interaction: None
-        view.exit = AsyncMock()
-
-        refresh_interaction = _make_interaction()
-        await view._reopen_ephemeral(refresh_interaction)
-
-        refresh_interaction.response.send_message.assert_called_once_with(
-            "This session has ended.", ephemeral=True
-        )
-        view.exit.assert_awaited_once()
-
-    async def test_factory_none_runs_on_session_ended(self):
-        seen = []
-
-        class _View(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-
-            async def on_session_ended(self, interaction):
-                seen.append(interaction)
-
-        view = _View(interaction=_make_interaction())
-        view._message = MagicMock()
-        view._message.delete = AsyncMock()
-        view.build_reopen_view = lambda interaction: None
-        view.exit = AsyncMock()
-
-        refresh_interaction = _make_interaction()
-        await view._reopen_ephemeral(refresh_interaction)
-
-        assert seen == [refresh_interaction]
-        refresh_interaction.response.send_message.assert_not_called()
-        view.exit.assert_awaited_once()
-
-    async def test_factory_none_with_no_session_ended_message_sends_nothing(self):
-        class _View(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-            session_ended_message = None
-
-        view = _View(interaction=_make_interaction())
-        view._message = MagicMock()
-        view._message.delete = AsyncMock()
-        view.build_reopen_view = lambda interaction: None
-        view.exit = AsyncMock()
-
-        refresh_interaction = _make_interaction()
-        await view._reopen_ephemeral(refresh_interaction)
-
-        refresh_interaction.response.send_message.assert_not_called()
-        refresh_interaction.followup.send.assert_not_called()
-        view.exit.assert_awaited_once()
-
-    async def test_custom_message_attribute(self):
-        """A subclass that overrides reopen_failure_message should see
-        the custom text in the ephemeral response.
-        """
-
-        class _View(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-            reopen_failure_message = "Oops, try /settings again."
-
-        view = _View(interaction=_make_interaction())
-        view._message = MagicMock()
-        view._message.delete = AsyncMock()
-        view.build_reopen_view = lambda interaction: (_ for _ in ()).throw(RuntimeError("boom"))
-
-        refresh_interaction = _make_interaction()
-        await view._reopen_ephemeral(refresh_interaction)
-
-        refresh_interaction.response.send_message.assert_called_once_with(
-            "Oops, try /settings again.", ephemeral=True
-        )
-
-    async def test_hook_override_replaces_default(self):
-        """A subclass that overrides on_reopen_failure should have its
-        custom logic invoked instead of the default ephemeral send.
-        """
-        captured: list = []
-
-        class _View(StatefulLayoutView):
-            auto_refresh_ephemeral = True
+            async def on_load(self):
+                if self.broken:
+                    raise RuntimeError("database down")
 
             async def on_reopen_failure(self, interaction, error=None):
-                captured.append(("factory_error" if error else "session_ended", str(error)))
+                failures.append(error)
+                await super().on_reopen_failure(interaction, error)
 
-        view = _View(interaction=_make_interaction())
-        view._message = MagicMock()
-        view._message.delete = AsyncMock()
-        view.build_reopen_view = lambda interaction: (_ for _ in ()).throw(ValueError("test"))
+        view = await _armed(_View)
+        view.broken = True
+        armed = [id(item) for item in view.children]
+        click = _make_interaction(user_id=1, message=view._message)
 
-        refresh_interaction = _make_interaction()
-        await view._reopen_ephemeral(refresh_interaction)
+        try:
+            with caplog.at_level(logging.ERROR, logger="cascadeui"):
+                await view._scheduled_task(_continue_button(view), click)
 
-        assert len(captured) == 1
-        assert captured[0][0] == "factory_error"
-        # The default send_message should NOT have been called
-        refresh_interaction.response.send_message.assert_not_called()
+            assert view._refresh_armed is True
+            assert [id(item) for item in view.children] == armed
+            assert [str(error) for error in failures] == ["database down"]
+            click.response.edit_message.assert_not_awaited()
+            click.response.send_message.assert_awaited_once()
+            reply = click.response.send_message.await_args
+            assert view.reopen_failure_message in str(reply)
+            assert reply.kwargs.get("ephemeral") is True
+            assert "could not resume its panel" in caplog.text
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-    async def test_a_refused_replacement_leaves_the_current_view_and_its_children(self):
-        # The replacement's send returned None; the old view exited anyway,
-        # after handing its children to a replacement that never went live.
-        refuse = [False]
-
-        class _View(RenderableLayoutView):
-            timeout = None
-
-            async def on_pre_send(self, interaction):
-                return not refuse[0]
-
-        view = _View(interaction=_make_interaction())
-        await view.send(ephemeral=True)
-        child = RenderableLayoutView(interaction=_make_interaction(), parent=view)
-        await child.send()
-        refuse[0] = True
-
-        await view._reopen_ephemeral(_make_interaction())
-
-        assert not view._torn_down()
-        assert child._attached_to is view
-        assert not view._reopen_in_flight
-
-    async def test_a_second_continue_during_a_reopen_is_logged(self, caplog):
-        caplog.set_level(logging.DEBUG, logger="cascadeui")
-        gate = asyncio.Event()
+    async def test_a_render_discord_refuses_keeps_the_continue_button_and_says_so(self):
+        """The person is told, where the old Continue logged and left them
+        pressing a button that did nothing."""
 
         class _View(RenderableLayoutView):
-            timeout = None
+            auto_refresh_ephemeral = True
 
-            async def build_reopen_view(self, interaction):
-                await gate.wait()
-                return _View(interaction=interaction)
-
-        view = _View(interaction=_make_interaction())
-        await view.send(ephemeral=True)
-        first = asyncio.create_task(view._reopen_ephemeral(_make_interaction()))
-        await asyncio.sleep(0)
-        second = _make_interaction()
-        second.data = {"custom_id": "refresh"}
-
-        await view._reopen_ephemeral(second)
-
-        second.response.defer.assert_awaited_once()
-        assert any(
-            "Dropped a click" in r.getMessage() and "'refresh'" in r.getMessage()
-            for r in caplog.records
-            if r.name.startswith("cascadeui")
+        view = await _armed(_View)
+        click = _make_interaction(user_id=1, message=view._message)
+        click.response.edit_message = AsyncMock(
+            side_effect=discord.HTTPException(
+                MagicMock(status=400), {"code": 50035, "message": "Invalid Form Body"}
+            )
         )
-        gate.set()
-        await asyncio.wait_for(first, 5)
 
+        try:
+            await view._scheduled_task(_continue_button(view), click)
 
-# // ========================================( Reopen Carries Identity )======================================== // #
+            assert view._refresh_armed is True
+            click.response.send_message.assert_awaited_once()
+            assert view.reopen_failure_message in str(click.response.send_message.await_args)
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
+    async def test_a_resume_no_token_reaches_keeps_the_continue_button_and_says_so(self, caplog):
+        """The click's own answer failed and the send's token has expired, so
+        nothing put the panel back on screen."""
 
-class TestReopenCarriesIdentity:
-    """A reopened ephemeral carries the navigation identity forward.
-
-    Since the arm deadline rides the navigation chain, the view that reopens
-    can be a mid-chain sub-view, not just a fresh root. _reopen_ephemeral must
-    hand off the post-construction selection, nav stack, root-class accounting,
-    reopen factory, undo/redo timeline, and the Back button, or the replacement
-    comes back as a stateless root.
-    """
-
-    async def test_reopen_applies_nav_state_stack_and_root(self):
-        """Post-construction selection, _nav_stack, and _instance_root_class
-        transfer to the replacement before send() runs on_load.
-        """
-
-        class _NavCarry(StatefulLayoutView):
+        class _View(RenderableLayoutView):
             auto_refresh_ephemeral = True
 
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self._sel = "default"
+        view = await _armed(_View)
+        view._message.edit = AsyncMock(
+            side_effect=discord.HTTPException(MagicMock(status=401), "Invalid Webhook Token")
+        )
+        click = _make_interaction(user_id=1, message=view._message)
+        click.response.edit_message = AsyncMock(
+            side_effect=discord.HTTPException(MagicMock(status=500), "Internal Server Error")
+        )
 
-            def get_nav_state(self):
-                return {"sel": self._sel}
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                await view._scheduled_task(_continue_button(view), click)
 
-            def restore_nav_state(self, state):
-                self._sel = state.get("sel", self._sel)
+            assert view._refresh_armed is True
+            assert "reached no token that still edits its message" in caplog.text
+            click.response.send_message.assert_awaited_once()
+            assert view.reopen_failure_message in str(click.response.send_message.await_args)
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-        entry = {"class_name": "Parent", "module": "m", "kwargs": {}, "view_state": {}}
-        old = _NavCarry(interaction=_make_interaction())
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-        old._sel = "chosen"
-        old._nav_stack = [entry]
-        old._instance_root_class = "RootView"
-        old._instance_root_scope = "user"
+    async def test_a_continue_built_from_a_plain_button_answers_the_click(self):
+        """A plain button binds no interaction for the render; the resume binds
+        it itself, so the click's own answer carries the panel."""
 
-        new = _NavCarry(interaction=_make_interaction())
-        old.build_reopen_view = lambda interaction: new
-        new.send = AsyncMock()
-        old.exit = AsyncMock()
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        assert new._sel == "chosen"
-        assert new._nav_stack == [entry]
-        assert new._instance_root_class == "RootView"
-        assert new._instance_root_scope == "user"
-
-    async def test_reopen_carries_session_for_continuity(self):
-        """The replacement rejoins the old view's session so shared_data
-        survives the token-cliff swap instead of resetting to a fresh one.
-        """
-
-        class _Refreshable(StatefulLayoutView):
+        class _View(RenderableLayoutView):
             auto_refresh_ephemeral = True
 
-        old = _Refreshable(interaction=_make_interaction())
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-        old.session_id = "session-continuity-1"
+            def build_refresh_button(self):
+                button = discord.ui.Button(label=self.refresh_button_label)
+                button.callback = self._reopen_ephemeral
+                return button
 
-        new = _Refreshable(interaction=_make_interaction())
-        old.build_reopen_view = lambda interaction: new
-        new.send = AsyncMock()
-        old.exit = AsyncMock()
+        view = await _armed(_View)
+        click = _make_interaction(user_id=1, message=view._message)
+        view._message.edit.reset_mock()
 
-        await old._reopen_ephemeral(_make_interaction())
+        try:
+            await view._scheduled_task(_continue_button(view), click)
 
-        assert new.session_id == "session-continuity-1"
+            assert view._refresh_armed is False
+            click.response.edit_message.assert_awaited_once()
+            view._message.edit.assert_not_awaited()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-    async def test_reopen_carries_participants(self):
-        """A multi-user ephemeral keeps its participants across the reopen."""
+    async def test_two_presses_resume_the_panel_once(self):
+        loads = []
 
-        class _Refreshable(StatefulLayoutView):
+        class _View(RenderableLayoutView):
             auto_refresh_ephemeral = True
 
-        old = _Refreshable(interaction=_make_interaction())
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-        old._participants.add(42)
-        old._participants.add(99)
+            async def on_load(self):
+                loads.append(1)
 
-        new = _Refreshable(interaction=_make_interaction())
-        old.build_reopen_view = lambda interaction: new
-        new.send = AsyncMock()
-        old.exit = AsyncMock()
+        view = await _armed(_View)
+        loads.clear()
+        first = _make_interaction(user_id=1, message=view._message)
+        second = _make_interaction(user_id=1, message=view._message)
 
-        await old._reopen_ephemeral(_make_interaction())
+        try:
+            await asyncio.gather(view._reopen_ephemeral(first), view._reopen_ephemeral(second))
 
-        assert 42 in new._participants
-        assert 99 in new._participants
+            # The second press finds the panel resumed: it runs no second resume.
+            assert loads == [1]
+            assert view._refresh_armed is False
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-    async def test_an_overridden_build_reopen_view_builds_every_continue(self):
-        """The override lives on the class, so the replacement it built
-        uses it on the next Continue as well."""
-        built = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
+    async def test_the_continue_click_becomes_the_messages_token(self):
+        class _View(RenderableLayoutView):
             auto_refresh_ephemeral = True
 
-            async def build_reopen_view(self, interaction):
-                view = _Panel(interaction=interaction, user_id=self.user_id)
-                built.append(view)
-                return view
+        view = await _armed(_View)
+        # The send's token, nearly spent by the time the person presses.
+        view._token_expires = time.monotonic() + 30
+        click = _make_interaction(user_id=1, message=view._message)
 
-        first = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await first.send(ephemeral=True)
+        try:
+            await view._scheduled_task(_continue_button(view), click)
 
-        await first._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        await built[0]._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
+            assert view._handle is click
+            assert view._ephemeral_arm_deadline == (
+                view._token_expires - view.refresh_warning_seconds
+            )
+            assert view._ephemeral_arm_deadline > time.monotonic() + 800
+            assert len(refresh_timers(view)) == 1
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-        assert len(built) == 2
-        assert first.current_view is built[1]
-        assert not built[1].is_finished()
 
-    async def test_build_reopen_view_returning_none_ends_the_session(self):
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
+class TestBuildReopenViewIsRefused:
+    """The Continue's rebuild hook is gone: the Continue resumes the view itself."""
 
+    def test_a_class_defining_build_reopen_view_is_refused(self):
+        with pytest.raises(
+            TypeError, match=r"defines build_reopen_view\(\), which the library"
+        ) as info:
+
+            class _Old(StatefulLayoutView):
+                def build_reopen_view(self, interaction):
+                    return None
+
+        assert "on_load()" in str(info.value)
+        assert "exit()" in str(info.value)
+
+    def test_a_mixin_defining_it_is_refused_too(self):
+        class _Rebuilds:
             def build_reopen_view(self, interaction):
                 return None
 
-        view = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await view.send(ephemeral=True)
-        click = _make_interaction(user_id=1, guild_id=100)
+        with pytest.raises(TypeError, match=r"_Rebuilds defines build_reopen_view\(\)"):
 
-        await view._reopen_ephemeral(click)
+            class _Old(_Rebuilds, StatefulLayoutView):
+                pass
 
-        assert view._torn_down()
-        click.response.send_message.assert_awaited_once()
-        assert "session has ended" in click.response.send_message.await_args.args[0]
-
-    async def test_reopen_transfers_undo_redo_timeline(self):
-        """The old view's undo/redo stacks dispatch onto the replacement's
-        state row before the old row is destroyed at exit().
-        """
-
-        class _Refreshable(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-
-        old = _Refreshable(interaction=_make_interaction())
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-
-        store = get_store()
-        undo = [{"application_slots": {}, "shared_data": None}]
-        redo = [{"application_slots": {}, "shared_data": None}]
-        store.state.setdefault("views", {})[old.id] = {
-            "undo_stack": undo,
-            "redo_stack": redo,
-        }
-        try:
-            new = _Refreshable(interaction=_make_interaction())
-            old.build_reopen_view = lambda interaction: new
-            new.send = AsyncMock()
-            new.dispatch = AsyncMock()
-            old.exit = AsyncMock()
-
-            await old._reopen_ephemeral(_make_interaction())
-
-            new.dispatch.assert_awaited_once()
-            action_type, payload = new.dispatch.await_args.args
-            assert action_type == "VIEW_UPDATED"
-            assert payload == ActionCreators.view_updated(new.id, undo_stack=undo, redo_stack=redo)
-        finally:
-            store.state.get("views", {}).pop(old.id, None)
-
-    async def test_reopen_readds_back_button_for_mid_chain_view(self):
-        """A reopened view with a non-empty stack gets its Back button back --
-        send() builds from build_ui/on_load, which never adds it.
-        """
-
-        class _Refreshable(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-            auto_back_button = True
-
-        old = _Refreshable(interaction=_make_interaction())
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-        old._nav_stack = [{"class_name": "Parent", "module": "m", "kwargs": {}, "view_state": {}}]
-
-        new = _Refreshable(interaction=_make_interaction())
-        old.build_reopen_view = lambda interaction: new
-        new.send = AsyncMock()
-        old.exit = AsyncMock()
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        assert getattr(new, "_auto_back_item", None) is not None
-
-    async def test_reopen_root_view_adds_no_back_button(self):
-        """A root-stack reopen adds no Back button -- there is nowhere to go."""
-
-        class _Refreshable(StatefulLayoutView):
-            auto_refresh_ephemeral = True
-            auto_back_button = True
-
-        old = _Refreshable(interaction=_make_interaction())
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-
-        new = _Refreshable(interaction=_make_interaction())
-        old.build_reopen_view = lambda interaction: new
-        new.send = AsyncMock()
-        old.exit = AsyncMock()
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        assert getattr(new, "_auto_back_item", None) is None
-
-
-class TestReopenHandsThePanelOn:
-    """Code that kept an ephemeral panel reaches its replacement."""
-
-    async def test_current_view_follows_the_continue_button(self, caplog):
-        """The kept reference could not reach the view Continue replaced it
-        with, and its exit() did nothing, with nothing said."""
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        with caplog.at_level(logging.WARNING, logger="cascadeui"):
-            await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-            new = old.current_view
-            assert new is not old and isinstance(new, _Panel) and not new.is_finished()
-            # The reopen's own close of the old view is not a kept reference.
-            assert not [r for r in caplog.records if "handed its panel on" in r.getMessage()]
-
-            await old.exit()
-            assert any("handed its panel on" in r.getMessage() for r in caplog.records)
-        assert not new.is_finished()
-
-        await old.current_view.exit()
-        assert new._torn_down()
-
-    @pytest.mark.parametrize("close", ["exit", "on_timeout", "exit_children"])
-    async def test_a_close_during_the_continue_leaves_the_replacement_whole(self, close):
-        """A close from another task landing while the replacement was sent
-        closed this view and its attached view, and the replacement went live
-        without them."""
-        loading = None
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_load(self):
-                if loading is not None:
-                    await loading.wait()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        child = RenderableLayoutView(
-            interaction=_make_interaction(user_id=1, guild_id=100), parent=old
-        )
-        await child.send(ephemeral=True)
-        loading = asyncio.Event()
-        click = _make_interaction(user_id=1, guild_id=100)
-        continuing = asyncio.create_task(old._reopen_ephemeral(click))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        closing = asyncio.create_task(getattr(old, close)())
-        for _ in range(20):
-            await asyncio.sleep(0)
-        assert not closing.done(), "the close did not wait for the Continue"
-        loading.set()
-        await asyncio.wait_for(asyncio.gather(continuing, closing), 5)
-
-        new = old.current_view
-        assert new is not old and not new.is_finished()
-        assert not child.is_finished()
-        assert child in new._attached_children
-
-    async def test_a_send_during_the_continue_waits_and_finds_the_panel_handed_on(self):
-        """A send() from code while the replacement was built went ahead: the
-        old view posted a message the Continue then deleted, and send()
-        returned it as if a live panel had come of it."""
-        loading = None
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_load(self):
-                if loading is not None:
-                    await loading.wait()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        loading = asyncio.Event()
-        continuing = asyncio.create_task(
-            old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-        old.interaction = _make_interaction(user_id=1, guild_id=100)
-        sending = asyncio.create_task(old.send(ephemeral=True))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        assert not sending.done(), "the send did not wait for the Continue"
-        loading.set()
-        await asyncio.wait_for(continuing, 5)
-
-        with pytest.raises(RuntimeError, match="handed its panel on"):
-            await asyncio.wait_for(sending, 5)
-        old.interaction.response.send_message.assert_not_called()
-        assert not old.current_view.is_finished()
-
-    async def test_a_send_from_inside_the_continue_is_refused(self):
-        """The old view sent from its own Continue (the replacement's on_load)
-        posted a second panel that the hand-over then closed."""
-        refusals = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-            replacing = None
-
-            async def on_load(self):
-                if self.replacing is not None and self is not self.replacing:
-                    try:
-                        await self.replacing.send(ephemeral=True)
-                    except RuntimeError as e:
-                        refusals.append(str(e))
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        _Panel.replacing = old
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        assert len(refusals) == 1 and "inside the view's own Continue" in refusals[0]
-        assert not old.current_view.is_finished()
-
-    async def test_a_continue_cancelled_before_its_replacement_posts_can_be_clicked_again(self):
-        """A cancel before Discord accepted the replacement rolled it back and
-        left the old view's Continue answering every later click as a repeat."""
-        cancel_in_load = None
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_load(self):
-                nonlocal cancel_in_load
-                if cancel_in_load is not None:
-                    task, cancel_in_load = cancel_in_load, None
-                    task.cancel()
-                    await asyncio.sleep(0)
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        continuing = asyncio.create_task(
-            old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        )
-        cancel_in_load = continuing
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(continuing, 5)
-        assert old.current_view is old and not old._torn_down()
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        assert old.current_view is not old and old._torn_down()
-
-    async def test_a_continue_cancelled_after_its_replacement_posts_hands_the_panel_on(self):
-        """A cancel after Discord accepted the replacement went through before
-        the hand-over: two live panels, and the old one's Continue still sent
-        another."""
-        cancel_after_post = None
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def _update_message_state(self, message):
-                await super()._update_message_state(message)
-                nonlocal cancel_after_post
-                if cancel_after_post is not None:
-                    task, cancel_after_post = cancel_after_post, None
-                    task.cancel()
-                    await asyncio.sleep(0)
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        message = old._message
-        continuing = asyncio.create_task(
-            old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        )
-        cancel_after_post = continuing
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(continuing, 5)
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert old._torn_down()
-        message.delete.assert_awaited_once()
-
-    async def test_the_gateway_reporting_the_old_message_deleted_leaves_the_replacement_live(self):
-        """Discord can report the deletion of the old message before the
-        Continue's delete call returns. The listener ran the old view's
-        on_message_delete(), whose close followed the hand-over and froze the
-        replacement."""
-        deletions = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_message_delete(self):
-                deletions.append(self)
-                await super().on_message_delete()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        # Every mocked message shares one id, so the old one gets its own and
-        # the deletion can match only the old view.
-        old._message.id = 4242
-        listeners = []
-
-        async def reported_before_it_returns():
-            deleted = get_store()._clean_up_deleted(lambda m: m.id == 4242)
-            listeners.append(asyncio.ensure_future(deleted))
-            for _ in range(3):
-                await asyncio.sleep(0)
-
-        old._message.delete = AsyncMock(side_effect=reported_before_it_returns)
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        await asyncio.wait_for(asyncio.gather(*listeners), 5)
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert deletions == []
-
-    async def test_a_render_finding_the_old_message_deleted_leaves_the_replacement_live(self):
-        """A render of the old view whose edit came back 404 while the Continue
-        deleted the message called on_message_gone() and on_message_delete(),
-        and that close followed the hand-over to the replacement."""
-        hooks = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_message_gone(self):
-                hooks.append("gone")
-
-            async def on_message_delete(self):
-                hooks.append("delete")
-                await super().on_message_delete()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        message = old._message
-        edit_started, edit_lands, delete_lands = (asyncio.Event() for _ in range(3))
-
-        async def edit_finds_it_deleted(**kwargs):
-            edit_started.set()
-            await edit_lands.wait()
-            raise discord.NotFound(MagicMock(status=404), "Unknown Message")
-
-        async def delete_in_flight():
-            await delete_lands.wait()
-
-        message.edit = AsyncMock(side_effect=edit_finds_it_deleted)
-        message.delete = AsyncMock(side_effect=delete_in_flight)
-        old._last_tree_digest = None
-        render = asyncio.create_task(old.refresh())
-        await asyncio.wait_for(edit_started.wait(), 5)
-        continuing = asyncio.create_task(
-            old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        )
-        await until(lambda: message.delete.await_count == 1)
-        try:
-            edit_lands.set()
-            await asyncio.wait_for(render, 5)
-            for _ in range(20):
-                await asyncio.sleep(0)
-        finally:
-            delete_lands.set()
-        await asyncio.wait_for(continuing, 5)
-        if old._message_gone_task is not None:
-            await asyncio.wait_for(old._message_gone_task, 5)
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert hooks == []
-
-    async def test_a_deletion_reported_after_a_failed_delete_leaves_the_replacement_live(self):
-        """A delete Discord carried out but whose reply was lost gave the
-        message back to the old view before its exit. The deletion the
-        gateway reported while an exit() override awaited then ran the old
-        view's on_message_delete(), whose close followed the hand-over and
-        froze the replacement."""
-        deletions = []
-        reported = asyncio.Event()
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_message_delete(self):
-                deletions.append(self)
-                await super().on_message_delete()
-
-            async def exit(self, delete_message=None):
-                if self is old:
-                    # Work done before closing, such as a record written.
-                    await asyncio.wait_for(reported.wait(), 5)
-                return await super().exit(delete_message=delete_message)
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        old._message.id = 4242
-        listeners = []
-
-        async def report_deletion():
-            await get_store()._clean_up_deleted(lambda m: m.id == 4242)
-            reported.set()
-
-        async def deleted_but_the_reply_lost():
-            listeners.append(asyncio.ensure_future(report_deletion()))
-            raise aiohttp.ServerDisconnectedError()
-
-        old._message.delete = AsyncMock(side_effect=deleted_but_the_reply_lost)
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        await asyncio.wait_for(asyncio.gather(*listeners), 5)
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert deletions == []
-
-    async def test_a_render_finding_the_message_gone_after_a_failed_delete_runs_no_hook(self):
-        """A render of the old view in flight while a delete was carried out
-        but its reply lost: the message went back to the old view, so the
-        render's 404 called on_message_gone()."""
-        hooks = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_message_gone(self):
-                hooks.append("gone")
-
-            async def on_message_delete(self):
-                hooks.append("delete")
-                await super().on_message_delete()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        message = old._message
-        edit_started, edit_lands = asyncio.Event(), asyncio.Event()
-
-        async def edit_finds_it_deleted(**kwargs):
-            edit_started.set()
-            await edit_lands.wait()
-            raise discord.NotFound(MagicMock(status=404), "Unknown Message")
-
-        async def deleted_but_the_reply_lost():
-            edit_lands.set()
-            raise aiohttp.ServerDisconnectedError()
-
-        message.edit = AsyncMock(side_effect=edit_finds_it_deleted)
-        message.delete = AsyncMock(side_effect=deleted_but_the_reply_lost)
-        old._last_tree_digest = None
-        render = asyncio.create_task(old.refresh())
-        await asyncio.wait_for(edit_started.wait(), 5)
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        await asyncio.wait_for(render, 5)
-        if old._message_gone_task is not None:
-            await asyncio.wait_for(old._message_gone_task, 5)
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert hooks == []
-
-    async def test_a_bot_closing_during_the_delete_leaves_the_old_view_released(self, caplog):
-        """The bot closed while the delete was in flight and the delete then
-        failed: the old view, released by the close, got its message back,
-        and its exit edited it through the closed client, logging an error."""
-        bot = stub_client()
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        interaction = _make_interaction(user_id=1, guild_id=100)
-        interaction.client = bot
-        old = _Panel(interaction=interaction)
-        await old.send(ephemeral=True)
-        message = old._message
-        closed = False
-
-        async def refused_once_closed(**kwargs):
-            if closed:
-                await refused_by_closed_session()
-
-        async def cut_off_by_the_close():
-            nonlocal closed
-            bot._closing_task = asyncio.get_running_loop().create_future()
-            closed = True
-            get_store()._release_views_of(bot)
-            raise aiohttp.ServerDisconnectedError()
-
-        message.edit = AsyncMock(side_effect=refused_once_closed)
-        message.delete = AsyncMock(side_effect=cut_off_by_the_close)
-        click = _make_interaction(user_id=1, guild_id=100)
-        click.client = bot
-
-        with caplog.at_level(logging.WARNING, logger="cascadeui"):
-            await old._reopen_ephemeral(click)
-
-        assert closed, "the delete never ran"
-        assert old._message is None
-        ours = [r for r in caplog.records if r.name.startswith("cascadeui")]
-        assert [r.getMessage() for r in ours if r.levelno >= logging.WARNING] == []
-
-    async def test_a_step_raising_after_the_replacement_is_live_still_hands_the_panel_on(
-        self, caplog
-    ):
-        """A middleware raising on the undo history's carry stopped the
-        Continue after its replacement went live: two live panels, the old
-        message never deleted, and the old Continue button dropping every
-        later click."""
-        from cascadeui.state.middleware import UndoMiddleware
-
-        store = get_store()
-        undo = UndoMiddleware()
-        await undo.initialize(store)
-        store._add_middleware(undo)
-        failing = False
-
-        async def audit(action, state, next_fn):
-            result = await next_fn(action, state)
-            payload = action.get("payload") or {}
-            if failing and action["type"] == "VIEW_UPDATED" and "undo_stack" in payload:
-                raise RuntimeError("audit write failed")
-            return result
-
-        store._add_middleware(audit)
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-            enable_undo = True
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        await old.dispatch_scoped({"count": 1}, scope="user")
-        message = old._message
-        failing = True
-
-        with caplog.at_level(logging.ERROR, logger="cascadeui"):
-            await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert old._torn_down()
-        message.delete.assert_awaited_once()
-        assert any(
-            "carrying the undo history over raised RuntimeError" in r.getMessage()
-            for r in caplog.records
-        )
-
-    async def test_a_view_attached_during_the_delete_moves_to_the_replacement(self):
-        """A view sent with parent= while the old message was deleted attached
-        to the old view after its children had been carried, and that view's
-        exit then closed it."""
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        children = []
-
-        async def a_child_sent_meanwhile():
-            child = RenderableLayoutView(
-                interaction=_make_interaction(user_id=1, guild_id=100), parent=old
-            )
-            await child.send(ephemeral=True)
-            children.append(child)
-
-        old._message.delete = AsyncMock(side_effect=a_child_sent_meanwhile)
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        new = old.current_view
-        (child,) = children
-        assert not child._torn_down()
-        assert child in new._attached_children
-
-    async def test_a_continue_keeps_auto_registered_participants_under_an_instance_limit(self):
-        """The replacement registers the view's other users while the old view
-        still holds them, and the per-user instance limit counted the old
-        view, so the replacement was refused on every Continue."""
-        limited = []
-
-        class _Shared(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-            instance_limit = 1
-            instance_scope = "user_guild"
-            auto_register_participants = True
-
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self.allowed_users = {1, 2}
-
-            async def on_instance_limit(self, error):
-                limited.append(error.blocked_user_id)
-
-        old = _Shared(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        assert 2 in old.participants
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        new = old.current_view
-        assert new is not old and not new._torn_down()
-        assert limited == []
-        assert 2 in new.participants
-
-    async def test_the_replacement_holds_the_panel_while_the_old_message_is_deleted(self):
-        """The replacement, live during the delete, took the old view's place,
-        attached views, and participants only after it: a child reading
-        self.parent got the old view, and a push from the replacement left
-        the participants behind."""
-        replacements = []
-        seen = {}
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            def build_reopen_view(self, interaction):
-                view = super().build_reopen_view(interaction)
-                replacements.append(view)
-                return view
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        await old.register_participant(2)
-        child = RenderableLayoutView(
-            interaction=_make_interaction(user_id=1, guild_id=100), parent=old
-        )
-        await child.send(ephemeral=True)
-
-        async def look_meanwhile():
-            seen.update(
-                current=old.current_view,
-                parent=child.parent,
-                participants=set(replacements[0].participants),
-            )
-
-        old._message.delete = AsyncMock(side_effect=look_meanwhile)
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        (new,) = replacements
-        assert seen["current"] is new
-        assert seen["parent"] is new
-        assert 2 in seen["participants"]
-
-    async def test_a_replacement_closed_during_the_delete_closes_the_views_it_took(self):
-        """An Exit on the replacement while the old message was deleted closed
-        it before the attached views moved to it; they then moved onto the
-        closed view and stayed live."""
-        replacements = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            def build_reopen_view(self, interaction):
-                view = super().build_reopen_view(interaction)
-                replacements.append(view)
-                return view
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        child = RenderableLayoutView(
-            interaction=_make_interaction(user_id=1, guild_id=100), parent=old
-        )
-        await child.send(ephemeral=True)
-
-        async def the_replacement_closes_meanwhile():
-            await replacements[0].exit()
-
-        old._message.delete = AsyncMock(side_effect=the_replacement_closes_meanwhile)
-
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        assert replacements[0]._torn_down()
-        assert child._torn_down()
-
-    async def test_an_exit_override_closing_children_from_a_task_does_not_hang(self):
-        """exit_children() waits for a Continue running on the view, and the
-        Continue ran the old view's exit() inside that wait, so an override
-        closing the children from a task of its own waited on itself and the
-        click never finished."""
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def exit(self, delete_message=None):
-                await asyncio.gather(self.exit_children())
-                return await super().exit(delete_message=delete_message)
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-
-        await asyncio.wait_for(old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100)), 5)
-
-        assert old._torn_down()
-
-    async def test_a_bot_closed_before_the_delete_logs_no_error(self, caplog):
-        """The delete refused by a client that had closed was logged as an
-        error, though closing the bot is not a failure."""
-        bot = stub_client()
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        interaction = _make_interaction(user_id=1, guild_id=100)
-        interaction.client = bot
-        old = _Panel(interaction=interaction)
-        await old.send(ephemeral=True)
-        message = old._message
-
-        async def refused_by_the_closed_client(**kwargs):
-            await refused_by_closed_session()
-
-        async def the_bot_closed_first():
-            bot._closing_task = asyncio.get_running_loop().create_future()
-            await refused_by_closed_session()
-
-        message.edit = AsyncMock(side_effect=refused_by_the_closed_client)
-        message.delete = AsyncMock(side_effect=the_bot_closed_first)
-        click = _make_interaction(user_id=1, guild_id=100)
-        click.client = bot
-
-        with caplog.at_level(logging.DEBUG, logger="cascadeui"):
-            await old._reopen_ephemeral(click)
-
-        assert message.delete.await_count == 1
-        ours = [r for r in caplog.records if r.name.startswith("cascadeui")]
-        assert [r.getMessage() for r in ours if r.levelno >= logging.ERROR] == []
-
-    async def test_a_push_from_code_during_the_continue_waits_and_refuses(self):
-        """A push() from code landing while the replacement was sent committed
-        too: two live panels, current_view on the replacement while the pushed
-        screen held the attached view, on an ephemeral message about to lose
-        its token."""
-        loading = None
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_load(self):
-                if loading is not None:
-                    await loading.wait()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        child = RenderableLayoutView(
-            interaction=_make_interaction(user_id=1, guild_id=100), parent=old
-        )
-        await child.send(ephemeral=True)
-        loading = asyncio.Event()
-        continuing = asyncio.create_task(old._reopen_ephemeral(_make_interaction(user_id=1)))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        pushing = asyncio.create_task(old.push(RenderableLayoutView))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        assert not pushing.done(), "the push did not wait for the Continue"
-        loading.set()
-        await asyncio.wait_for(continuing, 5)
-        with pytest.raises(RuntimeError, match="handed its panel on"):
-            await asyncio.wait_for(pushing, 5)
-
-        new = old.current_view
-        assert new is not old and not new.is_finished()
-        assert child in new._attached_children
-        live = [v for v in old.state_store._active_views.values() if not v.is_finished()]
-        assert set(live) == {new, child}
-
-    async def test_navigation_from_inside_the_continue_does_not_wait_on_itself(self):
-        """build_reopen_view() runs in the Continue's own task, so a push or pop
-        it starts must not wait for the Continue to finish."""
-        waited = []
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def build_reopen_view(self, interaction):
-                # Awaited directly: before 3.12 a wait_for here would run the
-                # call in a task of its own, which is not the Continue's.
-                await self._wait_to_navigate("push()")
-                waited.append(True)
-                return await super().build_reopen_view(interaction)
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        # The bound for a regression, which would wait on the Continue for good.
-        await asyncio.wait_for(old._reopen_ephemeral(_make_interaction(user_id=1)), 5)
-
-        assert waited == [True], "the navigation waited on the Continue it runs in"
-
-    async def test_a_close_held_by_a_stuck_continue_is_logged(self, monkeypatch, caplog):
-        """A close waiting on a Continue whose replacement never finished
-        loading waited in silence, with the panel refusing every click."""
-        from cascadeui.views import _navigation
-
-        monkeypatch.setattr(_navigation, "_NAVIGATION_WAIT_WARN_SECONDS", 0.01)
-        caplog.set_level(logging.WARNING, logger="cascadeui")
-        loading = None
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-            async def on_load(self):
-                if loading is not None:
-                    await loading.wait()
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        loading = asyncio.Event()
-        continuing = asyncio.create_task(old._reopen_ephemeral(_make_interaction(user_id=1)))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        closing = asyncio.create_task(old.exit())
-        try:
-            await until(
-                lambda: any(
-                    "waited" in r.getMessage() and "Continue" in r.getMessage()
-                    for r in caplog.records
-                    if r.name.startswith("cascadeui")
-                ),
-                timeout=2,
-            )
-        except asyncio.TimeoutError:
+    def test_a_class_without_it_is_defined_as_before(self):
+        class _Plain(StatefulLayoutView):
             pass
-        finally:
-            loading.set()
-        await asyncio.wait_for(asyncio.gather(continuing, closing), 5)
 
-        assert any(
-            "waited" in r.getMessage() and "Continue" in r.getMessage()
-            for r in caplog.records
-            if r.name.startswith("cascadeui")
-        ), "the close waited on the Continue without a word"
+        assert not hasattr(_Plain, "build_reopen_view")
 
-    async def test_a_navigation_held_by_a_stuck_continue_is_logged_as_itself(
-        self, monkeypatch, caplog
-    ):
-        """A push() waiting on a Continue was logged as a close, naming neither
-        the call nor the cycle that hangs it."""
-        from cascadeui.views import _navigation
 
-        monkeypatch.setattr(_navigation, "_NAVIGATION_WAIT_WARN_SECONDS", 0.01)
-        caplog.set_level(logging.WARNING, logger="cascadeui")
-        loading = None
+# // ========================================( Token Handle )======================================== // #
 
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
 
-            async def on_load(self):
-                if loading is not None:
-                    await loading.wait()
+class _Clicked(StatefulLayoutView):
+    """A panel with one button whose callback answers nothing."""
 
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        loading = asyncio.Event()
-        continuing = asyncio.create_task(old._reopen_ephemeral(_make_interaction(user_id=1)))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        pushing = asyncio.create_task(old.push(RenderableLayoutView))
+    label = "one"
 
-        def waited():
-            return [
-                r.getMessage()
-                for r in caplog.records
-                if r.name.startswith("cascadeui") and "for the view's Continue" in r.getMessage()
-            ]
+    def build_ui(self):
+        self.clear_items()
+        self.add_item(
+            ActionRow(StatefulButton(label=self.label, custom_id="go", callback=self._go))
+        )
 
+    async def _go(self, interaction):
+        pass
+
+
+async def _sent(cls=_Clicked, *, ephemeral=True):
+    view = cls(interaction=_make_interaction(user_id=1))
+    await view.send(ephemeral=ephemeral)
+    return view
+
+
+def _go_button(view):
+    return next(i for i in view.walk_children() if isinstance(i, Button) and i.custom_id == "go")
+
+
+class TestTheNewestClickReachesTheMessage:
+    """An ephemeral message is reached only through an interaction token.
+
+    A click answered as an update makes the clicked message that click's
+    original response, so its token edits and deletes the message for
+    fifteen minutes from the click. The view uses the newest such token.
+    """
+
+    async def test_a_click_answered_with_an_update_edits_the_message_afterwards(self):
+        view = await _sent()
+        message = view._message
+        click = _make_interaction(user_id=1, message=message)
+        await view._scheduled_task(_go_button(view), click)
+        assert view._handle is click
+        message.edit.reset_mock()
+
+        view.label = "two"
+        view.build_ui()
         try:
-            await until(lambda: waited(), timeout=2)
-        except asyncio.TimeoutError:
-            pass
+            assert await view.refresh() is RenderOutcome.RENDERED
+
+            click.edit_original_response.assert_awaited_once()
+            assert click.edit_original_response.await_args.kwargs["view"] is view
+            message.edit.assert_not_awaited()
         finally:
-            loading.set()
-        await asyncio.wait_for(continuing, 5)
-        with pytest.raises(RuntimeError, match="handed its panel on"):
-            await asyncio.wait_for(pushing, 5)
+            view.task_manager.cancel_tasks(view.id)
 
-        assert waited() and waited()[0].startswith(
-            "push() on _Panel has waited"
-        ), f"the push's wait was not logged as the push: {waited()}"
+    async def test_a_click_answered_with_a_reply_is_not_used(self):
+        class _Replying(_Clicked):
+            async def _go(self, interaction):
+                await self.respond(interaction, "Noted.", ephemeral=True)
 
-    async def test_a_library_exit_waiting_on_the_continue_is_not_warned_about(self, caplog):
-        """The Continue cleared the library-exit mark in its finally, so an
-        instance-limit replacement already waiting on the Continue logged the
-        handed-over warning for the library's own exit."""
-        from discord.ui import TextDisplay
+        view = await _sent(_Replying)
+        message = view._message
+        click = _make_interaction(user_id=1, message=message)
+        await view._scheduled_task(_go_button(view), click)
+        message.edit.reset_mock()
 
-        caplog.set_level(logging.WARNING, logger="cascadeui")
-        loading = None
+        view.label = "two"
+        view.build_ui()
+        try:
+            await view.refresh()
 
-        def _sent_on(message_id):
-            interaction = _make_interaction(user_id=1, guild_id=100)
-            message = MagicMock(id=message_id, channel=MagicMock(id=888))
-            message.edit = AsyncMock(return_value=message)
-            message.delete = AsyncMock()
-            interaction.original_response = AsyncMock(return_value=message)
-            return interaction
+            assert view._handle is None
+            message.edit.assert_awaited_once()
+            click.edit_original_response.assert_not_awaited()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
-        class _Limited(StatefulLayoutView):
-            auto_refresh_ephemeral = True
+    async def test_a_render_after_the_timer_answered_the_click_goes_through_it(self):
+        """The backstop acknowledged a slow click as an update, so the render
+        it makes reaches the message through the click once the send's own
+        token has expired."""
+
+        class _Slow(_Clicked):
             auto_defer_delay = 0.05
-            instance_limit = 1
-            instance_policy = "replace"
-            instance_scope = "user"
 
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self.add_item(TextDisplay("panel"))
+            async def _go(self, interaction):
+                await until(lambda: interaction.response.is_done(), timeout=2)
+                self.label = "two"
+                self.build_ui()
+                await self.refresh()
 
-            async def on_load(self):
-                nonlocal loading
-                if loading is not None:
-                    gate, loading = loading, None
-                    await gate.wait()
+        view = await _sent(_Slow)
+        message = view._message
+        view._token_expires = time.monotonic() - 1
+        message.edit.reset_mock()
+        click = _make_interaction(user_id=1, message=message)
 
-        old = _Limited(interaction=_sent_on(1000), timeout=3000)
-        await old.send(ephemeral=True)
-        gate = loading = asyncio.Event()
-        continuing = asyncio.create_task(old._reopen_ephemeral(_sent_on(1002)))
-        for _ in range(20):
+        try:
+            await view._scheduled_task(_go_button(view), click)
+
+            click.edit_original_response.assert_awaited_once()
+            message.edit.assert_not_awaited()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_dynamic_buttons_render_after_the_timer_answered_goes_through_its_click(self):
+        """A dynamic button has no view to record its click on, so the panel
+        takes the click as its handle only when the handler returns. A render
+        the handler makes after the timer's defer still reaches the message
+        through the click once the send's own token has expired."""
+        from cascadeui import DynamicPersistentButton
+
+        view = await _sent()
+        message = view._message
+        view._token_expires = time.monotonic() - 1
+        message.edit.reset_mock()
+
+        class _Slow(DynamicPersistentButton, template=r"slowdyn:(?P<n>[0-9]+)"):
+            auto_defer_delay = 0.05
+
+            def __init__(self, n: str = "1"):
+                super().__init__(discord.ui.Button(label="s", custom_id=f"slowdyn:{n}"))
+
+            async def on_click(self, interaction):
+                await until(lambda: interaction.response.is_done(), timeout=2)
+                view.label = "two"
+                view.build_ui()
+                await view.refresh()
+
+        click = _make_interaction(user_id=1, message=message)
+        try:
+            await _Slow().callback(click)
+
+            click.edit_original_response.assert_awaited_once()
+            message.edit.assert_not_awaited()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_close_inside_a_click_with_time_left_leaves_the_click_to_it(self):
+        """While a held token still reaches the message, the close does not
+        spend the click's answer, which the callback may still give."""
+
+        class _Closing(_Clicked):
+            async def _go(self, interaction):
+                await self.exit()
+                await interaction.response.send_message("Closed.", ephemeral=True)
+
+        view = await _sent(_Closing)
+        click = _make_interaction(user_id=1, message=view._message)
+
+        await view._scheduled_task(_go_button(view), click)
+
+        click.response.defer.assert_not_awaited()
+        click.response.send_message.assert_awaited_once()
+
+    async def test_a_click_whose_token_has_expired_is_not_used(self):
+        view = await _sent()
+        message = view._message
+        click = _make_interaction(user_id=1, message=message)
+        await view._scheduled_task(_go_button(view), click)
+        assert view._handle is click
+        view._token_expires = time.monotonic() - 1
+        message.edit.reset_mock()
+
+        view.label = "two"
+        view.build_ui()
+        try:
+            await view.refresh()
+
+            message.edit.assert_awaited_once()
+            click.edit_original_response.assert_not_awaited()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_click_older_than_the_newest_token_is_not_taken(self):
+        """A click that finishes after a newer one holds a token that expires
+        sooner, so the newer click keeps the message."""
+        view = await _sent()
+        message = view._message
+        newer = _make_interaction(user_id=1, message=message)
+        await view._scheduled_task(_go_button(view), newer)
+        assert view._handle is newer
+        older = _make_interaction(user_id=1, message=message)
+        older.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=120)
+        try:
+            await view._scheduled_task(_go_button(view), older)
+
+            assert older.response.is_done()
+            assert view._handle is newer
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_modal_opened_elsewhere_does_not_move_the_deadline(self):
+        """A modal a slash command opened answers no message of the view's, so
+        its token reaches nothing the view shows."""
+        from cascadeui.components.inputs import Modal
+
+        class _View(RenderableLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _View(interaction=_make_interaction(user_id=1))
+        await view.send(ephemeral=True)
+        deadline = view._ephemeral_arm_deadline
+        modal = Modal(title="Edit", inputs=[])
+        modal._opened_by = view
+        submit = _make_interaction(user_id=1)
+        submit.message = None
+        submit.type = discord.InteractionType.modal_submit
+
+        try:
+            await modal._scheduled_task(submit, [], {})
+
+            assert submit.response.is_done()
+            assert view._handle is None
+            assert view._ephemeral_arm_deadline == deadline
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_public_panel_keeps_editing_through_its_own_message(self):
+        view = await _sent(ephemeral=False)
+        click = _make_interaction(user_id=1, message=view._message)
+        try:
+            await view._scheduled_task(_go_button(view), click)
+
+            assert view._handle is None
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_exit_deletes_through_the_newest_click(self):
+        class _Deleting(_Clicked):
+            exit_policy = "delete"
+
+        view = await _sent(_Deleting)
+        message = view._message
+        click = _make_interaction(user_id=1, message=message)
+        await view._scheduled_task(_go_button(view), click)
+
+        await view.exit()
+
+        click.delete_original_response.assert_awaited_once()
+        message.delete.assert_not_awaited()
+
+    async def test_a_close_inside_a_click_past_the_tokens_goes_through_that_click(self):
+        """No token the view holds reaches the message any more, so the click
+        is acknowledged as an update and the delete goes through it."""
+
+        class _Closing(_Clicked):
+            exit_policy = "delete"
+
+            async def _go(self, interaction):
+                await self.exit()
+
+        view = await _sent(_Closing)
+        message = view._message
+        view._token_expires = time.monotonic() + 5
+        click = _make_interaction(user_id=1, message=message)
+
+        await view._scheduled_task(_go_button(view), click)
+
+        click.response.defer.assert_awaited()
+        click.delete_original_response.assert_awaited_once()
+        message.delete.assert_not_awaited()
+
+    async def test_a_push_hands_the_click_to_the_new_screen(self):
+        view = await _sent()
+        click = _make_interaction(user_id=1, message=view._message)
+        await view._scheduled_task(_go_button(view), click)
+        expires = view._token_expires
+
+        nav = _make_interaction(user_id=1, message=view._message)
+        child = await view.push(RenderableLayoutView, interaction=nav)
+        try:
+            assert child._handle is click
+            assert child._token_expires == expires
+            assert view._handle is None
+        finally:
+            child.task_manager.cancel_tasks(child.id)
+
+    async def test_a_modal_submitted_from_the_panel_reaches_the_message_after(self):
+        from cascadeui.components.inputs import Modal
+
+        view = await _sent()
+        modal = Modal(title="Edit", inputs=[])
+        modal._opened_by = view
+        submit = _make_interaction(user_id=1, message=view._message)
+        submit.type = discord.InteractionType.modal_submit
+
+        try:
+            await modal._scheduled_task(submit, [], {})
+
+            assert view._handle is submit
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_resend_closes_the_message_it_left_through_that_messages_click(self):
+        class _Deleting(_Clicked):
+            exit_policy = "delete"
+
+        view = await _sent(_Deleting)
+        first = view._message
+        click = _make_interaction(user_id=1, message=first)
+        await view._scheduled_task(_go_button(view), click)
+
+        second = MagicMock(id=1234, channel=MagicMock(id=888))
+        second.edit = AsyncMock(return_value=second)
+        second.delete = AsyncMock()
+        again = _make_interaction(user_id=1)
+        again.original_response = AsyncMock(return_value=second)
+        view.interaction = again
+        try:
+            await view.send(ephemeral=True)
+
+            click.delete_original_response.assert_awaited_once()
+            first.delete.assert_not_awaited()
+            assert view._message is second
+            assert view._handle is None
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestTheTokenDeadline:
+    """The view acts ``refresh_warning_seconds`` before the newest token
+    reaching its message expires: an engaged view arms its Continue button,
+    and one that declines it times out then if its own timeout would come
+    later, while an edit can still freeze its message."""
+
+    async def test_the_deadline_counts_from_when_the_interaction_was_created(self):
+        class _View(RenderableLayoutView):
+            auto_refresh_ephemeral = True
+
+        interaction = _make_interaction(user_id=1)
+        interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=60)
+        view = _View(interaction=interaction)
+        before = time.monotonic()
+        await view.send(ephemeral=True)
+        after = time.monotonic()
+        try:
+            # 900 - 60 - 90: the minute the command waited counts against the
+            # token, so the deadline is not 810 seconds from the post.
+            assert before + 740 <= view._ephemeral_arm_deadline <= after + 751
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_click_moves_the_deadline_so_a_panel_in_use_does_not_arm(self):
+        class _View(_Clicked):
+            auto_refresh_ephemeral = True
+
+        view = await _sent(_View)
+        try:
+            # The send's token, nearly spent.
+            view._token_expires = time.monotonic() + 100
+            old = view._ephemeral_arm_deadline = view._token_expires - view.refresh_warning_seconds
+            view._schedule_ephemeral_refresh()
+            click = _make_interaction(user_id=1, message=view._message)
+
+            await view._scheduled_task(_go_button(view), click)
+
+            assert view._ephemeral_arm_deadline > old + 700
+            assert not view._handoff_still_owed(old)
+            assert view._handoff_still_owed(view._ephemeral_arm_deadline)
+            assert len(refresh_timers(view)) == 1
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_declining_view_whose_timeout_comes_later_times_out_at_the_deadline(self):
+        timeouts = []
+
+        class _View(RenderableLayoutView):
+            auto_refresh_ephemeral = False
+            timeout = 600
+
+            async def on_timeout(self):
+                timeouts.append(1)
+                await super().on_timeout()
+
+        view = _View(interaction=_make_interaction(user_id=1))
+        await view.send(ephemeral=True)
+        try:
+            assert len(refresh_timers(view)) == 1
+            assert view._timeout_due() > time.monotonic()
+
+            view._arm_when_due(view._ephemeral_arm_deadline)
+            await until(lambda: timeouts, timeout=2)
+
+            assert view.is_finished()
+            assert view._refresh_armed is False
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_declining_view_whose_timeout_came_first_is_left_to_it(self):
+        class _View(RenderableLayoutView):
+            auto_refresh_ephemeral = False
+            timeout = 600
+
+        view = _View(interaction=_make_interaction(user_id=1))
+        await view.send(ephemeral=True)
+        try:
+            view._last_landed = time.monotonic() - 700
+            assert view._timeout_due() <= time.monotonic()
+
+            view._arm_when_due(view._ephemeral_arm_deadline)
             await asyncio.sleep(0)
-        fresh = _Limited(interaction=_sent_on(1003), timeout=3000)
-        opening = asyncio.create_task(fresh.send(ephemeral=True))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        gate.set()
-        await asyncio.wait_for(asyncio.gather(continuing, opening), 5)
 
-        assert not fresh.is_finished() and old.is_finished()
-        handed = [
-            r.getMessage()
-            for r in caplog.records
-            if r.name.startswith("cascadeui") and "handed its panel on" in r.getMessage()
-        ]
-        assert handed == [], f"the library's own exit was warned about: {handed}"
-
-
-class TestReopenLinkSurvivesARaisingExit:
-    async def test_the_link_holds_when_the_old_views_exit_raises(self, caplog):
-        """The link was set after the old view's exit(), so an override that
-        raised left code holding the old view no way to reach the live one.
-        The raise is logged, since the replacement is already live."""
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-            fail_exit = False
-
-            async def exit(self, delete_message=None):
-                if self.fail_exit:
-                    raise RuntimeError("exit failed")
-                return await super().exit(delete_message=delete_message)
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        old.fail_exit = True
-
-        with caplog.at_level(logging.ERROR, logger="cascadeui"):
-            await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        new = old.current_view
-        assert new is not old and not new.is_finished()
-        assert any(
-            "closing the view it replaced raised RuntimeError: exit failed" in r.getMessage()
-            for r in caplog.records
-        )
-
-
-class TestReopenFactoryReturningTheViewItself:
-    async def test_the_second_continue_is_refused(self):
-        """The factory rides onto the replacement, so one returning a fixed
-        instance hands back the view itself on the next Continue: the view
-        became its own successor, and every reader of the link spun forever."""
-
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        old = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await old.send(ephemeral=True)
-        new = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        old.build_reopen_view = lambda interaction: new
-        await old._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        failures = []
-
-        async def on_reopen_failure(interaction, error=None):
-            failures.append(error)
-
-        new.on_reopen_failure = on_reopen_failure
-        new.build_reopen_view = lambda interaction: new
-        await new._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        # Read before anything follows the link, so a cycle fails here rather
-        # than hanging the suite.
-        assert new._successor is None
-        assert isinstance(failures[0], RuntimeError)
-        assert not new.is_finished()
-        assert old.current_view is new
-
-
-class TestReopenRefusesWhatItCannotSend:
-    """build_reopen_view() returning something other than a new CascadeUI view
-    crashed inside the library naming neither the hook nor the fix, left every
-    later Continue click unanswered, or took over another live view."""
-
-    async def _reopen_with(self, make_result):
-        class _Panel(RenderableLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        view = _Panel(interaction=_make_interaction(user_id=1, guild_id=100))
-        await view.send(ephemeral=True)
-        failures = []
-
-        async def on_reopen_failure(interaction, error=None):
-            failures.append(error)
-
-        view.on_reopen_failure = on_reopen_failure
-        view.build_reopen_view = lambda interaction: make_result(_Panel)
-        await view._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-        return view, failures
-
-    @pytest.mark.parametrize(
-        "make_result, match",
-        [
-            (lambda cls: cls, "returned the class _Panel, not a CascadeUI view"),
-            (lambda cls: discord.ui.LayoutView(), "returned a LayoutView, not a CascadeUI view"),
-        ],
-        ids=["the-class", "a-plain-discord-view"],
-    )
-    async def test_a_result_that_is_not_a_view_instance_is_refused(self, make_result, match):
-        view, failures = await self._reopen_with(make_result)
-
-        assert len(failures) == 1 and match in str(failures[0])
-        assert view._reopen_in_flight is False
-        assert not view.is_finished()
-
-    async def test_a_live_view_is_refused_and_left_as_it_was(self):
-        live = {}
-
-        def make_result(cls):
-            return live["hub"]
-
-        hub = RenderableLayoutView(interaction=_make_interaction(user_id=1, guild_id=100))
-        await hub.send()
-        live["hub"] = hub
-        session_before = hub.session_id
-
-        view, failures = await self._reopen_with(make_result)
-
-        assert len(failures) == 1 and "already sent, pushed, or closed" in str(failures[0])
-        assert hub.session_id == session_before
-        assert hub._nav_stack == []
-        assert view._reopen_in_flight is False
-
-
-class TestReopenShowsTheDataOnScreen:
-    """The rebuild replays the constructor's kwargs, which held the data the
-    view was built with, not the data a refresh swapped in since."""
-
-    @staticmethod
-    def _texts(view):
-        return [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
-
-    async def test_continue_after_refresh_data_keeps_the_new_items(self):
-        from cascadeui import PaginatedLayoutView
-
-        class _Pages(PaginatedLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        def fmt(chunk):
-            return [TextDisplay(", ".join(chunk))]
-
-        view = await _Pages.from_data(
-            ["old-a", "old-b"], 1, fmt, interaction=_make_interaction(user_id=1, guild_id=100)
-        )
-        await view.send(ephemeral=True)
-        await view.refresh_data(["new-a", "new-b", "new-c"])
-
-        await view._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        new = view.current_view
-        assert new is not view
-        assert len(new.pages) == 3
-        assert self._texts(new)[0] == "new-a"
-
-    async def test_continue_after_refresh_pages_keeps_the_new_total(self):
-        from cascadeui import PaginatedLayoutView
-
-        class _Pages(PaginatedLayoutView):
-            timeout = None
-            auto_refresh_ephemeral = True
-
-        async def fetch(offset, limit):
-            return [f"row-{i}" for i in range(offset, offset + limit)]
-
-        def fmt(chunk):
-            return [TextDisplay(", ".join(chunk))]
-
-        view = _Pages.from_cursor(
-            fetch,
-            total=2,
-            per_page=1,
-            formatter=fmt,
-            interaction=_make_interaction(user_id=1, guild_id=100),
-        )
-        await view.send(ephemeral=True)
-        await view.refresh_pages(new_total=5)
-
-        await view._reopen_ephemeral(_make_interaction(user_id=1, guild_id=100))
-
-        new = view.current_view
-        assert new is not view
-        assert len(new.pages) == 5
-
-
-class TestReopenCleanupOfOldMessage:
-    """The old panel is deleted when the token still allows it; otherwise it
-    is closed once, as a view sent again closes the message it left."""
-
-    class _Refreshable(StatefulLayoutView):
-        auto_refresh_ephemeral = True
-
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.add_item(ActionRow(StatefulButton(label="Continue", custom_id="continue")))
-
-    def _old_and_new(self, delete_side_effect=None):
-        old = self._Refreshable(interaction=_make_interaction())
-        # The armed panel already rendered its Continue button.
-        old._has_rendered = True
-        old._last_tree_digest = old._compute_tree_digest()
-        message = MagicMock()
-        message.delete = AsyncMock(side_effect=delete_side_effect)
-        message.edit = AsyncMock()
-        old._message = message
-
-        new = self._Refreshable(interaction=_make_interaction())
-        old.build_reopen_view = lambda interaction: new
-        new.send = AsyncMock()
-        return old, message
-
-    async def test_deleted_old_message_is_not_edited_afterwards(self):
-        old, message = self._old_and_new()
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        message.delete.assert_awaited_once()
-        message.edit.assert_not_called()
-
-    async def test_already_missing_old_message_is_not_edited(self):
-        old, message = self._old_and_new(
-            delete_side_effect=discord.NotFound(MagicMock(status=404), "gone")
-        )
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        message.edit.assert_not_called()
-
-    async def test_undeletable_old_message_is_frozen_with_one_edit(self):
-        """Past the token window the delete fails. One edit ships, and it is
-        the frozen panel, not the live one followed by a second freeze."""
-        old, message = self._old_and_new(
-            delete_side_effect=discord.HTTPException(MagicMock(status=401), "expired")
-        )
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        message.edit.assert_awaited_once()
-        shipped = message.edit.await_args.kwargs["view"]
-        buttons = [i for i in shipped.walk_children() if isinstance(i, discord.ui.Button)]
-        assert buttons and all(b.disabled for b in buttons)
-
-    async def test_a_failed_delete_freezes_under_a_delete_exit_policy(self):
-        """Under exit_policy = "delete" a failed delete was sent again, which
-        after a server error repeats discord.py's retries and, failing again,
-        left the old Continue button looking live."""
-        old, message = self._old_and_new(
-            delete_side_effect=discord.HTTPException(MagicMock(status=503), "unavailable")
-        )
-        old.set_class_attribute("exit_policy", "delete")
-
-        await old._reopen_ephemeral(_make_interaction())
-
-        message.delete.assert_awaited_once()
-        message.edit.assert_awaited_once()
-        shipped = message.edit.await_args.kwargs["view"]
-        buttons = [i for i in shipped.walk_children() if isinstance(i, discord.ui.Button)]
-        assert buttons and all(b.disabled for b in buttons)
-
-    async def test_a_failed_delete_leaves_the_old_view_without_its_message(self):
-        """The old view lets go of its message before the delete and does not
-        take it back when the delete fails: the message is frozen once, and a
-        later render of the old view reports it closed."""
-        old, message = self._old_and_new(
-            delete_side_effect=discord.HTTPException(MagicMock(status=500), "unavailable")
-        )
-
-        await old._reopen_ephemeral(_make_interaction())
-        old.add_item(ActionRow(StatefulButton(label="Late", custom_id="late")))
-
-        assert old._message is None
-        assert await old.refresh() is RenderOutcome.CLOSED
-        message.edit.assert_awaited_once()
-
-    async def test_a_continue_cut_off_during_the_delete_still_hands_the_panel_on(self):
-        """A Continue cancelled while its delete is in flight finishes the
-        hand-over before the cancel goes through, since the replacement is
-        live: the old view closes, and the old message is frozen."""
-        old, message = self._old_and_new()
-        deleting = asyncio.Event()
-
-        async def delete_in_flight():
-            deleting.set()
-            await asyncio.Event().wait()
-
-        message.delete = AsyncMock(side_effect=delete_in_flight)
-        continuing = asyncio.create_task(old._reopen_ephemeral(_make_interaction()))
-        await asyncio.wait_for(deleting.wait(), 5)
-        continuing.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await continuing
-
-        assert old.current_view is not old
-        assert old.is_finished()
-        message.edit.assert_awaited_once()
+            assert not view.is_finished()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
 
 # // ========================================( Refresh Timer )======================================== // #
@@ -2978,6 +2170,165 @@ class TestEphemeralFlagResetOnSend:
         await view.send(ephemeral=True)
 
         assert view._ephemeral is True
+
+    @staticmethod
+    def _posted(ephemeral):
+        """A followup's message as discord.py returns it, flagged as Discord posted it."""
+        message = MagicMock(spec=discord.WebhookMessage)
+        message.id = 555
+        message.flags = discord.MessageFlags(ephemeral=ephemeral)
+        message.channel = MagicMock(id=888)
+        fetched = MagicMock(id=555)
+        fetched.edit = AsyncMock(return_value=fetched)
+        message.channel.fetch_message = AsyncMock(return_value=fetched)
+        message.edit = AsyncMock(return_value=message)
+        return message
+
+    def _deferred_command(self, posted_ephemeral, view_holder):
+        """A command the developer deferred themselves; Discord posts the panel with the defer's flag."""
+        interaction = _make_interaction(is_done=True)
+        posted = self._posted(posted_ephemeral)
+
+        def _followup(*args, **kwargs):
+            # discord.py gives an ephemeral send's view 900 s, going by the argument.
+            if kwargs.get("ephemeral") is True and view_holder[0].timeout is None:
+                view_holder[0].timeout = 15 * 60.0
+            return posted
+
+        interaction.followup.send = AsyncMock(side_effect=_followup)
+        return interaction, posted
+
+    async def test_a_panel_asked_private_after_a_public_defer_is_public(self, caplog):
+        """Discord gave the panel the defer's visibility: the view no longer
+        arms a Continue over a public panel and reads it back for edits."""
+
+        class _View(RenderableLayoutView):
+            timeout = None
+
+        holder = [None]
+        interaction, posted = self._deferred_command(False, holder)
+        view = holder[0] = _View(interaction=interaction)
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view.send(ephemeral=True)
+
+        assert view._ephemeral is False
+        assert view.timeout is None
+        assert view._ephemeral_arm_deadline is None
+        assert refresh_timers(view) == []
+        posted.channel.fetch_message.assert_awaited_once_with(555)
+        assert "send(ephemeral=True) posted a public message" in caplog.text
+
+    async def test_a_panel_asked_public_after_a_private_defer_is_private(self):
+        class _View(RenderableLayoutView):
+            timeout = None
+
+        holder = [None]
+        interaction, posted = self._deferred_command(True, holder)
+        view = holder[0] = _View(interaction=interaction)
+
+        await view.send()
+
+        assert view._ephemeral is True
+        assert view._refresh_handoff is True
+        assert view._ephemeral_arm_deadline is not None
+        assert len(refresh_timers(view)) == 1
+        posted.channel.fetch_message.assert_not_awaited()
+
+    async def test_a_private_panel_that_declines_the_handoff_times_out(self):
+        """As one sent private does: Discord reports no dismissed panel, so
+        one kept forever would hold its instance slot until a restart."""
+
+        class _View(RenderableLayoutView):
+            timeout = None
+            auto_refresh_ephemeral = False
+
+        holder = [None]
+        interaction, _ = self._deferred_command(True, holder)
+        view = holder[0] = _View(interaction=interaction)
+
+        await view.send()
+
+        assert view._ephemeral is True
+        assert view.timeout == 15 * 60.0
+
+    async def test_a_public_panel_keeps_the_timeout_it_declared(self):
+        """discord.py gave the view 900 s for asking private; the panel is public."""
+
+        class _View(RenderableLayoutView):
+            timeout = None
+            auto_refresh_ephemeral = False
+
+        holder = [None]
+        interaction, _ = self._deferred_command(False, holder)
+        view = holder[0] = _View(interaction=interaction)
+
+        await view.send(ephemeral=True)
+
+        assert view._ephemeral is False
+        assert view.timeout is None
+
+    async def test_the_mismatch_warns_once_per_class(self, caplog):
+        class _View(RenderableLayoutView):
+            pass
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            for posted_ephemeral, asked in ((False, True), (False, True), (True, True)):
+                holder = [None]
+                interaction, _ = self._deferred_command(posted_ephemeral, holder)
+                view = holder[0] = _View(interaction=interaction)
+                await view.send(ephemeral=asked)
+
+        assert caplog.text.count("Discord gives a reply after a defer") == 1
+
+    @staticmethod
+    def _command_context(interaction):
+        ctx = MagicMock()
+        ctx.author.id = 100
+        ctx.guild.id = 200
+        ctx.interaction = interaction
+        message = MagicMock()
+        message.id = 555
+        message.edit = AsyncMock(return_value=message)
+        ctx.send = AsyncMock(return_value=message)
+        return ctx
+
+    async def test_a_prefix_command_sends_a_public_panel(self):
+        """discord.py posts an ephemeral send through a prefix-invoked command
+        publicly, so the view is a public panel: no Continue button arms over
+        it. It armed one, which a click then turned into a private reply.
+        """
+
+        class _View(RenderableLayoutView):
+            timeout = None
+
+        ctx = self._command_context(None)
+        view = _View(context=ctx)
+
+        await view.send(ephemeral=True)
+
+        assert "ephemeral" not in ctx.send.call_args.kwargs
+        assert view._ephemeral is False
+        assert view._refresh_handoff is None
+        assert view._ephemeral_arm_deadline is None
+        assert refresh_timers(view) == []
+
+    async def test_a_command_invoked_as_a_slash_command_stays_ephemeral(self):
+        class _View(RenderableLayoutView):
+            timeout = None
+
+        ctx = self._command_context(_make_interaction())
+        view = _View(context=ctx)
+
+        await view.send(ephemeral=True)
+
+        try:
+            assert ctx.send.call_args.kwargs.get("ephemeral") is True
+            assert view._ephemeral is True
+            assert view._refresh_handoff is True
+            assert view._ephemeral_arm_deadline is not None
+        finally:
+            view.task_manager._cancel_timers(view.id)
 
     async def test_public_re_send_stops_a_waiting_timer_from_arming(self):
         """A timer waiting when the same instance is re-sent publicly must not
@@ -3121,33 +2472,29 @@ class TestEphemeralFlagResetOnSend:
 
 
 class TestArmDeadlineStampedOnEveryEphemeralSend:
-    """The arming deadline records the send token's 900s window (a fact
-    about the message), so every ephemeral send stamps it. Whether the
-    handoff timer runs stays ``auto_refresh_ephemeral``'s call: stamping by
-    itself schedules nothing.
+    """The deadline records the send token's 900s window (a fact about the
+    message), so every ephemeral send stamps it. What the timer does there
+    stays the policy's call: an engaged view arms its Continue button, and
+    one that declines it never does.
     """
 
-    async def test_declined_send_stamps_deadline_without_scheduling(self):
-        runs = []
-
+    async def test_declined_send_stamps_deadline_and_never_arms(self):
         class _Declined(RenderableLayoutView):
             auto_refresh_ephemeral = False
-
-            def _schedule_ephemeral_refresh(self):
-                runs.append(True)
 
         view = _Declined(interaction=_make_interaction())
         before = time.monotonic()
         await view.send(ephemeral=True)
         after = time.monotonic()
-        for _ in range(3):
-            await asyncio.sleep(0)
-
-        # 810 = 900 - refresh_warning_seconds (default 90), bracketed
-        # between clock readings taken either side of the send.
-        assert view._ephemeral_arm_deadline is not None
-        assert before + 810 <= view._ephemeral_arm_deadline <= after + 810
-        assert runs == []
+        try:
+            # 810 = 900 - refresh_warning_seconds (default 90), bracketed
+            # between clock readings taken either side of the send.
+            assert view._ephemeral_arm_deadline is not None
+            assert before + 810 <= view._ephemeral_arm_deadline <= after + 810
+            # Its timer waits to time it out if need be, never to arm it.
+            assert not view._handoff_still_owed(view._ephemeral_arm_deadline)
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
     async def test_engaged_send_stamps_deadline_and_schedules(self):
         runs = []
@@ -3303,22 +2650,17 @@ class TestDeclarationSeparateFromResolution:
         assert runs == [True]
 
     async def test_derived_decline_leaves_declaration_unset(self):
-        runs = []
-
         class _View(RenderableLayoutView):
             timeout = 300
 
-            def _schedule_ephemeral_refresh(self):
-                runs.append(True)
-
         view = _View(interaction=_make_interaction())
         await view.send(ephemeral=True)
-        for _ in range(3):
-            await asyncio.sleep(0)
-
-        assert view.auto_refresh_ephemeral is None
-        assert view._refresh_handoff_resolved is False
-        assert runs == []
+        try:
+            assert view.auto_refresh_ephemeral is None
+            assert view._refresh_handoff_resolved is False
+            assert not view._handoff_still_owed(view._ephemeral_arm_deadline)
+        finally:
+            view.task_manager.cancel_tasks(view.id)
 
     async def test_explicit_engagement_records_no_resolution(self):
         """An explicit pin is its own answer. The resolution field records
@@ -3369,7 +2711,7 @@ class TestDeclarationSeparateFromResolution:
             timeout = None
 
             def _schedule_ephemeral_refresh(self):
-                runs.append(True)
+                runs.append(self._refresh_handoff)
 
         view = _View(interaction=_make_interaction())
         await view.send(ephemeral=True)
@@ -3383,88 +2725,36 @@ class TestDeclarationSeparateFromResolution:
 
         assert view._refresh_handoff_resolved is False
         assert view.auto_refresh_ephemeral is None
-        assert runs == [True]  # only the first send engaged
+        assert runs == [True, False]  # only the first send engaged
 
-    async def test_second_send_decline_stops_a_waiting_timer_from_arming(self):
-        """A timer already waiting when a second send re-derives the handoff
-        to False must not arm when it fires. The declaration is still None
-        at that point (only the resolution flipped), so a check at the deadline
-        that reads ``auto_refresh_ephemeral`` finds None and arms a view
-        whose effective policy is False; the check must read
+    async def test_second_send_decline_replaces_a_waiting_arming_timer(self):
+        """A second send that re-derives the handoff to False replaces the
+        timer the first send left waiting, and the new one never arms. The
+        declaration is still None at that point (only the resolution flipped),
+        so a check reading ``auto_refresh_ephemeral`` would find None and arm
+        a view whose effective policy is False; the check reads
         ``_refresh_handoff``.
-
-        The timer is registered during the first send, while the policy is
-        still engaged, so the check at the deadline decides rather than the
-        schedule's entry backstop. A timer scheduled after the re-derivation
-        would be declined at entry, a false green for the branch this names.
         """
 
         class _View(RenderableLayoutView):
-            timeout = None  # first send resolves the handoff True
-            refresh_warning_seconds = 899  # arm deadline = send + max(1, 900 - 899) = ~1s
+            timeout = None  # the first send resolves the handoff True
 
         view = _View(interaction=_make_interaction())
-        captured = []
-        real_schedule = view._schedule_ephemeral_refresh
-
-        def _capture():
-            captured.append(True)
-            real_schedule()
-
-        with patch.object(view, "_schedule_ephemeral_refresh", side_effect=_capture):
-            await view.send(ephemeral=True)
-
+        await view.send(ephemeral=True)
         try:
-            assert view._refresh_handoff_resolved is True
             assert view._refresh_handoff is True
-            assert len(captured) == 1
-
-            # The send's schedule passed the entry backstop (the policy is
-            # engaged) and the timer waits for its deadline. No timer here
-            # would mean the entry backstop declined -- the wrong gate.
-            timers = refresh_timers(view)
-            assert len(timers) == 1, "the entry backstop declined a timer the send engaged"
-            timer = timers[0]
+            (first,) = refresh_timers(view)
 
             view.timeout = 300
             view.interaction = _make_interaction()
             await view.send(ephemeral=True)
 
-            # The re-derivation flipped only the resolution. The unset
-            # declaration is the exact value the pre-fix check at the deadline
-            # read: None is not False, so it armed.
             assert view.auto_refresh_ephemeral is None
             assert view._refresh_handoff_resolved is False
             assert view._refresh_handoff is False
-
-            # The second send neither cancelled nor replaced the first
-            # timer; it is still waiting with ~1s left on the original
-            # deadline. A fired timer here means the interleaving under test
-            # was never reached.
-            assert not timer.cancelled()
-            assert timer in refresh_timers(
-                view
-            ), "harness: the timer fired before the second send finished"
-
-            # Every guard ahead of the policy check is clear going into the
-            # deadline, so the policy check is the deciding gate.
-            assert not view.is_finished()
-            assert view._refresh_armed is False
-            assert view._message is not None
-
-            try:
-                await wait_for_timer(view, timer)
-            except asyncio.TimeoutError:
-                pytest.fail("the ephemeral refresh timer never reached its deadline")
-
-            # Still clear after it fired: every gate ahead of the policy
-            # check passed, so the policy check declined first. The re-send
-            # also restamped the deadline, so the identity comparison after
-            # it would have declined too -- these assertions establish
-            # first, not sole.
-            assert not view.is_finished()
-            assert view._message is not None
-            assert view._refresh_armed is False
+            assert first.cancelled()
+            assert len(refresh_timers(view)) == 1
+            assert not view._handoff_still_owed(view._ephemeral_arm_deadline)
         finally:
             view.task_manager.cancel_tasks(view.id)
 
@@ -3492,40 +2782,6 @@ class TestDeclarationSeparateFromResolution:
         view._schedule_ephemeral_refresh()  # entry backstop returns
 
         assert view._refresh_armed is False
-
-    async def test_reopen_re_derives_on_the_replacement(self):
-        """A reopen runs a fresh ``send()`` on a fresh token, so the
-        replacement resolves from its own class declaration and timeout.
-        The dying instance's resolution (here a chain-inherited decline)
-        does not carry.
-        """
-        created = []
-
-        class _View(RenderableLayoutView):
-            timeout = None
-
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                created.append(self)
-
-        old = _View(interaction=_make_interaction())
-        old._ephemeral = True
-        old._message = MagicMock()
-        old._message.delete = AsyncMock()
-        old._message.edit = AsyncMock()
-        old._refresh_handoff_resolved = False  # as if inherited from a declined chain
-        old.exit = AsyncMock()
-
-        created.clear()
-        await old._reopen_ephemeral(_make_interaction())
-
-        assert len(created) == 1
-        replacement = created[0]
-        try:
-            assert replacement.auto_refresh_ephemeral is None
-            assert replacement._refresh_handoff_resolved is True
-        finally:
-            replacement.task_manager.cancel_tasks(replacement.id)
 
 
 class TestEphemeralRearmOnNavRollback:
@@ -3669,11 +2925,13 @@ class TestEphemeralRearmOnNavRollback:
 
         source._arm_after_rollback = True  # its timer came due mid-push
         new_view = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
-        scheduled, spy = self._capture_schedules(source)
-        with spy:
+        try:
             source._roll_back_navigation(new_view, reclaim=False)
 
-        assert scheduled == []
+            # Its timer waits to time it out if need be, never to arm it.
+            assert not source._handoff_still_owed(source._ephemeral_arm_deadline)
+        finally:
+            source.task_manager.cancel_tasks(source.id)
 
     async def test_rollback_rearms_a_derived_engaged_source(self):
         """The rollback gate reads the effective policy, so a send whose
@@ -3715,11 +2973,12 @@ class TestEphemeralRearmOnNavRollback:
 
         source._arm_after_rollback = True  # its timer came due mid-push
         new_view = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
-        scheduled, spy = self._capture_schedules(source)
-        with spy:
+        try:
             source._roll_back_navigation(new_view, reclaim=False)
 
-        assert scheduled == []
+            assert not source._handoff_still_owed(source._ephemeral_arm_deadline)
+        finally:
+            source.task_manager.cancel_tasks(source.id)
 
 
 class TestEphemeralHandoffOnNavSuccess:
@@ -4339,7 +3598,7 @@ class TestHandoffPolicyOnPop:
     async def test_a_pinned_off_parent_stays_off_after_pop(self):
         """The other polarity: the parent's own ``False`` declaration
         decides at the post-commit gate, and the engaged child's ``True``
-        does not flow up any more than a ``False`` does. No timer.
+        does not flow up any more than a ``False`` does. Nothing arms.
         """
 
         class _Root(RenderableLayoutView):
@@ -4356,7 +3615,7 @@ class TestHandoffPolicyOnPop:
             for _ in range(3):
                 await asyncio.sleep(0)
             assert popped.task_manager.get_task_count(popped.id) == 0
-            assert refresh_timers(popped) == []
+            assert not popped._handoff_still_owed(popped._ephemeral_arm_deadline)
         finally:
             popped.task_manager.cancel_tasks(popped.id)
 
@@ -4400,3 +3659,1038 @@ class TestHandoffPolicyOnPop:
             assert armed == [True]
         finally:
             popped.task_manager.cancel_tasks(popped.id)
+
+
+class _HeldClick(StatefulLayoutView):
+    """A private panel whose one button waits on ``before``, renders, then waits on ``after``."""
+
+    auto_refresh_ephemeral = True
+    label = "one"
+
+    def build_ui(self):
+        self.clear_items()
+        self.add_item(TextDisplay(self.label))
+        self.add_item(ActionRow(StatefulButton(label="go", custom_id="go", callback=self._go)))
+
+    async def _go(self, interaction):
+        await self.before.wait()
+        self.label = "two"
+        self.build_ui()
+        await self.refresh()
+        await self.after.wait()
+
+
+async def _clicked(cls=_HeldClick, *, rendered_first=False):
+    """Send ``cls`` privately and start a click on its button; returns the view, click, and task.
+
+    The command was run a minute before the click, as a real one is, so the click's token
+    outlives the send's whatever the clock's resolution (before 3.13 the Windows clock moves
+    in 15.6 ms steps, and two reads in one step gave both tokens the same end).
+    """
+    command = _make_interaction(user_id=1)
+    command.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=60)
+    view = cls(interaction=command)
+    view.before, view.after = asyncio.Event(), asyncio.Event()
+    if rendered_first:
+        view.before.set()
+    await view.send(ephemeral=True)
+    click = _make_interaction(user_id=1, message=view._message)
+    button = next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "go")
+    task = asyncio.create_task(view._scheduled_task(button, click))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return view, click, task
+
+
+class TestTheDeadlineWaitsForAClickInFlight:
+    """The deadline timer never arms or times out a panel under a click still being handled.
+
+    A click answered with an update moves the deadline the moment it is
+    answered, not when its callback ends; one not answered yet is waited for
+    while it still can be.
+    """
+
+    async def test_a_click_answered_before_the_deadline_moves_it(self):
+        view, click, task = await _clicked(rendered_first=True)
+        deadline = view._ephemeral_arm_deadline
+        try:
+            # The click's render has answered it; its callback is still running.
+            assert click.response.edit_message.await_count == 1
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            assert view._refresh_armed is False
+            assert view._handle is click
+            assert view._ephemeral_arm_deadline != deadline
+        finally:
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_click_not_answered_yet_puts_the_arming_off(self):
+        view, click, task = await _clicked()
+        deadline = view._ephemeral_arm_deadline
+        try:
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert view._refresh_armed is False
+
+            view.before.set()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            # The timer it put off fires once the click can no longer be answered.
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            # The click's own render showed the panel, and its token moved the deadline.
+            assert view._refresh_armed is False
+            assert "two" in _texts(view)
+            assert view._handle is click
+            assert view._ephemeral_arm_deadline != deadline
+        finally:
+            view.before.set()
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_slow_click_the_backstop_answered_is_taken_at_the_deadline(self):
+        class _Slow(_HeldClick):
+            auto_defer_delay = 0.05
+
+        view, click, task = await _clicked(_Slow)
+        deadline = view._ephemeral_arm_deadline
+        try:
+            await until(lambda: click.response.is_done())
+            assert view._handle is not click
+
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            assert view._refresh_armed is False
+            assert view._handle is click
+            view.before.set()
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            assert "two" in _texts(view)
+        finally:
+            view.before.set()
+            view.after.set()
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_an_edit_made_elsewhere_goes_through_a_click_still_running(self):
+        class _Slow(_HeldClick):
+            auto_defer_delay = 0.05
+
+        view, click, task = await _clicked(_Slow)
+        try:
+            await until(lambda: click.response.is_done())
+            assert view._handle is not click
+
+            assert view._message_edit() == click.edit_original_response
+            assert view._handle is click
+        finally:
+            view.before.set()
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_view_declining_the_handoff_is_not_timed_out_under_a_click(self):
+        class _Declining(_HeldClick):
+            auto_refresh_ephemeral = False
+
+            def __init__(self, **kwargs):
+                super().__init__(timeout=600, **kwargs)
+
+        view, click, task = await _clicked(_Declining)
+        deadline = view._ephemeral_arm_deadline
+        try:
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert view.is_finished() is False
+
+            view.before.set()
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            assert view._torn_down() is False
+            assert view._handle is click
+        finally:
+            view.before.set()
+            view.after.set()
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_declining_view_takes_a_click_answered_before_the_deadline(self):
+        class _Declining(_HeldClick):
+            auto_refresh_ephemeral = False
+
+            def __init__(self, **kwargs):
+                super().__init__(timeout=600, **kwargs)
+
+        view, click, task = await _clicked(_Declining, rendered_first=True)
+        deadline = view._ephemeral_arm_deadline
+        try:
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            assert view.is_finished() is False
+            assert view._handle is click
+        finally:
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_an_arming_under_way_stands_down_for_a_click_answered_meanwhile(self):
+        view, click, task = await _clicked(rendered_first=True)
+        try:
+            await view._arm_refresh_button()
+
+            assert view._refresh_armed is False
+            assert view._handle is click
+        finally:
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_an_arming_under_way_waits_for_a_click_not_answered_yet(self):
+        view, click, task = await _clicked()
+        try:
+            await view._arm_refresh_button()
+
+            assert view._refresh_armed is False
+        finally:
+            view.before.set()
+            view.after.set()
+            await asyncio.wait_for(task, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_slow_submission_the_backstop_answered_is_taken_at_the_deadline(self):
+        from cascadeui import Modal, TextInput
+
+        class _Quick(Modal):
+            auto_defer_delay = 0.05
+
+        view, _, task = await _clicked(rendered_first=True)
+        view.after.set()
+        await asyncio.wait_for(task, 5)
+        gate = asyncio.Event()
+
+        async def saved(interaction, values):
+            await gate.wait()
+
+        modal = _Quick(title="Edit", inputs=[TextInput(label="Name")], callback=saved)
+        await view.open_modal(_make_interaction(user_id=1, message=view._message), modal)
+        submission = _make_interaction(user_id=1, message=view._message)
+        submission.type = discord.InteractionType.modal_submit
+        payload = [{"type": 18, "component": {"type": 4, "custom_id": "input_name", "value": "x"}}]
+        submitted = asyncio.create_task(modal._scheduled_task(submission, payload, {}))
+        deadline = view._ephemeral_arm_deadline
+        try:
+            await until(lambda: submission.response.is_done())
+            assert view._handle is not submission
+
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            assert view._refresh_armed is False
+            assert view._handle is submission
+        finally:
+            gate.set()
+            await asyncio.wait_for(submitted, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_slow_modal_render_the_backstop_answered_is_taken_at_the_deadline(self):
+        class _Slow(_HeldClick):
+            auto_defer_delay = 0.05
+
+        view, _, task = await _clicked(_Slow, rendered_first=True)
+        view.after.set()
+        await asyncio.wait_for(task, 5)
+        gate = asyncio.Event()
+        submission = _make_interaction(user_id=1, message=view._message)
+        submission.type = discord.InteractionType.modal_submit
+        rendering = asyncio.create_task(view._render_as_answer(submission, gate.wait))
+        deadline = view._ephemeral_arm_deadline
+        try:
+            await until(lambda: submission.response.is_done())
+            assert view._handle is not submission
+
+            view._arm_when_due(deadline)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            assert view._refresh_armed is False
+            assert view._handle is submission
+        finally:
+            gate.set()
+            await asyncio.wait_for(rendering, 5)
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_go_to_submission_becomes_the_handle(self):
+        from cascadeui import PaginatedLayoutView
+
+        view = PaginatedLayoutView(
+            pages=[f"page {i}" for i in range(8)], interaction=_make_interaction(user_id=1)
+        )
+        view.auto_refresh_ephemeral = True
+        await view.send(ephemeral=True)
+        try:
+            goto = next(
+                i
+                for i in view.walk_children()
+                if isinstance(i, Button) and "goto" in (i.custom_id or "")
+            )
+            click = _make_interaction(user_id=1, message=view._message)
+            await view._scheduled_task(goto, click)
+            modal = click.response.send_modal.await_args.args[0]
+            submission = _make_interaction(user_id=1, message=view._message)
+            submission.type = discord.InteractionType.modal_submit
+            modal.page_input._value = "5"
+
+            await modal.on_submit(submission)
+
+            assert view.current_page == 4
+            assert view._handle is submission
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestAContinueKeepsItsClick:
+    """A Continue reaches the message through its own click, whatever happens to its render."""
+
+    async def test_a_continue_whose_render_stalls_is_sent_again_through_the_click(self):
+        class _View(RenderableLayoutView):
+            auto_refresh_ephemeral = True
+            auto_defer_delay = 1.0
+
+        view = await _armed(_View)
+        message = view._message
+        # The person comes back after the send's token has expired.
+        view._token_expires = time.monotonic() - 1
+        message.edit = AsyncMock(
+            side_effect=discord.HTTPException(
+                MagicMock(status=401, reason="x"),
+                {"code": 50027, "message": "Invalid Webhook Token"},
+            )
+        )
+        click = _make_interaction(user_id=1, message=message)
+        answer = click.response.edit_message.side_effect
+
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(0.8)
+            answer(*args, **kwargs)
+
+        click.response.edit_message = AsyncMock(side_effect=slow)
+        click.edit_original_response = AsyncMock(return_value=message)
+        try:
+            await asyncio.wait_for(view._scheduled_task(_continue_button(view), click), 10)
+
+            assert view._refresh_armed is False
+            click.edit_original_response.assert_awaited()
+            message.edit.assert_not_awaited()
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_press_on_a_screen_still_showing_the_button_gets_the_panel(self):
+        class _View(RenderableLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = await _armed(_View)
+        button = _continue_button(view)
+        first = _make_interaction(user_id=1, message=view._message)
+        second = _make_interaction(user_id=1, message=view._message)
+        try:
+            await view._scheduled_task(button, first)
+            assert view._refresh_armed is False
+
+            await view._scheduled_task(button, second)
+
+            second.response.edit_message.assert_awaited_once()
+            assert second.response.edit_message.await_args.kwargs["view"] is view
+            assert view._refresh_armed is False
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_raise_after_the_resume_landed_reaches_on_error(self):
+        errors, failures = [], []
+
+        class _View(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+            fail = False
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("panel"))
+
+            async def on_state_changed(self, state):
+                await super().on_state_changed(state)
+                if self.fail:
+                    raise RuntimeError("audit log write failed")
+
+            async def on_error(self, interaction, error, item):
+                errors.append(type(error))
+
+            async def on_reopen_failure(self, interaction, error=None):
+                failures.append(error)
+
+        view = await _armed(_View)
+        view.fail = True
+        click = _make_interaction(user_id=1, message=view._message)
+        try:
+            await view._scheduled_task(_continue_button(view), click)
+
+            assert click.response.edit_message.await_args.kwargs["view"] is view
+            assert view._refresh_armed is False
+            assert _texts(view) == ["panel"]
+            assert errors == [RuntimeError]
+            assert failures == []
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class _Reposted(StatefulLayoutView):
+    """A private panel with a button that redraws it and one that sends it again."""
+
+    auto_refresh_ephemeral = True
+
+    def build_ui(self):
+        self.clear_items()
+        self.add_item(TextDisplay("panel"))
+        self.add_item(
+            ActionRow(
+                StatefulButton(label="go", custom_id="go", callback=self._go),
+                StatefulButton(label="again", custom_id="again", callback=self._again),
+            )
+        )
+
+    async def _go(self, interaction):
+        await self.refresh()
+
+    async def _again(self, interaction):
+        await self.send(ephemeral=True)
+
+
+class TestASendPastTheCommandsToken:
+    """A panel sent again after its command's fifteen minutes posts through a click.
+
+    The command's token stops working at fifteen minutes, so a panel kept open
+    by clicks, or resumed by Continue, failed with 401 when sent again.
+    """
+
+    @staticmethod
+    def _button(view, custom_id):
+        return next(i for i in view.walk_children() if getattr(i, "custom_id", None) == custom_id)
+
+    async def _sent_again(self, command_age, from_click=True):
+        command = _make_interaction(user_id=1)
+        view = _Reposted(interaction=command)
+        await view.send(ephemeral=True)
+        used = _make_interaction(user_id=1, message=view._message)
+        await view._scheduled_task(self._button(view, "go"), used)
+        assert view._handle is used
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=command_age)
+        again = _make_interaction(user_id=1, message=view._message)
+        if from_click:
+            await view._scheduled_task(self._button(view, "again"), again)
+        else:
+            await view.send(ephemeral=True)
+        return view, command, used, again
+
+    async def test_it_posts_through_the_newest_click_that_reaches_the_panel(self):
+        """Sent outside a click, the panel goes through the click that last updated it."""
+        from cascadeui.utils.responses import _token_expiry
+
+        view, command, used, _ = await self._sent_again(20, from_click=False)
+        try:
+            assert used.followup.send.await_count == 1
+            assert command.followup.send.await_count == 0
+            # The Continue counts from the token that posted the panel.
+            assert abs(view._token_expires - _token_expiry(used)) < 1
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_the_click_being_handled_comes_before_an_older_one(self):
+        """Its token is the newest, so the new panel has the full fifteen minutes."""
+        view, command, used, again = await self._sent_again(20)
+        try:
+            assert again.followup.send.await_count == 1
+            assert used.followup.send.await_count == 0
+            assert command.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_one_sent_while_the_command_works_posts_through_the_command(self):
+        view, command, used, _ = await self._sent_again(5)
+        try:
+            assert command.followup.send.await_count == 1
+            assert used.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestASendWithNoTokenLeft:
+    """Past the command's fifteen minutes with no click reaching the panel.
+
+    A click on the panel being handled is acknowledged first and the send
+    posts through it; with none, a private send raises rather than going out
+    publicly or failing with 401.
+    """
+
+    @staticmethod
+    def _button(view, custom_id):
+        return next(i for i in view.walk_children() if getattr(i, "custom_id", None) == custom_id)
+
+    async def _sent_long_ago(self):
+        command = _make_interaction(user_id=1)
+        view = _Reposted(interaction=command)
+        await view.send(ephemeral=True)
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        return view, command
+
+    async def test_it_posts_through_the_click_being_handled(self):
+        view, command = await self._sent_long_ago()
+        again = _make_interaction(user_id=1, message=view._message)
+        try:
+            await view._scheduled_task(self._button(view, "again"), again)
+            assert again.followup.send.await_count == 1
+            assert command.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_the_message_left_is_closed_through_that_click(self):
+        view, command = await self._sent_long_ago()
+        left = view._message
+        again = _make_interaction(user_id=1, message=left)
+        try:
+            await view._scheduled_task(self._button(view, "again"), again)
+            assert again.edit_original_response.await_count == 1
+            assert left.edit.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_private_send_outside_a_click_raises(self):
+        view, command = await self._sent_long_ago()
+        try:
+            with pytest.raises(RuntimeError, match="no interaction reaches the person"):
+                await view.send(ephemeral=True)
+            assert command.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_public_send_outside_a_click_goes_out_as_before(self):
+        view, command = await self._sent_long_ago()
+        try:
+            await view.send()
+            assert command.followup.send.await_count == 1
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestAContextViewSentAgainPastItsToken:
+    """A view built with ``context=`` follows the same rule as one built with ``interaction=``.
+
+    discord.py's ``Context.send`` posts to the channel, publicly, once the
+    command's interaction has expired.
+    """
+
+    async def test_it_posts_privately_through_the_newest_click(self, monkeypatch):
+        from discord.ext import commands
+        from discord.ext.commands.view import StringView
+
+        channel_posts = []
+
+        async def channel_send(self, *args, **kwargs):
+            channel_posts.append(kwargs)
+            raise AssertionError("posted to the channel")
+
+        monkeypatch.setattr(discord.abc.Messageable, "send", channel_send)
+        command = _make_interaction(user_id=1)
+        command.type = discord.InteractionType.application_command
+        command.is_expired = MagicMock(return_value=False)
+        flip = command.response.send_message.side_effect
+
+        def answered(*args, **kwargs):
+            flip(*args, **kwargs)
+            return MagicMock(resource=None)  # Context.send reads the resource
+
+        command.response.send_message = AsyncMock(side_effect=answered)
+        ctx = commands.Context(
+            message=MagicMock(author=MagicMock(id=1), guild=MagicMock(id=200)),
+            bot=MagicMock(spec=["user"]),
+            view=StringView(""),
+            interaction=command,
+        )
+        view = _Reposted(context=ctx)
+        await view.send(ephemeral=True)
+        buttons = {i.custom_id: i for i in view.walk_children() if hasattr(i, "custom_id")}
+        used = _make_interaction(user_id=1, message=view._message)
+        await view._scheduled_task(buttons["go"], used)
+        assert view._handle is used
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        command.is_expired = MagicMock(return_value=True)
+        again = _make_interaction(user_id=1, message=view._message)
+        try:
+            await view._scheduled_task(buttons["again"], again)
+            assert channel_posts == []
+            assert again.followup.send.await_count == 1
+            assert used.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestAClickThatNavigatesMovesWithThePanel:
+    """The destination of a push holds the click that pushed to it until the click ends.
+
+    Its deadline timer then adopts that click instead of arming under it.
+    """
+
+    async def test_the_click_is_held_by_the_destination_and_settles_there(self):
+        gate = asyncio.Event()
+        pushed = []
+
+        class _Child(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("child"))
+
+        class _Hub(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("hub"))
+                self.add_item(
+                    ActionRow(StatefulButton(label="go", custom_id="go", callback=self._go))
+                )
+
+            async def _go(self, interaction):
+                pushed.append(await self.push(_Child, interaction))
+                await gate.wait()  # the callback's later work
+
+        view = _Hub(interaction=_make_interaction(user_id=1))
+        await view.send(ephemeral=True)
+        click = _make_interaction(user_id=1, message=view._message)
+        go = next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "go")
+        task = asyncio.ensure_future(view._scheduled_task(go, click))
+        try:
+            await until(lambda: pushed, timeout=3)
+            child = pushed[0]
+            assert id(click) in (child._clicks_in_flight or {})
+            assert not view._clicks_in_flight
+            gate.set()
+            await task
+            assert not child._clicks_in_flight
+        finally:
+            gate.set()
+            await task
+            view.task_manager.cancel_tasks(view.id)
+            if pushed:
+                pushed[0].task_manager.cancel_tasks(pushed[0].id)
+
+
+class TestTheArmingAClickRetimedHoldsNoClick:
+    """The timer a click re-times runs in a copy of that click's context.
+
+    The click was answered long before, so the arming and the timeout it
+    starts act for no click, as every other task a click schedules does.
+    """
+
+    async def test_the_arming_refresh_sees_no_click_bound(self):
+        from cascadeui.state.store import _CURRENT_INTERACTION
+
+        seen = []
+
+        class _Soon(_Reposted):
+            # Deferred first, so the render's edit takes the click as the
+            # handle, and re-times the deadline, from inside the click.
+            ack_first = True
+            refresh_warning_seconds = 899  # the deadline comes a second after the click
+            presses = 0
+
+            def build_ui(self):
+                super().build_ui()
+                self.add_item(TextDisplay(f"presses: {self.presses}"))
+
+            async def _go(self, interaction):
+                self.presses += 1
+                self.build_ui()
+                await self.refresh()
+
+            async def refresh(self, **kwargs):
+                if self._refresh_armed:
+                    seen.append(_CURRENT_INTERACTION.get())
+                return await super().refresh(**kwargs)
+
+        view = _Soon(interaction=_make_interaction(user_id=1))
+        await view.send(ephemeral=True)
+        click = _make_interaction(user_id=1, message=view._message)
+        go = next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "go")
+        try:
+            await view._scheduled_task(go, click)
+            assert view._handle is click
+            await until(lambda: seen, timeout=4)
+
+            assert seen == [None]
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestASendThroughAChannelContextPastTheCommandsToken:
+    """A view built with ``context=`` a channel posts there whatever its interaction's age.
+
+    A channel needs no token, so the click is neither deferred nor posted
+    through.
+    """
+
+    async def test_it_posts_to_the_channel(self):
+        posts = []
+
+        async def send(**kwargs):
+            posts.append(kwargs)
+            message = MagicMock(spec=discord.Message)
+            message.id = 5000 + len(posts)
+            message.channel = MagicMock(id=888)
+            message.flags = discord.MessageFlags()
+            message.edit = AsyncMock(return_value=message)
+            message.delete = AsyncMock()
+            return message
+
+        class _Public(_Reposted):
+            async def _again(self, interaction):
+                await self.send()
+
+        channel = MagicMock(spec=["send", "id"])
+        channel.id = 888
+        channel.send = send
+        command = _make_interaction(user_id=1)
+        command.type = discord.InteractionType.application_command
+        view = _Public(context=channel, interaction=command)
+        await view.send()
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        click = _make_interaction(user_id=1, message=view._message)
+        again = next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "again")
+        try:
+            await view._scheduled_task(again, click)
+            assert len(posts) == 2
+            assert click.followup.send.await_count == 0
+            assert command.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestAPrivateResendGoesToThePersonItWasFor:
+    """Discord shows a private followup only to the person whose interaction posts it.
+
+    Past the command's fifteen minutes, a private send goes through a token
+    of the command's user: their click being handled, or their newest click
+    that reaches the panel, never another person's.
+    """
+
+    async def test_another_persons_newer_click_is_not_used(self):
+        class _Shared(_Reposted):
+            owner_only = False
+
+        def token_bound(message_id):
+            message = MagicMock(spec=discord.InteractionMessage)
+            message.id = message_id
+            message.channel = None
+            message.flags = discord.MessageFlags()
+            message.edit = AsyncMock(return_value=message)
+            message.delete = AsyncMock()
+            return message
+
+        command = _make_interaction(user_id=1)
+        command.type = discord.InteractionType.application_command
+        command.original_response = AsyncMock(return_value=token_bound(7001))
+        view = _Shared(interaction=command)
+        await view.send()
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        buttons = {i.custom_id: i for i in view.walk_children() if getattr(i, "custom_id", None)}
+        other = _make_interaction(user_id=2, message=view._message)
+        try:
+            await view._scheduled_task(buttons["go"], other)
+            assert view._handle is other
+            asker = _make_interaction(user_id=1, message=view._message)
+            await view._scheduled_task(buttons["again"], asker)
+            assert asker.followup.send.await_count == 1
+            assert other.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_outside_a_click_another_persons_token_is_refused(self):
+        class _Shared(_Reposted):
+            owner_only = False
+
+        command = _make_interaction(user_id=1)
+        command.type = discord.InteractionType.application_command
+        message = MagicMock(spec=discord.InteractionMessage)
+        message.id, message.channel = 7001, None
+        message.flags = discord.MessageFlags()
+        message.edit = AsyncMock(return_value=message)
+        command.original_response = AsyncMock(return_value=message)
+        view = _Shared(interaction=command)
+        await view.send()
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        go = next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "go")
+        other = _make_interaction(user_id=2, message=view._message)
+        try:
+            await view._scheduled_task(go, other)
+            assert view._handle is other
+            with pytest.raises(RuntimeError, match="no interaction reaches the person"):
+                await view.send(ephemeral=True)
+            assert other.followup.send.await_count == 0
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+
+class TestANavigationDeferOfACommandIsTakenDown:
+    """The library's own public defer of a command, made by a push, is taken down before a private reply.
+
+    Discord shows a command's first followup in place of its loading message,
+    publicly.
+    """
+
+    async def test_a_private_reply_after_a_push_from_a_command_stays_private(self):
+        class _Hub(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("hub"))
+
+        class _Detail(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("detail"))
+
+        command = _make_interaction(user_id=1)
+        command.type = discord.InteractionType.application_command
+        command.message = None
+        done = []
+
+        def deferred(*args, **kwargs):
+            done.append(("defer", kwargs))
+            command.response.is_done.return_value = True
+            command.response.type = discord.InteractionResponseType.deferred_channel_message
+
+        command.response.defer = AsyncMock(side_effect=deferred)
+        command.original_response = AsyncMock(
+            return_value=MagicMock(flags=discord.MessageFlags(loading=True))
+        )
+        command.delete_original_response = AsyncMock(side_effect=lambda: done.append("delete"))
+        command.followup.send = AsyncMock(
+            side_effect=lambda *a, **k: done.append(("followup", k.get("ephemeral")))
+        )
+        hub = _Hub(interaction=_make_interaction(user_id=1))
+        await hub.send()
+        detail = await hub.push(_Detail, command)
+        try:
+            await detail.respond(command, "Opened.", ephemeral=True)
+            assert done == [("defer", {}), "delete", ("followup", True)]
+        finally:
+            detail.task_manager.cancel_tasks(detail.id)
+
+
+class TestAContinuePressedAfterItsViewIsGone:
+    """A Continue button outlasts its view when the bot restarts, or when the
+    view closes after its last interaction ran out and the close cannot reach
+    the message. discord.py found no item for the press and dropped it, so
+    the person saw "This interaction failed" on a button that still looked
+    live."""
+
+    @staticmethod
+    def _bot_store():
+        bot = discord.Client(intents=discord.Intents.none())
+        get_store()._wrap_view_store(bot)
+        return bot._connection._view_store
+
+    @staticmethod
+    def _message_with(custom_id, *, layout=True):
+        from discord.components import _component_factory
+        from discord.ui import LayoutView, View
+
+        shown = LayoutView() if layout else View()
+        button = Button(label="Continue Session", custom_id=custom_id)
+        shown.add_item(ActionRow(button) if layout else button)
+        components = [c for c in map(_component_factory, shown.to_components()) if c]
+        flags = discord.MessageFlags(components_v2=layout)
+        return MagicMock(id=4242, components=components, flags=flags)
+
+    async def _press(self, view_class, custom_id=None, *, layout=True, answered_first=False):
+        from cascadeui.views._handoff import _continue_id
+
+        custom_id = custom_id or _continue_id(view_class)
+        store = self._bot_store()
+        click = _make_interaction(message=self._message_with(custom_id, layout=layout))
+        if answered_first:
+            await click.response.defer()
+            click.response.defer.reset_mock()
+        store.dispatch_view(discord.ComponentType.button.value, custom_id, click)
+        await asyncio.sleep(getattr(view_class, "auto_defer_delay", 0.05) + 0.1)
+        await asyncio.sleep(0)
+        return click
+
+    @staticmethod
+    def _sent_text(click):
+        call = click.followup.send.await_args
+        return call.args[0] if call.args else call.kwargs.get("content")
+
+    async def test_arming_names_the_view_class_in_the_continue_id(self):
+        from cascadeui.views._handoff import _continue_class, _continue_id
+
+        class _Panel(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+        view = _Panel(interaction=_make_interaction())
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+        await view._arm_refresh_button()
+
+        (button,) = [i for i in view.walk_children() if isinstance(i, Button)]
+        assert button.custom_id == _continue_id(_Panel)
+        assert _continue_class(button.custom_id) is _Panel
+
+    async def test_a_continue_given_its_own_custom_id_keeps_it(self):
+        class _Own(StatefulLayoutView):
+            auto_refresh_ephemeral = True
+
+            def build_refresh_button(self):
+                return StatefulButton(
+                    label="Back again", custom_id="my_continue", callback=self._reopen_ephemeral
+                )
+
+        view = _Own(interaction=_make_interaction())
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+        await view._arm_refresh_button()
+
+        (button,) = [i for i in view.walk_children() if isinstance(i, Button)]
+        assert button.custom_id == "my_continue"
+
+    @pytest.mark.parametrize("refusal", ["40060", "closed-session"])
+    async def test_a_press_the_library_cannot_answer_logs_below_warning(self, refusal, caplog):
+        # 40060: the bot's own handler answered first. A closed session: the bot
+        # is shutting down. trailing_ack logs both at DEBUG; so does this answer.
+        from cascadeui.views._handoff import _continue_id
+
+        class _Gone(StatefulLayoutView):
+            auto_defer_delay = 0.05
+
+        custom_id = _continue_id(_Gone)
+        store = self._bot_store()
+        click = _make_interaction(message=self._message_with(custom_id))
+        if refusal == "40060":
+            response = MagicMock(status=400, reason="Bad Request")
+            error = discord.HTTPException(response, {"code": 40060, "message": "Already acked"})
+            click.response.edit_message = AsyncMock(side_effect=error)
+        else:
+            click.response.edit_message = AsyncMock(side_effect=refused_by_closed_session)
+        with caplog.at_level(logging.DEBUG, logger="cascadeui"):
+            store.dispatch_view(discord.ComponentType.button.value, custom_id, click)
+            await asyncio.sleep(0.2)
+            await asyncio.sleep(0)
+        assert click.response.edit_message.await_count == 1
+        loud = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not [r for r in loud if r.name.startswith("cascadeui")]
+
+    async def test_a_press_with_no_view_greys_the_button_and_says_the_session_ended(self):
+        class _Gone(StatefulLayoutView):
+            auto_defer_delay = 0.05
+            session_ended_message = "Run /settings again."
+
+        click = await self._press(_Gone)
+
+        click.response.edit_message.assert_awaited_once()
+        frozen = click.response.edit_message.await_args.kwargs["view"]
+        buttons = [i for i in frozen.walk_children() if isinstance(i, Button)]
+        assert buttons and all(b.disabled for b in buttons)
+        assert frozen.is_finished(), "a stopped copy, so discord.py does not store it"
+        click.followup.send.assert_awaited_once()
+        assert self._sent_text(click) == "Run /settings again."
+        assert click.followup.send.await_args.kwargs.get("ephemeral") is True
+
+    async def test_a_class_that_sends_no_session_ended_message_only_greys_the_button(self):
+        class _Quiet(StatefulLayoutView):
+            auto_defer_delay = 0.05
+            session_ended_message = None
+
+        click = await self._press(_Quiet)
+
+        click.response.edit_message.assert_awaited_once()
+        click.followup.send.assert_not_awaited()
+        click.response.send_message.assert_not_awaited()
+
+    @pytest.mark.parametrize("shape", ["method", "staticmethod", "inherited"])
+    async def test_a_class_with_its_own_on_session_ended_only_greys_the_button(self, shape):
+        # The override answers people its own way (a localized reply, an embed),
+        # and no view is left to run it on, so the library sends nothing in its
+        # place: the default English line would contradict it. A with_confirmation
+        # prompt does the same for such a class.
+        calls = []
+
+        if shape == "staticmethod":
+
+            class _Own(StatefulLayoutView):
+                auto_defer_delay = 0.05
+
+                @staticmethod
+                async def on_session_ended(interaction):
+                    calls.append(interaction)
+
+        else:
+
+            class _Own(StatefulLayoutView):
+                auto_defer_delay = 0.05
+
+                async def on_session_ended(self, interaction):
+                    calls.append(interaction)
+
+            if shape == "inherited":
+
+                class _Child(_Own):
+                    pass
+
+                _Own = _Child
+
+        click = await self._press(_Own)
+
+        click.response.edit_message.assert_awaited_once()
+        frozen = click.response.edit_message.await_args.kwargs["view"]
+        assert all(b.disabled for b in frozen.walk_children() if isinstance(b, Button))
+        click.followup.send.assert_not_awaited()
+        click.response.send_message.assert_not_awaited()
+        assert calls == [], "no view instance exists to run the override on"
+
+    async def test_a_press_the_bot_answered_itself_is_left_alone(self):
+        class _Answered(StatefulLayoutView):
+            auto_defer_delay = 0.05
+
+        click = await self._press(_Answered, answered_first=True)
+
+        click.response.edit_message.assert_not_awaited()
+        click.followup.send.assert_not_awaited()
+
+    async def test_a_v1_continue_of_a_class_no_longer_defined_is_answered_with_the_default(self):
+        click = await self._press(StatefulView, "cascadeui_continue:0000000000", layout=False)
+
+        click.response.edit_message.assert_awaited_once()
+        frozen = click.response.edit_message.await_args.kwargs["view"]
+        assert not frozen._is_layout()
+        assert self._sent_text(click) == StatefulView.session_ended_message
+
+    def test_a_press_a_live_view_holds_is_not_taken(self):
+        from cascadeui.state.store import StateStore
+        from cascadeui.views._handoff import _continue_id
+
+        custom_id = _continue_id(StatefulLayoutView)
+        key = (discord.ComponentType.button.value, custom_id)
+        click = _make_interaction(message=MagicMock(id=4242))
+        live = MagicMock(view=MagicMock())
+        detached = MagicMock(view=None)
+        view_store = MagicMock(_views={4242: {key: live}}, _dynamic_items={})
+
+        assert not StateStore._orphaned_continue(view_store, key[0], custom_id, click)
+        view_store._views = {4242: {key: detached}}
+        assert StateStore._orphaned_continue(view_store, key[0], custom_id, click)
+        assert not StateStore._orphaned_continue(view_store, key[0], "rematch", click)

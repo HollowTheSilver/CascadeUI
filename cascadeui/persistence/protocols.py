@@ -5,9 +5,9 @@ capabilities as a class-level :class:`Capability` flag. Namespace
 configs validate capabilities at setup time so misconfiguration
 fails during bot startup, not mid-runtime.
 
-The canonical import path is::
+Both are exported from the package root::
 
-    from cascadeui.persistence import Capability, PersistenceBackend
+    from cascadeui import Capability, PersistenceBackend
 
 Design contracts
 ----------------
@@ -45,18 +45,22 @@ from typing import Any, AsyncIterator, ClassVar, Optional, Protocol, runtime_che
 class Capability(Flag):
     """Feature flags a backend declares to the manager at setup time.
 
-    The manager validates required capabilities against each namespace
-    config before any backend method is called. A backend missing a
-    required capability raises :class:`PersistenceConfigError` during
-    :meth:`PersistenceMiddleware.initialize`.
+    Each namespace config checks the flags its namespace needs before any
+    backend method is called, and a missing one raises
+    :class:`PersistenceConfigError`: when an explicit
+    :class:`RegistryPersistence` or :class:`ApplicationPersistence` is
+    built, or inside ``setup_middleware()`` for
+    ``PersistenceMiddleware(backend=...)``.
 
     Flag semantics:
 
-    - ``KV`` -- basic key-value surface. All backends declare this.
+    - ``KV`` -- the key-value surface. No namespace needs it; the library
+      never calls it, and it serves the caller's own data.
     - ``RELATIONAL`` -- row-level upsert/select/delete with WHERE clauses.
-      Needed for registry and scoped namespaces.
-    - ``TTL_INDEX`` -- indexed TTL column for efficient prune. Needed
-      when a namespace config sets ``ttl_days=N``.
+      Needed for the registry and application namespaces.
+    - ``TTL_INDEX`` -- indexed expiry column for ``row_delete_where_lt``.
+      Needed when a saved slot's policy sets ``ttl_days``, in
+      ``ApplicationPersistence(slots=...)`` or ``register_slot_policy()``.
     - ``SCHEMA_META`` -- supports the ``cascadeui_schema`` metadata
       table for migrator bookkeeping. All library-shipped backends
       declare this.
@@ -91,8 +95,8 @@ class PersistenceBackend(Protocol):
     """Library-owned persistence backend contract.
 
     Implement this Protocol (no inheritance required) to add a custom
-    backend. Declare supported capabilities as a class-level
-    :class:`Capability` flag. Each namespace config
+    backend. Declare supported capabilities as a ``capabilities``
+    :class:`Capability` attribute. Each namespace config
     (:class:`RegistryPersistence`, :class:`ApplicationPersistence`) compares
     that flag against what the namespace requires while the config object is
     constructed, and raises :class:`PersistenceConfigError` naming the
@@ -206,7 +210,8 @@ class PersistenceBackend(Protocol):
         where: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Return all rows from ``namespace`` matching the optional
-        equality ``where`` clause. Empty clause returns every row."""
+        equality ``where`` clause. Empty clause returns every row. A
+        ``None`` value matches no row, as SQL's ``col = NULL`` never does."""
         ...
 
     async def row_delete(
@@ -214,8 +219,14 @@ class PersistenceBackend(Protocol):
         namespace: str,
         where: dict[str, Any],
     ) -> int:
-        """Delete rows matching the equality ``where`` clause. Returns
-        the number of rows deleted."""
+        """Delete rows matching every column of the equality ``where``
+        clause. Returns the number of rows deleted.
+
+        A value ``row_select`` returned for a column matches that column
+        here: a registry prune passes back the ids it read, so it deletes a
+        row only while the row still names the message it checked. A
+        ``None`` value matches no row, as in ``row_select``, so a caller
+        leaves out a column whose value it read as ``None``."""
         ...
 
     async def row_delete_where_lt(
@@ -314,9 +325,12 @@ class PersistenceBackend(Protocol):
 
         Constraint: only the raw-SQL methods (``execute``, ``fetch``,
         ``executemany``, ``fetch_one``) participate in the transaction.
-        The namespace API (``row_upsert``, ``row_select``, ``kv_*``)
-        continues to auto-commit per call. To group namespace operations
-        atomically, use raw SQL inside the transaction body.
+        The namespace API (``row_upsert``, ``row_select``, ``kv_*``) does
+        not join it: ``PostgresBackend`` commits each such write at once on
+        another connection, and ``SQLiteBackend``, which has one
+        connection, raises ``RuntimeError`` for one made inside the block.
+        To group namespace operations atomically, use raw SQL inside the
+        transaction body.
 
         Raises :class:`NotImplementedError` if the backend does not
         declare ``Capability.RAW_SQL``.

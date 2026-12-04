@@ -2,11 +2,13 @@
 
 import asyncio
 import copy
+import functools
 import logging
 import time
 from types import SimpleNamespace
 
 import pytest
+from helpers import NoWalk
 
 import cascadeui.state.store as store_module
 from cascadeui.state.middleware import UndoMiddleware
@@ -26,6 +28,12 @@ class TestStateStoreSingleton:
         store = get_store()
         assert isinstance(store, StateStore)
         assert store is get_store()
+
+    def test_persistence_manager_reads_none_before_persistence_is_installed(self):
+        """Reading it on a bot without persistence raised AttributeError."""
+        StateStore._instance = None
+        store = StateStore()
+        assert store.persistence_manager is None
 
     def test_initial_state_has_required_keys(self):
         store = get_store()
@@ -321,14 +329,6 @@ class TestRegistryLookupIndex:
     agree with the registry at every write, and the lookups read them instead
     of walking every live view."""
 
-    class _NoWalk(dict):
-        """A live registry that refuses iteration, so a lookup that walks it raises."""
-
-        def _refuse(self, *args, **kwargs):
-            raise AssertionError("lookup walked the live view registry")
-
-        __iter__ = keys = values = items = _refuse
-
     def test_registering_and_unregistering_maintain_both_indexes(self):
         from helpers import RenderableLayoutView
 
@@ -416,12 +416,253 @@ class TestRegistryLookupIndex:
         store.state["persistent_views"]["idx:walk"] = {"message_id": None}
         store.state["persistent_views"]["idx:pushed"] = {"message_id": "555"}
 
-        store._active_views = self._NoWalk(store._active_views)
+        store._active_views = NoWalk(store._active_views)
 
         assert store.get_active_view(persistence_key="idx:walk") is panel
         assert store.get_active_view(persistence_key="idx:pushed") is carrier
         assert store.get_active_view(persistence_key="idx:missing") is None
         assert store._live_persistence_keys() == {"idx:walk", "idx:pushed"}
+
+
+class TestShownMessageIndex:
+    """The index of views by the message they are on follows every write of
+    ``_message``, and the lookups behind the deletion cleanup and a dynamic
+    button's click read it instead of walking every live view."""
+
+    def test_a_message_set_after_registering_files_the_view(self):
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView()
+        store._register_view(view)
+        assert store._views_showing((111,)) == []
+
+        view._message = SimpleNamespace(id=111)
+        assert store._views_showing((111,)) == [view]
+
+        view._message = SimpleNamespace(id=222)
+        assert store._views_showing((111,)) == []
+        assert store._views_showing((222,)) == [view]
+
+        view._message = None
+        assert store._views_by_shown == {}
+        assert store._shown_keys == {}
+
+    def test_a_message_set_before_registering_is_filed_at_registration(self):
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView()
+        view._message = SimpleNamespace(id=111)
+        # An unregistered view is not an answer, so the write alone files nothing.
+        assert store._views_by_shown == {}
+
+        store._register_view(view)
+        assert store._views_showing((111,)) == [view]
+
+    def test_unregistering_drops_the_entry_the_view_was_filed_under(self):
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView()
+        view._message = SimpleNamespace(id=111)
+        store._register_view(view)
+        # A test double's id changed in place: the entry goes by the id the
+        # view was filed under, not the one its message carries now.
+        view._message.id = 999
+
+        store._unregister_view(view.id)
+        assert store._views_by_shown == {}
+        assert store._shown_keys == {}
+        assert view.id not in store._registration_order
+
+    def test_registering_again_keeps_the_views_place(self):
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        first, second = (RenderableLayoutView() for _ in range(2))
+        for view in (first, second):
+            view._message = SimpleNamespace(id=111)
+            store._register_view(view)
+        store._register_view(first)
+
+        assert store._views_showing((111,)) == [first, second]
+        assert store._views_by_shown[111].count(first.id) == 1
+
+    def test_a_class_body_value_does_not_hide_the_index_properties(self):
+        """A class declaring ``_message`` or ``_registry_message_id`` in its body,
+        or through a mixin listed before the view, hid the property: writes
+        skipped the indexes, so a deletion or a dynamic click missed the view."""
+        from helpers import RenderableLayoutView
+
+        class _Defaults:
+            _message = None
+
+        class _Annotated(RenderableLayoutView):
+            _message: object = None
+            _registry_message_id = None
+
+        class _Mixed(_Defaults, RenderableLayoutView):
+            pass
+
+        store = get_store()
+        annotated, mixed = _Annotated(), _Mixed()
+        for view in (annotated, mixed):
+            store._register_view(view)
+        annotated._message = SimpleNamespace(id=111)
+        mixed._message = SimpleNamespace(id=222)
+        annotated._registry_message_id = "555"
+
+        assert store._views_showing((111,)) == [annotated]
+        assert store._views_showing((222,)) == [mixed]
+        assert store._views_for_message("555") == [annotated]
+
+    def test_a_copy_of_a_registered_view_leaves_the_original_filed(self):
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView()
+        view._message = SimpleNamespace(id=111)
+        store._register_view(view)
+        twin = copy.copy(view)
+        twin._message = SimpleNamespace(id=222)
+
+        assert store._views_showing((111,)) == [view]
+        assert store._views_showing((222,)) == []
+
+    def test_a_copy_of_a_registered_view_leaves_the_originals_registration_filed(self):
+        """A copy writing its registration id moved the original's entry in
+        the by-message index to the copy's id, so a lookup by the panel's
+        message found nothing."""
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView()
+        store._register_view(view)
+        view._registry_message_id = "111"
+        twin = copy.copy(view)
+        twin._registry_message_id = "222"
+
+        assert store._views_for_message("111") == [view]
+        assert store._views_for_message("222") == []
+
+    def test_a_copy_given_another_scope_leaves_the_original_counted(self):
+        """The re-file a scope override runs filed the original's
+        instance-limit entry under the copy's scope: the copy shares its id."""
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView(user_id=1, guild_id=100)
+        store._register_view(view)
+        twin = copy.copy(view)
+        twin.set_class_attribute("instance_scope", "guild")
+
+        view_type = type(view)._class_session_key()
+        assert store._instance_index.get((view_type, "user_guild:1:100")) == [view.id]
+        assert (view_type, "guild:100") not in store._instance_index
+
+    async def test_a_copy_given_another_owner_leaves_the_original_as_it_was(self):
+        """The copy's assignment wrote its owner into the original's row and
+        moved the original's instance-limit entry: the copy shares its id."""
+        from helpers import make_interaction
+
+        from cascadeui import StatefulView
+
+        store = get_store()
+        view = StatefulView(interaction=make_interaction(user_id=1, guild_id=100))
+        await view.send()
+        twin = copy.copy(view)
+        twin.user_id = 2
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+        view_type = type(view)._class_session_key()
+        assert store.state["views"][view.id]["user_id"] == 1
+        assert store._instance_index.get((view_type, "user_guild:1:100")) == [view.id]
+
+    def test_collecting_a_copy_leaves_the_original_registered_and_subscribed(self):
+        """The copy shares the original's id, so its ``__del__`` unsubscribed
+        and unregistered the original, and the live panel stopped answering."""
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        view = RenderableLayoutView()
+        store._register_view(view)
+        twin = copy.copy(view)
+        twin.__del__()
+
+        assert store._active_views.get(view.id) is view
+        assert view.id in store._view_subscriptions
+        assert not view._torn_down()
+
+    async def test_a_view_written_into_the_registry_directly_is_not_filed(self):
+        """A fixture writing ``_active_views`` itself skips the number
+        ``_register_view`` gives; filing such a view made a delete or a dynamic
+        click on its message raise ``KeyError``."""
+        from helpers import RenderableLayoutView
+
+        from cascadeui.components.base import _put_off_timeouts
+
+        store = get_store()
+        view = RenderableLayoutView(timeout=60)
+        store._active_views[view.id] = view
+        view._message = SimpleNamespace(id=7)
+
+        _put_off_timeouts(SimpleNamespace(id=7))
+        await store._clean_up_deleted(lambda message: message.id == 7, message_ids=(7,))
+        assert store._views_by_shown == {}
+
+    def test_a_message_written_before_the_view_has_an_id_files_nothing(self):
+        """A subclass setting ``state_store`` and ``_message`` before
+        ``super().__init__()`` raised ``AttributeError`` for the missing id."""
+        from helpers import RenderableLayoutView
+
+        class _Early(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                self.state_store = get_store()
+                self._message = None
+                super().__init__(*args, **kwargs)
+
+        assert _Early()._message is None
+
+    def test_views_come_back_in_the_order_they_registered(self):
+        from helpers import RenderableLayoutView
+
+        store = get_store()
+        first, second, third = (RenderableLayoutView() for _ in range(3))
+        for view in (first, second, third):
+            store._register_view(view)
+        # Filed in the reverse order: the answer is still registration order.
+        third._message = SimpleNamespace(id=300)
+        second._message = SimpleNamespace(id=111)
+        first._message = SimpleNamespace(id=111)
+
+        assert store._views_showing((111,)) == [first, second]
+        assert store._views_showing((300, 111)) == [first, second, third]
+
+    async def test_a_delete_and_a_dynamic_click_do_not_walk_the_live_registry(self):
+        """A deleted message no panel is on, which is most of what a bot
+        receives, and a click on a panel's message are answered from the index
+        however many views are live."""
+        from helpers import RenderableLayoutView
+
+        from cascadeui.components.base import _put_off_timeouts
+
+        store = get_store()
+        panel = RenderableLayoutView(timeout=60)
+        panel._message = SimpleNamespace(id=111)
+        store._register_view(panel)
+        for number in range(50):
+            other = RenderableLayoutView(timeout=60)
+            other._message = SimpleNamespace(id=1000 + number)
+            store._register_view(other)
+        store._active_views = NoWalk(store._active_views)
+
+        await store._clean_up_deleted(lambda message: message.id == 5, message_ids=(5,))
+        before = time.monotonic()
+        _put_off_timeouts(SimpleNamespace(id=111))
+
+        assert before + 60 <= panel._BaseView__timeout_expiry <= time.monotonic() + 60
 
 
 class TestDestroyView:
@@ -616,6 +857,68 @@ class TestDispatch:
 
         assert len(store.history) == 5
 
+    @pytest.mark.parametrize("payload", [0, False, "", []])
+    async def test_a_falsy_payload_reaches_the_reducer_as_given(self, payload):
+        """Each of these arrived as ``{}``, so a reducer reading a count of 0
+        or a cleared list got a dict instead."""
+        store = get_store()
+        seen = []
+
+        async def reducer(action, state):
+            seen.append(action["payload"])
+            return state
+
+        store._register_reducer("PAYLOAD_KEPT", reducer)
+        await store.dispatch("PAYLOAD_KEPT", payload)
+
+        assert seen == [payload]
+        assert type(seen[0]) is type(payload)
+
+    async def test_a_missing_payload_is_an_empty_dict(self):
+        store = get_store()
+        await store.dispatch("NO_PAYLOAD")
+        assert store.history[-1]["payload"] == {}
+
+    @pytest.mark.parametrize(
+        "action_type, error",
+        [(5, TypeError), (None, TypeError), (("A", "B"), TypeError), ("", ValueError)],
+    )
+    async def test_dispatch_refuses_an_action_type_that_names_nothing(self, action_type, error):
+        store = get_store()
+        with pytest.raises(error, match=r"dispatch\(\): an action type must be a non-empty string"):
+            await store.dispatch(action_type)
+
+        assert store.history == []
+
+    async def test_dispatch_of_a_whole_action_names_the_split(self):
+        with pytest.raises(TypeError, match=r'dispatch\(action\["type"\], action\["payload"\]\)'):
+            await get_store().dispatch({"type": "X", "payload": {}})
+
+    async def test_an_exception_dispatch_raises_is_not_also_logged(self, caplog):
+        """The caller receives it and decides what it means; dispatch logged
+        each at ERROR with a traceback first, including ones the caller
+        caught and handled."""
+        store = get_store()
+
+        async def refusing(action, state, next_fn):
+            result = await next_fn(action, state)
+            if action["type"] == "AUDITED":
+                raise PermissionError("audit failed")
+            return result
+
+        store._add_middleware(refusing)
+        with caplog.at_level(logging.DEBUG, logger="cascadeui"):
+            with pytest.raises(PermissionError, match="audit failed"):
+                await store.dispatch("AUDITED")
+            with pytest.raises(ValueError, match="must be a non-empty string"):
+                await store.dispatch("")
+
+        assert [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno >= logging.ERROR and r.name.startswith("cascadeui")
+        ] == []
+
     async def test_dispatch_only_builtin_logs_debug_without_subscribers(self, caplog):
         # APPLICATION_SLOTS_PRUNED is library-declared dispatch-only: the slot
         # it removes is still live in memory and re-upserts on the next write.
@@ -805,8 +1108,9 @@ class TestSubscribers:
         selected = [0]
 
         def selector(state):
+            # Call 1 is subscribe() taking the first value; call 2 is the first dispatch.
             selected[0] += 1
-            if selected[0] == 1:
+            if selected[0] == 2:
                 raise LookupError("selector broke")
             return (ArrayLike(),)
 
@@ -920,6 +1224,120 @@ class TestSubscribers:
 
         assert len(renders) == 1
 
+    async def test_a_list_action_filter_does_not_stop_every_batch(self):
+        """The notifier intersects a filter with a batch's action types, and a
+        list does not support it: one subscriber passing a list made every
+        batch raise TypeError, and every view's send opens one."""
+        from helpers import RenderableLayoutView, make_interaction
+
+        store = get_store()
+        heard = []
+
+        async def listener(state, action):
+            heard.append(action["type"])
+
+        store.subscribe("list_filter", listener, action_filter=["PING_LIST"])
+        try:
+            async with store.batch():
+                await store.dispatch("PING_LIST")
+            await store._flush_notifications()
+            sent = await RenderableLayoutView(interaction=make_interaction()).send()
+        finally:
+            store.unsubscribe("list_filter")
+
+        assert heard == ["BATCH_COMPLETE"]
+        assert sent is not None
+
+    async def test_a_set_action_filter_is_kept_as_given(self):
+        """A caller that adds a type to its own set later is heard, as a view
+        that adds to its subscribed_actions is."""
+        store = get_store()
+        heard = []
+
+        async def listener(state, action):
+            heard.append(action["type"])
+
+        wanted = {"PING_KEPT"}
+        store.subscribe("kept_filter", listener, action_filter=wanted)
+        try:
+            wanted.add("PING_ADDED")
+            await store.dispatch("PING_KEPT")
+            await store.dispatch("PING_ADDED")
+            await store._flush_notifications()
+        finally:
+            store.unsubscribe("kept_filter")
+
+        assert heard == ["PING_KEPT", "PING_ADDED"]
+
+    def test_a_raw_staticmethod_selector_is_checked_as_its_function(self):
+        """A class body names the descriptor, whose signature cannot be read,
+        so a wrong one was accepted and failed on every action."""
+        store = get_store()
+        with pytest.raises(TypeError, match=r"selector= .* cannot be called with \(state\)"):
+            store.subscribe("sm_selector", lambda s, a: None, selector=staticmethod(lambda: 1))
+
+        store.subscribe("sm_selector", lambda s, a: None, selector=staticmethod(lambda state: 1))
+        store.unsubscribe("sm_selector")
+
+    @pytest.mark.parametrize("action_filter", ["PING_STR", {"PING_STR": 1}, 5])
+    def test_an_action_filter_that_is_not_a_set_of_types_is_refused(self, action_filter):
+        """A str was tested by substring outside a batch (a filter of
+        "PING_STR_X" heard "PING_STR") and raised inside one."""
+        with pytest.raises(TypeError, match=r"action_filter= must be a set of action types"):
+            get_store().subscribe("bad_filter", lambda s, a: None, action_filter=action_filter)
+
+        assert "bad_filter" not in get_store().subscribers
+
+    @pytest.mark.parametrize("entry, error", [(5, TypeError), ("", ValueError)])
+    def test_an_action_filter_entry_that_names_no_action_is_refused(self, entry, error):
+        """An empty type was taken and matched no action."""
+        with pytest.raises(
+            error,
+            match=r"subscribe\('bad_entry'\) action_filter=: an action type must be a "
+            r"non-empty string",
+        ):
+            get_store().subscribe("bad_entry", lambda s, a: None, action_filter={"PING", entry})
+
+        assert "bad_entry" not in get_store().subscribers
+
+    def test_a_callback_that_cannot_take_state_and_action_is_refused(self):
+        """It raised on every matching action, logged by the notifier, far
+        from the subscribe() that registered it."""
+        store = get_store()
+        with pytest.raises(
+            TypeError,
+            match=r"subscribe\('one_arg'\) callback .* cannot be called with \(state, action\)",
+        ):
+            store.subscribe("one_arg", lambda state: None)
+
+        assert "one_arg" not in store.subscribers
+
+    def test_a_selector_that_cannot_take_the_state_is_refused(self):
+        store = get_store()
+        with pytest.raises(TypeError, match=r"selector= .* cannot be called with \(state\)"):
+            store.subscribe("no_arg_selector", lambda s, a: None, selector=lambda: 1)
+
+        assert "no_arg_selector" not in store.subscribers
+
+    @pytest.mark.parametrize(
+        "callback",
+        [
+            lambda *args: None,
+            lambda state, action, extra=None: None,
+            functools.partial(lambda tag, state, action: None, "tag"),
+            type("Handler", (), {"__call__": lambda self, state, action: None})(),
+            print,
+        ],
+        ids=["varargs", "default", "partial", "instance", "builtin"],
+    )
+    def test_a_callback_that_can_take_state_and_action_is_accepted(self, callback):
+        store = get_store()
+        store.subscribe("accepted", callback)
+        try:
+            assert store.subscribers["accepted"][0] is callback
+        finally:
+            store.unsubscribe("accepted")
+
     async def test_a_closed_views_id_can_be_subscribed(self):
         """Liveness was read from every subscriber, so a subscription under a
         closed view's id made the view live again: a second exit() tore it
@@ -996,8 +1414,97 @@ class TestSubscribers:
         assert seen_by_cross_view == [None]
 
 
+class TestFlushNotifications:
+    """``cascadeui.testing.flush_notifications()`` waits for the background subscribers."""
+
+    async def test_it_waits_for_a_subscriber_running_on_its_own_task(self):
+        from cascadeui.testing import flush_notifications
+
+        store = get_store()
+        heard = []
+
+        async def later(state, action):
+            await asyncio.sleep(0)
+            heard.append(action["type"])
+
+        store.subscribe("score-feed", later, action_filter={"SCORE_ADDED"})
+        try:
+            await store.dispatch("SCORE_ADDED", {})
+            assert heard == [], "the subscriber runs on a task of its own"
+            await flush_notifications()
+            assert heard == ["SCORE_ADDED"]
+        finally:
+            store.unsubscribe("score-feed")
+
+    async def test_it_takes_the_store_to_wait_on(self):
+        from cascadeui.testing import flush_notifications
+
+        store = get_store()
+        heard = []
+
+        async def later(state, action):
+            await asyncio.sleep(0)
+            heard.append(1)
+
+        store.subscribe("score-feed", later, action_filter={"SCORE_ADDED"})
+        try:
+            await store.dispatch("SCORE_ADDED", {})
+            await flush_notifications(store)
+            assert heard == [1]
+        finally:
+            store.unsubscribe("score-feed")
+
+    async def test_a_store_that_is_no_store_is_refused(self):
+        from cascadeui.testing import flush_notifications
+
+        with pytest.raises(TypeError, match="store must be a StateStore, got dict"):
+            await flush_notifications({})
+
+
 class TestSelectors:
     """Selector-based notification skips dispatches where the selected value is unchanged."""
+
+    async def test_the_first_value_is_taken_when_subscribing(self):
+        """The first matching action notified even when the selection had not
+        changed since subscribing."""
+        store = get_store()
+        store.state["application"]["count"] = 4
+        heard = []
+
+        async def set_count(action, state):
+            new = copy.deepcopy(state)
+            new["application"]["count"] = action["payload"]["count"]
+            return new
+
+        store._register_reducer("SET_COUNT", set_count)
+        store.subscribe(
+            "first",
+            lambda state, action: heard.append(state["application"]["count"]),
+            selector=lambda state: state["application"]["count"],
+        )
+        await store.dispatch("SET_COUNT", {"count": 4})
+        await store._flush_notifications()
+        assert heard == []
+        await store.dispatch("SET_COUNT", {"count": 5})
+        await store._flush_notifications()
+        assert heard == [5]
+
+    async def test_a_selector_that_raises_when_subscribing_is_reported_at_the_next_dispatch(
+        self, caplog
+    ):
+        store = get_store()
+        heard = []
+
+        def selector(state):
+            return state["application"]["missing"]
+
+        store.subscribe("raises", lambda state, action: heard.append(1), selector=selector)
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            await store.dispatch("ANYTHING")
+            await store._flush_notifications()
+        assert heard == [1]
+        assert any("Selector for subscriber raises" in r.getMessage() for r in caplog.records)
 
     async def test_selector_skips_unchanged(self):
         """Subscriber with selector should NOT be notified when selected value stays the same."""
@@ -1026,6 +1533,30 @@ class TestSelectors:
         await store._flush_notifications()
         assert len(received) == 1
 
+    async def test_skipped_subscribers_are_counted_on_one_line_per_dispatch(self, caplog):
+        """A DEBUG line per skipped subscriber cost a call per listener on every
+        action; the dispatch's summary line carries the count instead."""
+        store = get_store()
+
+        async def handler(state, action):
+            pass
+
+        for n in range(3):
+            store.subscribe(f"still-{n}", handler, selector=lambda state: 0)
+        store.subscribe("acting", handler)
+        await store.dispatch("FIRST")
+        await store._flush_notifications()
+
+        with caplog.at_level("DEBUG", logger="cascadeui"):
+            await store.dispatch("SECOND", source_id="acting")
+            await store._flush_notifications()
+        lines = [r.getMessage() for r in caplog.records if r.name == "cascadeui.state.store"]
+        assert not [line for line in lines if "Skipping subscriber" in line]
+        summaries = [line for line in lines if "subscribers about action: SECOND" in line]
+        assert summaries == [
+            "Notifying 1/4 subscribers about action: SECOND (3 skipped: selector unchanged)"
+        ]
+
     async def test_a_replaced_subscription_compares_against_its_own_selector(self):
         """Subscribing again under the same id kept the old selector's last
         value, so the new selector's first change was compared with it and
@@ -1053,6 +1584,35 @@ class TestSelectors:
         await store._flush_notifications()
 
         assert heard == ["SET_STATS"]
+
+    async def test_a_replaced_subscription_whose_selector_cannot_read_yet_starts_fresh(self):
+        """subscribe() takes the new selector's first value, but one that raises
+        on the state it is given leaves none, so the old selector's last value
+        is dropped rather than compared with the new selector's first."""
+        store = get_store()
+        heard = []
+
+        async def app_reducer(action, state):
+            new = copy.deepcopy(state)
+            new["application"].update(action["payload"])
+            return new
+
+        store._register_reducer("SET_APP", app_reducer)
+        store.subscribe(
+            "watcher", lambda s, a: None, selector=lambda s: s["application"]["stats"]["count"]
+        )
+        await store.dispatch("SET_APP", {"stats": {"count": 7}})
+        await store._flush_notifications()
+
+        store.subscribe(
+            "watcher",
+            lambda s, a: heard.append(a["type"]),
+            selector=lambda s: s["application"]["level"],
+        )
+        await store.dispatch("SET_APP", {"level": 7})
+        await store._flush_notifications()
+
+        assert heard == ["SET_APP"]
 
     async def test_selector_notifies_on_change(self):
         """Subscriber with selector should be notified when selected value changes."""
@@ -1147,6 +1707,122 @@ class TestSelectors:
         store.unsubscribe("memo-sub")
 
         assert "memo-sub" not in store._last_selected
+
+
+class TestMisspelledListenerTypes:
+    """A type a listener names that looks like a misspelling of a known one is warned about.
+
+    A listener whose type is never dispatched heard nothing, and nothing said so: a panel with
+    ``subscribed_actions = {"COUNT_ADED"}`` never redrew for ``COUNT_ADDED``.
+    """
+
+    @staticmethod
+    def _warnings(caplog):
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and r.levelname == "WARNING"
+        ]
+
+    @staticmethod
+    def _store_with_reducer():
+        store = get_store()
+        store._register_reducer("COUNT_ADDED", lambda action, state: state)
+        return store
+
+    def test_a_subscribe_filter_close_to_a_reducer_type_is_warned_about_once(self, caplog):
+        store = self._store_with_reducer()
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            store.subscribe("a", lambda s, a: None, action_filter={"COUNT_ADED"})
+            store.subscribe("b", lambda s, a: None, action_filter={"COUNT_ADED"})
+        warned = self._warnings(caplog)
+        assert len(warned) == 1
+        assert "subscribe('a') action_filter" in warned[0]
+        assert "'COUNT_ADED'" in warned[0] and "Did you mean 'COUNT_ADDED'?" in warned[0]
+
+    def test_a_store_hook_close_to_a_reducer_type_is_warned_about(self, caplog):
+        store = self._store_with_reducer()
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            store.on("COUNT_ADED", lambda action, state: None)
+        assert any("on('COUNT_ADED')" in w for w in self._warnings(caplog))
+
+    def test_a_hook_named_in_lower_case_for_a_custom_action_is_warned_about(self, caplog):
+        """The lower-case names are the library's own; ``"count_added"`` never fired for
+        ``COUNT_ADDED``, and the comparison, which is case-sensitive, scored it nothing."""
+        store = self._store_with_reducer()
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            store.on("count_added", lambda action, state: None)
+        warned = self._warnings(caplog)
+        assert len(warned) == 1 and "Did you mean 'COUNT_ADDED'?" in warned[0]
+
+    def test_a_view_type_differing_only_in_case_is_warned_about(self, caplog):
+        from helpers import make_interaction
+
+        from cascadeui import StatefulLayoutView
+
+        self._store_with_reducer()
+
+        class Counter(StatefulLayoutView):
+            subscribed_actions = {"Count_Added"}
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            Counter(interaction=make_interaction())
+        warned = self._warnings(caplog)
+        assert len(warned) == 1 and "Did you mean 'COUNT_ADDED'?" in warned[0]
+
+    @pytest.mark.parametrize("name", ["view_created", "COUNT_ADDED"])
+    def test_a_library_name_or_the_exact_type_is_not_warned_about(self, caplog, name):
+        store = self._store_with_reducer()
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            store.on(name, lambda action, state: None)
+        assert self._warnings(caplog) == []
+
+    def test_a_view_type_close_to_a_reducer_type_is_warned_about(self, caplog):
+        from helpers import make_interaction
+
+        from cascadeui import StatefulLayoutView
+
+        self._store_with_reducer()
+
+        class Counter(StatefulLayoutView):
+            subscribed_actions = {"COUNT_ADED"}
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            Counter(interaction=make_interaction())
+            Counter(interaction=make_interaction())
+        warned = self._warnings(caplog)
+        assert len(warned) == 1 and "Counter.subscribed_actions" in warned[0]
+
+    def test_a_type_set_on_one_view_is_checked_too(self, caplog):
+        from helpers import make_interaction
+
+        from cascadeui import StatefulLayoutView
+
+        self._store_with_reducer()
+        view = StatefulLayoutView(interaction=make_interaction())
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            view.set_class_attribute("subscribed_actions", {"COUNT_ADED"})
+        assert any("StatefulLayoutView.subscribed_actions" in w for w in self._warnings(caplog))
+
+    @pytest.mark.parametrize(
+        "listened",
+        [
+            pytest.param("COUNT_ADDED", id="reducer-type"),
+            pytest.param("VIEW_UPDATED", id="library-type"),
+            pytest.param("LOBBY_OPENED", id="far-from-every-known-type"),
+            pytest.param("COUNT_ADDER", id="broadcast-dispatched-before"),
+        ],
+    )
+    async def test_a_type_that_is_not_a_likely_misspelling_is_not_warned_about(
+        self, caplog, listened
+    ):
+        store = self._store_with_reducer()
+        # Its own "No reducer found" warning belongs to the dispatch, not the check.
+        await store.dispatch("COUNT_ADDER")
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            store.subscribe("listener", lambda s, a: None, action_filter={listened})
+        assert self._warnings(caplog) == []
 
 
 class TestSelectorMustBeSynchronous:
@@ -1301,6 +1977,26 @@ class TestCascadeReducerCollision:
         with pytest.raises(ValueError):
             cascade_reducer("VIEW_DESTROYED")(_candidate)
 
+    @pytest.mark.parametrize(
+        "action_type, error", [(5, TypeError), (None, TypeError), ([], TypeError), ("", ValueError)]
+    )
+    def test_an_action_type_that_names_nothing_is_refused(self, action_type, error):
+        """Each registered a reducer no dispatch could reach, with nothing
+        said; a list raised ``unhashable type`` from the built-in check."""
+        from cascadeui.utils import cascade_reducer
+
+        store = get_store()
+        before = dict(store.reducers)
+        with pytest.raises(
+            error, match=r"@cascade_reducer\(\): an action type must be a non-empty string"
+        ):
+
+            @cascade_reducer(action_type)
+            def _never(action, state):
+                return state
+
+        assert store.reducers == before
+
     def test_custom_action_still_registers(self):
         from cascadeui.utils import cascade_reducer
 
@@ -1335,7 +2031,9 @@ class TestCascadeReducerCollision:
         dispatch_only = _BUILTIN_REDUCER_ACTIONS - set(store._core_reducers.keys())
         assert dispatch_only == {
             "APPLICATION_SLOTS_PRUNED",
+            "APPLICATION_SLOTS_RELOADED",
             "BATCH_COMPLETE",
+            "NAVIGATION_REPLACE",
         }
 
     def test_register_reducer_direct_api_still_allows_override(self):
@@ -1390,6 +2088,44 @@ class TestCascadeReducerAcceptsSyncFunctions:
         await store.dispatch("ASYNC_REDUCER_TEST", {"value": 7})
 
         assert store.state["application"]["async_marker"] == 7
+
+
+class TestCascadeReducerArity:
+    """@cascade_reducer refuses a function that cannot take ``(action, state)``.
+
+    The wrapper takes both whatever the function does, so the arity error
+    came from inside every dispatch of the action, which the store logged
+    while keeping the state unchanged.
+    """
+
+    def test_a_reducer_that_cannot_take_action_and_state_is_refused(self):
+        from cascadeui.utils import cascade_reducer
+
+        with pytest.raises(
+            TypeError,
+            match=r"@cascade_reducer\('ONE_ARG_REDUCER'\) .* cannot be called with \(action, state\)",
+        ):
+
+            @cascade_reducer("ONE_ARG_REDUCER")
+            def _one(state):
+                return state
+
+        assert "ONE_ARG_REDUCER" not in get_store()._custom_reducers
+
+    async def test_a_reducer_taking_its_arguments_through_varargs_runs(self):
+        from cascadeui.utils import cascade_reducer
+
+        store = get_store()
+
+        @cascade_reducer("VARARGS_REDUCER")
+        def _varargs(*args):
+            action, state = args
+            state["application"]["varargs_marker"] = action["payload"]["value"]
+            return state
+
+        await store.dispatch("VARARGS_REDUCER", {"value": 3})
+
+        assert store.state["application"]["varargs_marker"] == 3
 
 
 class TestCopyStateMatchesDeepcopy:
@@ -1762,6 +2498,74 @@ class TestPerfSampling:
             store._unsubscribe("nest")
             store._unsubscribe("inner")
 
+    async def test_a_dispatch_that_ends_first_leaves_the_others_frame(self):
+        """Each profiled dispatch removed its edit frame with ``list.remove``,
+        and two frames holding equal counts are equal lists: a dispatch that
+        ended while an earlier one ran took the earlier one's frame, so an
+        edit credited to the top frame went to the dispatch that had ended."""
+        store = get_store()
+        store.clear_perf()
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def holding(action, state, next_fn):
+            if action["type"] == "PERF_HELD":
+                held.set()
+                await release.wait()
+            return await next_fn(action, state)
+
+        store._add_middleware(holding)
+        store.enable_perf()
+        try:
+            first = asyncio.ensure_future(store.dispatch("PERF_HELD"))
+            await asyncio.wait_for(held.wait(), 5)
+            await store.dispatch("PERF_QUICK")
+            # Outside every dispatch's context: credited to the top frame.
+            store._record_edit()
+            release.set()
+            await asyncio.wait_for(first, 5)
+            await store._flush_notifications()
+            samples = {s["action"]: s for s in store._perf_samples}
+            assert samples["PERF_HELD"]["edits"] == 1
+            assert samples["PERF_QUICK"]["edits"] == 0
+        finally:
+            release.set()
+            store.disable_perf()
+            store._remove_middleware(holding)
+
+    async def test_a_batch_that_flushes_first_leaves_the_others_frame(self):
+        """The batch flush removed its frame the same way, so a batch whose
+        flush ended while an earlier one's hooks ran took the earlier one's
+        frame."""
+        store = get_store()
+        store.clear_perf()
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def holding(action, state):
+            held.set()
+            await release.wait()
+
+        async def earlier():
+            async with store.batch():
+                await store.dispatch("PERF_BATCH_HELD")
+
+        store.on("PERF_BATCH_HELD", holding)
+        store.enable_perf()
+        try:
+            first = asyncio.ensure_future(earlier())
+            await asyncio.wait_for(held.wait(), 5)
+            async with store.batch():
+                await store.dispatch("PERF_BATCH_QUICK")
+            store._record_edit()
+            release.set()
+            await asyncio.wait_for(first, 5)
+            await store._flush_notifications()
+            quick, slow = [s for s in store._perf_samples if s["action"] == "BATCH_COMPLETE"]
+            assert (quick["edits"], slow["edits"]) == (0, 1)
+        finally:
+            release.set()
+            store.off("PERF_BATCH_HELD", holding)
+            store.disable_perf()
+
     async def test_sample_splits_middleware_from_reducer(self):
         """A slow middleware inflates ``middleware_ms`` without polluting
         ``reducer_ms``. Uses a no-op reducer (dispatch-only action) so the
@@ -2005,7 +2809,8 @@ class TestSelectorCompareShortcutsOnIdentity:
         await store.dispatch("SECOND", {})
         await store._flush_notifications()
 
-        assert seen == ["FIRST", "SECOND"]
+        # FIRST leaves the bucket as it was when subscribing.
+        assert seen == ["SECOND"]
 
 
 class TestCascadeReducerRejectsANonStateReturn:
@@ -2033,7 +2838,29 @@ class TestCascadeReducerRejectsANonStateReturn:
         assert store.state is before
         assert store.state["application"]["keepme"]["n"] == 1
 
-    async def test_the_error_names_the_reducer_and_the_fix(self):
+    async def test_the_decorator_returns_the_function_unchanged(self):
+        """The decorated name was the store's async wrapper, so calling a
+        plain def reducer returned a coroutine."""
+        from cascadeui.utils.decorators import cascade_reducer
+
+        store = get_store()
+        store.state = StateStore._build_initial_state()
+
+        def tally(action, state):
+            state["application"]["tally"] = action["payload"]["n"]
+            return state
+
+        decorated = cascade_reducer("TALLY_SET")(tally)
+        assert decorated is tally
+
+        state = {"application": {}}
+        assert tally({"payload": {"n": 4}}, state) is state
+        assert state["application"]["tally"] == 4
+
+        await store.dispatch("TALLY_SET", {"n": 7})
+        assert store.state["application"]["tally"] == 7
+
+    async def test_the_error_names_the_reducer_and_the_fix(self, caplog):
         from cascadeui.utils.decorators import cascade_reducer
 
         store = get_store()
@@ -2043,10 +2870,14 @@ class TestCascadeReducerRejectsANonStateReturn:
         def _wrong(action, state):
             return ["not", "a", "state"]
 
-        with pytest.raises(TypeError) as excinfo:
-            await _wrong({"type": "NON_DICT_RETURN_PROBE"}, store.state)
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await store.dispatch("NON_DICT_RETURN_PROBE", {})
 
-        message = str(excinfo.value)
-        assert "_wrong" in message
-        assert "NON_DICT_RETURN_PROBE" in message
-        assert "return state" in message
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name.startswith("cascadeui") and record.levelno == logging.ERROR
+        ]
+        assert any(
+            "_wrong" in m and "NON_DICT_RETURN_PROBE" in m and "return state" in m for m in messages
+        ), messages

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 from discord.ui import ActionRow
-from helpers import make_interaction
+from helpers import make_interaction, until
 
 from cascadeui.components.base import StatefulButton
 from cascadeui.components.wrappers import with_confirmation, with_cooldown, with_loading_state
@@ -288,6 +288,37 @@ class TestWithCooldown:
         assert msg.startswith("Wait ")
         assert msg.endswith("s!")
 
+    @pytest.mark.parametrize(
+        ("left", "shown"), [(2.41, "2.5"), (0.04, "0.1"), (3.0, "3.0")], ids=["2.41", "0.04", "3.0"]
+    )
+    async def test_the_wait_shown_is_never_shorter_than_the_wait(self, left, shown):
+        """The time left was formatted to one decimal place, so 2.41 seconds read
+        "2.4" and 0.04 read "Try again in 0.0 seconds"; a click at the time shown
+        was refused again."""
+        component = _make_button(callback=AsyncMock())
+        with_cooldown(component, seconds=5, message="Wait {remaining}s!")
+        base = 1000.0
+        with patch("cascadeui.components.wrappers.time.monotonic", return_value=base):
+            await component.callback(make_interaction())
+        refused = make_interaction()
+        with patch("cascadeui.components.wrappers.time.monotonic", return_value=base + 5 - left):
+            await component.callback(refused)
+
+        assert refused.response.send_message.call_args[0][0] == f"Wait {shown}s!"
+
+    @pytest.mark.parametrize(
+        ("left", "shown"),
+        [(0.1, "0.1"), (0.2, "0.2"), (0.4, "0.4"), (2.4, "2.4"), (0.1 + 0.2, "0.4"), (2.41, "2.5")],
+        ids=["0.1", "0.2", "0.4", "2.4", "0.1+0.2", "2.41"],
+    )
+    def test_a_wait_reads_as_the_number_it_prints_as(self, left, shown):
+        """Rounded up on the binary value, 0.1 second read "0.2": the float 0.1
+        sits a hair over a tenth. A clock difference almost never lands on one,
+        so the value goes to the formatter directly."""
+        from cascadeui.components.wrappers import _wait_text
+
+        assert _wait_text(left) == shown
+
     async def test_falls_back_to_followup_when_deferred(self):
         """Plain-view path: should use followup.send when interaction is already responded."""
         original = AsyncMock()
@@ -323,6 +354,16 @@ class TestWithCooldown:
 class TestWithConfirmation:
     """with_confirmation sends a confirm/cancel prompt before running the callback."""
 
+    @pytest.mark.parametrize(
+        "value, error", [("60", TypeError), (float("nan"), ValueError), (-1, ValueError)]
+    )
+    def test_a_prompt_timeout_no_timer_can_read_is_refused(self, value, error):
+        """discord.py times the prompt on it, which it never checks. The message
+        names the keyword the caller passed; it named a with_confirmation.timeout
+        attribute that does not exist."""
+        with pytest.raises(error, match=r"^with_confirmation: timeout must be a"):
+            with_confirmation(_make_button(callback=AsyncMock()), timeout=value)
+
     async def test_sends_ephemeral_prompt(self):
         """Plain-view path: should send an ephemeral embed with confirm/cancel buttons."""
         original = AsyncMock()
@@ -355,8 +396,8 @@ class TestWithConfirmation:
             component,
             confirm_label="Destroy",
             cancel_label="Keep",
-            confirm_style=MagicMock(),
-            cancel_style=MagicMock(),
+            confirm_style=discord.ButtonStyle.danger,
+            cancel_style=discord.ButtonStyle.secondary,
         )
         interaction = make_interaction()
 
@@ -377,6 +418,20 @@ class TestWithConfirmation:
         await component.callback(interaction)
 
         interaction.response.send_message.assert_called_once()
+
+    async def test_a_prompt_sent_as_a_followup_is_the_one_its_timeout_edits(self):
+        """Once the click is acknowledged the prompt goes out as a followup,
+        which returned no message, so the prompt's timeout disabled its
+        buttons in memory only and a late click on the prompt failed."""
+        component = _make_button()
+        with_confirmation(component)
+        interaction = make_interaction(is_done=True)
+
+        await component.callback(interaction)
+
+        sent = interaction.followup.send.await_args.kwargs
+        assert sent["wait"] is True
+        assert sent["view"].message is interaction.followup.send.return_value
 
     async def test_stateful_view_prompt_uses_respond(self):
         """_StatefulMixin view path: prompt routes through view.respond() not raw send."""
@@ -418,6 +473,32 @@ class TestWithConfirmation:
 
         assert len(calls) == 1
         second.response.defer.assert_awaited_once()
+
+    async def test_a_failed_ack_on_a_repeated_answer_names_the_wrapped_control(self, caplog):
+        """The line said only ``with_confirmation``, so a bot with several
+        confirmations could not tell which prompt the click was on."""
+
+        class _ServerError(discord.HTTPException):
+            def __init__(self):
+                Exception.__init__(self, "500")
+                self.status, self.code, self.retry_after = 500, 0, 0
+
+        async def original(interaction):
+            await asyncio.sleep(0)
+
+        inner_view, buttons = await self._prompt(original)
+        second = make_interaction()
+        second.response.defer.side_effect = _ServerError()
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui.components.wrappers"):
+            await asyncio.gather(
+                inner_view._scheduled_task(buttons["Yes"], make_interaction()),
+                inner_view._scheduled_task(buttons["Yes"], second),
+            )
+
+        lines = [r.getMessage() for r in caplog.records if "Post-callback defer" in r.getMessage()]
+        assert lines, "the failed acknowledgement logged nothing"
+        assert all("with_confirmation ('Test')" in line for line in lines), lines
 
     async def test_a_cancel_after_a_confirm_is_dropped(self):
         """A prompt takes one answer: a Cancel sent before the Confirm landed
@@ -469,6 +550,15 @@ class TestWithConfirmation:
             cancel_interaction = make_interaction()
             await cancel_btn.callback(cancel_interaction)
             mock_stop.assert_called_once()
+
+    def test_an_on_cancel_that_cannot_take_the_interaction_is_refused(self):
+        """It was accepted and raised inside the prompt on the first No, after
+        the prompt already read "Cancelled.", while confirm_section and
+        ConfirmationButtons refuse the same callback when built."""
+        with pytest.raises(
+            TypeError, match=r"on_cancel <lambda>\(\) cannot be called with \(interaction\)"
+        ):
+            with_confirmation(_make_button(), on_cancel=lambda: None)
 
     async def test_cancel_stops_even_on_callback_error(self):
         """stop() fires in finally so a failing on_cancel still cleans up the View."""
@@ -642,6 +732,38 @@ class TestCooldownMessageTemplate:
     def test_a_typo_in_the_placeholder_is_refused(self):
         with pytest.raises(ValueError, match="cannot be rendered"):
             with_cooldown(self._button(), seconds=60, message="Wait {remaning}s")
+
+    def test_a_message_that_is_not_a_string_raises_type_error(self):
+        """It raised ValueError from the render attempt's AttributeError."""
+        with pytest.raises(TypeError, match=r"with_cooldown\(message=\.\.\.\) must be a str"):
+            with_cooldown(self._button(), seconds=60, message=5)
+
+    def test_a_scope_that_is_not_a_string_raises_type_error(self):
+        """A list failed inside the scope lookup with Python's own message."""
+        with pytest.raises(TypeError, match=r"with_cooldown\(scope=\.\.\.\) must be one of"):
+            with_cooldown(self._button(), seconds=60, scope=["user"])
+
+    @pytest.mark.parametrize("seconds", ["5", True, None], ids=["str", "bool", "none"])
+    def test_seconds_that_are_not_a_number_raise_type_error(self, seconds):
+        """A str wrapped and then raised Python's operand error at every
+        click, naming neither the parameter nor the wrapper."""
+        button = self._button()
+        callback = button.callback
+        with pytest.raises(TypeError, match=r"with_cooldown\(seconds=\.\.\.\) must be a number"):
+            with_cooldown(button, seconds=seconds)
+        assert button.callback is callback
+
+    @pytest.mark.parametrize("seconds", [-1, float("nan")], ids=["negative", "nan"])
+    def test_seconds_that_hold_nothing_raise_value_error(self, seconds):
+        """Both wrapped and held no click back."""
+        with pytest.raises(
+            ValueError, match=r"with_cooldown\(seconds=\.\.\.\) must be a non-negative"
+        ):
+            with_cooldown(self._button(), seconds=seconds)
+
+    def test_zero_seconds_wraps(self):
+        """Zero switches the cooldown off, and is accepted."""
+        assert with_cooldown(self._button(), seconds=0) is not None
 
     def test_a_format_spec_on_the_value_is_refused(self):
         """The value arrives pre-formatted, so a spec is a type error.
@@ -1168,3 +1290,885 @@ class TestDecoratorsAcceptEitherShape:
         await Host().handler(make_interaction(user_id=7))
 
         assert seen == [7]
+
+
+class TestErrorHelpers:
+    """``with_retry``, ``RetryConfig``, ``with_error_boundary`` and ``safe_execute``."""
+
+    @pytest.fixture
+    def sleeps(self, monkeypatch):
+        """Record every wait ``with_retry`` asks for, without waiting."""
+        import types
+
+        from cascadeui.utils import errors
+
+        seen = []
+
+        async def no_wait(seconds):
+            seen.append(seconds)
+
+        monkeypatch.setattr(
+            errors,
+            "asyncio",
+            types.SimpleNamespace(sleep=no_wait, get_running_loop=asyncio.get_running_loop),
+        )
+        return seen
+
+    @pytest.mark.parametrize("retries", [0, 1, 3])
+    async def test_max_retries_counts_the_calls_after_the_first(self, retries, sleeps):
+        from cascadeui import RetryConfig, with_retry
+
+        calls = []
+
+        @with_retry(RetryConfig(max_retries=retries, backoff_factor=0.0))
+        async def work():
+            calls.append(1)
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            await work()
+        assert len(calls) == retries + 1
+        # A wait before each retry, none after the last call.
+        assert len(sleeps) == retries
+
+    async def test_the_last_failure_logs_an_error_and_raises_the_functions_error(
+        self, sleeps, caplog
+    ):
+        from cascadeui import RetryConfig, with_retry
+
+        raised = []
+
+        @with_retry(RetryConfig(max_retries=2, backoff_factor=0.0))
+        async def work():
+            raised.append(ValueError(f"boom {len(raised)}"))
+            raise raised[-1]
+
+        with caplog.at_level(logging.DEBUG, logger="cascadeui"):
+            with pytest.raises(ValueError) as info:
+                await work()
+        assert info.value is raised[-1]
+        records = [r for r in caplog.records if r.name == "cascadeui.utils.errors"]
+        assert [r.levelname for r in records] == ["WARNING", "WARNING", "ERROR"]
+        assert records[0].getMessage().startswith("Attempt 1/3 failed for work: boom 0.")
+        assert records[-1].getMessage() == "work failed on all 3 attempts: boom 2"
+
+    async def test_an_error_outside_the_list_raises_at_once(self, sleeps):
+        from cascadeui import RetryConfig, with_retry
+
+        calls = []
+
+        @with_retry(RetryConfig(max_retries=3, exceptions_to_retry=(ConnectionError,)))
+        async def work():
+            calls.append(1)
+            raise ValueError("not retried")
+
+        with pytest.raises(ValueError, match="not retried"):
+            await work()
+        assert len(calls) == 1
+        assert sleeps == []
+
+    async def test_many_retries_wait_at_most_max_backoff(self, sleeps):
+        from cascadeui import RetryConfig, with_retry
+
+        calls = []
+
+        @with_retry(RetryConfig(max_retries=1100, backoff_factor=1.0, max_backoff=5.0))
+        async def work():
+            calls.append(1)
+            if len(calls) <= 1100:
+                raise ValueError("again")
+            return "done"
+
+        # 2 ** 1024 does not fit in a float; the wait before that retry is capped like the rest.
+        assert await work() == "done"
+        assert len(calls) == 1101
+        assert max(sleeps) == 5.0
+
+    async def test_a_partial_keeps_its_own_error(self, sleeps):
+        import functools
+
+        from cascadeui import RetryConfig, with_error_boundary, with_retry
+
+        def divide(n):
+            return 1 / n
+
+        retried = with_retry(RetryConfig(max_retries=1, backoff_factor=0.0))(
+            functools.partial(divide, 0)
+        )
+        with pytest.raises(ZeroDivisionError):
+            await retried()
+        bounded = with_error_boundary()(functools.partial(divide, 0))
+        with pytest.raises(ZeroDivisionError):
+            await bounded()
+
+    @pytest.mark.parametrize(
+        "kwargs, error, match",
+        [
+            ({"max_retries": "3"}, TypeError, r"max_retries=\) must be a whole number"),
+            ({"max_retries": True}, TypeError, r"max_retries=\) must be a whole number"),
+            ({"max_retries": -1}, ValueError, r"max_retries=\) must be a whole number"),
+            ({"backoff_factor": "1"}, TypeError, r"backoff_factor=\) must be a number"),
+            ({"backoff_factor": True}, TypeError, r"backoff_factor=\) must be a number"),
+            ({"backoff_factor": -1.0}, ValueError, r"backoff_factor=\) must be a finite"),
+            ({"backoff_factor": float("nan")}, ValueError, r"backoff_factor=\) must be a finite"),
+            ({"max_backoff": float("inf")}, ValueError, r"max_backoff=\) must be a finite"),
+            ({"exceptions_to_retry": ()}, ValueError, "names no exception class"),
+            ({"exceptions_to_retry": "ValueError"}, TypeError, "takes exception classes"),
+            ({"exceptions_to_retry": (ValueError, 5)}, TypeError, "got int 5"),
+            ({"exceptions_to_retry": asyncio.CancelledError}, TypeError, "swallow a cancel"),
+            ({"exceptions_to_retry": [KeyboardInterrupt]}, TypeError, "swallow a cancel"),
+        ],
+        ids=[
+            "retries-str",
+            "retries-bool",
+            "retries-negative",
+            "backoff-str",
+            "backoff-bool",
+            "backoff-negative",
+            "backoff-nan",
+            "max-backoff-inf",
+            "classes-empty",
+            "classes-str",
+            "classes-int-entry",
+            "classes-cancel",
+            "classes-interrupt-list",
+        ],
+    )
+    def test_retry_config_refuses_what_it_cannot_use(self, kwargs, error, match):
+        from cascadeui import RetryConfig
+
+        with pytest.raises(error, match=match):
+            RetryConfig(**kwargs)
+
+    def test_retry_config_keeps_one_class_or_a_list_as_a_tuple(self):
+        from cascadeui import RetryConfig
+
+        assert RetryConfig(exceptions_to_retry=ValueError).exceptions_to_retry == (ValueError,)
+        listed = RetryConfig(exceptions_to_retry=[ValueError, KeyError])
+        assert listed.exceptions_to_retry == (ValueError, KeyError)
+        assert RetryConfig(max_retries=0, backoff_factor=0, max_backoff=0).max_retries == 0
+
+    async def test_the_decorators_refuse_a_wrong_argument(self):
+        from cascadeui import with_error_boundary, with_retry
+
+        async def work():
+            return 1
+
+        with pytest.raises(TypeError, match=r"(?s)got function .*write @with_error_boundary\(\)"):
+            with_error_boundary(work)
+        with pytest.raises(TypeError, match=r"(?s)got function .*write @with_retry\(\)"):
+            with_retry(work)
+        with pytest.raises(TypeError, match=r"name=\) must be a str or None, got int 5$"):
+            with_error_boundary(5)
+        with pytest.raises(TypeError, match=r"config=\) must be a RetryConfig or None, got int 5$"):
+            with_retry(5)
+
+    async def test_the_decorators_refuse_what_they_cannot_call_where_applied(self):
+        """with_retry() retried a call that could never work, about seven
+        seconds of WARNINGs, and with_error_boundary() failed at the call."""
+        from cascadeui import with_error_boundary, with_retry
+
+        async def fetch():
+            return 1
+
+        with pytest.raises(
+            TypeError,
+            match=r"with_retry\(\): the decorated function must be callable, got coroutine\n"
+            r"  Fix: pass fetch without the \(\)",
+        ):
+            with_retry()(fetch())
+        with pytest.raises(
+            TypeError, match=r"with_error_boundary\(\): the decorated function must be callable"
+        ):
+            with_error_boundary()(5)
+        assert await with_retry()(fetch)() == 1
+
+    async def test_error_boundary_logs_the_error_once_with_its_traceback(self, caplog):
+        from cascadeui import with_error_boundary
+
+        @with_error_boundary("save")
+        async def work():
+            raise KeyError("k")
+
+        with caplog.at_level(logging.DEBUG, logger="cascadeui"):
+            with pytest.raises(KeyError):
+                await work()
+        records = [r for r in caplog.records if r.name == "cascadeui.utils.errors"]
+        assert len(records) == 1
+        assert records[0].levelname == "ERROR"
+        assert records[0].getMessage() == "Error in save: 'k'"
+        assert records[0].exc_info is not None
+
+    async def test_safe_execute_returns_the_fallback_and_logs(self, caplog):
+        from cascadeui import safe_execute
+
+        async def fails():
+            raise ValueError("boom")
+
+        async def works():
+            return "ok"
+
+        with caplog.at_level(logging.DEBUG, logger="cascadeui"):
+            assert await safe_execute(fails(), fallback="fb") == "fb"
+        records = [r for r in caplog.records if r.name == "cascadeui.utils.errors"]
+        assert [(r.levelname, r.exc_info is not None) for r in records] == [("ERROR", True)]
+        assert await safe_execute(asyncio.ensure_future(works())) == "ok"
+        caplog.clear()
+        assert await safe_execute(fails(), log_error=False) is None
+        assert [r for r in caplog.records if r.name.startswith("cascadeui")] == []
+
+    async def test_safe_execute_refuses_what_it_cannot_await(self):
+        from cascadeui import safe_execute
+
+        async def fetch():
+            return 1
+
+        with pytest.raises(
+            TypeError, match=r"(?s)got function .*Fix: call it: safe_execute\(fetch"
+        ):
+            await safe_execute(fetch, fallback="fb")
+        with pytest.raises(TypeError, match=r"takes an awaitable, got int 5$"):
+            await safe_execute(5)
+
+
+# // ========================================( A click the component refuses )======================================== // #
+
+
+class TestARefusedClickReachesNoWrapper:
+    """A click the component's own checks refuse never reaches a wrapper's work.
+
+    Each wrapper takes the component's callback, so its work ran before the
+    checks inside it: a refused click started a cooldown (a global one then
+    refused the owner), showed the confirmation prompt, or flashed the panel
+    into its loading state.
+    """
+
+    OWNER, OTHER = 100, 200
+
+    def _panel(self, wrap):
+        class Panel(StatefulLayoutView):
+            owner_only = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.ran = 0
+                self.button = StatefulButton(label="Go", callback=self.go, owner_only=True)
+                wrap(self.button)
+                self.add_item(ActionRow(self.button))
+
+            async def go(self, interaction):
+                self.ran += 1
+
+        view = Panel(user_id=self.OWNER)
+        message = MagicMock(id=999)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+        return view
+
+    @staticmethod
+    async def _click(view, item, user, **data):
+        interaction = make_interaction(user_id=user, message=view._message)
+        interaction.type = discord.InteractionType.component
+        if data:
+            interaction.data = data
+        await view._scheduled_task(item, interaction)
+        return interaction
+
+    @staticmethod
+    def _said(interaction):
+        return interaction.response.send_message.call_args or interaction.followup.send.call_args
+
+    async def test_a_refused_click_starts_no_cooldown(self):
+        view = self._panel(lambda b: with_cooldown(b, seconds=60, scope="global"))
+
+        refused = await self._click(view, view.button, self.OTHER)
+        await self._click(view, view.button, self.OWNER)
+
+        assert "cannot interact" in str(self._said(refused))
+        assert view.ran == 1
+
+    async def test_a_refused_click_shows_no_confirmation_prompt(self):
+        view = self._panel(with_confirmation)
+
+        refused = await self._click(view, view.button, self.OTHER)
+
+        said = self._said(refused)
+        assert said is not None and said.kwargs.get("embed") is None
+        assert "cannot interact" in str(said)
+
+    async def test_a_refused_click_shows_no_loading_state(self):
+        view = self._panel(with_loading_state)
+
+        await self._click(view, view.button, self.OTHER)
+
+        assert view._message.edit.await_count == 0
+        assert view.button.label == "Go" and view.button.disabled is False
+
+    async def test_a_refused_pick_starts_no_cooldown(self):
+        from cascadeui import choice_row
+
+        picks = []
+
+        async def on_select(interaction, values):
+            picks.append(values)
+
+        class Picker(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.row = choice_row(
+                    {"one": 1, "two": 2, "three": 3},
+                    on_select=on_select,
+                    multi=True,
+                    min_values=2,
+                    button_threshold=0,
+                )
+                self.select = self.row.children[0]
+                with_cooldown(self.select, seconds=60, scope="global")
+                self.add_item(self.row)
+
+        view = Picker(user_id=self.OWNER)
+        view._message = MagicMock(id=999, edit=AsyncMock())
+        custom_id = view.select.custom_id
+
+        await self._click(
+            view, view.select, self.OWNER, component_type=3, custom_id=custom_id, values=["0"]
+        )
+        await self._click(
+            view,
+            view.select,
+            self.OWNER,
+            component_type=3,
+            custom_id=custom_id,
+            values=["0", "1"],
+        )
+
+        assert picks == [[1, 2]]
+
+
+class TestAQuestionChecksTheCooldownInsideIt:
+    """A with_cooldown applied before with_confirmation is checked before the question.
+
+    The prompt answered Yes with ``confirmed_message`` before the cooldown
+    inside it ran, so a click inside the cooldown was told "Confirmed." and
+    then that the action was on cooldown, and the action never ran.
+    """
+
+    OWNER, OTHER = 100, 200
+
+    def _panel(self, *, cooldown_first=True, scope="user", serialize=True):
+        class Panel(StatefulLayoutView):
+            owner_only = False
+            serialize_interactions = serialize
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.ran = 0
+                self.button = StatefulButton(label="Clear", callback=self.clear)
+                if cooldown_first:
+                    with_cooldown(self.button, seconds=60, scope=scope)
+                    with_confirmation(self.button)
+                else:
+                    with_confirmation(self.button)
+                    with_cooldown(self.button, seconds=60, scope=scope)
+                self.add_item(ActionRow(self.button))
+
+            async def clear(self, interaction):
+                self.ran += 1
+
+        view = Panel(user_id=self.OWNER)
+        message = MagicMock(id=999)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+        return view
+
+    async def _click(self, view, user=None):
+        interaction = make_interaction(user_id=user or self.OWNER, message=view._message)
+        interaction.type = discord.InteractionType.component
+        await view._scheduled_task(view.button, interaction)
+        return interaction
+
+    @staticmethod
+    def _said(interaction):
+        call = interaction.response.send_message.call_args or interaction.followup.send.call_args
+        return call.args[0] if call and call.args else None, call.kwargs if call else {}
+
+    def _prompt(self, interaction):
+        return self._said(interaction)[1].get("view")
+
+    def _answer(self, user=None):
+        return make_interaction(user_id=user or self.OWNER, message=MagicMock(id=7700))
+
+    @staticmethod
+    def _shown(answer):
+        return answer.response.edit_message.call_args.kwargs.get("content")
+
+    async def test_a_click_inside_the_cooldown_is_told_to_wait_and_gets_no_question(self):
+        view = self._panel()
+        first = await self._click(view)
+        await self._prompt(first).children[0].callback(self._answer())
+
+        again = await self._click(view)
+
+        text, kwargs = self._said(again)
+        assert view.ran == 1
+        assert text.startswith("This action is on cooldown")
+        assert kwargs.get("view") is None and kwargs.get("embed") is None
+
+    async def test_a_no_leaves_the_button_free(self):
+        view = self._panel()
+        first = await self._click(view)
+        await self._prompt(first).children[1].callback(self._answer())
+
+        again = await self._click(view)
+        prompt = self._prompt(again)
+        await prompt.children[0].callback(self._answer())
+
+        assert prompt is not None and view.ran == 1
+
+    async def test_a_yes_the_cooldown_turns_away_shows_the_notice_in_the_prompt(self):
+        view = self._panel()
+        first, second = await self._click(view), await self._click(view)
+        yes_first, yes_second = self._answer(), self._answer()
+
+        await self._prompt(first).children[0].callback(yes_first)
+        await self._prompt(second).children[0].callback(yes_second)
+
+        assert view.ran == 1
+        assert self._shown(yes_first) == "Confirmed."
+        assert self._shown(yes_second).startswith("This action is on cooldown")
+        assert yes_second.followup.send.await_count == 0
+
+    async def test_a_yes_while_another_yes_holds_the_panel_waits_and_is_turned_away(self):
+        """The second Yes is acknowledged at once, waits for the panel's turn,
+        and finds the cooldown the first Yes started."""
+        view = self._panel()
+        first, second = await self._click(view), await self._click(view)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_edit(**kwargs):
+            started.set()
+            await release.wait()
+
+        yes_first, yes_second = self._answer(), self._answer()
+        yes_first.response.edit_message = AsyncMock(side_effect=slow_edit)
+        running = asyncio.ensure_future(self._prompt(first).children[0].callback(yes_first))
+        waiting = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            waiting = asyncio.ensure_future(self._prompt(second).children[0].callback(yes_second))
+            await until(lambda: yes_second.response.defer.await_count == 1)
+            assert not waiting.done()
+        finally:
+            release.set()
+            await running
+            if waiting is not None:
+                await waiting
+
+        assert view.ran == 1
+        shown = yes_second.edit_original_response.call_args.kwargs["content"]
+        assert shown.startswith("This action is on cooldown")
+
+    async def test_a_yes_while_another_yes_is_on_the_wire_is_turned_away(self):
+        """With clicks run side by side, the gate alone keeps the second Yes out."""
+        view = self._panel(serialize=False)
+        first, second = await self._click(view), await self._click(view)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_edit(**kwargs):
+            started.set()
+            await release.wait()
+
+        yes_first, yes_second = self._answer(), self._answer()
+        yes_first.response.edit_message = AsyncMock(side_effect=slow_edit)
+        running = asyncio.ensure_future(self._prompt(first).children[0].callback(yes_first))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await self._prompt(second).children[0].callback(yes_second)
+        finally:
+            release.set()
+            await running
+
+        assert view.ran == 1
+        assert self._shown(yes_second).startswith("This action is on cooldown")
+
+    async def test_a_global_cooldown_turns_away_another_persons_question(self):
+        view = self._panel(scope="global")
+        first = await self._click(view)
+        await self._prompt(first).children[0].callback(self._answer())
+
+        other = await self._click(view, user=self.OTHER)
+
+        text, kwargs = self._said(other)
+        assert text.startswith("This action is on cooldown") and kwargs.get("view") is None
+
+    async def test_a_cooldown_applied_after_still_starts_at_the_click(self):
+        view = self._panel(cooldown_first=False)
+        first = await self._click(view)
+        await self._prompt(first).children[1].callback(self._answer())
+
+        again = await self._click(view)
+
+        text, kwargs = self._said(again)
+        assert view.ran == 0
+        assert text.startswith("This action is on cooldown") and kwargs.get("view") is None
+
+    async def test_on_a_plain_view_the_notice_answers_the_click(self):
+        ran = []
+
+        async def clear(interaction):
+            ran.append(interaction)
+
+        button = discord.ui.Button(label="Clear")
+        button.callback = clear
+        with_cooldown(button, seconds=60)
+        with_confirmation(button)
+        discord.ui.View().add_item(button)
+
+        first = make_interaction(user_id=self.OWNER)
+        await button.callback(first)
+        prompt = first.response.send_message.call_args.kwargs["view"]
+        await prompt.children[0].callback(self._answer())
+        again = make_interaction(user_id=self.OWNER)
+        await button.callback(again)
+
+        call = again.response.send_message.call_args
+        assert len(ran) == 1
+        assert call.args[0].startswith("This action is on cooldown")
+        assert "view" not in call.kwargs
+
+    def _loading_panel(self, *, confirm):
+        class Panel(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.ran = 0
+                self.button = StatefulButton(label="Save", callback=self.save)
+                with_cooldown(self.button, seconds=60)
+                with_loading_state(self.button, loading_label="Saving...")
+                if confirm:
+                    with_confirmation(self.button)
+                self.add_item(ActionRow(self.button))
+
+            async def save(self, interaction):
+                self.ran += 1
+
+        view = Panel(user_id=self.OWNER)
+        message = MagicMock(id=999)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+        return view
+
+    async def test_a_click_inside_the_cooldown_shows_no_loading_state(self):
+        view = self._loading_panel(confirm=False)
+        await self._click(view)
+        edits = view._message.edit.await_count
+
+        again = await self._click(view)
+
+        text, _ = self._said(again)
+        assert view.ran == 1 and text.startswith("This action is on cooldown")
+        assert view._message.edit.await_count == edits
+
+    async def test_a_loading_state_between_runs_the_action_the_question_started(self):
+        view = self._loading_panel(confirm=True)
+        first = await self._click(view)
+
+        await self._prompt(first).children[0].callback(self._answer())
+
+        assert view.ran == 1
+
+
+# // ========================================( A Yes in the panel's turn )======================================== // #
+
+
+class TestAYesRunsInThePanelsTurn:
+    """A Yes runs its action in the panel's click turn, and not at all once the panel closed.
+
+    The prompt stays clickable after its panel closes, so a Yes ran the
+    action on a view that had torn down, and it ran beside a click still
+    running on the panel.
+    """
+
+    OWNER = 100
+
+    def _panel(self, *, ended="This session has ended.", hook=None):
+        class Panel(StatefulLayoutView):
+            owner_only = False
+            session_ended_message = ended
+            if hook is not None:
+                on_session_ended = hook
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.ran, self.events = 0, []
+                self.release, self.close_after = asyncio.Event(), False
+                self.button = StatefulButton(label="Clear", callback=self.clear)
+                with_confirmation(self.button)
+                self.slow = StatefulButton(label="Slow", callback=self.hold)
+                self.add_item(ActionRow(self.button, self.slow))
+
+            async def clear(self, interaction):
+                self.ran += 1
+                self.events.append("clear")
+
+            async def hold(self, interaction):
+                self.events.append("slow started")
+                await self.release.wait()
+                if self.close_after:
+                    self.stop()
+                self.events.append("slow ended")
+
+        view = Panel(user_id=self.OWNER)
+        message = MagicMock(id=999)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+        return view
+
+    def _click(self, view):
+        interaction = make_interaction(user_id=self.OWNER, message=view._message)
+        interaction.type = discord.InteractionType.component
+        return interaction
+
+    async def _prompt_for(self, view):
+        interaction = self._click(view)
+        await view._scheduled_task(view.button, interaction)
+        call = interaction.response.send_message.call_args or interaction.followup.send.call_args
+        return call.kwargs["view"]
+
+    def _answer(self):
+        return make_interaction(user_id=self.OWNER, message=MagicMock(id=7700))
+
+    async def _hold_the_panel(self, view):
+        slow = asyncio.ensure_future(view._scheduled_task(view.slow, self._click(view)))
+        await until(lambda: view.events == ["slow started"])
+        return slow
+
+    async def test_a_yes_on_an_open_panel_answers_in_one_request(self):
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        yes = self._answer()
+
+        await prompt.children[0].callback(yes)
+
+        assert view.ran == 1
+        yes.response.defer.assert_not_awaited()
+        assert yes.response.edit_message.call_args.kwargs["content"] == "Confirmed."
+
+    @pytest.mark.parametrize("close", ["stop", "exit"])
+    async def test_a_yes_after_the_panel_closed_runs_nothing(self, close):
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        if close == "stop":
+            view.stop()
+        else:
+            await view.exit(delete_message=False)
+        yes = self._answer()
+
+        await prompt.children[0].callback(yes)
+
+        assert view.ran == 0
+        shown = yes.response.edit_message.call_args.kwargs
+        assert shown == {"content": "This session has ended.", "embed": None, "view": None}
+
+    async def test_a_yes_after_the_control_left_the_closed_panel_runs_nothing(self):
+        """Removing the control from the panel clears its view; the prompt keeps its panel."""
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        view.remove_item(view.button.parent if view.button.parent is not None else view.button)
+        assert view.button.view is None
+        view.stop()
+        yes = self._answer()
+
+        await prompt.children[0].callback(yes)
+
+        assert view.ran == 0
+        assert yes.response.edit_message.call_args.kwargs["content"] == "This session has ended."
+
+    async def test_a_yes_after_the_panel_moved_to_another_screen_says_nothing(self):
+        """The session goes on on the screen the panel pushed, as a modal submitted to it
+        draws no notice: the prompt only loses its buttons, and the action does not run."""
+        from discord.ui import TextDisplay
+
+        class Child(StatefulLayoutView):
+            owner_only = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(TextDisplay("child"))
+
+        class Panel(StatefulLayoutView):
+            owner_only = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.ran = 0
+                self.add_item(TextDisplay("panel"))
+                self.button = StatefulButton(label="Clear", callback=self.clear)
+                with_confirmation(self.button)
+                self.go = StatefulButton(label="Go", callback=self.on_go)
+                self.add_item(ActionRow(self.button, self.go))
+
+            async def clear(self, interaction):
+                self.ran += 1
+
+            async def on_go(self, interaction):
+                await self.push(Child, interaction)
+
+        view = Panel(interaction=make_interaction(user_id=self.OWNER))
+        await view.send()
+        prompt = await self._prompt_for(view)
+        await view._scheduled_task(view.go, self._click(view))
+        assert view.current_view is not view and not view.current_view._closed()
+        yes = self._answer()
+        try:
+            await prompt.children[0].callback(yes)
+
+            assert view.ran == 0
+            assert yes.response.edit_message.call_args.kwargs == {"view": None}
+        finally:
+            view.current_view.task_manager.cancel_tasks(view.current_view.id)
+
+    async def test_a_silent_panel_only_takes_the_buttons_off_the_prompt(self):
+        view = self._panel(ended=None)
+        prompt = await self._prompt_for(view)
+        view.stop()
+        yes = self._answer()
+
+        await prompt.children[0].callback(yes)
+
+        assert view.ran == 0
+        assert yes.response.edit_message.call_args.kwargs == {"view": None}
+
+    async def test_an_on_session_ended_override_answers_the_yes(self):
+        """An override is the bot's own answer (a localized reply), so it runs
+        with the Yes and the prompt only loses its buttons."""
+        heard = []
+
+        async def on_session_ended(panel, interaction):
+            heard.append(interaction)
+
+        view = self._panel(hook=on_session_ended)
+        prompt = await self._prompt_for(view)
+        view.stop()
+        yes = self._answer()
+
+        await prompt.children[0].callback(yes)
+
+        assert view.ran == 0 and heard == [yes]
+        assert yes.response.edit_message.call_args.kwargs == {"view": None}
+
+    async def test_a_yes_waits_for_a_click_running_on_the_panel(self):
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        slow = await self._hold_the_panel(view)
+        yes = self._answer()
+        answering = asyncio.ensure_future(prompt.children[0].callback(yes))
+        try:
+            await until(lambda: yes.response.defer.await_count == 1)
+            assert view.ran == 0 and not answering.done()
+        finally:
+            view.release.set()
+            await slow
+            await answering
+
+        assert view.events == ["slow started", "slow ended", "clear"]
+        assert yes.edit_original_response.call_args.kwargs["content"] == "Confirmed."
+
+    async def test_a_yes_that_waited_finds_the_panel_the_click_closed(self):
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        view.close_after = True
+        slow = await self._hold_the_panel(view)
+        yes = self._answer()
+        answering = asyncio.ensure_future(prompt.children[0].callback(yes))
+        try:
+            await until(lambda: yes.response.defer.await_count == 1)
+        finally:
+            view.release.set()
+            await slow
+            await answering
+
+        assert view.ran == 0
+        assert yes.edit_original_response.call_args.kwargs["content"] == "This session has ended."
+
+    async def test_a_plain_view_that_stopped_runs_nothing(self):
+        original = AsyncMock()
+        component = _make_button(callback=original)
+        with_confirmation(component)
+        interaction = make_interaction()
+        await component.callback(interaction)
+        prompt = interaction.response.send_message.call_args.kwargs["view"]
+        component.view.is_finished.return_value = True
+        yes = make_interaction()
+
+        await prompt.children[0].callback(yes)
+
+        original.assert_not_awaited()
+        assert yes.response.edit_message.call_args.kwargs["content"] == "This session has ended."
+
+
+class TestANoRunsItsHookInThePanelsTurn(TestAYesRunsInThePanelsTurn):
+    """A No answers the prompt at once and runs on_cancel in the panel's turn.
+
+    on_cancel ran beside a click still running on the panel. A closed panel
+    still gets it, since the cleanup it does may be owed.
+    """
+
+    def _panel(self, **kwargs):
+        view = super()._panel(**kwargs)
+
+        async def cancelled(interaction):
+            view.events.append("cancel")
+
+        view.remove_item(view.children[0])
+        view.button = StatefulButton(label="Clear", callback=view.clear)
+        with_confirmation(view.button, on_cancel=cancelled)
+        view.add_item(ActionRow(view.button, view.slow))
+        return view
+
+    async def test_a_no_while_a_click_runs_calls_on_cancel_after_it(self):
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        slow = await self._hold_the_panel(view)
+        no = self._answer()
+
+        answering = asyncio.ensure_future(prompt.children[1].callback(no))
+        await until(lambda: no.response.edit_message.await_count == 1)
+        assert view.events == ["slow started"]
+        view.release.set()
+        await asyncio.gather(slow, answering)
+
+        assert view.events == ["slow started", "slow ended", "cancel"]
+
+    async def test_a_no_on_a_closed_panel_still_calls_on_cancel(self):
+        view = self._panel()
+        prompt = await self._prompt_for(view)
+        view.stop()
+
+        await prompt.children[1].callback(self._answer())
+
+        assert view.events == ["cancel"]
+
+
+# // ========================================( Labels shown on a click )======================================== // #
+
+
+class TestWrapperLabelsAreChecked:
+    """The loading label and the prompt's two labels show only on a click, so
+    an 81-character one passed the send and Discord refused the click's edit
+    or the prompt, which never showed."""
+
+    @pytest.mark.parametrize(
+        "wrap, where",
+        [
+            (lambda b, label: with_loading_state(b, loading_label=label), "loading_label"),
+            (lambda b, label: with_confirmation(b, confirm_label=label), "confirm_label"),
+            (lambda b, label: with_confirmation(b, cancel_label=label), "cancel_label"),
+        ],
+        ids=["loading", "confirm", "cancel"],
+    )
+    def test_a_label_past_the_cap_is_refused_when_applied(self, wrap, where):
+        button = StatefulButton(label="Fire", callback=AsyncMock())
+        with pytest.raises(ValueError, match=rf"{where} is 81 characters, over the 80"):
+            wrap(button, "x" * 81)
+
+        wrap(StatefulButton(label="Fire", callback=AsyncMock()), "x" * 80)

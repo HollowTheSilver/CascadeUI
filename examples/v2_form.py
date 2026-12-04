@@ -3,11 +3,11 @@ V2 Form -- CascadeUI V2 Form & Validation
 ==========================================
 
 A registration form built entirely from a declarative ``fields=[...]``
-list on ``FormLayoutView``. The ``"text"`` and ``"integer"`` fields render
-through one grouped "Edit Fields" button that opens a single
-:class:`cascadeui.Modal` pre-populated from ``self.values``; every builtin
-validator factory is demonstrated in one place, along with one async
-validator.
+list on ``FormLayoutView``. Each group's ``"text"`` and ``"integer"``
+fields show their answers beside an Edit button that opens them in one
+:class:`cascadeui.Modal` pre-populated from ``self.values``; four of the
+builtin validator factories are demonstrated in one place, along with one
+async validator.
 
 Each entry is a :class:`cascadeui.FormField` dataclass. The typed
 variant validates ``id``, ``label``, and ``type`` at construction --
@@ -26,14 +26,14 @@ Fields collected:
     - Bio          text    max_length
     - Country      select  choices validator
 
-Four text fields plus one integer field sit within Discord's 5-input
-modal ceiling; the ceiling is enforced at construction time by
-``FormLayoutView``, so a sixth text-style field would raise
-``ValueError`` before any user ever clicked a button.
+Each group's Edit button opens a modal of that group's text and integer
+fields. A Discord modal holds five inputs, so ``FormLayoutView`` raises
+``ValueError`` at construction for a sixth such field in one group (or six
+with no group), before anyone clicks a button.
 
 V2 features on display:
 
-    - Native ``"text"`` field rendering via the grouped edit button
+    - Native ``"text"`` field rendering beside each group's Edit button
     - Typed ``"integer"`` field with numeric ``min_value`` / ``max_value``
       kwargs -- the pattern parses the string to ``int`` before validation,
       so range checks are type-preserving rather than string-matching
@@ -43,16 +43,19 @@ V2 features on display:
     - Cross-field rule in ``on_submit`` via ``set_field_error`` -- a
       constraint spanning two fields (age vs country) that a per-field
       validator cannot express; setting the error keeps the form open
-    - Field grouping via the ``group`` kwarg -- fields with the same
-      group label render together under one ``card()`` per group
+    - Field grouping via the ``group`` kwarg -- fields next to each other
+      with the same group label render under one heading in the form's card
     - ``on_field_changed`` hook -- selecting a country updates the
       email field's placeholder with a domain hint for the next modal
       open, keeping the suggestion out of the validated values
     - ``MODAL_SUBMITTED`` dispatch flows through the Redux pipeline, so
       text-edit hops show up in ``/cascadeui inspect`` History with the
       form's view id as source
-    - ``card()`` and ``alert()`` presentation via the default
-      ``FormLayoutView`` display (no override needed)
+    - One themed card with section dividers, option buttons, and an
+      Edit button per group, from the default ``FormLayoutView``
+      display (no override needed)
+    - ``build_extra_items()`` adds a Cancel button the form keeps through
+      every rebuild, so a user can close a form they abandoned
 
 Commands:
     /v2form   Open the registration form
@@ -65,7 +68,6 @@ Usage:
 
 
 import asyncio
-import logging
 
 import discord
 from discord.ext import commands
@@ -80,9 +82,6 @@ from cascadeui import (
     min_length,
     regex,
 )
-
-logger = logging.getLogger(__name__)
-
 
 # Pretend this set lives in a database somewhere. The async validator
 # below simulates a network round-trip before checking membership.
@@ -109,19 +108,17 @@ class RegistrationFormView(FormLayoutView):
     """Declarative V2 registration form.
 
     The entire form is defined by ``fields=[...]``. Text and integer
-    fields render via the grouped "Edit Fields" button that
-    ``FormLayoutView`` emits automatically; the select field renders inline
-    as its own action row. On submit, ``on_submit`` receives the validated
-    values and renders a confirmation embed.
+    fields show beside the Edit button ``FormLayoutView`` gives each group;
+    the select field's five countries render as a row of buttons with the
+    pick highlighted. On submit, ``on_submit`` receives the validated
+    values and renders a confirmation embed. Cancel closes the form without
+    submitting.
     """
 
     instance_limit = 1
     instance_scope = "user"  # one open form per user, across guilds
     instance_policy = "reject"  # block a second concurrent form for the same user
-    # Submitting closes the form; there is no other close control.
-    instance_limit_message = (
-        "You already have a registration form open. Submit it, or wait for it to time out."
-    )
+    instance_limit_message = "You already have a registration form open. Submit or cancel it first."
     exit_policy = "delete"
     # Filling in a modal takes a while; discord.py's default is 180 seconds.
     timeout = 600.0
@@ -135,11 +132,15 @@ class RegistrationFormView(FormLayoutView):
         # rather than at first render. Each one becomes a plain dict in
         # ``self.fields``, which ``on_field_changed`` below reads.
         fields = [
-            # Fields carry a ``group`` label so the V2 form renders one
-            # ``card()`` per group. Ungrouped fields would render in a
-            # single card at the top of the form. The group values here
-            # ("Account", "Profile", "Location") are free-form labels --
-            # only equality matters for grouping.
+            # Fields carry a ``group`` label so the V2 form heads each group
+            # in its card and gives each group's text answers an Edit button
+            # of their own. The labels are free-form; fields sharing one form
+            # a group when they sit together in this list (a group split by
+            # another field shows twice).
+            #
+            # A field's min_length / max_length become its Edit dialog's own
+            # input limits, so Discord's dialog keeps an answer in range; the
+            # validators are the form's check of every answer at Submit.
             FormField(
                 id="username",
                 label="Username",
@@ -183,7 +184,7 @@ class RegistrationFormView(FormLayoutView):
                 max_length=64,
                 validators=[
                     min_length(8),
-                    regex(r"(?=.*[A-Za-z])(?=.*\d)", "Must contain letters and digits"),
+                    regex(r"(?=.*[A-Za-z])(?=.*\d).+", "Must contain letters and digits"),
                 ],
                 group="Account",
             ),
@@ -217,6 +218,8 @@ class RegistrationFormView(FormLayoutView):
                 label="Country",
                 type="select",
                 required=True,
+                # Shown only when the field draws as a dropdown: more than
+                # five options, or one with a description or a long label.
                 placeholder="Select your country...",
                 options=[
                     {"label": "United States", "value": "us"},
@@ -236,6 +239,12 @@ class RegistrationFormView(FormLayoutView):
             fields=fields,
             **kwargs,
         )
+
+    def build_extra_items(self):
+        # Built once; the form puts it back after each field change rebuilds
+        # the tree. With instance_limit = 1, an abandoned form would otherwise
+        # hold the user's slot until the timeout.
+        self.add_exit_button(label="Cancel")
 
     async def on_field_changed(self, field_id, old, new):
         """Fires after a field value changes (select, toggle, modal write-back).
@@ -261,8 +270,8 @@ class RegistrationFormView(FormLayoutView):
     async def on_submit(self, interaction, values):
         """Confirm registration, or reject a cross-field rule and stay open."""
         # Cross-field rule: a per-field validator sees only its own field, so a
-        # constraint that spans two fields belongs here, in on_submit. Japan's
-        # age of majority is 20: set_field_error surfaces the failure inline
+        # constraint that spans two fields belongs here, in on_submit. This
+        # form asks age 20 or over for JP: set_field_error surfaces the failure inline
         # on the age field and re-renders; returning keeps the form open so the
         # user can fix it (set_form_error is the sibling for a banner above
         # every field, e.g. a whole-form business rule).
@@ -300,9 +309,9 @@ class V2FormExample(commands.Cog, name="v2_form_example"):
     async def v2form(self, context: Context) -> None:
         """Open the registration form.
 
-        Click "Edit Fields" to fill in username, email, password,
-        age, and bio through a single modal. Pick a country from the
-        dropdown, then hit Submit. Four builtin validator factories,
+        Click Edit beside Account to fill in username, email, and
+        password, and beside Profile for age and bio. Pick a country
+        from its buttons, then hit Submit. Four builtin validator factories,
         one typed integer field with numeric range, and one async
         uniqueness check run on submit; failures surface per-field
         inline on the form body, and a successful submit sends an

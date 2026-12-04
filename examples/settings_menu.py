@@ -2,11 +2,11 @@
 Advanced Settings Menu -- CascadeUI Feature Showcase
 ====================================================
 
-A mock server settings menu that demonstrates most of CascadeUI's core
+A mock settings menu that demonstrates most of CascadeUI's core
 features in a single, cohesive example:
 
     - ``MenuView``        (category-based hub with auto-wired push callbacks)
-    - Session limiting    (one settings panel per user per guild)
+    - Instance limit      (one settings panel per user per server, or per DM)
     - Scoped state        (user-level state shared across all views)
     - Navigation stack    (hub -> sub-pages with push/pop)
     - Theming             (live theme switching with per-view themes)
@@ -17,10 +17,10 @@ features in a single, cohesive example:
     - Exit button         (clean teardown with component removal)
 
 Commands:
-    /settings   Open the server settings panel
+    /settings   Open your settings panel
 
 Usage:
-    Load this cog in your bot, then run ``/settings`` in any server.
+    Load this cog in your bot, then run ``/settings`` in a server or a DM.
     Invoking ``/settings`` a second time while the first panel is still
     open will automatically close the old one (instance_limit=1).
 
@@ -29,8 +29,6 @@ Usage:
 
 # // ========================================( Modules )======================================== // #
 
-
-import logging
 
 import discord
 from discord.ext import commands
@@ -46,9 +44,6 @@ from cascadeui import (
     get_theme,
     with_confirmation,
 )
-
-logger = logging.getLogger(__name__)
-
 
 # // ========================================( Reducer )======================================== // #
 
@@ -126,7 +121,7 @@ class SettingsHubView(MenuView):
     Features demonstrated:
         - ``MenuView`` (category hub with auto-wired push)
         - ``build_embed()`` override (live settings summary)
-        - ``_build_extra_items()`` override (``with_confirmation`` on Reset All)
+        - ``build_extra_items()`` override (``with_confirmation`` on Reset All)
         - instance_limit=1 with user_guild scope
         - State selector (only rebuilds when this user's settings change)
         - Batched dispatch (multiple state updates in one notification)
@@ -142,7 +137,7 @@ class SettingsHubView(MenuView):
     timeout = 600.0
     state_scope = "user"
     subscribed_actions = {"SETTINGS_UPDATED"}
-    # Exit button is placed manually in _build_extra_items alongside Reset All.
+    # Exit button is placed manually in build_extra_items alongside Reset All.
     auto_exit_button = False
 
     def __init__(self, *args, **kwargs):
@@ -167,7 +162,7 @@ class SettingsHubView(MenuView):
         ]
         super().__init__(*args, categories=categories, **kwargs)
 
-    def _build_extra_items(self):
+    def build_extra_items(self):
         """Add Reset All and Exit buttons below category buttons.
 
         ``with_confirmation`` wraps the Reset All button in an ephemeral
@@ -219,7 +214,7 @@ class SettingsHubView(MenuView):
         theme = self.get_theme()
 
         embed = discord.Embed(
-            title="\N{GEAR} Server Settings",
+            title="\N{GEAR} Settings",
             description="Choose a category to configure.",
         )
         theme.apply_to_embed(embed)
@@ -243,16 +238,15 @@ class SettingsHubView(MenuView):
             value=f"{s['language']} / {s['timezone']}",
             inline=True,
         )
-        embed.set_footer(text="Session limited: only one settings panel per user per guild.")
+        embed.set_footer(text="One settings panel per person, in each server or DM.")
 
         return embed
 
     def state_selector(self, state):
         """Only rebuild when this user's scoped settings change.
 
-        Selectors must read from the ``state`` argument so the equality
-        check sees the post-reduce snapshot. Reading ``self.scoped_state``
-        here would race the dispatcher.
+        Reads the ``state`` argument rather than ``self.scoped_state``, so
+        the selector stays a function of the state the store compares.
         """
         return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("settings")
 
@@ -352,7 +346,7 @@ class AppearanceView(StatefulView):
         return {"embed": self.build_embed()}
 
     async def on_theme_select(self, interaction, values):
-        # auto_defer handles acknowledgment.
+        # The render this dispatch triggers answers the pick.
         await self.dispatch_scoped_as("SETTINGS_UPDATED", {"theme": values[0]}, scope="user")
 
 
@@ -374,11 +368,12 @@ class NotificationsView(StatefulView):
     timeout = 600.0
     enable_undo = True
     undo_limit = 10
-    # Undo and Redo re-render every view whose selection changed, so they
+    # An undo reaches this view, whose history it is, and every view that
+    # lists SETTINGS_UPDATED, the action it takes back, so UNDO and REDO
     # need no entry here.
     subscribed_actions = {"SETTINGS_UPDATED"}
     # A push or pop into this page renders it through build_ui, like its
-    # siblings; without it a redraw after a stalled edit carries no embed.
+    # siblings, so the toggle labels redraw from state with the embed.
     nav_rebuild = staticmethod(lambda v: v.build_ui())
 
     # Declarative toggle list: each entry is a (setting_key, button_label) pair.
@@ -402,8 +397,8 @@ class NotificationsView(StatefulView):
 
         async def toggle(interaction):
             s = _read_user_settings(self.scoped_state)
-            # auto_defer handles acknowledgment; on_state_changed handles
-            # _build_buttons + message.edit via the SETTINGS_UPDATED subscription.
+            # on_state_changed rebuilds the buttons through the SETTINGS_UPDATED
+            # subscription, and that render answers the click.
             await self.dispatch_scoped_as("SETTINGS_UPDATED", {key: not s[key]}, scope="user")
 
         return toggle
@@ -473,7 +468,8 @@ class NotificationsView(StatefulView):
         return embed
 
     async def do_undo(self, interaction):
-        # auto_defer handles acknowledgment; undo()/redo() take no arguments.
+        # undo() and redo() take no arguments; the render each triggers answers
+        # the click.
         await self.undo()
 
     async def do_redo(self, interaction):
@@ -580,7 +576,7 @@ class LocaleView(StatefulView):
         return {"embed": self.build_embed()}
 
     async def on_language(self, interaction, values):
-        # auto_defer handles acknowledgment.
+        # The render this dispatch triggers answers the pick.
         await self.dispatch_scoped_as("SETTINGS_UPDATED", {"language": values[0]}, scope="user")
 
     async def on_timezone(self, interaction, values):
@@ -596,11 +592,11 @@ class SettingsMenuExample(commands.Cog, name="settings_menu_example"):
     def __init__(self, bot) -> None:
         self.bot = bot
 
-    @commands.hybrid_command(name="settings", description="Open the server settings panel.")
+    @commands.hybrid_command(name="settings", description="Open your settings panel.")
     async def settings(self, context: Context) -> None:
         """Open an interactive settings panel.
 
-        Only one panel can be open per user per guild. Invoking this
+        Only one panel can be open per user per server, or per DM. Invoking this
         command again will automatically close the previous panel.
         """
         # instance_policy = "replace" exits the old panel automatically.
@@ -616,7 +612,7 @@ class SettingsMenuExample(commands.Cog, name="settings_menu_example"):
 
 async def setup(bot) -> None:
     # UndoMiddleware is required for this cog's undo/redo buttons.
-    # Install it from your bot's setup_hook before loading this cog::
+    # Install it from your bot's setup_hook::
     #
     #     from cascadeui import UndoMiddleware, setup_middleware
     #     await setup_middleware(UndoMiddleware())

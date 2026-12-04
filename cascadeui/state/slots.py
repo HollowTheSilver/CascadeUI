@@ -36,7 +36,11 @@ routes that do so. Everything else stays in memory and is skipped by
 
 
 import logging
+from collections.abc import MutableMapping
 from typing import Any, Callable, Optional, Set
+
+from ..utils.guards import _UNSET, _called_too_soon, _require_callable
+from ..utils.hooks import can_accept_positional
 
 logger = logging.getLogger(__name__)
 
@@ -66,18 +70,21 @@ def is_persistent_slot(name: str) -> bool:
 def access_slot(
     state: dict,
     name: str,
-    key: Optional[Any] = None,
+    key: Any = _UNSET,
     *,
     default_factory: Optional[Callable[[], Any]] = None,
     persistent: bool = False,
 ) -> Any:
     """Return ``state["application"][name][key]``, auto-vivifying as it walks.
 
-    When ``key`` is ``None``, returns the slot dict at
+    With ``key`` left out, returns the slot dict at
     ``state["application"][name]`` (creating it if missing). When ``key``
     is supplied, returns the value stored at that key, calling
     ``default_factory()`` to seed it on first access. ``default_factory``
-    defaults to ``dict``, so omitting it gives an empty dict per key.
+    defaults to ``dict``, so omitting it gives an empty dict per key. A
+    ``key`` of ``None`` raises ``TypeError`` before anything is written: an
+    id read from an action can be ``None`` (a ``guild_id`` outside a server),
+    and it names no entry.
 
     The helper mutates ``state`` in place. Safe to call from reducers
     (which receive a deep-copied state) and from ``seed_initial_state``
@@ -104,21 +111,39 @@ def access_slot(
         name: The slot name under ``state["application"]``. One slot per
             feature (e.g. ``"battleship"``, ``"settings"``).
         key: Optional sub-key. When supplied, the return value is the
-            value stored at ``state["application"][name][key]``.
+            value stored at ``state["application"][name][key]``. ``None``
+            raises ``TypeError``.
         default_factory: Zero-arg callable invoked to seed a missing key.
-            Defaults to ``dict``.
+            Defaults to ``dict``. A value that cannot be called raises
+            ``TypeError`` at every call, not only when a key is missing.
         persistent: When True, mark the slot write-through.
             ``PersistenceMiddleware`` persists every change to the backend.
 
     Returns:
-        The slot dict (when ``key`` is ``None``) or the keyed value.
+        The slot dict (when ``key`` is left out) or the keyed value.
     """
+    if key is None:
+        raise TypeError(
+            f"access_slot(state, {name!r}, key): key is None, so it names no entry "
+            f"(an id read from an action is None when it is missing, such as a "
+            f"guild_id outside a server).\n"
+            f"  Fix: pass the id the entry is kept under, or leave key out to get "
+            f"the whole slot."
+        )
+    _require_callable(f"access_slot({name!r}): default_factory", default_factory, optional=True)
     if persistent:
         _PERSISTENT_SLOTS.add(name)
     app = state.setdefault("application", {})
     slot = app.setdefault(name, {})
-    if key is None:
+    if key is _UNSET:
         return slot
+    if not isinstance(slot, MutableMapping):
+        raise TypeError(
+            f"access_slot({name!r}, {key!r}): the slot is not a dict "
+            f"({type(slot).__name__}), so it has no keys.\n"
+            f"  Fix: read it whole with access_slot(state, {name!r}) or "
+            f"read_slot(state, {name!r})."
+        )
     if key not in slot:
         slot[key] = default_factory() if default_factory is not None else {}
     return slot[key]
@@ -230,7 +255,16 @@ class slot_property:
             raise TypeError(
                 f"slot_property({name!r}) key= must be a callable taking the "
                 f"instance and returning the lookup key, e.g. "
-                f"lambda self: self.user_id; got {type(key).__name__}: {key!r}"
+                f"lambda self: self.user_id; got {type(key).__name__}: "
+                f"{key!r}{_called_too_soon(key)}"
+            )
+        # Called with the instance on every read: one that cannot take it
+        # would raise there, and the property would read its default for good.
+        if can_accept_positional(key, 1) is False:
+            raise TypeError(
+                f"slot_property({name!r}) key= cannot be called with the instance, "
+                f"which the property passes it on every read.\n"
+                f"  Fix: key=lambda self: self.user_id"
             )
         self._field = name
         self._slot = slot
@@ -267,6 +301,17 @@ class slot_property:
                 )
             return self._default
         return read_slot(state, self._slot, key, self._field, default=self._default)
+
+    def __set__(self, instance, value):
+        # As a read-only @property refuses: without it, the value would sit in
+        # front of the store's and be read in its place from then on.
+        raise AttributeError(
+            f"{type(instance).__name__}.{self._attr_name} reads "
+            f"application[{self._slot!r}][key][{self._field!r}] from the store and "
+            f"cannot be assigned.\n"
+            f"  Fix: change it in a reducer, with "
+            f"access_slot(state, {self._slot!r}, key)[{self._field!r}] = value."
+        )
 
     def __repr__(self) -> str:
         return (

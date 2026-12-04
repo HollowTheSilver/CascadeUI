@@ -29,8 +29,8 @@ when the middleware is installed via :func:`setup_middleware`:
    version to :data:`CURRENT_SCHEMA_VERSIONS`.
 3. :meth:`rehydrate` -- blocking read from each namespace into the
    in-memory store. Returns only when the store is fully restored.
-4. :meth:`reattach_persistent_views` -- (requires ``bot``) walks the
-   registry, re-fetches messages, reconstructs view instances.
+4. The restore pass (:meth:`reattach` runs it again) -- (requires ``bot``)
+   walks the registry, re-fetches messages, reconstructs view instances.
 
 Runtime surface: :meth:`prune_application`, :meth:`prune_registry`,
 :meth:`register_slot_policy`, :meth:`close`. Each prune dispatches its
@@ -48,6 +48,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -59,16 +60,27 @@ from ..exceptions import (
     PersistenceRehydrateError,
     PersistenceSchemaError,
 )
+from ..state._batching import _ACTIVE_BATCHES
 from ..state.actions import ActionCreators
+from ..utils.deprecation import refuse_removed
+from ..utils.guards import _called_too_soon, _require_int
 from ..utils.hooks import await_maybe
+from ..utils.overrides import check_private_names
 from ..utils.responses import DISCORD_CALL_ERRORS, _refused_by_closed_session
-from ..utils.tasks import _bounded_wait
+from ..utils.tasks import (
+    _acting_for_caller,
+    _bounded_wait,
+    _destroyed,
+    _is_own_task,
+    _stop_acting_for,
+)
 from .config import (
     NAMESPACE_APPLICATION,
     NAMESPACE_REGISTRY,
     ApplicationPersistence,
     RegistryPersistence,
     SlotPolicy,
+    _validate_capabilities,
 )
 from .migrations import get_kwargs_migrator, get_schema_migrator, physical_table
 from .protocols import Capability, PersistenceBackend
@@ -88,10 +100,11 @@ logger = logging.getLogger(__name__)
 
 
 # Captured kwargs a registry row does not carry: ``persistence_key`` has its own
-# column, and ``theme`` and ``bot`` are live objects (``bot`` returns through
-# ``on_bind``). Stripped at write by the middleware, and at read by
+# column, ``theme`` and ``bot`` are live objects (``bot`` returns through
+# ``on_bind``), and a persistent view refuses a ``timeout``, which a stored
+# row can still carry. Stripped at write by the middleware, and at read by
 # ``_reattach_one`` so the column's value is not passed twice.
-_NON_PERSISTABLE_KWARGS: frozenset[str] = frozenset({"persistence_key", "theme", "bot"})
+_NON_PERSISTABLE_KWARGS: frozenset[str] = frozenset({"persistence_key", "theme", "bot", "timeout"})
 
 # How long a backend's close() may take before persistence closes without it.
 # It runs inside the bot's close, so a close that never returns would keep the
@@ -102,12 +115,87 @@ _BACKEND_CLOSE_SECONDS = 10.0
 # before it warns. A sweep over a large backlog runs for a while legitimately.
 _REGISTRY_WALK_WAIT_WARN_SECONDS = 60.0
 
-# The call a library prune comes from (a reattach pass or the unreachable sweep),
-# read by prune_registry(). Both prune through that public method so a subclass
-# override still sees them.
-_PRUNE_SOURCE: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "_PRUNE_SOURCE", default=None
+# How long a prune reads a row back after its delete raised or was cancelled,
+# and how long a walk reads back one key its prune did not report.
+_READ_BACK_SECONDS = 5.0
+
+# How long a prune holds back a cancel while its REGISTRY_PRUNED announcement
+# runs, and how long close() waits for announcements still running. The rows
+# are already gone from disk, so a cut announcement would leave the store
+# mirror describing them and later hooks unaware.
+_ANNOUNCE_HOLD_SECONDS = 5.0
+
+# How many times prune_registry() re-reads a key whose row changed between its
+# read and its delete before it gives up on that key.
+_PRUNE_ATTEMPTS = 3
+
+# How long the slot reload waits before reading again after a read failed.
+_RELOAD_RETRY_SECONDS = 5.0
+
+# The hooks register_hook() takes: how many arguments the middleware passes
+# each, and the call its error message names.
+_HOOK_CALLS = {
+    "on_flush": (3, "(namespace, upsert_count, delete_count)"),
+    "on_error": (2, "(namespace, exc)"),
+}
+
+
+class _PruneCaller:
+    """A library walk's prune in progress, as prune_registry() sees it.
+
+    Both walks (a reattach pass and the unreachable sweep) prune through that
+    public method so a subclass override still sees them. A prune call is the
+    walk's only while the walk's call runs and only when every key it names is
+    one of the walk's. Such a call carries the walk's ``source`` and, when it
+    names none, its ``reason``; deletes each row only while it still names the
+    message the walk verified (``rows``); and records what it reports deleted
+    in ``deleted``, unless it is still finishing after the walk's call
+    returned. The walk also records each row its read-back finds gone, so a
+    reattach pass cut off later still lists it as removed. ``task`` is the
+    walk's own task, which a call in another task (an override's
+    ``asyncio.gather``) acts for while the walk's call runs. ``acting`` holds
+    those tasks, so once the walk's call returns, a call still running stops
+    acting for the walk, as it already stops carrying the walk's label.
+    """
+
+    __slots__ = ("source", "reason", "rows", "keys", "deleted", "running", "task", "acting")
+
+    def __init__(self, source: str, rows: dict[str, dict[str, Any]], reason: str) -> None:
+        self.source = source
+        self.reason = reason
+        self.rows = rows
+        self.keys = frozenset(rows)
+        self.deleted: dict[str, dict[str, Optional[str]]] = {}
+        self.running = True
+        self.task: Optional[asyncio.Future] = None
+        self.acting: set = set()
+
+
+_PRUNE_CALLER: contextvars.ContextVar[Optional[_PruneCaller]] = contextvars.ContextVar(
+    "_PRUNE_CALLER", default=None
 )
+
+
+def _restorable_kwargs(init_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The saved arguments a restore passes to the constructor.
+
+    The middleware drops the others at write too; a row an older release
+    wrote can still carry them.
+    """
+    return {k: v for k, v in init_kwargs.items() if k not in _NON_PERSISTABLE_KWARGS}
+
+
+async def _ready_as_restored(view: Any) -> None:
+    """Draw and check a view a restore just built, before it meets its message.
+
+    A V2 panel that draws only in ``build_ui()`` is drawn as its send drew it,
+    or discord.py would route the message's clicks to no items. The custom_ids
+    are checked before discord.py attaches the view, so a subclass whose ids
+    changed fails here instead of swallowing clicks. ``build_as_restored()``
+    runs the same steps.
+    """
+    await view._draw_if_empty()
+    view._validate_custom_ids()
 
 
 def _bot_closed(bot: Any) -> bool:
@@ -117,25 +205,90 @@ def _bot_closed(bot: Any) -> bool:
     return is_closed is not None and is_closed() is True
 
 
+def _on_other_shard(bot: Any, guild_id: Any) -> bool:
+    """Whether a panel in ``guild_id`` belongs to a shard ``bot`` does not run.
+
+    Discord sends a guild's interactions to shard ``(guild_id >> 22) % shard_count``
+    and a DM's to shard 0, so a panel on another process's shard never receives
+    a click here. A bot that runs every shard, or whose shard count is not known
+    yet (an auto-sharded bot before it connects), runs them all.
+    """
+    count = getattr(bot, "shard_count", None)
+    if type(count) is not int or count < 2:
+        return False
+    ids = getattr(bot, "shard_ids", None)
+    if ids is None:
+        shard_id = getattr(bot, "shard_id", None)
+        if type(shard_id) is not int:
+            return False
+        ids = (shard_id,)
+    try:
+        shard = (int(guild_id) >> 22) % count if guild_id else 0
+    except (TypeError, ValueError):
+        return False
+    return shard not in ids
+
+
 def _validate_prune_unreachable_after_days(value: Any, bot: Any) -> None:
     """Refuse a bad ``prune_unreachable_after_days`` where it is passed.
 
-    A zero cutoff is refused although ``prune_unreachable(older_than_days=0)``
-    accepts it: run automatically, it deletes a row on a single failed fetch.
-    A sweep without a bot has nothing to re-verify against, and no reattach
-    pass ever stamps a row for it to find.
+    It takes days as ``prune_unreachable()`` does, a fraction included, but
+    not less than one: the sweep deletes unattended, and a deletion needs the
+    failed fetch that stamped the row plus the sweep's own. The first sweep
+    runs as the gateway becomes ready, often minutes after a start stamped the
+    row, so a shorter cutoff would let two failures that close together delete
+    it. A sweep without a bot has nothing to re-verify against, and no
+    reattach pass ever stamps a row for it to find.
     """
     if value is None:
         return
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(
-            f"prune_unreachable_after_days= must be None or a positive int, got {value!r}."
-        )
+    _check_cutoff_days("prune_unreachable_after_days=", value, minimum=1)
     if bot is None:
         raise ValueError(
             "prune_unreachable_after_days= needs bot=: the sweep re-verifies each "
             "unreachable row against Discord before deleting it."
         )
+
+
+def _check_cutoff_days(name: str, value: Any, *, minimum: int = 0) -> None:
+    """Refuse a cutoff age that is not a number of days, ``minimum`` or more.
+
+    ``name`` is the parameter as the error shows it. A fraction of a day is a
+    cutoff like any other. A bool is refused although Python reads it as 0 or
+    1, and a negative number moves the cutoff into the future, which counts
+    rows that have not expired as old enough to delete.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{name} must be an int or a float; got {type(value).__name__}.")
+    # Only a float can be non-finite, and math.isfinite() raises for an int
+    # past a float's range.
+    if value < minimum or (isinstance(value, float) and not math.isfinite(value)):
+        floor = "zero or greater" if minimum == 0 else f"{minimum} or more"
+        raise ValueError(f"{name} must be a finite number, {floor}; got {value!r}.")
+
+
+def _days_ago(days: float) -> int:
+    """The whole epoch second ``days`` days before now, or 0 when that is earlier.
+
+    Every time a row stores is later than 0, so the floor changes nothing a
+    prune deletes, and it keeps the cutoff an integer SQLite can bind: it
+    refuses one past 64 bits.
+    """
+    now = time.time()
+    seconds = days * 86400
+    return int(now - seconds) if seconds < now else 0
+
+
+def _validate_restore_concurrency(value: Any, owner: str) -> None:
+    """Refuse a bad ``restore_concurrency`` where it is passed.
+
+    It bounds a semaphore the restore waits on, so zero would hang the first
+    restore and a str would raise from inside it naming neither the parameter
+    nor the fix.
+    """
+    _require_int(
+        value, f"{owner} restore_concurrency= must be a positive int, got {value!r}.", minimum=1
+    )
 
 
 async def _settle(task: asyncio.Task) -> None:
@@ -146,11 +299,119 @@ async def _settle(task: asyncio.Task) -> None:
         task.exception()
 
 
+def _parse_slot_rows(rows: list) -> tuple[list, list]:
+    """Parse slot rows read for a reload, off the event loop.
+
+    Returns ``(row, value, saved form)`` for each row whose payload parses,
+    and ``(slot name, error)`` for each that does not. The saved form is the
+    value serialized again, the form a later change of the slot is compared
+    with, so a backend that normalizes JSON does not make it differ.
+    """
+    parsed, corrupt = [], []
+    for row in rows:
+        try:
+            value = json.loads(row["payload"])
+        except (TypeError, ValueError) as exc:
+            corrupt.append((row["slot_name"], exc))
+            continue
+        parsed.append((row, value, json.dumps(value)))
+    return parsed, corrupt
+
+
+async def _finish_holding_cancels(
+    awaitable: Any, hold: Optional[float] = None, *, cancelled: bool = False
+) -> tuple[asyncio.Future, Optional[asyncio.CancelledError]]:
+    """Run ``awaitable`` in a task of its own, holding back a cancel of the caller.
+
+    Returns the task and the cancel held, if any, for the caller to raise
+    once it has acted on the result. Without ``hold`` the task is waited to
+    its end, so ``awaitable`` must be bounded (a read-back that decides
+    whether a deleted row is reported). With it, a cancel is held for at
+    most ``hold`` seconds, and past that the task is returned still running.
+    With ``cancelled`` the caller already holds a cancel it caught earlier,
+    so the hold starts at once.
+    """
+    task = asyncio.ensure_future(awaitable)
+    held: Optional[asyncio.CancelledError] = None
+    loop = asyncio.get_running_loop()
+    deadline: Optional[float] = loop.time() + hold if hold is not None and cancelled else None
+    while not task.done():
+        timeout = None
+        if deadline is not None:
+            timeout = deadline - loop.time()
+            if timeout <= 0:
+                break
+        try:
+            await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError as cancel:
+            held = cancel
+            if hold is not None and deadline is None:
+                deadline = loop.time() + hold
+    return task, held
+
+
+# PostgreSQL's catalog rather than information_schema for finding the tables a
+# legacy rename reads: information_schema lists only tables the role holds a
+# grant on, so a role with none on an old-named table would start on new, empty
+# tables and leave every row in the old one, logging nothing.
+_PG_TABLE_EXISTS_SQL = (
+    "SELECT 1 AS present FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('r', 'p')"
+)
+_PG_COLUMNS_SQL = (
+    "SELECT a.attname AS name FROM pg_catalog.pg_attribute a "
+    "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = current_schema() AND c.relname = $1 "
+    "AND a.attnum > 0 AND NOT a.attisdropped"
+)
+_SQLITE_TABLE_EXISTS_SQL = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+# The dialects the library's own SQL speaks, by placeholder style. A raw-SQL
+# backend in any other dialect is left alone by the statements keyed on this.
+_TABLE_EXISTS_SQL = {"qmark": _SQLITE_TABLE_EXISTS_SQL, "numeric": _PG_TABLE_EXISTS_SQL}
+_STAMP_PLACEHOLDERS = {"qmark": ("?", "?"), "numeric": ("$1", "$2")}
+
+
+def _table_exists_sql(backend: PersistenceBackend) -> str:
+    """The query that finds a table by name, for the backend's SQL dialect."""
+    return _TABLE_EXISTS_SQL[backend.placeholder_style]
+
+
+def _log_late_announcement(task: asyncio.Task) -> None:
+    """Report a ``REGISTRY_PRUNED`` dispatch that failed after its prune went on."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning(
+            f"REGISTRY_PRUNED failed after the prune that sent it was cancelled: "
+            f"{task.exception()}",
+            exc_info=task.exception(),
+        )
+
+
 # // ========================================( Manager )======================================== // #
 
 
 class PersistenceManager:
     """Owns backend lifecycle and namespace routing for the store."""
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        refuse_removed(
+            cls,
+            "reattach_persistent_views",
+            "4.0.0",
+            instead="setup_middleware() runs the restore pass, and reattach() runs it again",
+            fix="remove it; reattach() returns each later pass's summary, and "
+            "total_reattach_summary holds every pass.",
+        )
+        refuse_removed(
+            cls,
+            "reseed_registry_mirror",
+            "4.0.0",
+            instead="/cascadeui reset rebuilds the registry mirror itself",
+            fix="remove it.",
+        )
+        check_private_names(cls)
 
     def __init__(
         self,
@@ -159,9 +420,10 @@ class PersistenceManager:
         application: Optional[ApplicationPersistence] = None,
         bot: Any = None,
         restore_concurrency: int = 8,
-        prune_unreachable_after_days: Optional[int] = None,
+        prune_unreachable_after_days: Optional[float] = None,
     ) -> None:
         _validate_prune_unreachable_after_days(prune_unreachable_after_days, bot)
+        _validate_restore_concurrency(restore_concurrency, "PersistenceManager")
         self._store = store
         self._bot = bot
         # Bounds per-row Discord round-trips across both restore phases; see
@@ -174,8 +436,15 @@ class PersistenceManager:
         # Held by every walk that can delete or re-attach registry rows
         # (a reattach pass and prune_unreachable), so a sweep cannot delete a
         # row a concurrent reattach just found reachable again. Taken
-        # through _loop_lock("registry_walk").
-        self._registry_walk_owner: Optional[asyncio.Task] = None
+        # through _loop_lock("registry_walk"). This attribute is the task running
+        # the walk; the REGISTRY_PRUNED dispatches the walk awaits act for it.
+        self._registry_walk_task: Optional[asyncio.Task] = None
+        # REGISTRY_PRUNED dispatches still running, which close() waits for
+        # before the backends their hooks may write through go away.
+        self._announcements: set[asyncio.Task] = set()
+        # prune_registry() calls running, each a future resolved when it ends,
+        # mapped to its task: one in another task dispatches after close() began.
+        self._prunes: dict[asyncio.Future, Optional[asyncio.Task]] = {}
 
         # Default to opted-out configs so every namespace has a config
         # object. Avoids None-branching at every call site.
@@ -201,8 +470,10 @@ class PersistenceManager:
         self._registry_rows: list[dict[str, Any]] = []
         # The stored form of each application slot as last loaded or queued for
         # a write. PersistenceMiddleware routes through it and skips a slot whose
-        # stored form has not changed.
-        self._slot_payloads: dict[str, str] = {}
+        # stored form has not changed. None marks a slot loaded or saved under
+        # another policy: its next change is written, and a reload still knows
+        # this process holds it.
+        self._slot_payloads: dict[str, Optional[str]] = {}
         # The expires_at of each slot with a TTL, as last loaded or queued, so an
         # expired slot can be dropped from the running bot as well as from disk.
         self._slot_expiry: dict[str, int] = {}
@@ -223,6 +494,9 @@ class PersistenceManager:
         # through total_reattach_summary. Outlives the attribute above across
         # a re-drive, which is what keeps a removed key reconcilable.
         self._reattach_outcomes: dict[str, str] = {}
+        # The message each key a pass removed was on; reattach_removed_messages
+        # reads the entries whose key is still under "removed".
+        self._removed_messages: dict[str, dict[str, Optional[str]]] = {}
 
         # Slot policy registry, seeded from ApplicationPersistence.slots
         # and extended at runtime by register_slot_policy.
@@ -240,6 +514,14 @@ class PersistenceManager:
         # Daily unreachable-row sweep. Started with the TTL sweeper only when
         # prune_unreachable_after_days is set. Cancelled by close().
         self._unreachable_sweeper_task: Optional[asyncio.Task] = None
+        # Slots another process changed, waiting to be read again (see
+        # _reload_slots), or every slot when _reload_all is set. Read by one
+        # task at a time; cancelled by close().
+        self._reload_wanted: set[str] = set()
+        self._reload_all: bool = False
+        self._reload_task: Optional[asyncio.Task] = None
+        # Whether the application backend tells this manager of writes.
+        self._hears_writes: bool = False
         # Post-ready on_restore render tasks. Each reattach call schedules its
         # own and tracks it here (mirrors PersistenceMiddleware._tasks), so a
         # second reattach never drops a batch. Cancelled by close().
@@ -285,6 +567,11 @@ class PersistenceManager:
         The sweep itself deletes every expired row, whatever its policy.
         Idempotent: ``_start_ttl_sweeper`` is a no-op when the task is
         already alive or when the application backend is opted out.
+
+        Raises :class:`PersistenceConfigError` for a persistent policy with
+        ``ttl_days`` when the application backend does not declare
+        :data:`Capability.TTL_INDEX`, as :class:`ApplicationPersistence`
+        does for the same policy in ``slots``.
         """
         if not isinstance(name, str):
             raise TypeError(f"slot name must be str, got {type(name).__name__}")
@@ -292,11 +579,18 @@ class PersistenceManager:
             raise TypeError(f"policy must be a SlotPolicy, got {type(policy).__name__}")
         if name in self._slot_policies:
             raise ValueError(f"Slot policy already registered for {name!r}")
+        if policy.persistent and policy.ttl_days is not None:
+            _validate_capabilities(
+                f"register_slot_policy({name!r}) with ttl_days",
+                Capability.TTL_INDEX,
+                self.application.backend,
+            )
         self._slot_policies[name] = policy
         # The stored row was written under the fallback policy: forgetting its
         # form lets the next action that copies the state (any @cascade_reducer)
         # rewrite it with this one's expiry.
-        self._slot_payloads.pop(name, None)
+        if name in self._slot_payloads:
+            self._slot_payloads[name] = None
         if policy.persistent:
             self._register_persistent_slot(name)
 
@@ -333,13 +627,23 @@ class PersistenceManager:
 
         Raises :class:`PersistenceInitError` wrapping the original
         exception so callers see a persistence-domain error rather
-        than a raw connection failure.
+        than a raw connection failure. One the backend raised itself
+        passes through as it is.
         """
         if self._initialized:
             return
+        # Set before the backend opens, so no notification arriving between
+        # its LISTEN and the end of rehydrate is missed.
+        app = self.application.backend
+        listen = getattr(type(app), "_set_library_listener", None)
+        if listen is not None:
+            listen(app, self._on_slot_notification)
+            self._hears_writes = True
         for backend in self._unique_backends.values():
             try:
                 await backend.initialize()
+            except PersistenceInitError:
+                raise
             except Exception as exc:
                 raise PersistenceInitError(
                     f"Failed to initialize {type(backend).__name__}: {exc}"
@@ -390,6 +694,23 @@ class PersistenceManager:
                     f"{type(backend).__name__} (no raw-SQL surface)"
                 )
                 continue
+            if backend.placeholder_style not in _TABLE_EXISTS_SQL:
+                logger.debug(
+                    f"Skipping legacy-name reconciliation for {table} on "
+                    f"{type(backend).__name__} (placeholder style "
+                    f"{backend.placeholder_style!r} is neither SQLite's nor PostgreSQL's)"
+                )
+                continue
+            if getattr(backend, "table_prefix", ""):
+                # table_prefix arrived with the current names, so a prefixed
+                # database never held the old ones. An old name found under a
+                # prefix is another deployment's current table (one whose
+                # prefix plus "cascadeui_" is this one's) or the consumer's.
+                logger.debug(
+                    f"Skipping legacy-name reconciliation for {table} on "
+                    f"{type(backend).__name__} (table_prefix is set)"
+                )
+                continue
             try:
                 await self._reconcile_one_legacy_table(backend, table)
             except Exception as exc:
@@ -431,14 +752,7 @@ class PersistenceManager:
         behind a diagnostic that could not run.
         """
         try:
-            if backend.placeholder_style == "qmark":
-                sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
-            else:
-                sql = (
-                    "SELECT 1 AS present FROM information_schema.tables "
-                    "WHERE table_schema = current_schema() "
-                    "AND table_type = 'BASE TABLE' AND table_name = $1"
-                )
+            sql = _table_exists_sql(backend)
             old_gone = await backend.fetch_one(sql, legacy_name) is None
             new_there = await backend.fetch_one(sql, physical_table(backend, table)) is not None
             return old_gone and new_there
@@ -459,29 +773,28 @@ class PersistenceManager:
         # Probes run before the transaction opens: a failed statement inside
         # a PostgreSQL transaction aborts the whole block, and the signature
         # probe below fails by design on a consumer's table.
-        if qmark:
-            exists_sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
-        else:
-            # information_schema filters by privilege, and that is required: a
-            # role that cannot see the old table cannot rename it either, so it
-            # is skipped. pg_class and pg_tables do not filter.
-            exists_sql = (
-                "SELECT 1 AS present FROM information_schema.tables "
-                "WHERE table_schema = current_schema() "
-                "AND table_type = 'BASE TABLE' AND table_name = $1"
-            )
+        exists_sql = _table_exists_sql(backend)
         old_exists = await backend.fetch_one(exists_sql, phys_old) is not None
         if not old_exists:
             return
         new_exists = await backend.fetch_one(exists_sql, phys_new) is not None
 
         cols = ", ".join(legacy.signature_columns)
-        try:
-            await backend.fetch(f"SELECT {cols} FROM {phys_old} LIMIT 0")
-        except Exception:
-            # The driver's own vendor type makes this except broad, so it cannot
-            # tell a missing column from a table a concurrent boot just renamed.
-            # Existence is read again before the table is called a consumer's.
+        if qmark:
+            try:
+                await backend.fetch(f"SELECT {cols} FROM {phys_old} LIMIT 0")
+                signed = True
+            except Exception:
+                # The driver's own vendor type makes this except broad, so it
+                # cannot tell a missing column from a table a concurrent boot
+                # just renamed; existence is read again below.
+                signed = False
+        else:
+            # From the catalog, which every role can read: a SELECT on a table
+            # the role has no grant on fails the same way a missing column does.
+            found = await backend.fetch(_PG_COLUMNS_SQL, phys_old)
+            signed = set(legacy.signature_columns) <= {row["name"] for row in found}
+        if not signed:
             if await backend.fetch_one(exists_sql, phys_old) is None:
                 logger.debug(
                     f"Table {phys_old!r} went away between the existence check "
@@ -719,14 +1032,13 @@ class PersistenceManager:
                         f"the raw-SQL surface so the migrator can alter the table."
                     )
                 try:
-                    await migrator(ns_cfg.backend)
+                    await await_maybe(migrator(ns_cfg.backend))
                 except PersistenceSchemaError:
                     raise
                 except Exception as exc:
                     # Unwrapped, the driver's own error leaves setup_hook
-                    # naming neither the table nor the step; initialize_backends
-                    # already wraps its failures this way, and this seam had
-                    # nothing to wrap until the library shipped a migrator.
+                    # naming neither the table nor the step, so it is wrapped
+                    # as initialize_backends wraps its failures.
                     raise PersistenceSchemaError(
                         f"Migrating {table} from v{on_disk} to v{on_disk + 1} failed: "
                         f"{type(exc).__name__}: {exc}. The on-disk version is unchanged, "
@@ -760,12 +1072,13 @@ class PersistenceManager:
         if self.registry.backend is not None:
             await self._rehydrate_registry()
         self._rehydrated = True
+        self._start_reload()
 
     async def _rehydrate_application(self) -> None:
         # Under the write lock, so a rehydrate run again while the bot is up
         # waits for a write in flight instead of loading the row it replaces.
         ns = getattr(self._middleware, "_ns_application", None)
-        async with ns.write_lock if ns is not None else contextlib.nullcontext():
+        async with ns.writes("rehydrate()") if ns is not None else contextlib.nullcontext():
             await self._load_application_rows()
 
     def _stored_under_current_policy(self, slot_name: str, row: dict) -> bool:
@@ -786,15 +1099,17 @@ class PersistenceManager:
         assert backend is not None
 
         # Expired rows go before the select: loaded, an expired slot would be
-        # served until the next daily sweep. Skipped when no persistent slot
-        # declares a TTL.
-        if any(p.ttl_days is not None and p.persistent for p in self._slot_policies.values()):
+        # served until the next daily sweep. A row carries its own expiry, so
+        # the prune runs whatever policies are registered by now; gated on
+        # them, a TTL policy registered after the start would find its expired
+        # slot already loaded.
+        if Capability.TTL_INDEX in backend.capabilities:
             cutoff = int(time.time())
             try:
                 await backend.row_delete_where_lt(TABLE_APPLICATION_SLOTS, "expires_at", cutoff)
             except Exception as exc:
-                # Prune failures should not block rehydrate -- the sweeper
-                # will catch the rows on its next tick. Log and continue.
+                # A failed prune does not block the start: the next start or
+                # the daily sweep takes the rows.
                 logger.warning(f"Pre-rehydrate TTL prune failed: {exc}")
             else:
                 # A rehydrate run again while the bot is up: the expired slots
@@ -821,13 +1136,15 @@ class PersistenceManager:
                 ) from exc
             if row.get("expires_at") is not None:
                 expiry[slot_name] = row["expires_at"]
-            # A row written under another TTL policy is left unrecorded, so the
-            # next action that copies the state rewrites it with the current
+            # A row written under another TTL policy is recorded with no form, so
+            # the next action that copies the state rewrites it with the current
             # policy's expiry.
             if self._stored_under_current_policy(slot_name, row):
                 # Serialized again rather than taken from the row: a backend may
                 # store its own normalized form, which would never match.
                 payloads[slot_name] = json.dumps(slots[slot_name])
+            else:
+                payloads[slot_name] = None
         loaded = []
 
         def write():
@@ -851,6 +1168,17 @@ class PersistenceManager:
         if ns is None:
             return set()
         return set(ns.dirty_rows) | ns.deleted_keys
+
+    def _registry_write_waiting(self, persistence_key: str) -> bool:
+        """Whether a registry write for ``persistence_key`` is queued, or any registry write runs.
+
+        A running write has taken its rows out of the queue, so which keys it
+        carries is not known here.
+        """
+        ns = getattr(self._middleware, "_ns_registry", None)
+        if ns is None:
+            return False
+        return persistence_key in ns.dirty_rows or ns.write_lock.locked()
 
     async def _drop_slots(self, names=(), *, expired_before: Optional[int] = None) -> list:
         """Remove slots from the running bot, with any write still waiting for them.
@@ -884,6 +1212,158 @@ class PersistenceManager:
         await self._store._write_in_turn(write, "dropping pruned application slots")
         return dropped
 
+    # // ========================================( Slot reload )======================================== // #
+
+    def _on_slot_notification(self, namespace: Optional[str], key: str, own: bool) -> None:
+        """Queue a read of a saved slot another process wrote or removed.
+
+        Called by a backend that sends notifications: ``key`` names the slot,
+        an empty one every slot (an expiry sweep), and a ``namespace`` of
+        ``None`` says notifications may have been missed. This process's own
+        writes are skipped.
+        """
+        if namespace is None:
+            self._reload_all = True
+        elif namespace != TABLE_APPLICATION_SLOTS or own or not isinstance(key, str):
+            return
+        elif key:
+            self._reload_wanted.add(key)
+        else:
+            self._reload_all = True
+        self._start_reload()
+
+    def _start_reload(self) -> None:
+        """Start the reload task when slots are waiting to be read and none runs."""
+        if not self._rehydrated or self._closed or self._close_started:
+            return
+        if not (self._reload_all or self._reload_wanted):
+            return
+        if self._reload_task is not None and not self._reload_task.done():
+            return
+        task = asyncio.create_task(self._reload_loop())
+        task.add_done_callback(self._on_reload_done)
+        self._reload_task = task
+
+    def _on_reload_done(self, task: asyncio.Task) -> None:
+        if self._reload_task is task:
+            self._reload_task = None
+        if not task.cancelled() and task.exception() is not None:
+            logger.error(f"Slot reload crashed: {task.exception()}", exc_info=task.exception())
+
+    async def _reload_loop(self) -> None:
+        """Read the slots waiting to be read until none are left.
+
+        A notification during a read adds to the next one, so a busy slot is
+        read twice, not once per notification.
+        """
+        while not (self._closed or self._close_started):
+            if self._reload_all:
+                names = None
+                self._reload_all = False
+                self._reload_wanted.clear()
+            elif self._reload_wanted:
+                names = set(self._reload_wanted)
+                self._reload_wanted.clear()
+            else:
+                return
+            try:
+                changed = await self._reload_slots(names)
+            except Exception as exc:
+                logger.warning(
+                    f"Could not read saved slots another process changed: {exc}; "
+                    f"trying again in {_RELOAD_RETRY_SECONDS:g}s"
+                )
+                if names is None:
+                    self._reload_all = True
+                else:
+                    self._reload_wanted |= names
+                await asyncio.sleep(_RELOAD_RETRY_SECONDS)
+                continue
+            if not changed:
+                continue
+            try:
+                await self._store.dispatch(
+                    "APPLICATION_SLOTS_RELOADED",
+                    ActionCreators.application_slots_reloaded(changed),
+                )
+            except Exception:
+                logger.error(
+                    f"APPLICATION_SLOTS_RELOADED for {changed} raised; the slots are in the "
+                    f"store, but subscribers may not have heard",
+                    exc_info=True,
+                )
+
+    async def _reload_slots(self, names: Optional[set]) -> list:
+        """Bring the slots another process changed into the store; the names changed.
+
+        ``names`` reads those slots, ``None`` every slot. Held under the
+        namespace's write lock, so no write of this process lands between the
+        read and the store taking the values. A slot this process has a write
+        waiting for is left as it is: that write lands after the other
+        process's and wins, as the later write does. A slot whose row is gone
+        leaves the store when this process had stored or loaded it. A slot
+        taken from the database is recorded as saved, so it is not written
+        back.
+        """
+        backend = self.application.backend
+        if backend is None:
+            return []
+        ns = getattr(self._middleware, "_ns_application", None)
+        changed: list = []
+        async with ns.write_lock if ns is not None else contextlib.nullcontext():
+            pending = self._pending_slots()
+            if names is None:
+                rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            else:
+                rows = []
+                for name in sorted(names - pending):
+                    rows.extend(
+                        await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": name})
+                    )
+            parsed, corrupt = await asyncio.to_thread(_parse_slot_rows, rows)
+            for name, exc in corrupt:
+                logger.warning(f"Saved slot {name!r} another process wrote is unreadable: {exc}")
+
+            def write():
+                pending = self._pending_slots()
+                state = self._store.state
+                application = state.get("application") or {}
+                updated = dict(application)
+                found = {name for name, _ in corrupt}
+                for row, value, saved in parsed:
+                    name = row["slot_name"]
+                    found.add(name)
+                    if name in pending:
+                        continue
+                    if name in application and self._slot_payloads.get(name) == saved:
+                        continue
+                    updated[name] = value
+                    # A row written under another TTL policy is recorded with no
+                    # form, as at a start, so this process's next change rewrites it.
+                    if self._stored_under_current_policy(name, row):
+                        self._slot_payloads[name] = saved
+                    else:
+                        self._slot_payloads[name] = None
+                    if row.get("expires_at") is None:
+                        self._slot_expiry.pop(name, None)
+                    else:
+                        self._slot_expiry[name] = row["expires_at"]
+                    changed.append(name)
+                asked = set(self._slot_payloads) if names is None else names
+                for name in sorted(asked - found - pending):
+                    if name not in self._slot_payloads:
+                        continue
+                    self._slot_payloads.pop(name, None)
+                    self._slot_expiry.pop(name, None)
+                    if name in updated:
+                        del updated[name]
+                        changed.append(name)
+                if changed:
+                    self._store.state = {**state, "application": updated}
+
+            await self._store._write_in_turn(write, "reloading application slots")
+        return changed
+
     async def _rehydrate_registry(self) -> None:
         backend = self.registry.backend
         assert backend is not None
@@ -894,8 +1374,8 @@ class PersistenceManager:
                 f"Failed to read {TABLE_PERSISTENT_VIEWS}: {exc}"
             ) from exc
 
-        # The rows reattach_persistent_views restores from, so that pass needs
-        # no backend read of its own.
+        # The rows the restore pass restores from, so that pass needs no
+        # backend read of its own.
         self._registry_rows: list[dict[str, Any]] = list(rows)
 
         # The store's mirror of every row, in the entry shape
@@ -916,11 +1396,34 @@ class PersistenceManager:
 
     # // ========================================( Reattach )======================================== // #
 
-    async def reattach_persistent_views(self) -> dict[str, list[str]]:
-        """Reconstruct PersistentView instances from the rows rehydrated
-        by :meth:`_rehydrate_registry`.
+    async def _reattach_persistent_views(self) -> dict[str, list[str]]:
+        """The restore pass: ``PersistenceMiddleware.initialize()`` runs it at
+        start, and :meth:`reattach` runs it again. Returns the summary
+        :meth:`reattach` describes."""
+        return await self._serialized_walk("reattach", self._reattach_pass)
 
-        Returns a summary dict with five lists of ``persistence_key`` values:
+    async def reattach(self) -> dict[str, list[str]]:
+        """Re-drive persistent-view reattach after the initial pass.
+
+        The initial reattach (during :meth:`PersistenceMiddleware.initialize`)
+        can only attach view classes already imported at that point; a class
+        whose module loads later (a cog loaded after ``setup_middleware``) lands
+        in ``summary["skipped"]`` and its posted message stays dead until the
+        next restart. Call this once the classes are imported, e.g. at the end
+        of ``setup_hook`` after every cog loads, to attach those panels
+        without a restart, so import order stops mattering.
+
+        Idempotent: keys restored on a prior pass are skipped, so an
+        already-live panel is never re-fetched or double-registered.
+        Transiently ``unreachable`` / ``failed`` rows are retried. Each pass
+        also re-drives dynamic-item registration, so a late-imported
+        ``DynamicPersistentButton`` subclass recovers the same way. A post-boot
+        reconcile reads :attr:`total_reattach_summary` instead of the return:
+        this pass cannot re-report a row the boot pass deleted, so its
+        ``removed`` list is empty of them.
+
+        Returns a summary dict with five lists of ``persistence_key`` values,
+        covering only the rows this pass processed:
 
         - ``restored`` -- reattached successfully.
         - ``skipped`` -- view class not imported OR missing kwargs
@@ -950,14 +1453,16 @@ class PersistenceManager:
         across re-drives.
 
         Serialized with :meth:`prune_unreachable`, the other walk that acts
-        on registry rows. The return covers this pass;
-        :attr:`total_reattach_summary` carries every pass, which is what a
-        reconcile running after a re-drive needs.
+        on registry rows.
         """
-        return await self._serialized_walk("reattach_persistent_views", self._reattach_pass)
+        return await self._reattach_persistent_views()
 
     def _finish_reattach_pass(
-        self, summary: dict[str, list[str]], restored_views: list, bot: Any
+        self,
+        summary: dict[str, list[str]],
+        restored_views: list,
+        bot: Any,
+        removed_messages: Optional[dict[str, dict[str, Optional[str]]]] = None,
     ) -> None:
         """Schedule the repaint of the views a pass restored, and record its outcomes."""
         # on_restore reads the bot cache, cold during setup_hook, so each render
@@ -976,6 +1481,7 @@ class PersistenceManager:
         for outcome, keys in summary.items():
             for key in keys:
                 self._reattach_outcomes[key] = outcome
+        self._removed_messages.update(removed_messages or {})
 
     @staticmethod
     def _mirror_entries(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -1007,7 +1513,7 @@ class PersistenceManager:
             for row in rows
         }
 
-    def reseed_registry_mirror(self) -> int:
+    def _reseed_registry_mirror(self) -> int:
         """Rebuild the store's registry mirror from the rows this process knows.
 
         For a caller that rebuilds state from scratch: the mirror is part of
@@ -1059,7 +1565,7 @@ class PersistenceManager:
     def total_reattach_summary(self) -> dict[str, list[str]]:
         """Every key reattach has reported, under its most recent outcome.
 
-        The same five buckets :meth:`reattach_persistent_views` returns, across
+        The same five buckets :meth:`reattach` returns, across
         every pass rather than the latest one. A key moves between buckets as
         later passes re-verdict it (``skipped`` on the boot pass, ``restored``
         once its class imports) and appears in exactly one.
@@ -1071,17 +1577,25 @@ class PersistenceManager:
         deletion also dispatches ``REGISTRY_PRUNED`` with ``reason="gone"``,
         so a subscriber registered before a pass ran hears of its removals
         both ways: act on reattach removals from one of the two, or skip a
-        key already handled.
+        key already handled. :attr:`reattach_removed_messages` names the
+        message each key under ``removed`` was on.
 
         Reattach passes only, the one the unreachable sweep runs for the rows
         it finds reachable again included; that one restores onto the
         messages the sweep just fetched, so it deletes nothing. A row deleted
-        later, by the unreachable sweep or by :meth:`prune_registry`, keeps
-        whatever outcome its last pass gave it; those deletions arrive as
-        ``REGISTRY_PRUNED``, which a subscriber registered after startup does
-        receive. Between them the two cover every registration that goes away:
-        this property for the boot passes a late subscriber missed, the action
-        for everything after.
+        after its pass read it back keeps the outcome that pass gave it,
+        whoever deleted it: the unreachable sweep, :meth:`prune_registry`, or
+        a ``prune_registry()`` call an override left running after the pass
+        returned (that pass can list the key as ``failed``). Those deletions
+        arrive only as ``REGISTRY_PRUNED``, dispatched as they happen, so a
+        subscriber registered after startup misses any made during it.
+        The two together cover every row a reattach pass deletes (this
+        property for the boot passes a late subscriber missed) and every later
+        deletion made while a subscriber listens. A panel that closes while
+        the bot runs (its ``exit()``, including the one a deletion of its
+        message runs) retires its own row instead, which neither reports; its
+        ``exit()`` or ``on_message_delete()`` is the place to clear a record
+        of it.
         """
         totals: dict[str, list[str]] = {
             "restored": [],
@@ -1094,25 +1608,45 @@ class PersistenceManager:
             totals.setdefault(outcome, []).append(key)
         return totals
 
+    @property
+    def reattach_removed_messages(self) -> dict[str, dict[str, Optional[str]]]:
+        """The message each key in ``total_reattach_summary["removed"]`` was on.
+
+        Maps every one of those keys to ``{"message_id": ..., "channel_id": ...}``
+        (strings, ``None`` where the row stored none), as the pass verified the
+        row before pruning it. The pass deletes only that row, so this is the
+        message ``REGISTRY_PRUNED``'s ``messages`` names. A key reused across
+        posts can then be checked against the message a caller's own record
+        stores, so a newer post under the key is not cleared for an older one.
+        A key a later pass reports under another outcome leaves this map along
+        with ``removed``.
+        """
+        return {
+            key: dict(message)
+            for key, message in self._removed_messages.items()
+            if self._reattach_outcomes.get(key) == "removed"
+        }
+
     async def _serialized_walk(self, name: str, walk: Callable[[], Any]) -> Any:
         """Run one registry walk at a time, refusing a re-entry that would deadlock.
 
-        Both walks dispatch ``REGISTRY_PRUNED`` while they hold the lock, and
-        store hooks run inline, so a hook that starts another walk in the
-        same task would wait forever on its own caller. It raises instead,
-        naming the fix; a walk started from any other task simply waits. A
-        task the running walk awaits (``asyncio.gather``, or ``wait_for``
-        before Python 3.12) looks like any other task here, so a long wait
-        logs a warning after a minute that names this cause.
+        Both walks await ``REGISTRY_PRUNED`` while they hold the lock, so a
+        hook that starts another walk would wait forever on its own caller.
+        A walk started from the walk's task or from one of its announcements
+        raises instead, naming the fix; a walk started from any other task
+        simply waits. A task the running walk awaits for other work
+        (``asyncio.gather``, or ``wait_for`` before Python 3.12) looks like
+        any other task here, so a long wait logs a warning after a minute
+        that names this cause.
         """
         current = asyncio.current_task()
-        if current is not None and self._registry_walk_owner is current:
+        if _is_own_task(self._registry_walk_task):
             raise RuntimeError(
                 f"{name}() was called from inside a running reattach pass or "
-                f"prune_unreachable() in the same task (a REGISTRY_PRUNED hook, "
-                f"for example), where it would wait forever for the walk that "
-                f"called it. Start it on a task of its own and do not await that "
-                f"task from inside the walk."
+                f"prune_unreachable() (from a REGISTRY_PRUNED hook, for example), "
+                f"where it would wait forever for the walk that called it. Start "
+                f"it on a task of its own and do not await that task from inside "
+                f"the walk."
             )
         lock = self._loop_lock("registry_walk")
         watchdog = None
@@ -1124,12 +1658,16 @@ class PersistenceManager:
             async with lock:
                 if watchdog is not None:
                     watchdog.cancel()
-                self._registry_walk_owner = current
+                self._registry_walk_task = current
                 try:
                     return await walk()
                 finally:
-                    self._registry_walk_owner = None
+                    if _destroyed():
+                        raise
+                    self._registry_walk_task = None
         finally:
+            if _destroyed():
+                raise
             if watchdog is not None:
                 watchdog.cancel()
 
@@ -1167,9 +1705,9 @@ class PersistenceManager:
         bot = self._bot
         if bot is None:
             return summary
-        # The view store the panels restore onto answers stale clicks too:
-        # after the bot's clear() it is a new one, which no send has wrapped yet.
-        self._store._answer_stale_clicks(bot)
+        # The view store the panels restore onto is wrapped too: after the
+        # bot's clear() it is a new one, which no send has wrapped yet.
+        self._store._wrap_view_store(bot)
 
         # Re-driven every pass, so a DynamicPersistentButton class imported later
         # routes clicks without a restart. discord.py keys dynamic items by their
@@ -1192,6 +1730,14 @@ class PersistenceManager:
             and r.get("persistence_key") not in live_keys
             and (prefetched is None or r.get("persistence_key") in prefetched)
         ]
+        # A panel on another process's shard is that process's to restore: this
+        # one would fetch its message and hold a view no click reaches.
+        elsewhere = [r for r in rows if _on_other_shard(bot, r.get("guild_id"))]
+        if elsewhere:
+            logger.debug(
+                f"Left {len(elsewhere)} panel row(s) to the processes running their shards"
+            )
+            rows = [r for r in rows if not _on_other_shard(bot, r.get("guild_id"))]
         if not rows:
             return summary
 
@@ -1274,6 +1820,7 @@ class PersistenceManager:
                 return None
 
         restored_views: list = []
+        removed_messages: dict[str, dict[str, Optional[str]]] = {}
         try:
             prepared = await asyncio.gather(*(_prepare(row) for row in rows))
 
@@ -1301,32 +1848,68 @@ class PersistenceManager:
             # and an error here would raise out of setup_middleware.
             if removed_keys:
                 verdicted = {r.get("persistence_key"): r for r in rows}
-                confirmed, rewritten, unverified = await self._confirm_unchanged(
+                confirmed, rewritten, unverified, vanished = await self._confirm_unchanged(
                     removed_keys, verdicted
                 )
+
+                def note_removed(keys: list[str]) -> None:
+                    # Each message as the pass verified it, which is the
+                    # row the prune deleted and REGISTRY_PRUNED names.
+                    summary["removed"].extend(keys)
+                    removed_messages.update(
+                        {key: self._pruned_message(verdicted[key]) for key in keys}
+                    )
+
+                if vanished:
+                    # Deleted by another hand since the fetch: removed, and
+                    # dispatched under this pass's source too.
+                    note_removed(vanished)
+                    await self._report_found_gone(
+                        {key: self._pruned_message(verdicted[key]) for key in vanished},
+                        "gone",
+                        vanished,
+                        "reattach",
+                    )
                 if confirmed:
+                    caller = _PruneCaller(
+                        "reattach", {key: verdicted[key] for key in confirmed}, "gone"
+                    )
+                    failure: Optional[Exception] = None
                     try:
-                        await self._prune_as("reattach", confirmed, "gone")
-                        summary["removed"].extend(confirmed)
-                    except (Exception, asyncio.CancelledError) as exc:
-                        # Rows deleted before the failure have left the mirror.
-                        left = {r.get("persistence_key") for r in self._registry_rows}
-                        summary["removed"].extend(k for k in confirmed if k not in left)
-                        if isinstance(exc, asyncio.CancelledError):
-                            raise
-                        kept = [k for k in confirmed if k in left]
-                        if kept:
-                            logger.warning(
-                                f"Pruning {len(kept)} of {len(confirmed)} gone row(s) failed "
-                                f"mid-reattach: {exc}. Those rows stay on disk and the next "
-                                f"pass re-verdicts them."
-                            )
-                        else:
-                            logger.warning(
-                                f"The {len(confirmed)} gone row(s) pruned mid-reattach were "
-                                f"deleted, but announcing them failed: {exc}"
-                            )
-                        summary["failed"].extend(kept)
+                        try:
+                            await self._prune_as(caller, confirmed)
+                        except Exception as exc:
+                            failure = exc
+                    except asyncio.CancelledError:
+                        try:
+                            await self._gone_after_cut(confirmed, verdicted, caller)
+                        finally:
+                            if _destroyed():
+                                raise
+                            note_removed([key for key in confirmed if key in caller.deleted])
+                        raise
+                    try:
+                        removed, reposted, left = await self._what_the_prune_left(
+                            confirmed, verdicted, caller
+                        )
+                    except asyncio.CancelledError:
+                        # Nothing more is awaited: the record holds what is
+                        # known to be gone.
+                        note_removed([key for key in confirmed if key in caller.deleted])
+                        raise
+                    note_removed(removed)
+                    # Posted again while the prune ran, so treated as rewritten.
+                    rewritten.extend(reposted)
+                    summary["failed"].extend(left)
+                    self._log_prune_outcome(
+                        "gone",
+                        " mid-reattach",
+                        "The next pass re-verdicts them.",
+                        len(confirmed),
+                        len(removed),
+                        left,
+                        failure,
+                    )
                 # A rewritten row names a message this pass never fetched: reported
                 # unreachable and kept for the next pass, with no stamp, since
                 # nothing about the new message failed.
@@ -1347,10 +1930,12 @@ class PersistenceManager:
             if reachable_keys:
                 await self._write_unreachable_stamps(reachable_keys, None)
         finally:
+            if _destroyed():
+                raise
             # On every exit, a cancel included: the views restored so far stay
             # live and route clicks, so their repaint is scheduled and their
             # outcomes recorded.
-            self._finish_reattach_pass(summary, restored_views, bot)
+            self._finish_reattach_pass(summary, restored_views, bot, removed_messages)
 
         # One aggregate summary (counts, not the full key lists) so a bot with
         # hundreds of persistent views does not flood startup; per-view detail
@@ -1384,29 +1969,6 @@ class PersistenceManager:
                 f"on this logger."
             )
         return summary
-
-    async def reattach(self) -> dict[str, list[str]]:
-        """Re-drive persistent-view reattach after the initial pass.
-
-        The initial reattach (during :meth:`PersistenceMiddleware.initialize`)
-        can only attach view classes already imported at that point; a class
-        whose module loads later (a cog loaded after ``setup_middleware``) lands
-        in ``summary["skipped"]`` and its posted message stays dead until the
-        next restart. Call this once the classes are imported, e.g. at the end
-        of ``setup_hook`` after every cog loads, to attach those panels
-        without a restart, so import order stops mattering.
-
-        Idempotent: keys restored on a prior pass are skipped, so an
-        already-live panel is never re-fetched or double-registered.
-        Transiently ``unreachable`` / ``failed`` rows are retried. Each pass
-        also re-drives dynamic-item registration, so a late-imported
-        ``DynamicPersistentButton`` subclass recovers the same way. Returns the
-        same summary shape as :meth:`reattach_persistent_views`, covering only
-        the rows this pass processed. A post-boot reconcile reads
-        :attr:`total_reattach_summary` instead: this pass cannot re-report a
-        row the boot pass deleted, so its ``removed`` list is empty of them.
-        """
-        return await self.reattach_persistent_views()
 
     async def _migrate_init_kwargs(
         self,
@@ -1449,7 +2011,7 @@ class PersistenceManager:
                 summary["skipped"].append(persistence_key)
                 return None
             try:
-                init_kwargs = await migrator(init_kwargs)
+                init_kwargs = await await_maybe(migrator(init_kwargs))
             except Exception as exc:
                 logger.error(
                     f"Kwargs migrator {class_name} v{row_version} raised "
@@ -1556,15 +2118,16 @@ class PersistenceManager:
 
     async def _confirm_unchanged(
         self, keys: list[str], verdicted: dict[str, dict]
-    ) -> tuple[list[str], list[str], list[str]]:
-        """Split keys into confirmed, rewritten, and unverified against live rows.
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Split keys into confirmed, rewritten, unverified, and vanished against live rows.
 
         Every reachability verdict costs a Discord fetch, so by the time one is
         acted on the snapshot behind it can be old -- minutes old on a real
         backlog. A panel re-posted under its stable key in that window writes a
         fresh row the verdict knows nothing about, and deleting by key alone
         would remove a live panel because the message it replaced returned a
-        404. Every destructive path re-reads before it acts.
+        404. Every destructive path re-reads before it acts, and its delete
+        matches only the row it confirmed.
 
         A rewritten key's mirror row is refreshed with the fresh coordinates,
         so a later pass fetches the message the row now points at instead of
@@ -1577,20 +2140,22 @@ class PersistenceManager:
         on disk and the next pass re-verdicts it from scratch.
 
         A key whose row vanished from disk between the verdict and this
-        re-read appears in none of the three lists: the deletion it was headed
-        for already happened by another hand, and that hand did its own
-        bookkeeping. Its mirror copy is dropped so later passes stop
-        re-fetching a row that no longer exists.
+        re-read is vanished: the deletion it was headed for already happened
+        by another hand, and the walk reports it removed, as it reports a row
+        its read-back finds gone. A row this process has queued and not yet
+        written is no deletion, so while a registry write waits or runs a
+        missing row is unverified instead.
         """
         backend = self.registry.backend
         if backend is None:
-            return list(keys), [], []
+            return list(keys), [], [], []
 
         confirmed: list[str] = []
         rewritten: list[str] = []
         unverified: list[str] = []
+        vanished: list[str] = []
         for key in keys:
-            before = verdicted.get(key)
+            before = verdicted[key]
             try:
                 current = await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": key})
             except Exception as exc:
@@ -1601,35 +2166,24 @@ class PersistenceManager:
                 unverified.append(key)
                 continue
             if not current:
-                self._registry_rows = [
-                    r for r in self._registry_rows if r.get("persistence_key") != key
-                ]
-                logger.debug(
-                    f"Row for {key!r} vanished from disk before its prune; "
-                    f"whoever deleted it did the bookkeeping."
-                )
+                if self._registry_write_waiting(key):
+                    logger.debug(f"Row for {key!r} is not written yet; the next pass decides.")
+                    unverified.append(key)
+                else:
+                    logger.debug(f"Row for {key!r} vanished from disk before its prune.")
+                    vanished.append(key)
                 continue
-            if before is not None and (
-                current[0].get("channel_id") != before.get("channel_id")
-                or current[0].get("message_id") != before.get("message_id")
-            ):
+            if not self._names_same_message(current[0], before):
                 logger.info(
                     f"Skipping prune of {key!r}: the row was rewritten while this pass "
                     f"was running, so the verdict describes a message it no longer "
                     f"points at."
                 )
-                # Adopt the fresh coordinates in place. Absent keys are not
-                # appended: the mirror bounds what reattach re-drives walk,
-                # and a row this process never mirrored stays outside it.
-                fresh = dict(current[0])
-                for i, r in enumerate(self._registry_rows):
-                    if r.get("persistence_key") == key:
-                        self._registry_rows[i] = fresh
-                        break
+                self._refresh_registry_row(key, current[0])
                 rewritten.append(key)
                 continue
             confirmed.append(key)
-        return confirmed, rewritten, unverified
+        return confirmed, rewritten, unverified, vanished
 
     async def _write_unreachable_stamps(
         self, keys: list[str], stamp: Optional[int], *, start_over: bool = False
@@ -1693,12 +2247,18 @@ class PersistenceManager:
                 if written(current.get("first_unreachable_at")):
                     continue
 
-                if Capability.RAW_SQL in backend.capabilities:
+                # placeholder_style is read only behind RAW_SQL: a backend without
+                # raw SQL need not define it.
+                placeholders = (
+                    _STAMP_PLACEHOLDERS.get(backend.placeholder_style)
+                    if Capability.RAW_SQL in backend.capabilities
+                    else None
+                )
+                if placeholders is not None:
                     # One column only: a whole-row write would revert a registry
                     # flush landing between the read and the write, leaving the
                     # row on a replaced message for the next boot to prune.
-                    ph = "?" if backend.placeholder_style == "qmark" else "$1"
-                    ph2 = "?" if backend.placeholder_style == "qmark" else "$2"
+                    ph, ph2 = placeholders
                     # Raw SQL does no prefixing of its own; the logical name
                     # targets the wrong table under a table_prefix.
                     stamp_table = physical_table(backend, TABLE_PERSISTENT_VIEWS)
@@ -1762,19 +2322,11 @@ class PersistenceManager:
         # _register_state can leave SESSION_CREATED or VIEW_CREATED committed.
         registered = False
         try:
-            # The middleware drops these at write too; a row an older release
-            # wrote can still carry them.
-            init_kwargs = {k: v for k, v in init_kwargs.items() if k not in _NON_PERSISTABLE_KWARGS}
-            view = view_cls(persistence_key=persistence_key, **init_kwargs)
+            view = view_cls(persistence_key=persistence_key, **_restorable_kwargs(init_kwargs))
+            await _ready_as_restored(view)
 
-            # Validate custom_ids before discord.py attaches the view so
-            # broken subclass updates fail here instead of swallowing
-            # interactions silently.
-            view._validate_custom_ids()
-
-            # Set _message directly (not via the property setter) to
-            # avoid firing a VIEW_UPDATED dispatch before _register_state
-            # runs.
+            # Set _message, not the public message setter, to avoid firing a
+            # VIEW_UPDATED dispatch before _register_state runs.
             view._message = message
             view._registry_message_id = str(message.id)
 
@@ -1792,17 +2344,11 @@ class PersistenceManager:
             if row.get("guild_id") is not None:
                 view.guild_id = int(row["guild_id"])
 
-            # __init__ had no user_id, so no session was derived. The recorded
-            # session is rejoined; a re-derived key would collide across one
-            # user's panels of a class. A row without one derives it.
-            if not view.session_id:
-                persisted = row.get("session_id")
-                if persisted:
-                    view.session_id = persisted
-                elif view.user_id is not None:
-                    view.session_id = f"{type(view)._class_session_key()}:user_{view.user_id}"
-
-            self._bot.add_view(view, message_id=message.id)
+            # The recorded session is rejoined. A row without one keeps the
+            # session __init__ derived, derived again for the owner set above.
+            persisted = row.get("session_id")
+            if persisted:
+                view.session_id = persisted
 
             # _register_view first so the instance index is complete before
             # _register_state's VIEW_CREATED notifies subscribers. Mirrors
@@ -1827,23 +2373,34 @@ class PersistenceManager:
                     bind_result = view.on_bind(self._bot)
                     if inspect.isawaitable(bind_result):
                         await bind_result
+                except GeneratorExit:
+                    raise
                 except BaseException:
                     # Before the batch closes: it announces what committed, and
                     # a view that rendered it would edit the panel's message.
                     self._store._unsubscribe(view.id)
                     raise
 
+            # After on_bind, as a send binds before it posts: a reattach() while
+            # the bot is connected would otherwise route a click to a panel whose
+            # on_bind had not yet set what its callbacks read. A view finished by
+            # then (its bot's close released it) is not routed; discord.py
+            # refuses one.
+            if not view.is_finished():
+                self._bot.add_view(view, message_id=message.id)
+
             # on_restore is deferred to _run_post_ready_restore (after
             # wait_until_ready) so its gateway-cache reads land warm.
-            # Registration above already ran, so the view routes interactions
-            # immediately; only the render waits.
+            # The view routes interactions from here; only the render waits.
             restored_views.append(view)
             # DEBUG, not INFO: at scale (hundreds of guilds x many views) a
-            # per-view INFO line floods startup. reattach_persistent_views
-            # logs one aggregate summary instead.
+            # per-view INFO line floods startup. The pass logs one aggregate
+            # summary instead.
             logger.debug(f"Reattached persistent view {persistence_key!r} ({class_name})")
             return "restored"
 
+        except GeneratorExit:
+            raise
         except BaseException as exc:
             # A cancel (the manager closing during an unreachable sweep's
             # restore) rolls the view back too, then propagates; the row
@@ -1868,7 +2425,9 @@ class PersistenceManager:
                 self._store._undo_enabled_views.pop(view.id, None)
                 # Work on_bind started under the view's id would outlive it.
                 view.task_manager._cancel_for_teardown(view.id, keep_caller=True)
-                # bot.add_view() may already route the message's clicks to it.
+                # Stopped, so code that kept the view (on_bind may store it)
+                # reads it as finished. discord.py never had it: add_view runs
+                # after on_bind.
                 view.stop()
                 if registered:
                     # _destroy_view clears the registry entry only once state
@@ -1889,11 +2448,28 @@ class PersistenceManager:
         (fires on flush exception with ``namespace, exc``). Hooks run
         under the middleware's write lock; keep them fast and
         non-blocking.
+
+        Raises:
+            TypeError: ``name`` is not a str, ``callback`` is not callable,
+                or it cannot take the hook's arguments.
+            ValueError: ``name`` is not one of the two hooks.
         """
         if not isinstance(name, str):
-            raise TypeError(f"hook name must be str, got {type(name).__name__}")
+            raise TypeError(f"register_hook(): hook name must be str, got {type(name).__name__}")
+        if name not in _HOOK_CALLS:
+            raise ValueError(
+                f"register_hook(): {name!r} is not a persistence hook, so nothing would "
+                f"call it.\n  Fix: use 'on_flush' or 'on_error'."
+            )
         if not callable(callback):
-            raise TypeError(f"hook callback must be callable, got {type(callback).__name__}")
+            raise TypeError(
+                f"register_hook(): hook callback must be callable, got "
+                f"{type(callback).__name__}{_called_too_soon(callback)}"
+            )
+        from ..state.store import _check_store_callable
+
+        arity, call = _HOOK_CALLS[name]
+        _check_store_callable(f"register_hook({name!r}) callback", callback, arity, call)
         self._hooks.setdefault(name, []).append(callback)
 
     # // ========================================( TTL sweeper )======================================== // #
@@ -1954,7 +2530,7 @@ class PersistenceManager:
         ``on_restore`` is documented for post-restore rendering and fresh-data
         fetch, both of which read the gateway cache (``get_user``, members,
         channels). That cache is empty on the ``setup_hook`` critical path
-        where reattach runs, so rendering there paints cold -- default avatars,
+        where reattach runs, so rendering there paints cold: default avatars,
         missing member names. This waits for ``wait_until_ready`` off the
         critical path (in a background task, so ``setup_hook`` returns and the
         gateway can connect), then renders warm. Each view is already
@@ -2109,7 +2685,7 @@ class PersistenceManager:
         self,
         *,
         slot: Optional[str] = None,
-        older_than_days: Optional[int] = None,
+        older_than_days: Optional[float] = None,
     ) -> int:
         """Delete application slots, from storage and from the running bot.
 
@@ -2117,13 +2693,24 @@ class PersistenceManager:
         write still waiting for it, and its value in memory. When
         ``older_than_days`` is given, deletes rows whose ``expires_at`` passed
         more than that many days ago and drops those slots from memory too. The two
-        modes are mutually exclusive. Returns the number of rows deleted.
+        modes are mutually exclusive. Returns the number of rows deleted, and
+        dispatches ``APPLICATION_SLOTS_PRUNED`` only when a slot was removed,
+        from storage or from memory.
+
+        Raises ``ValueError`` when both are given. ``older_than_days`` takes an
+        int or a float: anything else, a bool included, raises ``TypeError``,
+        and a negative or non-finite number ``ValueError``. Both checks run
+        whether or not a backend is configured. With ``slot``, raises
+        ``RuntimeError`` from an application persistence hook, which runs
+        while the write this waits for waits on it.
         """
+        if slot is not None and older_than_days is not None:
+            raise ValueError("prune_application: pass slot OR older_than_days, not both")
+        if older_than_days is not None:
+            _check_cutoff_days("prune_application older_than_days", older_than_days)
         backend = self.application.backend
         if backend is None:
             return 0
-        if slot is not None and older_than_days is not None:
-            raise ValueError("prune_application: pass slot OR older_than_days, not both")
 
         if slot is not None:
             # Under the write lock, so a flush already holding the slot's row
@@ -2131,12 +2718,13 @@ class PersistenceManager:
             # slot leaves memory and its waiting write only once the row is
             # gone, so a delete that raises leaves everything as it was.
             ns = getattr(self._middleware, "_ns_application", None)
-            async with ns.write_lock if ns is not None else contextlib.nullcontext():
+            writes = ns.writes("prune_application()") if ns is not None else None
+            async with writes if writes is not None else contextlib.nullcontext():
                 deleted = await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": slot})
                 dropped = await self._drop_slots([slot])
             cutoff = None
         elif older_than_days is not None:
-            cutoff = int(time.time()) - (older_than_days * 86400)
+            cutoff = _days_ago(older_than_days)
             deleted = await backend.row_delete_where_lt(
                 TABLE_APPLICATION_SLOTS, "expires_at", cutoff
             )
@@ -2144,10 +2732,11 @@ class PersistenceManager:
         else:
             return 0
 
-        await self._store.dispatch(
-            "APPLICATION_SLOTS_PRUNED",
-            ActionCreators.application_slots_pruned(deleted, cutoff=cutoff, slots=dropped),
-        )
+        if deleted or dropped:
+            await self._store.dispatch(
+                "APPLICATION_SLOTS_PRUNED",
+                ActionCreators.application_slots_pruned(deleted, cutoff=cutoff, slots=dropped),
+            )
         return deleted
 
     async def prune_registry(
@@ -2160,13 +2749,22 @@ class PersistenceManager:
         only those rows are removed; otherwise clears the whole
         registry (destructive, rarely wanted).
 
-        Rows are matched by key alone, so this deletes whatever holds a key
-        at the moment it runs, including the row of a panel still running.
+        Rows are chosen by key, so this deletes whatever holds a key at the
+        moment it runs, including the row of a panel still running.
         It is meant for a key no live panel holds: retire a live one through
         its own ``exit()``, which retires the registration only while that
         panel owns it, and ask
         ``StateStore.get_active_view(persistence_key=...)`` whether there is
         one. A prune that does take a live panel's row logs a warning.
+
+        Each row is read before its delete and deleted only while it still
+        names the message that read found, read again when the key was posted
+        again in between, so ``REGISTRY_PRUNED`` names the row deleted. A
+        delete that raises, or is cancelled while it waits for the reply, is
+        checked by reading the row again, and dispatched when the row is gone.
+        A key named twice is pruned once. Nothing is dispatched when nothing
+        was deleted; the return value counts the rows this call's deletes
+        removed.
 
         ``reason`` labels the ``REGISTRY_PRUNED`` dispatch so a subscriber can
         tell why a row went. Left unset it defaults to ``"explicit"`` for a
@@ -2177,71 +2775,207 @@ class PersistenceManager:
         stayed unreachable past its cutoff. The dispatch's ``source`` names
         the call that pruned: ``"prune_registry"`` for a direct call,
         ``"reattach"`` for a reattach pass, and ``"prune_unreachable"`` for
-        the sweep. The pass and the sweep both prune through this method, so
-        an override sees every prune the library makes."""
-        source = _PRUNE_SOURCE.get()
-        if source is not None:
-            # Cleared on read, so a prune that a REGISTRY_PRUNED hook makes
-            # during this dispatch reports "prune_registry", not this source.
-            _PRUNE_SOURCE.set(None)
-        return await self._prune_registry(
-            persistence_keys, reason, source=source or "prune_registry"
-        )
+        the sweep.
 
-    async def _prune_as(self, source: str, persistence_keys: list[str], reason: str) -> int:
-        """Prune through :meth:`prune_registry`, its dispatch naming ``source``."""
-        token = _PRUNE_SOURCE.set(source)
+        A reattach pass and the sweep both prune through this method, so an
+        override sees every prune the library makes. While the pass's call is
+        running, a ``super()`` call naming only keys the override was given
+        carries the pass's ``source``, and its ``reason`` when the ``super()``
+        call passes none (one call per key, a retry, or several through
+        ``asyncio.gather``). Any other call (one naming another key, one made
+        or still running after the pass's call returns, or one a
+        ``REGISTRY_PRUNED`` hook makes) reports ``"prune_registry"``. Those
+        ``super()`` calls delete a row only while it still names the message
+        the pass checked. The pass reports a key removed when it finds the
+        row gone, whether its prune deleted it or the override deleted it
+        some other way (also when the pass is cancelled before the override
+        returns), and a row still stored is not reported removed, whether or
+        not the override raised.
+
+        A row this call knows it deleted is reported. A delete that raises is
+        reported only when a second read finds the row gone, so one whose key
+        was posted again meanwhile is not. When two prunes race on one row,
+        both can report it, so a handler should act on a key only
+        while the message it recorded matches the one in ``messages``: that
+        also skips a deletion of an older post under a key posted again.
+
+        Raises ``TypeError`` for a ``str`` or ``bytes`` ``persistence_keys``,
+        which would otherwise be read one character at a time, and for a key
+        that is not a ``str``."""
+        if isinstance(persistence_keys, (str, bytes)):
+            raise TypeError(
+                f"prune_registry() persistence_keys takes a list of keys, not a "
+                f"{type(persistence_keys).__name__}. Fix: pass [{persistence_keys!r}]."
+            )
+        if persistence_keys is not None:
+            persistence_keys = list(persistence_keys)
+            for key in persistence_keys:
+                # Keys are stored as text: SQLite would match 123 to "123" and
+                # delete the row, while both mirrors, keyed by str, would keep it.
+                if not isinstance(key, str):
+                    raise TypeError(
+                        f"prune_registry() persistence_keys holds str keys, not "
+                        f"{type(key).__name__} {key!r}. Fix: pass the key the panel "
+                        f"registered under, a str."
+                    )
+            # Each key once: a repeat would delete a panel posted again between
+            # the two, and one call announces one row per key.
+            persistence_keys = list(dict.fromkeys(persistence_keys))
+        caller = _PRUNE_CALLER.get()
+        if not (
+            caller is not None
+            and caller.running
+            and persistence_keys is not None
+            and caller.keys.issuperset(persistence_keys)
+        ):
+            caller = None
+        # A labelled call made in a task the walk awaits through gather acts
+        # for the walk, so a hook that re-enters the walk is refused there too.
+        current = asyncio.current_task()
+        walk = None
+        if caller is not None:
+            walk = caller.task
+            caller.acting.add(current)
+        with self._prune_in_flight(), _acting_for_caller(current, walk):
+            return await self._prune_registry(
+                persistence_keys,
+                reason if reason is not None or caller is None else caller.reason,
+                source=caller.source if caller is not None else "prune_registry",
+                caller=caller,
+            )
+
+    @contextlib.contextmanager
+    def _prune_in_flight(self):
+        """Count a prune as running, for :meth:`close` to wait for with the dispatches."""
+        ended = asyncio.get_running_loop().create_future()
+        self._prunes[ended] = asyncio.current_task()
         try:
-            return await self.prune_registry(persistence_keys=persistence_keys, reason=reason)
+            yield
         finally:
-            _PRUNE_SOURCE.reset(token)
+            del self._prunes[ended]
+            ended.set_result(None)
+
+    async def _prune_as(self, caller: _PruneCaller, persistence_keys: list[str]) -> int:
+        """Prune through :meth:`prune_registry` as the walk ``caller`` describes."""
+        caller.task = asyncio.current_task()
+        token = _PRUNE_CALLER.set(caller)
+        try:
+            # A copy: an override may consume the list it is given, and the
+            # walk reads its own list afterwards.
+            return await self.prune_registry(
+                persistence_keys=list(persistence_keys), reason=caller.reason
+            )
+        finally:
+            if _destroyed():
+                raise
+            # A task the call started can outlive it; its prunes are its own,
+            # and so are its hooks, which no longer count as the walk's.
+            caller.running = False
+            _stop_acting_for(caller.acting, caller.task)
+            _PRUNE_CALLER.reset(token)
 
     async def _prune_registry(
-        self, persistence_keys: Optional[list[str]], reason: Optional[str], *, source: str
+        self,
+        persistence_keys: Optional[list[str]],
+        reason: Optional[str],
+        *,
+        source: str,
+        caller: Optional[_PruneCaller] = None,
     ) -> int:
-        """:meth:`prune_registry`, with the ``source`` its dispatch names."""
+        """:meth:`prune_registry`, with the ``source`` its dispatch names.
+
+        A walk's call (``caller``) deletes each row only while it still names
+        the message the walk verified. Any other call deletes whatever holds
+        each key, reading the row first and deleting it only while it is
+        unchanged, so the dispatch names the row it deleted.
+        """
         backend = self.registry.backend
         if backend is None:
             return 0
 
-        # The keys actually removed (row_delete reported a row), each with the
-        # message and channel its row named, so a subscriber can reconcile its
-        # own records surgically instead of sweeping its whole domain against
-        # the registry. A key passed in but absent on disk is not reported.
+        # What REGISTRY_PRUNED reports: each key deleted, with the message its row named.
         pruned: dict[str, dict[str, Optional[str]]] = {}
+        deleted = 0
+        # The row a delete is out for, read back if the delete raises or is
+        # cancelled: it can reach the database and still fail on the way back.
+        in_flight: Optional[tuple[str, dict[str, Any]]] = None
         try:
             if persistence_keys is None:
-                # Clear all: row_select + row_delete per row. Callers who
-                # hit this path are rare (test cleanup, admin tooling).
+                # Clear all: rare (test cleanup, admin tooling). A row that changed
+                # since this read is read again before its delete.
                 rows = await backend.row_select(TABLE_PERSISTENT_VIEWS)
-                for r in rows:
-                    key = r["persistence_key"]
-                    if await backend.row_delete(TABLE_PERSISTENT_VIEWS, {"persistence_key": key}):
-                        pruned[key] = self._pruned_message(r)
+                targets = [(r["persistence_key"], r, False) for r in rows]
+            elif caller is not None:
+                targets = [(key, caller.rows[key], True) for key in persistence_keys]
             else:
-                for sk in persistence_keys:
-                    # Read from disk: the store's copies already describe a
-                    # registration whose flush may not have written it yet.
-                    found = await backend.row_select(
-                        TABLE_PERSISTENT_VIEWS, {"persistence_key": sk}
+                targets = [(key, None, False) for key in persistence_keys]
+            for key, row, verified in targets:
+                for _attempt in range(_PRUNE_ATTEMPTS):
+                    if row is None:
+                        # Read from disk: the store's copies already describe
+                        # a registration whose flush may not have written it.
+                        found = await backend.row_select(
+                            TABLE_PERSISTENT_VIEWS, {"persistence_key": key}
+                        )
+                        if not found:
+                            break
+                        row = found[0]
+                    in_flight = (key, row)
+                    removed = await backend.row_delete(
+                        TABLE_PERSISTENT_VIEWS, self._row_match(key, row)
                     )
-                    if await backend.row_delete(TABLE_PERSISTENT_VIEWS, {"persistence_key": sk}):
-                        pruned[sk] = self._pruned_message(found[0] if found else {})
-        except (Exception, asyncio.CancelledError):
+                    in_flight = None
+                    if removed:
+                        deleted += 1
+                        pruned[key] = self._pruned_message(row)
+                        break
+                    if verified:
+                        # Posted again since the walk checked it: not the
+                        # walk's to delete.
+                        break
+                    row = None
+                else:
+                    logger.warning(
+                        f"prune_registry left {key!r}: its row changed between each of "
+                        f"{_PRUNE_ATTEMPTS} reads and the delete that followed."
+                    )
+        except (Exception, asyncio.CancelledError) as error:
+            # A second cancel during the read-back still leaves the rows
+            # deleted so far to be recorded and announced.
+            cancelled: Optional[asyncio.CancelledError] = None
+            if in_flight is not None:
+                key, row = in_flight
+                # The delete may or may not have reached the row; a row that is
+                # gone is reported, though another prune may report it too. A
+                # second cancel waits for the read, which is bounded.
+                read, cancelled = await _finish_holding_cancels(self._delete_landed(key))
+                # A read cancelled on its own (a program's end) says nothing.
+                if not read.cancelled() and read.result():
+                    pruned[key] = self._pruned_message(row)
             # The rows deleted before the failure are gone from disk, so they
             # leave the mirrors and are announced before the error goes on.
             if pruned:
                 try:
-                    await self._record_pruned(pruned, reason, persistence_keys, source)
+                    await self._record_pruned(
+                        pruned,
+                        reason,
+                        persistence_keys,
+                        source,
+                        caller,
+                        cancelled=cancelled is not None
+                        or isinstance(error, asyncio.CancelledError),
+                    )
                 except Exception as exc:
                     logger.warning(
                         f"Could not announce {len(pruned)} registry row(s) pruned before "
                         f"the prune failed: {exc}",
                         exc_info=exc,
                     )
+            if cancelled is not None:
+                raise cancelled
             raise
-        await self._record_pruned(pruned, reason, persistence_keys, source)
-        return len(pruned)
+        await self._record_pruned(pruned, reason, persistence_keys, source, caller)
+        return deleted
 
     @staticmethod
     def _pruned_message(row: dict) -> dict[str, Optional[str]]:
@@ -2255,50 +2989,330 @@ class PersistenceManager:
             for field in ("message_id", "channel_id")
         }
 
+    @staticmethod
+    def _is_pruned_row(row: Optional[dict[str, Any]], message: dict[str, Optional[str]]) -> bool:
+        """Whether ``row``, a registry row or the store's entry for one, is the row a prune deleted.
+
+        Read by message id, as an unregister is; a row naming none is taken
+        to be the deleted one.
+        """
+        if row is None or row.get("message_id") is None:
+            return True
+        return str(row["message_id"]) == message.get("message_id")
+
+    def _drop_boot_rows(self, gone: dict[str, dict[str, Optional[str]]]) -> None:
+        """Drop each deleted row from the boot mirror, matched by its message.
+
+        A key posted again whose write is still queued names another message,
+        and its entry stays: a reattach walks this mirror.
+        """
+        self._registry_rows = [
+            r
+            for r in self._registry_rows
+            if r.get("persistence_key") not in gone
+            or not self._is_pruned_row(r, gone[r["persistence_key"]])
+        ]
+
+    @staticmethod
+    def _row_match(persistence_key: str, row: dict[str, Any]) -> dict[str, Any]:
+        """The delete clause for ``persistence_key``'s row while it names ``row``'s message.
+
+        A missing id is left out: SQL's ``= NULL`` matches nothing.
+        """
+        where: dict[str, Any] = {"persistence_key": persistence_key}
+        for field in ("message_id", "channel_id"):
+            if row.get(field) is not None:
+                where[field] = row[field]
+        return where
+
+    @staticmethod
+    def _names_same_message(current: dict[str, Any], before: dict[str, Any]) -> bool:
+        """Whether two reads of one key's row name the same message."""
+        return current.get("channel_id") == before.get("channel_id") and current.get(
+            "message_id"
+        ) == before.get("message_id")
+
+    def _refresh_registry_row(self, persistence_key: str, row: dict[str, Any]) -> None:
+        """Replace the boot mirror's copy of a row rewritten on disk.
+
+        A later pass then fetches the message the row points at now. A key the
+        mirror does not hold is not added: the mirror bounds what a reattach
+        re-drive walks, and a row this process never mirrored stays outside it.
+        """
+        for i, r in enumerate(self._registry_rows):
+            if r.get("persistence_key") == persistence_key:
+                self._registry_rows[i] = dict(row)
+                return
+
+    async def _delete_landed(self, persistence_key: str) -> bool:
+        """Whether a delete that raised removed ``persistence_key``'s row anyway.
+
+        Only an absent row answers yes. A row naming another message may be a
+        post that replaced the row the delete never reached, and a read that
+        fails or times out says nothing either.
+        """
+        try:
+            current = await _bounded_wait(
+                self.registry.backend.row_select(
+                    TABLE_PERSISTENT_VIEWS, {"persistence_key": persistence_key}
+                ),
+                _READ_BACK_SECONDS,
+            )
+        except Exception as exc:
+            logger.debug(f"Could not re-read {persistence_key!r} after a failed delete: {exc}")
+            return False
+        return not current
+
+    @staticmethod
+    def _log_prune_outcome(
+        label: str,
+        during: str,
+        next_run: str,
+        total: int,
+        removed: int,
+        left: list[str],
+        failure: Optional[Exception],
+    ) -> None:
+        """Warn about a walk's prune that left rows behind or raised."""
+        if left:
+            cause = f": {failure}" if failure is not None else " although prune_registry() returned"
+            logger.warning(
+                f"{len(left)} of {total} {label} row(s) were not pruned{during}{cause}. {next_run}",
+                exc_info=failure,
+            )
+        elif failure is not None:
+            logger.warning(
+                f"{removed} {label} row(s) were pruned{during}, but the prune then raised: "
+                f"{failure}",
+                exc_info=failure,
+            )
+
+    async def _what_the_prune_left(
+        self,
+        keys: list[str],
+        verified: dict[str, dict[str, Any]],
+        caller: _PruneCaller,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Split a walk's pruned keys into removed, posted again, and left.
+
+        A key the walk's prune reported deleting is removed. Any other key is
+        read back. No row means it went: the walk reports it under its own
+        ``source`` and lists it removed, whoever deleted it (another prune
+        that deleted it reports it as well). A row naming another message
+        means the panel was posted again under the key; the verified row, or a
+        read that fails, means it is still there. With no backend nothing is
+        stored, so every key is removed.
+        """
+        backend = self.registry.backend
+        if backend is None:
+            return list(keys), [], []
+        removed: list[str] = []
+        reposted: list[str] = []
+        left: list[str] = []
+        found: dict[str, dict[str, Optional[str]]] = {}
+        held: Optional[asyncio.CancelledError] = None
+        try:
+            for key in keys:
+                if key in caller.deleted:
+                    removed.append(key)
+                    continue
+                # A cancel waits for the key being read, then stops the walk.
+                read, held = await _finish_holding_cancels(
+                    _bounded_wait(
+                        backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": key}),
+                        _READ_BACK_SECONDS,
+                    )
+                )
+                failure = asyncio.CancelledError() if read.cancelled() else read.exception()
+                if failure is not None:
+                    logger.debug(f"Could not re-read {key!r} after its prune: {failure!r}")
+                    left.append(key)
+                elif not read.result():
+                    found[key] = self._pruned_message(verified[key])
+                    # Into the record too, so a reattach pass cut off later
+                    # still lists it; a copy, since the announcement hands
+                    # found to hooks.
+                    caller.deleted[key] = dict(found[key])
+                    removed.append(key)
+                elif not self._names_same_message(read.result()[0], verified[key]):
+                    self._refresh_registry_row(key, read.result()[0])
+                    reposted.append(key)
+                else:
+                    left.append(key)
+                if held is not None:
+                    break
+        finally:
+            if _destroyed():
+                raise
+            # Announced even when a cancel cuts the read-back short: a row an
+            # override deleted its own way has no other report.
+            await self._report_found_gone(
+                found, caller.reason, keys, caller.source, cancelled=held is not None
+            )
+        if held is not None:
+            raise held
+        return removed, reposted, left
+
+    async def _gone_after_cut(
+        self, keys: list[str], verified: dict[str, dict[str, Any]], caller: _PruneCaller
+    ) -> None:
+        """Report what a walk's prune deleted before a cancel cut it off.
+
+        An override can delete rows its own way before the cancel lands, and
+        nothing else reports them. One bounded read of the registry finds the
+        keys not yet recorded whose rows are gone; they join the record and
+        are dispatched under the walk's ``source``. A second cancel waits for
+        the read. The caller raises its own cancel afterwards.
+        """
+        backend = self.registry.backend
+        unknown = [key for key in keys if key not in caller.deleted]
+        if backend is None or not unknown:
+            return
+        read, _ = await _finish_holding_cancels(
+            _bounded_wait(backend.row_select(TABLE_PERSISTENT_VIEWS), _READ_BACK_SECONDS)
+        )
+        if read.cancelled() or read.exception() is not None:
+            failure = asyncio.CancelledError() if read.cancelled() else read.exception()
+            logger.debug(f"Could not read the registry back after a cut prune: {failure!r}")
+            return
+        stored = {row.get("persistence_key") for row in read.result()}
+        found = {key: self._pruned_message(verified[key]) for key in unknown if key not in stored}
+        caller.deleted.update({key: dict(message) for key, message in found.items()})
+        await self._report_found_gone(found, caller.reason, keys, caller.source, cancelled=True)
+
+    async def _report_found_gone(
+        self,
+        found: dict[str, dict[str, Optional[str]]],
+        reason: str,
+        keys: list[str],
+        source: str,
+        *,
+        cancelled: bool = False,
+    ) -> None:
+        """Dispatch rows a walk found deleted, logging a dispatch that fails."""
+        if not found:
+            return
+        try:
+            await self._record_pruned(found, reason, keys, source, cancelled=cancelled)
+        except Exception as exc:
+            logger.warning(
+                f"Could not announce {len(found)} registry row(s) found deleted: {exc}",
+                exc_info=exc,
+            )
+
     async def _record_pruned(
         self,
         pruned: dict[str, dict[str, Optional[str]]],
         reason: Optional[str],
         persistence_keys: Optional[list[str]],
         source: str,
+        caller: Optional[_PruneCaller] = None,
+        *,
+        cancelled: bool = False,
     ) -> None:
-        """Drop pruned rows from both mirrors and dispatch ``REGISTRY_PRUNED``."""
+        """Drop pruned rows from both mirrors and dispatch ``REGISTRY_PRUNED``.
+
+        A walk's call records them for the walk first: the rows are gone
+        whether or not the dispatch goes through. A call still finishing after
+        the walk's call returned is the override's own: it is dispatched with
+        ``source="prune_registry"`` and the walk lists the key by what its
+        read-back found. Nothing is dispatched for an empty ``pruned``.
+
+        A cancel arriving while the dispatch runs waits for it to end, for at
+        most ``_ANNOUNCE_HOLD_SECONDS``; past that the cancel goes on and the
+        dispatch keeps running, and :meth:`close` waits for it. With
+        ``cancelled`` the caller already holds a cancel, so the hold starts at
+        once and this returns, past it, for the caller to raise that cancel.
+        """
+        if not pruned:
+            return
+        if caller is not None and not caller.running:
+            caller, source = None, "prune_registry"
+        if caller is not None:
+            caller.deleted.update({key: dict(message) for key, message in pruned.items()})
         # Drop the pruned rows from this process's mirror. Without it a later
         # reattach() re-drive walks rows whose messages are already gone and
         # spends one HTTP fetch per dead row per pass, which is the same cost
         # the unreachable stamp exists to stop paying.
-        if pruned:
-            gone = set(pruned)
-            self._registry_rows = [
-                r for r in self._registry_rows if r.get("persistence_key") not in gone
-            ]
-            # Matched by store ownership rather than by a lookup for the panel
-            # instance, since a pushed child holds its panel's key through
-            # _registry_message_id. Losing the row leaves the panel live now
-            # and absent after the next restart, which nothing else reports.
-            held = sorted(set(pruned) & self._store._live_persistence_keys())
-            if held:
-                logger.warning(
-                    f"prune_registry deleted the registration of {len(held)} live "
-                    f"panel(s) ({', '.join(map(repr, held))}); each stays on screen "
-                    f"now and is not restored after a restart. prune_registry matches "
-                    f"by key, so it is meant for a key no live panel holds: exit() "
-                    f"retires a live one, and get_active_view(persistence_key=...) "
-                    f"says whether there is one."
-                )
-
-        await self._store.dispatch(
-            "REGISTRY_PRUNED",
-            ActionCreators.registry_pruned(
-                len(pruned),
-                reason or ("explicit" if persistence_keys else "clear_all"),
-                keys=list(pruned),
-                source=source,
-                messages=pruned,
-            ),
+        self._drop_boot_rows(pruned)
+        # Matched by store ownership rather than by a lookup for the panel
+        # instance, since a pushed child holds its panel's key through
+        # _registry_message_id. Losing the row leaves the panel live now and
+        # absent after the next restart, which nothing else reports.
+        live = self._store._live_persistence_keys()
+        mirror = self._store.state.get("persistent_views", {})
+        held = sorted(
+            key
+            for key in pruned
+            if key in live and self._is_pruned_row(mirror.get(key), pruned[key])
         )
+        if held:
+            logger.warning(
+                f"prune_registry deleted the registration of {len(held)} live "
+                f"panel(s) ({', '.join(map(repr, held))}); each stays on screen "
+                f"now and is not restored after a restart. prune_registry matches "
+                f"by key, so it is meant for a key no live panel holds: exit() "
+                f"retires a live one, and get_active_view(persistence_key=...) "
+                f"says whether there is one."
+            )
 
-    async def prune_unreachable(self, *, older_than_days: int) -> dict[str, list[str]]:
+        # The dispatch runs in a task of its own, so a cancel of this prune
+        # cannot cut it between the mirror drop above and its last hook. That
+        # task starts with _PRUNE_CALLER unset, so a prune a hook makes (and
+        # any task the dispatch or a hook starts) is its own. It also starts
+        # outside any batch the caller opened, since that batch's exit would
+        # run the hooks in the caller's task, where the cancel lands.
+        action = ActionCreators.registry_pruned(
+            len(pruned),
+            reason or ("explicit" if persistence_keys is not None else "clear_all"),
+            keys=list(pruned),
+            source=source,
+            messages=pruned,
+        )
+        recorded = asyncio.Event()
+        token = _PRUNE_CALLER.set(None)
+        batches = _ACTIVE_BATCHES.set(())
+        try:
+            announcement = asyncio.ensure_future(self._announce(recorded, action))
+        finally:
+            if _destroyed():
+                raise
+            _ACTIVE_BATCHES.reset(batches)
+            _PRUNE_CALLER.reset(token)
+        self._announcements.add(announcement)
+        announcement.add_done_callback(self._announcements.discard)
+        # Its hooks act for this prune's caller while the caller waits: a
+        # hook re-entering a walk, or a turn the caller holds, is refused
+        # rather than left waiting on the caller forever.
+        with _acting_for_caller(announcement):
+            recorded.set()
+            announcement, held = await _finish_holding_cancels(
+                announcement, hold=_ANNOUNCE_HOLD_SECONDS, cancelled=cancelled
+            )
+        if announcement.done() and held is None:
+            announcement.result()
+            return
+        if not announcement.done():
+            logger.warning(
+                f"REGISTRY_PRUNED for {len(pruned)} pruned row(s) was still running "
+                f"{_ANNOUNCE_HOLD_SECONDS:g}s after the prune that sent it was "
+                f"cancelled; it goes on, and the cancel goes ahead."
+            )
+        announcement.add_done_callback(_log_late_announcement)
+        if held is not None:
+            raise held
+
+    async def _announce(self, recorded: asyncio.Event, action: dict[str, Any]) -> None:
+        """Dispatch ``REGISTRY_PRUNED`` once its caller is recorded.
+
+        A task factory that starts tasks eagerly runs this inside
+        ``ensure_future``, before the caller can record that the hooks act
+        for it; waiting on ``recorded`` holds the hooks until then.
+        """
+        await recorded.wait()
+        await self._store.dispatch("REGISTRY_PRUNED", action)
+
+    async def prune_unreachable(self, *, older_than_days: float) -> dict[str, Any]:
         """Delete registry rows that have stayed unreachable past a cutoff.
 
         Candidates are rows carrying a ``first_unreachable_at`` stamp, set
@@ -2315,7 +3329,8 @@ class PersistenceManager:
         - ``discord.NotFound``: deleted whatever its age (``pruned``), the
           same definitive verdict a reattach pass already prunes on;
         - still unreachable: deleted only when the stamp predates the cutoff
-          (``pruned``), kept otherwise (``kept``). A row rewritten mid-pass,
+          (``pruned``), kept otherwise (``kept``). A row rewritten mid-pass
+          (including one posted again under its key while the prune runs),
           or one whose pre-delete re-read failed at the backend, is kept too:
           neither verdict describes the row as it stands. So is a row whose
           re-check got no verdict on the message (no answer, a rate limit, a
@@ -2329,34 +3344,40 @@ class PersistenceManager:
         and guarantees a row that answers today cannot be deleted.
 
         Returns ``{"pruned": [...], "gone": [...], "recovered": [...],
-        "kept": [...]}`` of persistence keys; ``gone`` lists the pruned keys
-        whose channel or message returned a 404. The deletions dispatch
-        ``REGISTRY_PRUNED`` with ``source="prune_unreachable"``: one with
-        ``reason="gone"`` for those, as a reattach pass reports them, and one
-        with ``reason="unreachable"`` for the rows that aged past the cutoff.
+        "kept": [...], "messages": {...}}``. The lists hold persistence keys;
+        ``gone`` lists the pruned keys whose channel or message returned a
+        404, and ``messages`` maps every pruned key to the ``message_id`` and
+        ``channel_id`` its row named, in the same shape as
+        ``reattach_removed_messages``. The deletions dispatch ``REGISTRY_PRUNED`` with
+        ``source="prune_unreachable"``: one with ``reason="gone"`` for those,
+        as a reattach pass reports them, and one with ``reason="unreachable"``
+        for the rows that aged past the cutoff.
 
         A row whose key a live panel in this process holds is kept: the panel
         owns the key, so a failed fetch says nothing about whether its row
-        should go. Serialized with :meth:`reattach_persistent_views`, the other
+        should go. Serialized with :meth:`reattach`, the other
         walk that acts on registry rows.
 
-        Raises ``ValueError`` for a negative or non-integer
-        ``older_than_days`` and ``RuntimeError`` when the middleware was
-        built without ``bot=``, since re-verification needs the client. A
-        registry with no backend returns the empty summary.
-        """
-        if isinstance(older_than_days, bool) or not isinstance(older_than_days, int):
-            raise ValueError(
-                f"prune_unreachable older_than_days must be an int; "
-                f"got {type(older_than_days).__name__}."
-            )
-        if older_than_days < 0:
-            raise ValueError(
-                f"prune_unreachable older_than_days must be zero or greater; "
-                f"got {older_than_days}."
-            )
+        A deletion that fails part way is logged as a warning, not raised: the
+        sweep reports the rows deleted before the failure under ``pruned`` and
+        ``messages`` (and under ``gone`` when their message returned a 404)
+        and the rest under ``kept``, and still restores the recovered panels.
 
-        summary: dict[str, list[str]] = {"pruned": [], "gone": [], "recovered": [], "kept": []}
+        ``older_than_days`` takes an int or a float. Raises ``TypeError`` for
+        anything else, a bool included, ``ValueError`` for a negative or
+        non-finite number, and ``RuntimeError`` when the middleware was built
+        without ``bot=``, since re-verification needs the client. A registry
+        with no backend returns the empty summary.
+        """
+        _check_cutoff_days("prune_unreachable older_than_days", older_than_days)
+
+        summary: dict[str, Any] = {
+            "pruned": [],
+            "gone": [],
+            "recovered": [],
+            "kept": [],
+            "messages": {},
+        }
         backend = self.registry.backend
         if backend is None:
             return summary
@@ -2373,14 +3394,20 @@ class PersistenceManager:
         )
 
     async def _prune_unreachable_pass(
-        self, older_than_days: int, summary: dict[str, list[str]]
-    ) -> dict[str, list[str]]:
+        self, older_than_days: float, summary: dict[str, Any]
+    ) -> dict[str, Any]:
         backend = self.registry.backend
         # From disk, never the in-memory mirror: a re-send in this process
         # clears the stamp on disk without refreshing the copy, and the
         # destructive path has to read the authority.
         rows = await backend.row_select(TABLE_PERSISTENT_VIEWS)
-        stamped = [r for r in rows if r.get("first_unreachable_at") is not None]
+        # The process running a panel's shard checks it, as it restores it.
+        stamped = [
+            r
+            for r in rows
+            if r.get("first_unreachable_at") is not None
+            and not _on_other_shard(self._bot, r.get("guild_id"))
+        ]
         live_keys = self._store._live_persistence_keys()
         summary["kept"].extend(
             r["persistence_key"] for r in stamped if r["persistence_key"] in live_keys
@@ -2389,7 +3416,7 @@ class PersistenceManager:
         if not candidates:
             return summary
 
-        cutoff = int(time.time()) - older_than_days * 86400
+        cutoff = _days_ago(older_than_days)
         kill: list[str] = []
         gone: set[str] = set()
         # The messages fetched below belong to this client.
@@ -2454,31 +3481,83 @@ class PersistenceManager:
             # The restore clears it for each panel it brings back.
             await self._write_unreachable_stamps(list(recovered), int(time.time()), start_over=True)
 
-        # Raised once the recovered panels are restored, so a failed deletion
-        # does not leave them dead until the next sweep.
-        prune_error: Optional[Exception] = None
         if kill:
-            try:
-                # Re-read before deleting -- see _confirm_unchanged for why. The
-                # reattach pass guards this same shape on its own 404s; this is
-                # the second destructive caller and needs the identical guard.
-                verdicted = {r["persistence_key"]: r for r in candidates}
-                confirmed, rewritten, unverified = await self._confirm_unchanged(kill, verdicted)
-                summary["kept"].extend(rewritten)
-                # Unverified means the re-read itself failed, so the verdict was
-                # never checked against the live row. Kept, not pruned: deleting
-                # on an unread verdict is the blindness the re-read prevents.
-                summary["kept"].extend(unverified)
-                deleted = [key for key in confirmed if key in gone]
-                aged = [key for key in confirmed if key not in gone]
-                if deleted:
-                    await self._prune_as("prune_unreachable", deleted, "gone")
-                if aged:
-                    await self._prune_as("prune_unreachable", aged, "unreachable")
-                summary["pruned"].extend(confirmed)
-                summary["gone"].extend(deleted)
-            except Exception as exc:
-                prune_error = exc
+            # Re-read before deleting -- see _confirm_unchanged for why. The
+            # reattach pass guards this same shape on its own 404s; this is
+            # the second destructive caller and needs the identical guard.
+            verdicted = {r["persistence_key"]: r for r in candidates}
+            done: set[str] = set()
+            confirmed, rewritten, unverified, vanished = await self._confirm_unchanged(
+                kill, verdicted
+            )
+            summary["kept"].extend(rewritten)
+            # Unverified means the re-read itself failed, so the verdict was
+            # never checked against the live row. Kept, not pruned: deleting
+            # on an unread verdict is the blindness the re-read prevents.
+            summary["kept"].extend(unverified)
+            groups = (
+                ("gone", "gone", lambda key: key in gone),
+                ("unreachable", "aged", lambda key: key not in gone),
+            )
+            # Deleted by another hand since the fetch: pruned, and dispatched
+            # under the sweep's source too. Both groups' rows go out before any
+            # prune can be cut off, since no later walk finds a row already off
+            # disk, and a cancel during one report still lets the other go out.
+            cut: Optional[BaseException] = None
+            for reason, _label, group in groups:
+                before = [key for key in vanished if group(key)]
+                if not before:
+                    continue
+                done.update(before)
+                try:
+                    await self._report_found_gone(
+                        {key: self._pruned_message(verdicted[key]) for key in before},
+                        reason,
+                        before,
+                        "prune_unreachable",
+                        cancelled=cut is not None,
+                    )
+                except asyncio.CancelledError as exc:
+                    cut = cut or exc
+            if cut is not None:
+                raise cut
+            for reason, label, group in groups:
+                keys = [key for key in confirmed if group(key)]
+                if not keys:
+                    continue
+                caller = _PruneCaller(
+                    "prune_unreachable", {key: verdicted[key] for key in keys}, reason
+                )
+                failure: Optional[Exception] = None
+                try:
+                    await self._prune_as(caller, keys)
+                except asyncio.CancelledError:
+                    await self._gone_after_cut(keys, verdicted, caller)
+                    raise
+                except Exception as exc:
+                    # Reported, not raised, so the other group and the
+                    # recovered panels still run.
+                    failure = exc
+                removed, reposted, left = await self._what_the_prune_left(keys, verdicted, caller)
+                done.update(removed)
+                summary["kept"].extend(reposted + left)
+                self._log_prune_outcome(
+                    label,
+                    "",
+                    "The next sweep checks them again.",
+                    len(keys),
+                    len(removed),
+                    left,
+                    failure,
+                )
+            pruned = [key for key in kill if key in done]
+            summary["pruned"].extend(pruned)
+            summary["gone"].extend(key for key in pruned if key in gone)
+            # Each message as the sweep confirmed it against disk, just before
+            # the prune.
+            summary["messages"].update(
+                {key: self._pruned_message(verdicted[key]) for key in pruned}
+            )
 
         restored: set[str] = set()
         if recovered and (self._bot is not bot or _bot_closed(bot)):
@@ -2496,13 +3575,6 @@ class PersistenceManager:
             # the lock a reattach() re-drive would wait on.
             try:
                 restore = await self._reattach_pass(prefetched=recovered)
-            except asyncio.CancelledError:
-                if prune_error is not None:
-                    logger.warning(
-                        f"prune_unreachable() was cancelled after a deletion failed: {prune_error}",
-                        exc_info=prune_error,
-                    )
-                raise
             except Exception as exc:
                 logger.warning(
                     f"Restoring {len(recovered)} recovered panel(s) failed: {exc}. "
@@ -2523,13 +3595,11 @@ class PersistenceManager:
         # sweep tries the restore again.
         summary["recovered"].extend(key for key in recovered if key in restored)
         summary["kept"].extend(key for key in recovered if key not in restored)
-        if prune_error is not None:
-            raise prune_error
 
         logger.info(
             f"prune_unreachable: {len(summary['pruned'])} pruned, "
             f"{len(summary['recovered'])} recovered, {len(summary['kept'])} kept (inside "
-            f"the {older_than_days}d cutoff, or not confirmed unreachable)."
+            f"the {older_than_days}d cutoff, not confirmed unreachable, or not deleted)."
         )
         logger.debug(f"prune_unreachable keys: {summary}")
         return summary
@@ -2539,27 +3609,42 @@ class PersistenceManager:
     async def flush_all(self) -> None:
         """Drain every namespace's pending writes synchronously.
 
-        Thin passthrough to :meth:`PersistenceMiddleware.flush_all`. Call
-        from devtools or operator-facing commands that want an immediate
+        Call from devtools or operator-facing commands that want an immediate
         disk write without tearing the manager down. No-op for a manager
         built outside the middleware, which owns the buffers this drains.
         """
+        self._refuse_from_hook("flush_all()")
         if self._middleware is not None:
-            await self._middleware.flush_all()
+            await self._middleware._flush_all()
+
+    def _refuse_from_hook(self, method: str) -> None:
+        """Raise when called from a persistence hook, whose flush ``method`` would wait on."""
+        for name in ("_ns_registry", "_ns_application"):
+            ns = getattr(self._middleware, name, None)
+            if ns is not None:
+                ns.refuse_own_writer(method)
 
     async def close(self) -> None:
         """Flush the middleware, then close every unique backend.
 
         Ordering matters: the middleware must drain its dirty buffers
         *before* the backends close, or in-flight writes get lost when
-        the connection underneath them goes away. ``PersistenceMiddleware.close``
-        sets its closed flag first, so a change arriving during the final
-        flush is held for a reopen instead of scheduling a write.
+        the connection underneath them goes away. The middleware sets its
+        closed flag first, so a change arriving during the final flush is
+        held for a reopen instead of scheduling a write.
 
         Safe to call twice, and from two tasks at once: the second waits
         for the first. One misbehaving backend is logged and does not
-        block the others from closing cleanly.
+        block the others from closing cleanly. A ``REGISTRY_PRUNED``
+        dispatch still running, or a prune in flight in another task, is
+        waited for first, for at most five seconds, since a hook may write
+        through the backends; a sweep cut during a delete reads that row
+        back first, which can add up to five seconds more.
+
+        Raises ``RuntimeError`` from a persistence hook, which runs while the
+        flush this waits for waits on it; the hook schedules it as a task.
         """
+        self._refuse_from_hook("close()")
         async with self._lifecycle_lock():
             if self._closed:
                 return
@@ -2584,29 +3669,78 @@ class PersistenceManager:
 
     async def _close_now(self) -> None:
         self._close_started = True
-        # Cancel the sweepers first. Each sleeps between runs and a cancelled
-        # sweep loses nothing: it drains no buffer, a partial prune leaves rows
-        # the next boot re-seeds the store from, and a restore it cuts off rolls
-        # its view back.
+        # Cancel the sweepers first. Each sleeps between runs, and a cut sweep
+        # drains no buffer: rows it had not reached stay for the next boot, a
+        # restore it cuts off rolls its view back, and rows it deleted are
+        # announced before the cancel goes on (see _record_pruned). They are
+        # waited for below, with the dispatches whose hold they may be in.
+        sweepers = []
         for field in ("_ttl_sweeper_task", "_unreachable_sweeper_task"):
             task = getattr(self, field)
             if task is None:
                 continue
             task.cancel()
-            await _settle(task)
+            sweepers.append(task)
             setattr(self, field, None)
+        # The slot reload too, unless this close runs inside it (a hook of its
+        # announcement): it stops at its next check of the close.
+        reload, self._reload_task = self._reload_task, None
+        if reload is not None and not _is_own_task(reload):
+            reload.cancel()
+            sweepers.append(reload)
 
         # Cancel any post-ready restore renders still waiting on the gateway
         # (or mid-render) when shutdown begins. Iterate a copy -- the done
-        # callback discards from the set as each cancelled task settles.
+        # callback discards from the set as each cancelled task settles. One
+        # this close runs inside (a hook of a prune an on_restore made) is
+        # left to finish once the close returns.
         for task in list(self._post_ready_restore_tasks):
+            if _is_own_task(task):
+                continue
             task.cancel()
             await _settle(task)
         self._post_ready_restore_tasks.clear()
 
+        # One deadline covers sweeps and dispatches: a cancelled sweep holds its
+        # cancel while its dispatch runs, and the settle below waits out a sweep
+        # cut during a delete. A sweep, prune, or dispatch this close runs inside
+        # (a hook that closes the bot) waits on this close, so it is not waited for.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _ANNOUNCE_HOLD_SECONDS
+        while True:
+            waiting = {
+                task
+                for task in (*sweepers, *self._announcements)
+                if not task.done() and not _is_own_task(task)
+            }
+            waiting.update(
+                ended
+                for ended, task in self._prunes.items()
+                if not ended.done() and not _is_own_task(task)
+            )
+            remaining = deadline - loop.time()
+            if not waiting or remaining <= 0:
+                break
+            # Woken by each one that ends, since a cut sweep can start the
+            # dispatch for rows it deleted after this wait began.
+            await asyncio.wait(waiting, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        for task in sweepers:
+            if not _is_own_task(task):
+                await _settle(task)
+        # Counted after the sweepers settle, since a sweep cut during its
+        # read-back waits for its own dispatch.
+        running = [
+            task for task in self._announcements if not task.done() and not _is_own_task(task)
+        ]
+        if running:
+            logger.warning(
+                f"{len(running)} REGISTRY_PRUNED dispatch(es) still running after "
+                f"{_ANNOUNCE_HOLD_SECONDS:g}s; persistence closed without them."
+            )
+
         if self._middleware is not None:
             try:
-                await self._middleware.close()
+                await self._middleware._flush_for_close()
             except Exception as exc:
                 logger.error(f"Error closing persistence middleware: {exc}")
 
@@ -2643,6 +3777,8 @@ class PersistenceManager:
             self._initialized = False
             try:
                 await self.initialize_backends()
+            except GeneratorExit:
+                raise
             except BaseException:
                 # A backend that opened before another failed would keep a
                 # SQLite worker thread alive with nothing left to close it.
@@ -2651,4 +3787,8 @@ class PersistenceManager:
             self._closed = False
             self._close_started = False
         logger.debug("PersistenceManager reopened")
+        if self._hears_writes:
+            # Notifications sent while persistence was closed were not heard.
+            self._reload_all = True
+            self._start_reload()
         return True

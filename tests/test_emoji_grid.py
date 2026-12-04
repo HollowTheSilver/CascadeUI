@@ -64,25 +64,73 @@ def test_both_labels():
 
 
 def test_dimension_floor():
-    with pytest.raises(ValueError, match="rows and cols must be >= 1"):
+    with pytest.raises(ValueError, match="rows must be an int of at least 1; got 0"):
         emoji_grid(0, 5)
-    with pytest.raises(ValueError, match="rows and cols must be >= 1"):
+    with pytest.raises(ValueError, match="cols must be an int of at least 1; got 0"):
         emoji_grid(5, 0)
 
 
+@pytest.mark.parametrize(
+    "rows, cols, name", [(True, 3, "rows"), (3, False, "cols"), (2.0, 3, "rows")]
+)
+def test_a_dimension_that_is_not_an_int_is_refused(rows, cols, name):
+    """A bool is an int to Python, and True built a one-row grid."""
+    with pytest.raises(TypeError, match=rf"emoji_grid: {name} must be an int"):
+        emoji_grid(rows, cols)
+
+
+def test_a_label_that_is_not_text_is_named():
+    """A number among custom labels failed inside str.join, naming no argument."""
+    with pytest.raises(
+        TypeError, match=r"(?s)row_labels\[0\] is int.*Fix: pass the labels as text"
+    ):
+        emoji_grid(3, 3, row_labels=[1, 2, 3])
+    with pytest.raises(TypeError, match=r"col_labels\[2\] is NoneType"):
+        emoji_grid(3, 3, col_labels=["a", "b", None])
+
+
+def test_labels_that_are_no_sequence_are_named():
+    with pytest.raises(
+        TypeError, match="emoji_grid: row_labels must be 'alpha', 'numeric', a list of labels"
+    ):
+        emoji_grid(3, 3, row_labels=5)
+
+
+# Each refusal names emoji_grid and carries a Fix line, as the builders' other refusals do.
 def test_alpha_preset_cap():
-    with pytest.raises(ValueError, match="alpha preset supports up to 26"):
+    with pytest.raises(
+        ValueError, match=r"(?s)emoji_grid: row_labels='alpha' labels up to 26.*Fix: pass a list"
+    ):
         emoji_grid(27, 5, row_labels="alpha")
 
 
 def test_numeric_preset_cap():
-    with pytest.raises(ValueError, match="numeric preset supports up to 10"):
+    with pytest.raises(
+        ValueError, match=r"(?s)emoji_grid: col_labels='numeric' labels up to 10.*Fix: pass a list"
+    ):
         emoji_grid(5, 11, col_labels="numeric")
 
 
 def test_custom_sequence_length_mismatch():
-    with pytest.raises(ValueError, match="row_labels length 2 does not match"):
+    with pytest.raises(
+        ValueError,
+        match=r"(?s)emoji_grid: row_labels has 2 labels and the grid has 3 rows.*Fix: give one",
+    ):
         emoji_grid(3, 3, row_labels=["a", "b"])
+
+
+@pytest.mark.parametrize(
+    "axis, labels", [("row_labels", "Alpha"), ("col_labels", "xyz")], ids=["mistyped", "other"]
+)
+def test_a_str_that_is_no_preset_is_refused(axis, labels):
+    """A mistyped preset labelled one cell per character, with nothing raised."""
+    with pytest.raises(ValueError, match=rf"(?s){axis}={labels!r} is not a preset.*list of labels"):
+        emoji_grid(3, 3, **{axis: labels})
+
+
+def test_a_list_of_labels_still_labels_each_cell():
+    grid = emoji_grid(3, 3, fill=".", row_labels=list("xyz"))
+    assert grid.content == "x . . .\ny . . .\nz . . ."
 
 
 def test_corner_without_both_labels_raises():
@@ -141,6 +189,40 @@ def test_fill_rect_inclusive_bounds():
         assert grid[idx] == "#"
     for idx in (0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15):
         assert grid[idx] == "."
+
+
+def test_fill_rect_takes_flat_index_corners():
+    """A flat index is a cell key everywhere else, and here raised 'cannot unpack'."""
+    by_index = emoji_grid(4, 4, fill=".")
+    by_index.fill_rect(5, 10, "#")
+    by_tuple = emoji_grid(4, 4, fill=".")
+    by_tuple.fill_rect((1, 1), (2, 2), "#")
+    assert by_index.content == by_tuple.content
+    with pytest.raises(ValueError, match="must be <= bottom_right"):
+        by_index.fill_rect(10, 5, "#")
+    with pytest.raises(TypeError, match="cell key must be int or"):
+        by_index.fill_rect("a1", 5, "#")
+
+
+def test_a_tuple_of_coordinates_points_at_a_list():
+    grid = emoji_grid(3, 3)
+    with pytest.raises(TypeError, match=r"(?s)tuple cell key must be.*pass a list of keys"):
+        grid[((0, 1), (0, 2))] = "X"
+    with pytest.raises(TypeError, match=r"tuple cell key must be \(int, int\), got \(0, 'a'\)$"):
+        grid[(0, "a")] = "X"
+
+
+def test_touching_regional_indicators_are_kept_apart():
+    """Two regional indicators that touch render as one flag (C then D is the Congo's)."""
+    flush = emoji_grid(1, 4, fill="⬜", col_labels="alpha", cell_sep="")
+    header = flush.content.splitlines()[0]
+    assert header == "​".join(chr(0x1F1E6 + i) for i in range(4))
+    spaced = emoji_grid(1, 4, fill="⬜", col_labels="alpha")
+    assert "​" not in spaced.content
+    labelled = emoji_grid(2, 2, fill="⬜", row_labels="alpha", cell_sep="")
+    labelled[(0, 0)] = "\U0001f1fa\U0001f1f8"
+    assert labelled.content.splitlines()[0] == "\U0001f1e6​\U0001f1fa\U0001f1f8⬜"
+    assert labelled.content.splitlines()[1] == "\U0001f1e7⬜⬜"
 
 
 def test_clear_resets_to_fill():

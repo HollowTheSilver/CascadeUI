@@ -256,6 +256,25 @@ class TestComputedSelectorValidation:
         with pytest.raises(TypeError, match="must be a callable"):
             computed(selector="application")(lambda value: value)
 
+    def test_a_selector_that_cannot_take_the_state_is_refused(self):
+        with pytest.raises(
+            TypeError, match=r"@computed selector= .* cannot be called with \(state\)"
+        ):
+            computed(selector=lambda: 1)
+
+    def test_a_function_that_cannot_take_the_selected_value_is_refused(self):
+        """Reading the value raised from inside ``store.computed[...]``,
+        naming neither the decorator nor the function."""
+        from cascadeui.state.computed import _COMPUTED_REGISTRY
+
+        with pytest.raises(TypeError, match=r"@computed .* cannot be called with \(selected\)"):
+
+            @computed(selector=lambda s: s)
+            def no_argument_total():
+                return 0
+
+        assert "no_argument_total" not in _COMPUTED_REGISTRY
+
     def test_synchronous_selector_accepted(self):
         store = get_store()
 
@@ -265,3 +284,237 @@ class TestComputedSelectorValidation:
 
         store.state["application"]["accepted"] = 4
         assert store.computed["accepted_total"] == 5
+
+
+@pytest.fixture
+def registry():
+    """Remove the names a test registers, so the name rule sees no leftovers."""
+    from cascadeui.state.computed import _COMPUTED_REGISTRY
+
+    before = set(_COMPUTED_REGISTRY)
+    yield _COMPUTED_REGISTRY
+    for name in set(_COMPUTED_REGISTRY) - before:
+        _COMPUTED_REGISTRY.pop(name, None)
+        get_store()._computed.pop(name, None)
+
+
+def _in_module(module_name, source):
+    """Run ``source`` as the body of a module named ``module_name``, as a cog file is run."""
+    import types
+
+    module = types.ModuleType(module_name)
+    exec(source, module.__dict__)
+    return module
+
+
+class TestAComputeThatRaises:
+    """A compute function that raises leaves nothing cached.
+
+    The input was stored before the function ran, so after a raise the cache paired the
+    new input with the result from before it, and the next read with the same input
+    returned that old result as current, with nothing raised.
+    """
+
+    def test_the_next_read_runs_the_function_again(self, registry):
+        failing = {"on": False}
+
+        @computed(selector=lambda s: s.get("application", {}).get("votes", {}))
+        def raising_leader(votes):
+            if failing["on"]:
+                raise ZeroDivisionError("leader failed")
+            return max(votes, key=votes.get) if votes else None
+
+        store = get_store()
+        store.state["application"]["votes"] = {"rs": 1}
+        assert store.computed["raising_leader"] == "rs"
+
+        store.state["application"]["votes"] = {"rs": 1, "go": 3}
+        failing["on"] = True
+        for _ in range(2):
+            with pytest.raises(ZeroDivisionError):
+                store.computed["raising_leader"]
+        failing["on"] = False
+        assert store.computed["raising_leader"] == "go"
+
+
+class TestComputedFunctionMustBeSynchronous:
+    """A read returns the value at once, so the function behind it cannot be async.
+
+    An ``async def`` was accepted: the first read's coroutine could be awaited once, and the
+    next read with the same input returned the same coroutine, which raised "cannot reuse
+    already awaited coroutine".
+    """
+
+    def test_an_async_function_is_refused_when_decorated(self, registry):
+        with pytest.raises(TypeError, match="must be synchronous"):
+
+            @computed(selector=lambda s: 1)
+            async def async_total(value):
+                return value
+
+        assert "async_total" not in registry
+
+    def test_an_async_generator_function_is_refused_when_decorated(self, registry):
+        with pytest.raises(TypeError, match="must be synchronous"):
+
+            @computed(selector=lambda s: 1)
+            async def async_rows(value):
+                yield value
+
+    def test_a_function_returning_a_coroutine_is_refused_when_read(self, registry, recwarn):
+        import gc
+
+        async def later():
+            return 1
+
+        @computed(selector=lambda s: s.get("application", {}).get("n", 0))
+        def returns_coroutine(value):
+            return later()
+
+        store = get_store()
+        with pytest.raises(TypeError, match="returned coroutine"):
+            store.computed["returns_coroutine"]
+        with pytest.raises(TypeError, match="returned coroutine"):
+            store.computed["returns_coroutine"]
+        gc.collect()
+        assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+class TestASelectionThatCannotBeCompared:
+    """A selection whose ``==`` cannot become a bool is computed on every read.
+
+    The second read raised the selection's own error from inside ``store.computed``.
+    """
+
+    def test_every_read_computes_and_one_warning_names_it(self, registry, caplog):
+        class Grid:
+            def __init__(self, cells):
+                self.cells = cells
+
+            def __eq__(self, other):
+                class Ambiguous:
+                    def __bool__(self):
+                        raise ValueError("ambiguous truth value")
+
+                return Ambiguous()
+
+            def __deepcopy__(self, memo):
+                return Grid(list(self.cells))
+
+        runs = []
+        store = get_store()
+        store.state["application"]["grid"] = Grid([1, 2])
+
+        @computed(selector=lambda s: s["application"]["grid"])
+        def grid_total(grid):
+            runs.append(1)
+            return sum(grid.cells)
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            assert [store.computed["grid_total"] for _ in range(3)] == [3, 3, 3]
+        warned = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and r.levelname == "WARNING"
+        ]
+        assert len(runs) == 3
+        assert len(warned) == 1 and "'grid_total'" in warned[0]
+
+
+class TestComputedNamesBelongToOneFunction:
+    """``store.computed`` holds one value per name, so a second function cannot take a name.
+
+    A second ``@computed`` with the same function name replaced the first silently: the
+    first cog's panel showed the second cog's value, and a function named like one of the
+    inspector's took over its Overview.
+    """
+
+    def test_a_second_module_naming_the_same_function_is_refused(self, registry):
+        _in_module(
+            "cog_scores",
+            "from cascadeui import computed\n"
+            "@computed(selector=lambda s: 1)\n"
+            "def season_summary(v):\n    return 'scores'\n",
+        )
+        with pytest.raises(
+            ValueError, match=r"cog_polls\.season_summary .* cog_scores\.season_summary"
+        ):
+            _in_module(
+                "cog_polls",
+                "from cascadeui import computed\n"
+                "@computed(selector=lambda s: 2)\n"
+                "def season_summary(v):\n    return 'polls'\n",
+            )
+        assert get_store().computed["season_summary"] == "scores"
+
+    def test_the_same_function_registered_again_replaces_it(self, registry):
+        """A cog reloaded runs its module again, defining the same function."""
+        source = (
+            "from cascadeui import computed\n"
+            "@computed(selector=lambda s: 1)\n"
+            "def reloaded_total(v):\n    return {value!r}\n"
+        )
+        _in_module("cog_reloaded", source.format(value="first"))
+        _in_module("cog_reloaded", source.format(value="second"))
+        assert get_store().computed["reloaded_total"] == "second"
+
+    def test_a_name_the_inspector_uses_is_refused(self, registry):
+        """The fix names the caller's function: the library's own names stay."""
+        import cascadeui.devtools  # noqa: F401  registers the inspector's values
+
+        with pytest.raises(ValueError, match=r"cascadeui\.devtools") as raised:
+
+            @computed(selector=lambda s: 0)
+            def cascadeui_total_views(value):
+                return value
+
+        fix = str(raised.value).split("Fix: ")[1]
+        assert fix.startswith(f"rename {__name__}.")
+        assert "the library registers 'cascadeui_total_views' itself" in fix
+
+    def test_a_bots_own_total_views_sits_beside_the_inspectors(self, registry):
+        """The inspector's values were named total_views and the like, so a
+        bot's own @computed of that name could not register (4.0.0 refused it;
+        3.14.2 let it replace the inspector's)."""
+        import cascadeui.devtools  # noqa: F401  registers the inspector's values
+
+        @computed(selector=lambda s: "mine")
+        def total_views(value):
+            return value
+
+        store = get_store()
+        store.state["views"] = {"a": {}, "b": {}}
+        assert store.computed["total_views"] == "mine"
+        assert store.computed["cascadeui_total_views"] == 2
+
+
+class TestComputedIsAReadOnlyMapping:
+    """``store.computed`` reads as a mapping: names, ``len()``, ``get()``, ``keys()``."""
+
+    def test_it_lists_and_counts_its_names(self, registry):
+        @computed(selector=lambda s: 2)
+        def listed_double(value):
+            return value * 2
+
+        names = list(get_store().computed)
+        assert "listed_double" in names
+        assert len(get_store().computed) == len(names)
+        assert dict(get_store().computed.items())["listed_double"] == 4
+
+    def test_get_returns_the_default_for_a_missing_name(self):
+        assert get_store().computed.get("no_such_value", "fallback") == "fallback"
+
+    def test_get_lets_a_key_error_inside_the_function_through(self, registry):
+        """A ``KeyError`` from the function is not a missing name."""
+
+        @computed(selector=lambda s: {})
+        def reads_a_missing_key(d):
+            return d["absent"]
+
+        with pytest.raises(KeyError, match="absent"):
+            get_store().computed.get("reads_a_missing_key", "fallback")
+        assert "reads_a_missing_key" in get_store().computed
+
+    def test_it_cannot_be_written(self):
+        with pytest.raises(TypeError):
+            get_store().computed["anything"] = 1

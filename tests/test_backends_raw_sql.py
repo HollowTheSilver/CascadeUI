@@ -257,6 +257,73 @@ class TestRawSqlTransactions:
         assert [r["id"] for r in rows] == [1, 2]
         await sql_backend.execute("DROP TABLE txn_commit_tbl")
 
+    async def test_a_fetch_that_writes_is_committed_when_it_returns(self, sql_backend):
+        """``fetch_one("INSERT ... RETURNING")`` on SQLite left its row in an
+        open transaction: the next ``transaction()`` failed at BEGIN, and its
+        rollback discarded the row whose id the caller already held."""
+        await sql_backend.execute(
+            "CREATE TABLE IF NOT EXISTS txn_returning_tbl (id INTEGER PRIMARY KEY, body TEXT)"
+        )
+        ph1, ph2 = _placeholder(sql_backend, 1), _placeholder(sql_backend, 2)
+        row = await sql_backend.fetch_one(
+            f"INSERT INTO txn_returning_tbl (id, body) VALUES ({ph1}, {ph2}) RETURNING id",
+            7,
+            "hello",
+        )
+        assert row["id"] == 7
+        async with sql_backend.transaction():
+            pass
+        rows = await sql_backend.fetch("SELECT id FROM txn_returning_tbl")
+        assert [r["id"] for r in rows] == [7]
+        await sql_backend.execute("DROP TABLE txn_returning_tbl")
+
+    async def test_a_commit_that_fails_leaves_no_transaction_open(self, sql_backend):
+        """A deferred foreign key fails at COMMIT. On SQLite the transaction
+        stayed open: the next unrelated write failed on it, and a later commit
+        could write the rows of the block that raised."""
+        await sql_backend.execute(
+            "CREATE TABLE IF NOT EXISTS txn_fk_parent (id INTEGER PRIMARY KEY)"
+        )
+        await sql_backend.execute(
+            "CREATE TABLE IF NOT EXISTS txn_fk_child (id INTEGER PRIMARY KEY, parent_id INTEGER "
+            "REFERENCES txn_fk_parent(id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+        ph1, ph2 = _placeholder(sql_backend, 1), _placeholder(sql_backend, 2)
+        with pytest.raises(Exception):
+            async with sql_backend.transaction():
+                await sql_backend.execute(
+                    f"INSERT INTO txn_fk_child (id, parent_id) VALUES ({ph1}, {ph2})", 2, 77
+                )
+
+        await sql_backend.kv_write("testns", "after", b"1")
+        assert await sql_backend.kv_read("testns", "after") == b"1"
+        await sql_backend.execute(f"INSERT INTO txn_fk_parent (id) VALUES ({ph1})", 77)
+        assert await sql_backend.fetch("SELECT id FROM txn_fk_child") == []
+        await sql_backend.execute("DROP TABLE txn_fk_child")
+        await sql_backend.execute("DROP TABLE txn_fk_parent")
+
+    async def test_a_task_started_in_a_nested_block_joins_the_block_still_open(self, sql_backend):
+        """A nested block that ended left the task holding it inactive, so on
+        SQLite its write waited for the lock the outer block held, for good."""
+        await sql_backend.execute(
+            "CREATE TABLE IF NOT EXISTS txn_nested_tbl (id INTEGER PRIMARY KEY)"
+        )
+        ph = _placeholder(sql_backend, 1)
+        nested_done = asyncio.Event()
+
+        async def worker():
+            await nested_done.wait()
+            await sql_backend.execute(f"INSERT INTO txn_nested_tbl VALUES ({ph})", 1)
+
+        async with sql_backend.transaction():
+            async with sql_backend.transaction():
+                task = asyncio.create_task(worker())
+            nested_done.set()
+            await asyncio.wait_for(task, 5)
+        rows = await sql_backend.fetch("SELECT id FROM txn_nested_tbl")
+        assert [r["id"] for r in rows] == [1]
+        await sql_backend.execute("DROP TABLE txn_nested_tbl")
+
     async def test_rollback_on_exception(self, sql_backend):
         await sql_backend.execute(
             "CREATE TABLE IF NOT EXISTS txn_rollback_tbl (id INTEGER PRIMARY KEY)"
@@ -344,6 +411,99 @@ class TestRawSqlTransactions:
         rows = await sql_backend.fetch("SELECT who FROM txn_task_tbl")
         assert [r["who"] for r in rows] == ["b"]
         await sql_backend.execute("DROP TABLE txn_task_tbl")
+
+    async def test_a_task_spawned_inside_a_transaction_writes_on_its_own_after_it(
+        self, sql_backend
+    ):
+        # The child copies the parent's context, transaction marker included.
+        # On Postgres its write ran on the connection the transaction had
+        # already given back to the pool, and asyncpg refused it.
+        await sql_backend.execute("CREATE TABLE IF NOT EXISTS txn_child_tbl (x INTEGER)")
+        ph = _placeholder(sql_backend, 1)
+        ended = asyncio.Event()
+
+        async def child():
+            await ended.wait()
+            await sql_backend.execute(f"INSERT INTO txn_child_tbl VALUES ({ph})", 1)
+
+        async with sql_backend.transaction():
+            spawned = asyncio.create_task(child())
+        ended.set()
+        await asyncio.wait_for(spawned, 5)
+
+        rows = await sql_backend.fetch("SELECT x FROM txn_child_tbl")
+        assert [r["x"] for r in rows] == [1]
+        await sql_backend.execute("DROP TABLE txn_child_tbl")
+
+    async def test_a_task_spawned_inside_a_transaction_cannot_open_one_of_its_own(
+        self, sql_backend
+    ):
+        """A savepoint on another task's transaction commits with it. On
+        PostgreSQL the child's block opened one on the parent's connection, and
+        its exit after the parent's failed on a connection already given back
+        to the pool."""
+
+        async def child():
+            async with sql_backend.transaction():
+                pass
+
+        async with sql_backend.transaction():
+            with pytest.raises(RuntimeError, match="cannot open one of its own"):
+                await asyncio.wait_for(asyncio.create_task(child()), 5)
+        # Once the outer transaction has ended, a task opens its own.
+        await asyncio.wait_for(asyncio.create_task(child()), 5)
+
+    async def test_a_backend_that_defines_eq_opens_a_transaction(self, sql_backend):
+        """The transaction marker was keyed by the backend itself, so a backend
+        class defining ``__eq__``, which leaves it unhashable, raised TypeError
+        on its first transaction."""
+        sql_backend.__class__ = type(
+            "ComparableBackend", (type(sql_backend),), {"__eq__": lambda a, b: a is b}
+        )
+        assert type(sql_backend).__hash__ is None
+        await sql_backend.execute("CREATE TABLE IF NOT EXISTS txn_eq_tbl (x INTEGER)")
+        ph = _placeholder(sql_backend, 1)
+        async with sql_backend.transaction():
+            await sql_backend.execute(f"INSERT INTO txn_eq_tbl VALUES ({ph})", 1)
+        rows = await sql_backend.fetch("SELECT x FROM txn_eq_tbl")
+        assert [r["x"] for r in rows] == [1]
+        await sql_backend.execute("DROP TABLE txn_eq_tbl")
+
+    async def test_a_transaction_on_another_backend_leaves_this_ones_open(
+        self, sql_backend, tmp_path
+    ):
+        """Opening a second backend's transaction inside the first one's hid the
+        first one's: its raw SQL there committed on its own on PostgreSQL, past
+        the first one's rollback, and on SQLite waited forever on the lock the
+        first one's transaction held."""
+        if type(sql_backend).__name__ == "SQLiteBackend":
+            other = SQLiteBackend(str(tmp_path / "other.db"))
+        else:
+            other = PostgresBackend(sql_backend._dsn)
+        await other.initialize()
+        ph = _placeholder(sql_backend, 1)
+        try:
+            await sql_backend.execute("CREATE TABLE IF NOT EXISTS txn_first_tbl (who TEXT)")
+            await other.execute("CREATE TABLE IF NOT EXISTS txn_other_tbl (who TEXT)")
+
+            async def both():
+                async with sql_backend.transaction():
+                    await sql_backend.execute(f"INSERT INTO txn_first_tbl VALUES ({ph})", "a")
+                    async with other.transaction():
+                        await other.execute(f"INSERT INTO txn_other_tbl VALUES ({ph})", "b")
+                        await sql_backend.execute(f"INSERT INTO txn_first_tbl VALUES ({ph})", "c")
+                    raise RuntimeError("the first transaction rolls back")
+
+            with pytest.raises(RuntimeError, match="rolls back"):
+                await asyncio.wait_for(both(), 5)
+
+            assert await sql_backend.fetch("SELECT who FROM txn_first_tbl") == []
+            rows = await other.fetch("SELECT who FROM txn_other_tbl")
+            assert [r["who"] for r in rows] == ["b"]
+        finally:
+            await sql_backend.execute("DROP TABLE IF EXISTS txn_first_tbl")
+            await other.execute("DROP TABLE IF EXISTS txn_other_tbl")
+            await other.close()
 
     async def test_nested_transaction_savepoint_isolation(self, sql_backend):
         """Inner transaction failure rolls back to savepoint; outer

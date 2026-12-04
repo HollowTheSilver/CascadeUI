@@ -25,7 +25,7 @@
 
 - [ ] I have opened an issue or discussed this change before submitting
 - [ ] Tests added or updated for the changes
-- [ ] All tests pass (`pytest tests/ -v`)
+- [ ] All tests pass (`pytest tests/ -n auto --dist loadgroup`)
 - [ ] Code formatted (`black --check cascadeui/`, `isort --check cascadeui/`)
 - [ ] Documentation updated where applicable
 - [ ] API reference (`docs/api/`) updated if public surface (classes, methods, attributes) changed

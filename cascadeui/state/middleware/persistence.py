@@ -37,6 +37,8 @@ Design contracts:
 
 
 import asyncio
+import contextvars
+import functools
 import json
 import logging
 import signal
@@ -47,6 +49,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from ...persistence.manager import (
     _NON_PERSISTABLE_KWARGS,
     _validate_prune_unreachable_after_days,
+    _validate_restore_concurrency,
 )
 from ...persistence.protocols import PersistenceBackend
 from ...persistence.schema import (
@@ -54,9 +57,11 @@ from ...persistence.schema import (
     TABLE_APPLICATION_SLOTS,
     TABLE_PERSISTENT_VIEWS,
 )
+from ...utils.deprecation import refuse_removed
 from ...utils.hooks import await_maybe
-from ...utils.tasks import _bounded_wait
-from ..store import _ON_COMMIT
+from ...utils.overrides import check_private_names
+from ...utils.tasks import _bounded_wait, _destroyed
+from ..store import _ON_COMMIT, _WrittenInPlace
 from ..types import Action, StateData
 
 if TYPE_CHECKING:
@@ -70,9 +75,10 @@ logger = logging.getLogger(__name__)
 
 
 # Built-in actions with nothing to save: views and sessions rebuild from registry
-# rows, navigation is ephemeral, INSPECTOR_PURGED_STALE clears transient logs, and
-# the *_PRUNED actions report deletes already made. Left out: UNDO, REDO and
-# SCOPED_UPDATE change slots, and the persistent-view actions write the registry.
+# rows, navigation is ephemeral, INSPECTOR_PURGED_STALE clears transient logs, the
+# *_PRUNED actions report deletes already made, and APPLICATION_SLOTS_RELOADED
+# reports what another process wrote. Left out: UNDO, REDO and SCOPED_UPDATE change
+# slots, and the persistent-view actions write the registry.
 _BOOKKEEPING_ACTIONS = frozenset(
     {
         "SESSION_CREATED",
@@ -88,6 +94,7 @@ _BOOKKEEPING_ACTIONS = frozenset(
         "BATCH_COMPLETE",
         "INSPECTOR_PURGED_STALE",
         "APPLICATION_SLOTS_PRUNED",
+        "APPLICATION_SLOTS_RELOADED",
         "REGISTRY_PRUNED",
     }
 )
@@ -95,6 +102,10 @@ _BOOKKEEPING_ACTIONS = frozenset(
 
 # Flush tasks live on ``PersistenceMiddleware._tasks`` via ``_spawn``, not
 # ``TaskManager``: their debounce, retry, and cancel-on-close are local here.
+
+# How long a manager call waits for a namespace's writes while a persistence
+# hook holds them before the wait is logged as one that may never end.
+_HOOK_WAIT_WARN_SECONDS = 30.0
 
 
 _CONTAINERS = (dict, list, tuple)
@@ -158,6 +169,16 @@ def _key_coercion_note(value: Any, root: str) -> Optional[str]:
     )
 
 
+def _task_of_its_own(coro: Any) -> asyncio.Task:
+    """Start ``coro`` on a task that copies none of the caller's context.
+
+    A flush or a close started from a dispatch inside the caller's SQLite
+    ``transaction()`` would otherwise carry that block's marker, and the
+    backend would refuse its writes as the caller's own.
+    """
+    return contextvars.Context().run(asyncio.create_task, coro)
+
+
 async def _close_to_the_end(manager: "PersistenceManager") -> None:
     """Close ``manager`` even when the task running this is cancelled.
 
@@ -205,6 +226,10 @@ class _NamespaceState:
     # taken its snapshot, so it writes every change routed before it does.
     queued: Optional[asyncio.Task] = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The task flushing under ``write_lock``, which runs the persistence hooks.
+    writer: Optional[asyncio.Task] = None
+    # The persistence hook the writer is running, named when a wait outlasts it.
+    hook: Optional[str] = None
     retry_count: int = 0
     # When the pending retry of a failed write runs. A change before then
     # waits for it rather than writing to a backend that just failed.
@@ -218,6 +243,76 @@ class _NamespaceState:
     # The expires_at of each slot with a TTL, also the manager's record, which
     # the expiry sweep reads to drop expired slots from memory.
     expiry: dict[str, int] = field(default_factory=dict)
+
+    def refuse_own_writer(self, method: str) -> None:
+        """Raise when the running task flushes this namespace, as a persistence hook does.
+
+        ``write_lock`` is not reentrant, so a call from the hook that waits
+        for it would wait on the hook's own flush for good.
+        """
+        if self.writer is not None and self.writer is asyncio.current_task():
+            raise RuntimeError(
+                f"{method} was called from a persistence hook. The hook runs while "
+                f"the {self.name} writes wait on it, and {method} waits for those "
+                f"writes, so it would wait on itself.\n"
+                f"  Fix: start it from the hook with asyncio.create_task(...) and do "
+                f"not await the task: it runs once the hook returns."
+            )
+
+    def writes(self, method: str) -> "_WritesHeld":
+        """``async with`` this namespace's ``write_lock`` on behalf of ``method``.
+
+        Refused from the hook's own task (see :meth:`refuse_own_writer`). A hook
+        that awaits ``method`` through a task it started cannot be told apart
+        from one that only started it, so a wait that outlasts
+        ``_HOOK_WAIT_WARN_SECONDS`` while a hook runs is logged instead.
+        """
+        return _WritesHeld(self, method)
+
+    def _warn_slow_hook(self, method: str) -> None:
+        if self.hook is None:
+            return
+        logger.warning(
+            f"{method} has waited {_HOOK_WAIT_WARN_SECONDS:.0f}s for the {self.name} "
+            f"writes, which wait on the persistence hook {self.hook}. A hook that "
+            f"awaits {method}, or a task that calls it, waits on the call while the "
+            f"call waits on the hook, so neither finishes.\n"
+            f"  Fix: start the call from the hook with asyncio.create_task(...) and "
+            f"do not await the task."
+        )
+
+
+class _WritesHeld:
+    """``async with`` a namespace's write lock for a manager call (see ``_NamespaceState.writes``)."""
+
+    __slots__ = ("_ns", "_method", "_lock")
+
+    def __init__(self, ns: _NamespaceState, method: str) -> None:
+        self._ns = ns
+        self._method = method
+        self._lock: Optional[asyncio.Lock] = None
+
+    async def __aenter__(self) -> None:
+        ns = self._ns
+        ns.refuse_own_writer(self._method)
+        # The lock taken, not the attribute: a reopen replaces ``write_lock``.
+        lock = ns.write_lock
+        watchdog = None
+        if lock.locked():
+            watchdog = asyncio.get_running_loop().call_later(
+                _HOOK_WAIT_WARN_SECONDS, ns._warn_slow_hook, self._method
+            )
+        try:
+            await lock.acquire()
+        finally:
+            if _destroyed():
+                raise
+            if watchdog is not None:
+                watchdog.cancel()
+        self._lock = lock
+
+    async def __aexit__(self, *exc_info) -> None:
+        self._lock.release()
 
 
 # // ========================================( Middleware )======================================== // #
@@ -244,9 +339,9 @@ class PersistenceMiddleware:
     (``backend``, ``registry``, ``application``, ``bot``) are ignored.
     """
 
-    # Backoff curve for failed flushes: 1s, 2s, 4s, 8s, 16s, capped at
-    # 60s. MAX_RETRIES bounds the consecutive-failure count before the
-    # namespace logs CRITICAL and resets.
+    # A failed flush retries after a wait that doubles from 1s, capped at
+    # 60s. After MAX_RETRIES failures in a row the namespace logs CRITICAL
+    # and stops retrying until the next action; at 5 the waits are 1, 2, 4, 8s.
     _BACKOFF_BASE: float = 1.0
     _BACKOFF_CAP: float = 60.0
     MAX_RETRIES: int = 5
@@ -254,6 +349,22 @@ class PersistenceMiddleware:
     # change does not cancel a flush past its wait, so without a bound a
     # stalled write would hold every later one behind it.
     _WRITE_TIMEOUT: float = 30.0
+    # A repeat install hands its settings to the installed one (_adopt),
+    # which keeps the open backends and the data already restored.
+    _one_per_store = True
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        for old in ("flush_all", "close"):
+            refuse_removed(
+                cls,
+                old,
+                "4.0.0",
+                instead=f"the persistence manager's {old}() reaches the batched writes itself",
+                fix=f"call store.persistence_manager.{old}(), or override "
+                f"PersistenceManager.{old}().",
+            )
+        check_private_names(cls)
 
     def __init__(
         self,
@@ -265,7 +376,7 @@ class PersistenceMiddleware:
         bot: Any = None,
         migrators: Optional[dict] = None,
         restore_concurrency: int = 8,
-        prune_unreachable_after_days: Optional[int] = None,
+        prune_unreachable_after_days: Optional[float] = None,
     ) -> None:
         # Validated here as well as in the manager, so the kwargs path fails at
         # construction rather than at initialize(). With manager= this, like
@@ -273,17 +384,7 @@ class PersistenceMiddleware:
         if manager is None:
             _validate_prune_unreachable_after_days(prune_unreachable_after_days, bot)
 
-        # Validate the restore-concurrency knob at the construction site so
-        # a bad value fails here, not deep inside the reattach fan-out.
-        if (
-            not isinstance(restore_concurrency, int)
-            or isinstance(restore_concurrency, bool)
-            or restore_concurrency < 1
-        ):
-            raise ValueError(
-                "PersistenceMiddleware restore_concurrency= must be a positive int, "
-                f"got {restore_concurrency!r}."
-            )
+        _validate_restore_concurrency(restore_concurrency, "PersistenceMiddleware")
 
         # Registered during initialize(), before the migrations and the restore
         # read it, so a malformed map is refused here, at the construction site.
@@ -299,6 +400,38 @@ class PersistenceMiddleware:
                     f"PersistenceMiddleware migrators= has unknown keys {sorted(unknown)}; "
                     "expected 'schema' and/or 'kwargs'."
                 )
+            from ...persistence.migrations import (
+                _check_kwargs_step,
+                _check_migrator,
+                _check_schema_step,
+                get_schema_migrator,
+            )
+
+            for kind, name in (("schema", "table"), ("kwargs", "view_class_qualname")):
+                steps = migrators.get(kind) or {}
+                if not isinstance(steps, dict):
+                    raise TypeError(
+                        f"PersistenceMiddleware migrators[{kind!r}] must be a dict, "
+                        f"got {type(steps).__name__!r}."
+                    )
+                for key, fn in steps.items():
+                    if not (isinstance(key, tuple) and len(key) == 2):
+                        raise TypeError(
+                            f"PersistenceMiddleware migrators[{kind!r}] keys are "
+                            f"({name}, from_version) pairs, got {key!r}."
+                        )
+                    owner = f"PersistenceMiddleware migrators[{kind!r}] {key!r}"
+                    if kind != "schema":
+                        _check_kwargs_step(owner, *key)
+                        _check_migrator(owner, fn, "(kwargs)")
+                        continue
+                    _check_schema_step(owner, *key)
+                    _check_migrator(owner, fn, "(backend)")
+                    if get_schema_migrator(*key) not in (None, fn):
+                        raise ValueError(
+                            f"{owner}: a migrator is already registered for {key[0]} "
+                            f"v{key[1]}, so this one would never run."
+                        )
 
         # A non-Client bot would otherwise fail deep inside initialize(), long
         # after this call.
@@ -314,18 +447,9 @@ class PersistenceMiddleware:
         # ``manager=`` takes a pre-built manager; otherwise the config waits for
         # :meth:`initialize`, where the store is available.
         self._pending_config: Optional[dict[str, Any]]
+        self._initialized: bool
         if manager is not None:
-            self._manager = manager
-            self._store = manager._store
-            self._pending_config = None
-            # The caller is expected to have run a pre-built manager's pipeline,
-            # so :meth:`initialize` must not rehydrate over a live store.
-            self._initialized: bool = True
-            # initialize() short-circuits on this path, so the back-reference
-            # it normally sets has to be wired here or flush_all() and close()
-            # stay permanent no-ops for a pre-built manager.
-            manager._middleware = self
-            self._build_namespaces(manager)
+            self._use_manager(manager)
         else:
             self._manager = None  # type: ignore[assignment]
             self._store = None  # type: ignore[assignment]
@@ -360,6 +484,22 @@ class PersistenceMiddleware:
         # One future per wrapped bot close still running, resolved once
         # persistence has closed after it (see _close_with_bot).
         self._bot_closes: set = set()
+        # The tasks closing persistence after a bot's close, held until done.
+        self._bot_close_tasks: set[asyncio.Task] = set()
+
+    def _use_manager(self, manager: "PersistenceManager") -> None:
+        """Run on a pre-built ``manager=``, from the constructor or from :meth:`_adopt`."""
+        self._manager = manager
+        self._store = manager._store
+        self._pending_config = None
+        # The caller is expected to have run a pre-built manager's pipeline,
+        # so :meth:`initialize` must not rehydrate over a live store.
+        self._initialized = True
+        # initialize() short-circuits on this path, so the back-reference
+        # it normally sets has to be wired here or manager.flush_all() and
+        # manager.close() stay permanent no-ops for a pre-built manager.
+        manager._middleware = self
+        self._build_namespaces(manager)
 
     def _build_namespaces(self, manager: "PersistenceManager") -> None:
         """Construct the per-namespace routing state from a resolved manager.
@@ -412,6 +552,8 @@ class PersistenceMiddleware:
         7. Reattach persistent views and register dynamic items (when
            ``bot`` is available).
         """
+        # set_scoped() writes outside any dispatch, so no commit callback sees it.
+        store._route_writes_to(self._route_outside_dispatch)
         if self._initialized:
             # A manager= install ran its own pipeline, but the sweepers are
             # the middleware's to start.
@@ -431,17 +573,25 @@ class PersistenceMiddleware:
         # call them report a write that never happened.
         manager._middleware = self
         self._build_namespaces(manager)
-        # Before the backends open: a migration or rehydrate that raises leaves
-        # them open, and the bot's close is what shuts them.
+        # Before the backends open, so a close of the bot from then on closes them.
         self._close_with_bot()
 
         # Register any caller-supplied migrators into the module registries
         # before apply_migrations (schema) and rehydrate (kwargs) consume them.
         self._register_migrators(cfg.get("migrators"))
 
-        await manager.initialize_backends()
-        await manager.apply_migrations()
-        await manager.rehydrate()
+        try:
+            await manager.initialize_backends()
+            await manager.apply_migrations()
+            await manager.rehydrate()
+        except GeneratorExit:
+            raise
+        except BaseException:
+            # The store gets the manager only below, so nothing else could close
+            # what these opened, and an open SQLite connection's worker thread
+            # keeps the process from exiting. A retry builds a new manager.
+            await manager._close_backends()
+            raise
 
         bot = cfg.get("bot")
         # Restored views skip send() so they never trigger the lazy
@@ -470,34 +620,40 @@ class PersistenceMiddleware:
             # The reattach pass also registers every DynamicPersistentButton
             # subclass with the bot, so dispatch-time click routing needs no
             # separate wiring here.
-            await manager.reattach_persistent_views()
+            await manager._reattach_persistent_views()
         else:
-            # Warn loudly when the bot is absent but PersistentView
-            # subclasses are registered. Without a bot, those views
-            # will not be reattached on restart. Lazy import avoids
-            # a cycle with views/persistent.py.
+            # Named: the bot's own classes (importing the library registers its
+            # pattern bases) and every class a saved panel names, which covers a
+            # library class posted without a subclass. Lazy imports avoid a cycle.
             from ...components.base import _dynamic_button_classes
+            from ...utils.deprecation import _in_library
             from ...views.persistent import _persistent_view_classes
 
-            if _persistent_view_classes:
+            panels = {
+                name
+                for name, cls in _persistent_view_classes.items()
+                if not _in_library(cls.__module__)
+            } | {row["view_class"] for row in manager._registry_rows if row.get("view_class")}
+            if panels:
                 logger.warning(
-                    f"PersistenceMiddleware initialized without bot=, "
-                    f"but {len(_persistent_view_classes)} PersistentView "
-                    f"subclass(es) are registered "
-                    f"({', '.join(sorted(_persistent_view_classes))}). "
-                    "Without a bot, these views will NOT be reattached "
-                    "on restart. Pass the bot instance to enable "
-                    "reattachment."
+                    f"PersistenceMiddleware initialized without bot=, but "
+                    f"{len(panels)} persistent panel class(es) are registered or "
+                    f"have panels saved ({', '.join(sorted(panels))}). Without a bot, "
+                    "these panels will NOT be reattached on restart. Pass the bot "
+                    "instance to enable reattachment."
                 )
 
-            if _dynamic_button_classes:
+            buttons = sorted(
+                name
+                for name, cls in _dynamic_button_classes.items()
+                if not _in_library(cls.__module__)
+            )
+            if buttons:
                 logger.warning(
-                    f"PersistenceMiddleware initialized without bot=, "
-                    f"but {len(_dynamic_button_classes)} "
-                    f"DynamicPersistentButton subclass(es) are registered "
-                    f"({', '.join(sorted(_dynamic_button_classes))}). "
-                    "Without a bot, these buttons will NOT route clicks "
-                    "on restart. Pass the bot instance to enable "
+                    f"PersistenceMiddleware initialized without bot=, but "
+                    f"{len(buttons)} DynamicPersistentButton subclass(es) are registered "
+                    f"({', '.join(buttons)}). Without a bot, these buttons will NOT "
+                    "route clicks on restart. Pass the bot instance to enable "
                     "dispatch-time click routing."
                 )
 
@@ -582,6 +738,8 @@ class PersistenceMiddleware:
         except Exception as exc:
             logger.error(f"Changes held since SIGTERM were not written: {exc}", exc_info=True)
         finally:
+            if _destroyed():
+                raise
             signal.raise_signal(signal.SIGTERM)
 
     def _resolve_manager(self, store: Any, cfg: dict[str, Any]) -> "PersistenceManager":
@@ -611,7 +769,7 @@ class PersistenceMiddleware:
                     "PersistenceMiddleware with no backend configured "
                     "defaults to SQLiteBackend('cascadeui.db'), which "
                     "requires the optional 'aiosqlite' dependency. "
-                    "Install it with: pip install 'pycascadeui[sqlite]' "
+                    'Install it with: pip install "pycascadeui[sqlite]" '
                     "or pass an explicit backend= argument."
                 ) from exc
             backend = SQLiteBackend("cascadeui.db")
@@ -638,15 +796,17 @@ class PersistenceMiddleware:
 
         ``migrators`` is the validated dict from construction: optional
         ``"schema"`` and ``"kwargs"`` keys, each mapping a
-        ``(name, from_version)`` tuple to an async migrator callable. Schema
+        ``(name, from_version)`` tuple to a migrator, sync or async. Schema
         entries land in ``_MIGRATORS`` (keyed by ``(table, from_version)``,
         consumed by ``apply_migrations``); kwargs entries land in
         ``_KWARGS_MIGRATORS`` (keyed by ``(view_class_qualname,
         from_version)``, consumed during rehydrate).
 
-        Idempotent: a key already registered (via this path, the decorator,
-        or a prior construction) is skipped, so re-constructing the
-        middleware does not raise. New migrators still register.
+        Idempotent: a schema step or kwargs key already holding the same
+        migrator (via this path, the decorator, or a prior construction) is
+        skipped quietly, so re-constructing the middleware does not raise. A
+        kwargs key holding another migrator keeps it and logs a WARNING. New
+        migrators still register.
         """
         if not migrators:
             return
@@ -657,20 +817,19 @@ class PersistenceMiddleware:
             register_migrator,
         )
 
-        # Skip-if-present, so re-constructing the middleware never raises. A real
-        # collision (the library ships its own migrator) keeps the registered one
-        # and warns, where the decorator path raises.
+        # A schema step already holding this migrator is skipped, so re-constructing
+        # the middleware never raises; one holding another raises, as the decorator
+        # does (construction refuses it first). A kwargs key already holding this
+        # migrator is skipped the same way; one holding another keeps it and warns.
         for (table, from_version), fn in (migrators.get("schema") or {}).items():
-            if get_schema_migrator(table, from_version) is not None:
-                logger.warning(
-                    f"A schema migrator for {table} v{from_version} is already "
-                    f"registered; keeping it and ignoring the one passed via "
-                    f"migrators=. Rename the step or drop the duplicate."
-                )
+            if get_schema_migrator(table, from_version) is fn:
                 continue
             register_migrator(table, from_version)(fn)
         for (qualname, from_version), fn in (migrators.get("kwargs") or {}).items():
-            if get_kwargs_migrator(qualname, from_version) is not None:
+            registered = get_kwargs_migrator(qualname, from_version)
+            if registered is fn:
+                continue
+            if registered is not None:
                 logger.warning(
                     f"A kwargs migrator for {qualname} v{from_version} is already "
                     f"registered; keeping it and ignoring the one passed via "
@@ -706,17 +865,19 @@ class PersistenceMiddleware:
         # Queued at the commit, from exactly what the reducer changed: not another
         # dispatch's commit during the chain, not skipped by a later raise, and
         # nothing for an action no reducer ran.
-        def route(prior: StateData, committed: StateData) -> None:
-            self._route_commit(action, prior, committed)
+        def route(prior: StateData, committed: StateData, reduced: Action) -> None:
+            self._route_commit(reduced, prior, committed)
 
         on_commit.append(route)
         try:
             return await next_fn(action, state)
         finally:
+            if _destroyed():
+                raise
             on_commit.remove(route)
 
     def _route_commit(
-        self, action: Action, state_before: StateData, state_after: StateData
+        self, action: Action, state_before: Optional[StateData], state_after: StateData
     ) -> None:
         """Queue the writes the change from ``state_before`` to ``state_after`` calls for."""
         action_type = action["type"]
@@ -736,6 +897,17 @@ class PersistenceMiddleware:
             queued = self._route_application(state_before, state_after)
             if queued and self._closed:
                 self._warn_held(f"a change to {', '.join(repr(n) for n in sorted(queued))}")
+
+    def _route_outside_dispatch(self, prior: Any, committed: StateData) -> None:
+        """Queue the writes a change the store made outside a dispatch calls for.
+
+        ``prior`` is a :class:`_WrittenInPlace` for a write made in place on the
+        store's state (a view's ``seed_initial_state()``), which leaves no earlier
+        state to compare, only the names of the slots it held.
+        """
+        if not self._initialized or self._ns_registry is None:
+            return
+        self._route_commit({"type": "set_scoped()"}, prior, committed)
 
     # // ========================================( Routing )======================================== // #
 
@@ -809,13 +981,24 @@ class PersistenceMiddleware:
         self._logged_key_notes.add(note)
         return True
 
-    def _route_application(self, state_before: StateData, state_after: StateData) -> list:
+    def _route_application(self, state_before: Optional[StateData], state_after: StateData) -> list:
         """Queue the slot writes a change calls for; the names of the slots queued."""
         ns = self._ns_application
         if ns.backend is None:
             return []
 
-        changed = self._changed_persistent_slots(state_before, state_after)
+        if isinstance(state_before, _WrittenInPlace):
+            # Written in place: a slot keeps its identity, so every marked slot
+            # the state holds, or held before the write, is compared by its saved
+            # form. One it held neither before nor after (a reset emptied the
+            # store) was not removed by the write and keeps its row.
+            from ..slots import _PERSISTENT_SLOTS
+
+            app = state_after.get("application") or {}
+            held = state_before.held
+            changed = {name for name in _PERSISTENT_SLOTS if name in app or name in held}
+        else:
+            changed = self._changed_persistent_slots(state_before, state_after)
         if not changed:
             return []
 
@@ -924,7 +1107,7 @@ class PersistenceMiddleware:
         still reaches the inner coroutine -- see the module header for
         the reasoning.
         """
-        task = asyncio.create_task(coro)
+        task = _task_of_its_own(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
@@ -932,8 +1115,9 @@ class PersistenceMiddleware:
     async def _run_flush(self, ns: _NamespaceState, wait: float) -> None:
         """Sleep then flush. Cancellation during sleep is a no-op."""
         try:
-            if wait > 0:
-                await asyncio.sleep(wait)
+            # A zero wait still yields, so ns.task names this flush before the
+            # check below (an eager task factory runs the body inside create_task).
+            await asyncio.sleep(wait)
         except asyncio.CancelledError:
             return
 
@@ -952,7 +1136,17 @@ class PersistenceMiddleware:
         async with ns.write_lock:
             if ns.queued is current:
                 ns.queued = None
+            await self._flush_as_writer(ns)
+
+    async def _flush_as_writer(self, ns: _NamespaceState) -> None:
+        """``_flush``, with the running task recorded as the one holding ``write_lock``."""
+        ns.writer = asyncio.current_task()
+        try:
             await self._flush(ns)
+        finally:
+            if _destroyed():
+                raise
+            ns.writer = None
 
     async def _flush(self, ns: _NamespaceState) -> None:
         """Drain ``ns.dirty_rows`` and ``ns.deleted_keys`` to the backend."""
@@ -1028,7 +1222,7 @@ class PersistenceMiddleware:
         try:
             await _bounded_wait(write(), self._WRITE_TIMEOUT)
         except asyncio.CancelledError:
-            # A cancel bypasses the retry path below, and ``flush_all`` cancels
+            # A cancel bypasses the retry path below, and ``_flush_all`` cancels
             # in-flight flushes before its final drain, so the drained batch goes
             # back for the next flush instead of being lost at shutdown.
             requeue()
@@ -1045,7 +1239,7 @@ class PersistenceMiddleware:
             # Re-enqueue before the hook, so a cancel landing in it cannot
             # drop the rows this flush took out of the buffer.
             requeue()
-            await self._fire_hook("on_error", ns.name, exc)
+            await self._fire_hook("on_error", ns.name, exc, ns=ns)
 
             # The final flush of a close: a retry would run against the
             # backend the close is about to shut. The rows wait for a reopen.
@@ -1057,7 +1251,7 @@ class PersistenceMiddleware:
                     f"Persistence namespace {ns.name!r} failed "
                     f"{self.MAX_RETRIES} consecutive flushes; pausing "
                     "retries. Dirty rows remain in memory and will flush "
-                    "on the next dispatch."
+                    "on the next change to a saved slot or row."
                 )
                 ns.retry_count = 0
                 return
@@ -1078,7 +1272,7 @@ class PersistenceMiddleware:
         # A flush queued behind the failed one can land while the retry still
         # sleeps; changes after it no longer wait for that retry.
         ns.retry_at = None
-        await self._fire_hook("on_flush", ns.name, len(rows), len(deletes))
+        await self._fire_hook("on_flush", ns.name, len(rows), len(deletes), ns=ns)
 
     # // ========================================( Helpers )======================================== // #
 
@@ -1180,12 +1374,13 @@ class PersistenceMiddleware:
             "first_unreachable_at": None,
         }
 
-    async def _fire_hook(self, hook_name: str, *args) -> None:
+    async def _fire_hook(self, hook_name: str, *args, ns: Optional[_NamespaceState] = None) -> None:
         """Dispatch a persistence observability hook registered on the manager.
 
         Hooks are stored as ``manager._hooks[hook_name] = [callbacks]``.
         Errors inside a hook are logged and swallowed so one misbehaving
-        observer cannot break the flush pipeline.
+        observer cannot break the flush pipeline. ``ns`` records the hook
+        running, which a manager call waiting on its writes names.
         """
         hooks: Optional[dict] = getattr(self._manager, "_hooks", None)
         if not hooks:
@@ -1193,23 +1388,33 @@ class PersistenceMiddleware:
         # A snapshot: a hook registered during this call first runs on the
         # next one, and one that registers itself each time cannot loop here.
         for callback in list(hooks.get(hook_name, ())):
+            if ns is not None:
+                named = getattr(callback, "__qualname__", None) or type(callback).__qualname__
+                ns.hook = f"{named!r} ({hook_name})"
             try:
                 # isawaitable, not iscoroutine: a hook returning a Future
-                # or any awaitable object is still work to wait on, and the
-                # narrow check silently dropped it on the floor.
+                # or any awaitable object is still work to wait on, which
+                # an iscoroutine check would drop silently.
                 await await_maybe(callback(*args))
             except Exception as exc:
                 logger.error(f"Persistence hook {hook_name!r} raised: {exc}")
+            finally:
+                if _destroyed():
+                    raise
+                if ns is not None:
+                    ns.hook = None
 
     # // ========================================( Shutdown )======================================== // #
 
-    async def flush_all(self) -> None:
+    async def _flush_all(self, *, closing: bool = False) -> None:
         """Cancel pending tasks and flush every namespace synchronously.
 
-        Called by :meth:`~cascadeui.persistence.manager.PersistenceManager.close`,
-        which runs when the bot closes or when the caller closes persistence.
-        Each namespace flushes under its write lock so no partial writes slip
-        past ``close``.
+        Called by :meth:`~cascadeui.persistence.manager.PersistenceManager.flush_all`
+        and, through :meth:`_flush_for_close`, by
+        :meth:`~cascadeui.persistence.manager.PersistenceManager.close`, which
+        runs when the bot closes or when the caller closes persistence. Each
+        namespace flushes under its write lock so no partial writes slip past
+        the close.
 
         Cancelled tasks are gathered with exceptions suppressed so
         cancellation unwinds fully before backend close. Because the
@@ -1217,24 +1422,34 @@ class PersistenceMiddleware:
         own driver closes the coroutine on cancel -- no orphaned
         "coroutine was never awaited" warnings at shutdown.
         """
-        to_cancel = [t for t in self._tasks if not t.done()]
+        namespaces = (self._ns_registry, self._ns_application)
+        # A flush already writing is left to finish, with the hooks it runs. A
+        # close cuts it: a hook can hold the writes for good, and a close ends.
+        writing = {ns.writer for ns in namespaces if ns is not None}
+        to_cancel = [t for t in self._tasks if not t.done() and (closing or t not in writing)]
         for task in to_cancel:
             task.cancel()
         if to_cancel:
-            await asyncio.gather(*to_cancel, return_exceptions=True)
+            # Not gather: it cancels the tasks it waits for when its caller is
+            # cancelled, so a cut flush that awaited this call through its hook
+            # would cancel it back, round the loop until the stack ran out.
+            done, _ = await asyncio.wait(to_cancel)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
 
         # A namespace is None until :meth:`initialize` builds it, as on a
         # shutdown after a failed boot.
-        for ns in (self._ns_registry, self._ns_application):
+        for ns in namespaces:
             if ns is None:
                 continue
-            async with ns.write_lock:
-                await self._flush(ns)
+            async with ns.writes("close()" if closing else "flush_all()"):
+                await self._flush_as_writer(ns)
 
-    async def close(self) -> None:
+    async def _flush_for_close(self) -> None:
         """Stop scheduling writes, hold new changes for a reopen, and write what is batched."""
         self._closed = True
-        await self.flush_all()
+        await self._flush_all(closing=True)
 
     def _close_with_bot(self) -> None:
         """Close persistence when the bot closes.
@@ -1273,28 +1488,19 @@ class PersistenceMiddleware:
                     finished = True
                     return result
                 finally:
-                    # Before a reopen below restores the panels it leaves.
+                    if _destroyed():
+                        raise
+                    # Before a reopen restores the panels it leaves.
                     self._store._release_views_of(bot)
-                    try:
-                        if manager._bot is bot:
-                            await _close_to_the_end(manager)
-                    finally:
-                        self._bot_closes.discard(closing)
-                        closing.set_result(None)
-                    # A restart that began during this close skipped its reopen,
-                    # so it happens here. Not after a close cut off part way:
-                    # the program is ending, and SQLite would keep it alive.
-                    running = manager._bot
-                    if finished and running is not None and not running.is_closed():
-                        try:
-                            await self._reopen_with_bot(self._store)
-                        except Exception as exc:
-                            logger.error(
-                                f"Could not reopen persistence after {type(running).__name__} "
-                                f"restarted: {exc}. Changes are held until persistence "
-                                "reopens, and lost if the process exits first.",
-                                exc_info=True,
-                            )
+                    # On a task of its own, so a cancel of this call, or of a
+                    # persistence hook awaiting it, cannot cut it part way.
+                    after = _task_of_its_own(self._after_bot_close(bot, closing, finished))
+                    self._bot_close_tasks.add(after)
+                    after.add_done_callback(functools.partial(self._bot_close_done, closing))
+                    # A hook that closes the bot holds the writes the close
+                    # waits for, so its close goes on once the hook returns.
+                    if not self._writing_here():
+                        await asyncio.shield(after)
 
             close._cascadeui_closes = manager
             bot.close = close
@@ -1306,12 +1512,63 @@ class PersistenceMiddleware:
                 try:
                     return await connects(*args, **kwargs)
                 finally:
+                    if _destroyed():
+                        raise
                     closing = [f for f in self._bot_closes if not f.done()]
                     if closing:
                         await asyncio.shield(asyncio.gather(*closing))
 
             connect._cascadeui_connects = manager
             bot.connect = connect
+
+    async def _after_bot_close(self, bot, closing: asyncio.Future, finished: bool) -> None:
+        """Close persistence after ``bot`` closed, then reopen it for a restart begun meanwhile."""
+        manager = self._manager
+        try:
+            if manager._bot is bot:
+                await _close_to_the_end(manager)
+        finally:
+            if _destroyed():
+                raise
+            self._settle_bot_close(closing)
+        # A restart that began during this close skipped its reopen, so it
+        # happens here. Not after a close cut off part way: the program is
+        # ending, and SQLite would keep it alive.
+        running = manager._bot
+        if finished and running is not None and not running.is_closed():
+            try:
+                await self._reopen_with_bot(self._store)
+            except Exception as exc:
+                logger.error(
+                    f"Could not reopen persistence after {type(running).__name__} "
+                    f"restarted: {exc}. Changes are held until persistence "
+                    "reopens, and lost if the process exits first.",
+                    exc_info=True,
+                )
+
+    def _settle_bot_close(self, closing: asyncio.Future) -> None:
+        """Mark a bot's close done for persistence: a reopen and ``connect()`` wait for it."""
+        self._bot_closes.discard(closing)
+        if not closing.done():
+            closing.set_result(None)
+
+    def _bot_close_done(self, closing: asyncio.Future, task: asyncio.Task) -> None:
+        # Also reached for a task cancelled before it started, which ran nothing.
+        self._bot_close_tasks.discard(task)
+        self._settle_bot_close(closing)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error(
+                f"Persistence did not close with the bot: {task.exception()}",
+                exc_info=task.exception(),
+            )
+
+    def _writing_here(self) -> bool:
+        """Whether the running task flushes a namespace, as a persistence hook's does."""
+        current = asyncio.current_task()
+        return any(
+            ns is not None and ns.writer is current
+            for ns in (self._ns_registry, self._ns_application)
+        )
 
     def _close_on_sigterm(self) -> None:
         """Close the bot, and persistence with it, when the process gets SIGTERM.
@@ -1381,8 +1638,18 @@ class PersistenceMiddleware:
         a restart builds a new one. A restart that builds a new bot object as
         well passes that bot here, so persistence closes with it, and its
         message deletions reach the views.
+
+        An instance whose start never finished takes every setting of the
+        replacement instead, so a retry after a failed start (another backend,
+        other migrators) starts from what the retry passed.
         """
-        if self._manager is None:
+        if not self._initialized:
+            # Kept, not swapped out: the failed start already wrapped the
+            # bot's close and the store's outside writes around this instance.
+            if replacement._pending_config is None:
+                self._use_manager(replacement._manager)
+            else:
+                self._pending_config = replacement._pending_config
             return
         if replacement._manager is not None:
             bot = replacement._manager._bot

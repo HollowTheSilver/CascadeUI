@@ -5,13 +5,18 @@
 
 import asyncio
 import time
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from discord.ui import ActionRow, Container, LayoutView, TextDisplay
 from helpers import RenderableLayoutView
 from helpers import make_interaction as _make_interaction
+from helpers import real_member
 
+from cascadeui import StateStore
 from cascadeui.devtools import DevToolsCog, InspectorView
+from cascadeui.state.actions import ActionCreators
 from cascadeui.state.singleton import get_store
 from cascadeui.views.patterns import TabLayoutView
 
@@ -197,6 +202,24 @@ class TestInspectorFiltering:
         assert view._torn_down() and other._torn_down()
         assert not inspector._torn_down()
 
+    async def test_exit_all_on_a_scoped_inspector_closes_only_its_servers_views(self):
+        """It closed every live view the bot had, other servers' and other inspectors' included."""
+        here = RenderableLayoutView(interaction=_make_interaction(guild_id=200))
+        await here.send()
+        there = RenderableLayoutView(interaction=_make_interaction(user_id=101, guild_id=300))
+        await there.send()
+        elsewhere = InspectorView(
+            interaction=_make_interaction(user_id=102, guild_id=300), scope_guild_id=300
+        )
+        await elsewhere.send()
+        inspector = InspectorView(interaction=_make_interaction(guild_id=200), scope_guild_id=200)
+        inspector._refresh_tabs = AsyncMock()
+
+        await inspector._exit_all_views(_make_interaction(guild_id=200))
+
+        assert here._torn_down()
+        assert not there._torn_down() and not elsewhere._torn_down()
+
     async def test_clear_selected_session_closes_its_live_views(self):
         view, inspector = await self._live_view_and_inspector()
         inspector._selected_session_id = view.session_id
@@ -204,6 +227,36 @@ class TestInspectorFiltering:
         await inspector._clear_selected_session(_make_interaction())
 
         assert view._torn_down()
+
+    @staticmethod
+    def _option_naming(items, text):
+        select = next(row.children[0] for row in items if isinstance(row, ActionRow))
+        return next(o.value for o in select.options if text in o.label)
+
+    @pytest.mark.parametrize("tab", ["views", "sessions"])
+    async def test_a_pick_made_before_the_list_changed_selects_the_one_it_named(self, tab):
+        # The option values were positions, so a pick sent as a view closed
+        # selected whichever view or session had moved into its place.
+        first, inspector = await self._live_view_and_inspector()
+        second = RenderableLayoutView(interaction=_make_interaction(user_id=101))
+        third = RenderableLayoutView(interaction=_make_interaction(user_id=102))
+        await second.send()
+        await third.send()
+        build = inspector.build_views if tab == "views" else inspector.build_sessions
+        picked = second.id if tab == "views" else second.session_id
+        # A view's label shows the start of its id; a session's, the whole id.
+        value = self._option_naming(await build(), picked[:8] if tab == "views" else picked)
+
+        await first.exit()
+        await build()
+        interaction = _make_interaction()
+        interaction.data = {"values": [value]}
+        if tab == "views":
+            await inspector._on_view_selected(interaction)
+            assert inspector._selected_view_id == picked
+        else:
+            await inspector._on_session_selected(interaction)
+            assert inspector._selected_session_id == picked
 
 
 class TestInspectorGuildScope:
@@ -243,6 +296,22 @@ class TestInspectorGuildScope:
         filtered = view._filtered_views()
         assert "other_inspector" not in filtered
         assert "v_real" in filtered
+
+    def test_a_guild_scopes_as_its_id(self):
+        """A Guild compared unequal to every row's int id, so both tabs were empty."""
+        _, guild = real_member(1, guild_id=100)
+        view = InspectorView(interaction=_make_interaction(), scope_guild_id=guild)
+        store = get_store()
+        store.state["views"] = {
+            "v_here": {"id": "v_here", "type": "CounterView", "guild_id": 100},
+            "v_other": {"id": "v_other", "type": "CounterView", "guild_id": 200},
+        }
+        store.state["sessions"] = {
+            "s_here": {"id": "s_here", "guild_id": 100, "members": ["a"]},
+            "s_other": {"id": "s_other", "guild_id": 200, "members": ["b"]},
+        }
+        assert set(view._filtered_views()) == {"v_here"}
+        assert set(view._filtered_sessions()) == {"s_here"}
 
     def test_filtered_sessions_scopes_to_guild(self):
         view = InspectorView(interaction=_make_interaction(), scope_guild_id=100)
@@ -375,6 +444,16 @@ class TestSessionsTab:
         containers = [c for c in result if isinstance(c, Container)]
         assert len(containers) >= 1
 
+    async def test_a_run_script_session_id_is_shown_as_written(self):
+        """A view defined in the bot's run script has a __main__ session id, which showed as an underlined "main"."""
+        view = InspectorView(interaction=_make_interaction())
+        get_store().state["sessions"] = {
+            "__main__.Panel:user_1:ab": {"members": ["v1"], "shared_data": {"__draft__": 1}},
+        }
+        text = _texts(await view.build_sessions())
+        assert r"**\_\_main\_\_.Panel:user\_1:ab**" in text
+        assert r"Shared Keys: \_\_draft\_\_" in text
+
 
 class TestHistoryTab:
     """History tab shows an alert when empty and action cards when populated."""
@@ -400,6 +479,57 @@ class TestHistoryTab:
         containers = [c for c in result if isinstance(c, Container)]
         assert len(containers) >= 1
 
+    async def test_an_action_with_no_source_shows_a_dash(self):
+        """It showed the word None."""
+        view = InspectorView(interaction=_make_interaction())
+        get_store().history = [
+            {"type": "SESSION_CREATED", "source": None, "timestamp": "2026-03-30T12:00:00"},
+        ]
+        text = _texts(await view.build_history())
+        assert r"**SESSION\_CREATED** from `-`" in text
+        assert "None" not in text
+
+    async def test_the_inspectors_own_registration_is_left_out(self):
+        """Its SESSION_CREATED and VIEW_CREATED carry no source, so they topped its own History."""
+        panel = RenderableLayoutView(interaction=_make_interaction())
+        await panel.send()
+        inspector = InspectorView(interaction=_make_interaction(user_id=101))
+        await inspector.send()
+
+        def names(action, view):
+            payload = action.get("payload") or {}
+            return payload.get("view_id") == view.id or payload.get("session_id") == view.session_id
+
+        everything = get_store().history
+        assert any(names(a, inspector) and a["type"] == "VIEW_CREATED" for a in everything)
+        shown = inspector._filtered_history()
+        assert not any(names(a, inspector) for a in shown)
+        assert {a["type"] for a in shown if names(a, panel)} >= {"SESSION_CREATED", "VIEW_CREATED"}
+        assert f"{len(shown)} action(s) in buffer" in _texts(await inspector.build_history())
+
+    async def test_an_action_type_is_shown_as_written(self):
+        """An action named __RESET__ showed as an underlined RESET."""
+        view = InspectorView(interaction=_make_interaction())
+        get_store().history = [
+            {"type": "__RESET__", "source": None, "timestamp": "2026-03-30T12:00:00"}
+        ]
+        assert r"**\_\_RESET\_\_**" in _texts(await view.build_history())
+
+
+class TestViewRegistryCardScope:
+    """The registry card counts every guild, which a guild-scoped inspector says."""
+
+    async def test_a_guild_scoped_inspector_labels_the_card(self):
+        get_store().state["views"] = {"v1": {"id": "v1", "type": "Panel", "guild_id": 200}}
+        scoped = InspectorView(interaction=_make_interaction(), scope_guild_id=200)
+        assert "## View Registry (all guilds)" in _texts(await scoped.build_views())
+
+    async def test_a_global_inspector_keeps_the_plain_title(self):
+        get_store().state["views"] = {"v1": {"id": "v1", "type": "Panel", "guild_id": 200}}
+        everywhere = InspectorView(interaction=_make_interaction())
+        text = _texts(await everywhere.build_views())
+        assert "## View Registry" in text and "(all guilds)" not in text
+
 
 class TestConfigTab:
     """Config tab shows reducer, middleware, and persistence cards."""
@@ -419,6 +549,127 @@ class TestConfigTab:
         result = await view.build_config()
         assert isinstance(result[-1], ActionRow)
 
+    async def test_the_persistence_card_names_each_namespace(self):
+        """It printed the table each namespace saves to as its name."""
+        from cascadeui import InMemoryBackend, PersistenceMiddleware, setup_middleware
+
+        await setup_middleware(PersistenceMiddleware(backend=InMemoryBackend()))
+        manager = get_store().persistence_manager
+        try:
+            text = _texts(await InspectorView(interaction=_make_interaction()).build_config())
+        finally:
+            await manager.close()
+        assert "**Registry:** InMemoryBackend" in text
+        assert "**Application:** InMemoryBackend" in text
+        assert "cascadeui_" not in text.lower()
+
+
+def _texts(items):
+    """Every piece of text the items show, joined, walking nested children."""
+    out = []
+
+    def walk(item):
+        content = getattr(item, "content", None)
+        if isinstance(content, str):
+            out.append(content)
+        for child in getattr(item, "children", None) or []:
+            walk(child)
+        accessory = getattr(item, "accessory", None)
+        if accessory is not None:
+            walk(accessory)
+
+    for item in items:
+        walk(item)
+    return "\n".join(out)
+
+
+class TestPerformanceTab:
+    """The tab and the export show the bot's records and leave out the inspector's own."""
+
+    @pytest.fixture
+    def store(self):
+        store = get_store()
+        yield store
+        store.disable_perf()
+        store.clear_perf()
+
+    async def _sent(self, cls, user_id):
+        view = cls(interaction=_make_interaction(user_id=user_id))
+        await view.send()
+        return view
+
+    async def _click(self, view):
+        payload = ActionCreators.component_interaction(
+            component_id="button", view_id=view.id, user_id=view.user_id, value=True
+        )
+        await view.dispatch("COMPONENT_INTERACTION", payload)
+
+    async def test_a_click_on_the_bots_view_is_profiled_and_the_inspectors_is_not(self, store):
+        """Every view's click record was left out, so a bot's buttons never showed."""
+        inspector = await self._sent(InspectorView, 9)
+        panel = await self._sent(RenderableLayoutView, 1)
+        store.enable_perf()
+        await self._click(panel)
+        await self._click(inspector)
+        await store._flush_notifications()
+
+        dispatches, _, _ = inspector._own_samples()
+        assert [s["source"] for s in dispatches] == [panel.id]
+        text = _texts(await inspector.build_performance())
+        assert r"**COMPONENT\_INTERACTION**" in text
+
+    async def test_the_export_holds_what_the_tab_holds(self, store):
+        inspector = await self._sent(InspectorView, 9)
+        panel = await self._sent(RenderableLayoutView, 1)
+        store.enable_perf()
+        await self._click(panel)
+        await self._click(inspector)
+        await store._flush_notifications()
+
+        interaction = _make_interaction(user_id=9)
+        await inspector._perf_export(interaction)
+        file = interaction.response.send_message.call_args.kwargs["file"]
+        report = file.fp.getvalue().decode("utf-8")
+        assert f'"source": "{panel.id}"' in report
+        assert f'"source": "{inspector.id}"' not in report
+        # The tab shows Discord timestamps; the file's tables say their times are UTC.
+        assert "| # | time (UTC) | action |" in report and "| time |" not in report
+
+    async def test_a_view_subscriber_is_named_by_its_class(self, store):
+        """It was named by its view id, which nothing on screen shows."""
+
+        class FleetPanel(RenderableLayoutView):
+            subscribed_actions = {"PROBE_PERF"}
+
+        inspector = await self._sent(InspectorView, 9)
+        fleet = await self._sent(FleetPanel, 1)
+        sender = await self._sent(RenderableLayoutView, 2)
+
+        async def heard(state, action):
+            return None
+
+        store.subscribe("score-feed", heard, action_filter={"PROBE_PERF"})
+        try:
+            store.enable_perf()
+            await sender.dispatch("PROBE_PERF", {})
+            await store._flush_notifications()
+            text = _texts(await inspector.build_performance())
+        finally:
+            store.unsubscribe("score-feed")
+        assert f"`FleetPanel {fleet.id[:8]}` n=1" in text
+        assert fleet.id not in text
+        assert "`score-feed` n=1" in text
+
+    async def test_the_dispatch_card_shows_the_hooks_phase(self, store):
+        """The page read hooks_ms off a card that had no row for it."""
+        inspector = await self._sent(InspectorView, 9)
+        panel = await self._sent(RenderableLayoutView, 1)
+        store.enable_perf()
+        await panel.dispatch("PROBE_PERF", {})
+        text = _texts(await inspector.build_performance())
+        assert "**Hooks:** min" in text
+        assert " / h:" in text
+
 
 # // ========================================( Pre-defer Discipline )======================================== // #
 
@@ -436,9 +687,32 @@ class TestInspectorPreDeferDiscipline:
     async def test_refresh_skips_predefer(self):
         view = self._view()
         interaction = _make_interaction()
-        await view._refresh(interaction)
+        await view._on_refresh_click(interaction)
         interaction.response.defer.assert_not_called()
         view._refresh_tabs.assert_awaited_once()
+
+    async def test_an_echo_of_the_inspector_message_runs_nothing(self):
+        """The Refresh button's callback was named ``_refresh``, the name
+        discord.py calls synchronously with the components of each edit of a
+        tracked message, so every echo on an open inspector built a coroutine
+        that was never awaited. The echo goes through discord.py's own
+        ``update_from_message`` here: a view store the library has wrapped
+        never passes it to a library view, whatever the callback is named."""
+        import gc
+        import warnings
+
+        from discord.ui.view import ViewStore
+
+        view = self._view()
+        store = ViewStore(MagicMock())
+        store._synced_message_views[1] = view
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            store.update_from_message(1, [])
+            gc.collect()
+
+        assert not [w for w in caught if "never awaited" in str(w.message)]
 
     async def test_clear_history_skips_predefer(self):
         view = self._view()
@@ -495,6 +769,11 @@ class TestTruncate:
         assert "... +" in result
         assert "more" in result
 
+    def test_names_are_escaped_after_the_cut(self):
+        """Escaping first would spend the length on backslashes and list fewer names."""
+        view = InspectorView(interaction=_make_interaction())
+        assert view._truncate(["A_B", "C_D", "E_F"], max_len=10) == r"A\_B, C\_D, ... +1 more"
+
 
 class TestFormatTimestamp:
     """_format_timestamp extracts time from ISO strings and handles N/A."""
@@ -513,6 +792,51 @@ class TestFormatTimestamp:
         assert view._format_timestamp("") == "N/A"
 
 
+class TestShownTimes:
+    """The tabs show times as Discord timestamps, so each viewer reads them in their own zone."""
+
+    async def test_history_shows_each_time_as_a_timestamp(self):
+        """It showed the UTC clock time, which a viewer elsewhere read as their own."""
+        view = InspectorView(interaction=_make_interaction())
+        get_store().history = [
+            {"type": "PING", "source": None, "timestamp": "2026-03-30T12:00:00+00:00"},
+            {"type": "PONG", "source": None, "timestamp": "2026-03-30T12:00:01"},
+            {"type": "ODD", "source": None, "timestamp": "late"},
+        ]
+        text = _texts(await view.build_history())
+        assert "<t:1774872000:T> **PING**" in text
+        assert "<t:1774872001:T> **PONG**" in text
+        assert "late **ODD**" in text
+
+    async def test_a_session_shows_when_it_was_created(self):
+        view = InspectorView(interaction=_make_interaction())
+        get_store().state["sessions"] = {
+            "Panel:user_1": {"members": ["v1"], "created_at": "2026-03-30T12:00:00+00:00"},
+            "Other:user_2": {"members": ["v2"]},
+        }
+        text = _texts(await view.build_sessions())
+        assert "Created: <t:1774872000:T>" in text
+        assert "Created: N/A" in text
+
+    async def test_a_recent_dispatch_shows_its_time(self):
+        store = get_store()
+        inspector = InspectorView(interaction=_make_interaction(user_id=9))
+        await inspector.send()
+        panel = RenderableLayoutView(interaction=_make_interaction(user_id=1))
+        await panel.send()
+        store.enable_perf()
+        try:
+            await panel.dispatch("PROBE_TIME", {})
+            await store._flush_notifications()
+            sample = inspector._own_samples()[0][-1]
+            moment = datetime.fromisoformat(sample["timestamp"])
+            text = _texts(await inspector.build_performance())
+        finally:
+            store.disable_perf()
+            store.clear_perf()
+        assert f"<t:{int(moment.timestamp())}:T> **PROBE\\_TIME**" in text
+
+
 # // ========================================( Computed Aggregations )======================================== // #
 
 
@@ -522,45 +846,77 @@ class TestComputedAggregations:
     def test_module_exports_aggregation_functions(self):
         # All four decorated functions survive @computed and remain importable.
         from cascadeui.devtools import (
-            application_keys,
-            state_size_bytes,
-            total_sessions,
-            total_views,
+            cascadeui_application_keys,
+            cascadeui_state_size_bytes,
+            cascadeui_total_sessions,
+            cascadeui_total_views,
         )
 
-        assert callable(total_views)
-        assert callable(total_sessions)
-        assert callable(application_keys)
-        assert callable(state_size_bytes)
+        assert callable(cascadeui_total_views)
+        assert callable(cascadeui_total_sessions)
+        assert callable(cascadeui_application_keys)
+        assert callable(cascadeui_state_size_bytes)
 
     def test_total_views_reflects_state(self):
         store = get_store()
         store.state["views"] = {"a": {}, "b": {}, "c": {}}
-        assert store.computed["total_views"] == 3
+        assert store.computed["cascadeui_total_views"] == 3
 
     def test_total_sessions_reflects_state(self):
         store = get_store()
         store.state["sessions"] = {"s1": {}, "s2": {}}
-        assert store.computed["total_sessions"] == 2
+        assert store.computed["cascadeui_total_sessions"] == 2
 
     def test_application_keys_reflects_state(self):
         store = get_store()
         store.state["application"] = {"theme": "dark", "count": 3, "name": "Ada"}
-        keys = store.computed["application_keys"]
+        keys = store.computed["cascadeui_application_keys"]
         assert isinstance(keys, list)
         assert set(keys) == {"theme", "count", "name"}
 
     def test_state_size_bytes_positive_for_nonempty_state(self):
         store = get_store()
         store.state["application"] = {"note": "hello"}
-        assert store.computed["state_size_bytes"] > 0
+        assert store.computed["cascadeui_state_size_bytes"] > 0
+
+    @pytest.mark.parametrize("kind", ["tuple", "session-data"])
+    def test_state_size_bytes_reads_a_key_json_refuses(self, kind):
+        """An undo step files session data under a _SessionData and a slot can be
+        keyed by a tuple; json.dumps refused either key, so the inspector's
+        Overview raised and would not open."""
+        from cascadeui.state.middleware.undo import _SessionData
+
+        key = ("p1", "p2") if kind == "tuple" else _SessionData("s1")
+        store = get_store()
+        store.state["application"] = {"matches": {key: {"n": 1}}}
+        assert store.computed["cascadeui_state_size_bytes"] > 0
+
+    async def test_flush_reports_the_size_of_a_state_json_refuses_a_key_of(self):
+        """/cascadeui flush measured the state the same way and raised after
+        its write had landed."""
+        store = get_store()
+        store.state["application"] = {"matches": {("p1", "p2"): {"n": 1}}}
+        manager = MagicMock()
+        manager.flush_all = AsyncMock()
+        store.persistence_manager = manager
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+        ctx.defer = AsyncMock()
+        cog = DevToolsCog(bot=MagicMock())
+        try:
+            await cog.flush.callback(cog, ctx)
+        finally:
+            del store.persistence_manager
+
+        manager.flush_all.assert_awaited_once()
+        assert "State flushed to disk" in ctx.send.call_args[0][0]
 
     def test_selector_caches_until_input_changes(self):
         store = get_store()
         store.state["views"] = {"x": {}, "y": {}}
-        first = store.computed["total_views"]
+        first = store.computed["cascadeui_total_views"]
         # Second read with no state change returns the cached value.
-        second = store.computed["total_views"]
+        second = store.computed["cascadeui_total_views"]
         assert first == second == 2
 
     def test_inspector_overview_consumes_computed_totals(self):
@@ -573,7 +929,7 @@ class TestComputedAggregations:
             "ext_1": {"id": "ext_1", "type": "CounterView"},
             "ext_2": {"id": "ext_2", "type": "CounterView"},
         }
-        assert store.computed["total_views"] - 1 == 2
+        assert store.computed["cascadeui_total_views"] - 1 == 2
 
 
 # // ========================================( Selector + Subscriptions )======================================== // #
@@ -734,10 +1090,10 @@ class TestPurgeStaleReducerNullPath:
         store.state["modals"] = {"m1": {"data": "x"}}
 
         await store.dispatch("INSPECTOR_PURGED_STALE", {"inspector_id": None})
-        # ``components`` is canonical state shape and is emptied rather than
-        # removed; ``modals`` is on-demand, so it is dropped outright.
+        # Both are keys _build_initial_state establishes, so each is emptied
+        # rather than removed.
         assert store.state["components"] == {}
-        assert "modals" not in store.state
+        assert store.state["modals"] == {}
 
     async def test_missing_inspector_id_key_is_noop(self):
         store = get_store()
@@ -1151,18 +1507,52 @@ class TestDevToolsCogRegistryCommands:
         ctx.defer = AsyncMock()
         return ctx
 
-    async def test_persistent_lists_registered_classes(self):
-        from cascadeui.views.persistent import _persistent_view_classes
+    async def test_persistent_lists_the_bots_classes_and_counts_the_librarys(self, monkeypatch):
+        """The library's four persistent bases were listed on every bot as its own."""
+        from cascadeui.views import persistent
+
+        ticket = type("TicketPanel", (), {"__module__": "bot.cogs.tickets"})
+        # Only the library's entries: other test modules register their own classes.
+        registry = {
+            key: cls
+            for key, cls in persistent._persistent_view_classes.items()
+            if cls.__module__.startswith("cascadeui.")
+        }
+        library = len(registry)
+        assert library
+        registry["bot.cogs.tickets.TicketPanel"] = ticket
+        monkeypatch.setattr(persistent, "_persistent_view_classes", registry)
 
         cog = DevToolsCog(bot=MagicMock())
         ctx = self._make_ctx()
         await cog.list_persistent.callback(cog, ctx)
 
         sent = ctx.send.call_args[0][0]
-        if _persistent_view_classes:
-            assert str(len(_persistent_view_classes)) in sent
-        else:
-            assert "No persistent view classes" in sent
+        assert sent.splitlines() == [
+            "**1 persistent class(es)**",
+            "`TicketPanel` -- bot.cogs.tickets.TicketPanel",
+            f"*and {library} library class(es)*",
+        ]
+
+    async def test_persistent_with_only_the_librarys_classes(self, monkeypatch):
+        from cascadeui.views import persistent
+
+        registry = {
+            key: cls
+            for key, cls in persistent._persistent_view_classes.items()
+            if cls.__module__.startswith("cascadeui.")
+        }
+        monkeypatch.setattr(persistent, "_persistent_view_classes", registry)
+
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        await cog.list_persistent.callback(cog, ctx)
+
+        sent = ctx.send.call_args[0][0]
+        assert sent.splitlines() == [
+            "No persistent view classes registered by this bot.",
+            f"*and {len(registry)} library class(es)*",
+        ]
 
     async def test_unreachable_reports_no_backlog(self):
         cog = DevToolsCog(bot=MagicMock())
@@ -1231,6 +1621,21 @@ class TestDevToolsCogRegistryCommands:
 
         assert "must be an int" in ctx.send.call_args[0][0]
 
+    async def test_unreachable_answers_when_the_backend_fails(self):
+        """A backend error reading the registry escaped the command after its
+        defer, so the invoking user's interaction was never answered."""
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        manager = MagicMock()
+        manager.prune_unreachable = AsyncMock(side_effect=OSError("database is locked"))
+        get_store().persistence_manager = manager
+        try:
+            await cog.unreachable.callback(cog, ctx, prune_older_than_days=30)
+        finally:
+            del get_store().persistence_manager
+
+        assert "database is locked" in ctx.send.call_args[0][0]
+
     async def test_unreachable_without_persistence_configured(self):
         cog = DevToolsCog(bot=MagicMock())
         ctx = self._make_ctx()
@@ -1254,13 +1659,16 @@ class TestDevToolsCogRegistryCommands:
         assert "empty" in sent or "not a scoped" in sent
 
     async def test_scoped_groups_keys_by_scope_kind(self):
+        """Keys come from scope_key(): a fixture that wrote its own user_guild
+        key matched the command's guess at the shape and hid a miscount."""
         store = get_store()
+        key = StateStore.scope_key
         store.state["application"]["devtool_test_slot"] = {
-            "user:1": {"a": 1},
-            "user:2": {"a": 2},
-            "guild:10": {"b": 3},
-            "user:1:guild:10": {"c": 4},
-            "global": {"d": 5},
+            key("user", user_id=1): {"a": 1},
+            key("user", user_id=2): {"a": 2},
+            key("guild", guild_id=10): {"b": 3},
+            key("user_guild", user_id=1, guild_id=10): {"c": 4},
+            key("global"): {"d": 5},
             "weird_key": {"e": 6},
         }
 
@@ -1276,6 +1684,21 @@ class TestDevToolsCogRegistryCommands:
         assert "`other`: 1" in sent
 
         store.state["application"].pop("devtool_test_slot", None)
+
+    async def test_scoped_counts_a_slot_keyed_by_ints_as_other(self):
+        """A slot keyed by guild id ints, as the guild-keyed examples key
+        theirs, raised AttributeError where the docstring promised `other`."""
+        store = get_store()
+        store.state["application"]["devtool_test_slot"] = {123: {"a": 1}, 456: {"a": 2}}
+
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        try:
+            await cog.list_scoped.callback(cog, ctx, slot_name="devtool_test_slot")
+        finally:
+            store.state["application"].pop("devtool_test_slot", None)
+
+        assert "`other`: 2" in ctx.send.call_args[0][0]
 
     async def test_computed_lists_registrations(self):
         store = get_store()
@@ -1338,6 +1761,32 @@ class TestDevToolsCogRegistryCommands:
         assert "`Mw2`" in sent
         assert sent.index("Mw1") < sent.index("Mw2")
 
+        store._middleware.clear()
+
+    async def test_a_function_middleware_is_listed_by_its_name(self):
+        """It was listed as `function`, while the Config tab named it."""
+        import functools
+
+        store = get_store()
+        store._middleware.clear()
+
+        async def tally(action, state, next_fn):
+            return await next_fn(action, state)
+
+        async def audit(action, state, next_fn, *, channel):
+            return await next_fn(action, state)
+
+        store._middleware.append(tally)
+        store._middleware.append(functools.partial(audit, channel="log"))
+
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        await cog.list_middleware.callback(cog, ctx)
+        sent = ctx.send.call_args[0][0]
+        assert "1. `tally`" in sent and "2. `audit`" in sent
+
+        view = InspectorView(interaction=_make_interaction())
+        assert "**Middleware:** tally, audit" in _texts(await view.build_config())
         store._middleware.clear()
 
     async def test_middleware_empty_reports_none(self):
@@ -1476,5 +1925,51 @@ class TestDevToolsCogDiagnosticCommands:
 
         sent = ctx.send.call_args[0][0]
         assert "all actions" in sent
-        assert "2 action(s)" in sent
+        assert "`sub_with_filter` -- A, B" in sent
         store.subscribers.clear()
+
+    async def test_a_filter_names_its_actions_so_a_reader_can_find_one(self):
+        """It printed a count, which cannot say whether a view hears the action
+        a reader is chasing. Names are escaped, and a long filter is cut."""
+        store = get_store()
+        store.subscribers.clear()
+        many = {f"SCORE_CHANGED_{i:02}" for i in range(12)}
+        for n in range(15):
+            store.subscribers[f"view_{n}"] = (lambda s: None, many, None)
+
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        await cog.list_subscribers.callback(cog, ctx)
+
+        sent = ctx.send.call_args[0][0]
+        assert "`view_0` -- SCORE\\_CHANGED\\_00, SCORE\\_CHANGED\\_01," in sent
+        assert "more" in sent
+        assert len(sent) <= 2000
+        store.subscribers.clear()
+
+    async def test_a_subscriber_with_an_empty_filter_hears_only_its_own_undo(self):
+        """A view's default filter is empty, and the listing said it heard every action."""
+        store = get_store()
+        store.subscribers.clear()
+        store.subscribers["quiet"] = (lambda s: None, frozenset(), None)
+
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        await cog.list_subscribers.callback(cog, ctx)
+
+        sent = ctx.send.call_args[0][0]
+        assert "`quiet` -- its own undo only" in sent
+        assert "all actions" not in sent
+        store.subscribers.clear()
+
+    async def test_history_shows_a_dash_for_an_action_with_no_source(self):
+        store = get_store()
+        store.history.clear()
+        store.history.append({"type": "SESSION_CREATED", "source": None})
+
+        cog = DevToolsCog(bot=MagicMock())
+        ctx = self._make_ctx()
+        await cog.show_history.callback(cog, ctx, limit=5)
+
+        assert "`SESSION_CREATED` src=`-`" in ctx.send.call_args[0][0]
+        store.history.clear()

@@ -7,7 +7,7 @@ one writes, without Windows file-locking surprises.
 
 Requires the ``aiosqlite`` extra::
 
-    pip install pycascadeui[sqlite]
+    pip install "pycascadeui[sqlite]"
 
 One physical database serves both namespaces plus the generic KV
 surface; shared table-name constants are the partitioning key. A single
@@ -28,7 +28,8 @@ from typing import Any, AsyncIterator, ClassVar, Optional
 
 import aiosqlite  # hard import -- backends/__init__.py catches ImportError
 
-from ...utils.tasks import _bounded_wait
+from ...utils.overrides import check_private_names
+from ...utils.tasks import _bounded_wait, _destroyed, _reset_var
 from ..protocols import Capability
 from ..schema import (
     ALL_DDL,
@@ -44,11 +45,15 @@ _CLOSE_WAIT_SECONDS: float = 5.0
 """How long ``close()`` lets a transaction, read, or write already running on
 the connection finish before closing it anyway."""
 
-_CURRENT_TXN: ContextVar[tuple] = ContextVar("cascadeui_sqlite_txn", default=(None, None))
-"""The backend and innermost transaction the current task is inside, so a
-transaction belongs to the task that opened it. A read or write from another
-task waits for the write lock instead of joining it, and so does one from a
-task spawned inside a transaction that has since ended."""
+_CURRENT_TXN: ContextVar[dict] = ContextVar("cascadeui_sqlite_txn", default={})
+"""The innermost transaction the current task is inside on each backend, so a
+transaction belongs to the task that opened it, and one backend's transaction
+leaves another's in place. A read or write from another task waits for the
+write lock instead of joining it, and so does one from a task spawned inside a
+transaction that has since ended. Never changed in place: entering a
+transaction sets a new mapping. Keyed by ``id(backend)``, so a backend need not
+be hashable; the transaction an entry holds keeps its backend alive, so the id
+is not reused while the entry exists."""
 
 
 # // ========================================( Helpers )======================================== // #
@@ -125,6 +130,10 @@ class SQLiteBackend:
 
     placeholder_style: ClassVar[str] = "qmark"
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
+
     def __init__(self, db_path: str = "cascadeui.db", *, table_prefix: str = "") -> None:
         self.db_path = db_path
         validate_table_prefix(table_prefix, "SQLiteBackend")
@@ -164,7 +173,7 @@ class SQLiteBackend:
         # the index DDL, a lock held past busy_timeout, a full disk).
         try:
             # WAL mode requires SQLite 3.7.0+. The PRAGMA returns the new
-            # journal mode as a string -- "wal" on success, the prior mode
+            # journal mode as a string: "wal" on success, the prior mode
             # if the engine could not switch. Fail loud rather than running
             # silently in DELETE mode with degraded concurrency.
             cursor = await conn.execute("PRAGMA journal_mode=WAL")
@@ -190,6 +199,8 @@ class SQLiteBackend:
             for stmt in ALL_DDL:
                 await conn.execute(apply_table_prefix(stmt, self.table_prefix))
             await conn.commit()
+        except GeneratorExit:
+            raise
         except BaseException:
             # BaseException so a cancelled initialize releases it too.
             try:
@@ -241,6 +252,8 @@ class SQLiteBackend:
             await conn.close()
             logger.debug(f"SQLiteBackend closed: {self.db_path}")
         finally:
+            if _destroyed():
+                raise
             if held:
                 lock.release()
 
@@ -259,10 +272,21 @@ class SQLiteBackend:
             )
         return self._conn
 
+    def _txn(self) -> Optional["_SQLiteTransaction"]:
+        """This task's open transaction on this backend, or ``None`` outside one.
+
+        A nested block that has ended hands a task started inside it to the
+        block around it, which may still be open.
+        """
+        txn = _CURRENT_TXN.get().get(id(self))
+        while txn is not None and not txn._active:
+            txn = txn._outer
+        return txn
+
     def _txn_conn(self) -> Optional[aiosqlite.Connection]:
         """The connection this task's open transaction runs on, or ``None`` outside one."""
-        backend, txn = _CURRENT_TXN.get()
-        if backend is not self or txn is None or not txn._active:
+        txn = self._txn()
+        if txn is None:
             return None
         if txn._conn is not self._conn:
             raise RuntimeError(
@@ -317,7 +341,10 @@ class SQLiteBackend:
         Inside this task's transaction the read runs on it and sees its own
         writes. Otherwise it waits for another task's open transaction to end:
         SQLite has one connection, so a read beside that transaction would see
-        rows a rollback then discards.
+        rows a rollback then discards. A statement that writes (``fetch_one(
+        "INSERT ... RETURNING id")``) opens sqlite3's implicit transaction, so
+        it is committed here, or rolled back when the call raised; a plain
+        read opens none.
         """
         conn = self._txn_conn()
         if conn is not None:
@@ -325,7 +352,15 @@ class SQLiteBackend:
             return
         lock = await self._acquire_write_lock()
         try:
-            yield self._db()
+            db = self._db()
+            try:
+                yield db
+            except BaseException:
+                if db.in_transaction:
+                    await _roll_back(db)
+                raise
+            if db.in_transaction:
+                await db.commit()
         finally:
             lock.release()
 
@@ -683,11 +718,14 @@ class _SQLiteTransaction:
         self._active: bool = False
         self._task: Optional[asyncio.Task] = None
         self._token = None
+        # The block this one is nested in, which a task started here joins
+        # once this one has ended.
+        self._outer: Optional["_SQLiteTransaction"] = None
 
     async def __aenter__(self) -> "_SQLiteTransaction":
         backend = self._backend
         outer_conn = backend._txn_conn()
-        outer = _CURRENT_TXN.get()[1] if outer_conn is not None else None
+        outer = backend._txn() if outer_conn is not None else None
         task = asyncio.current_task()
         if outer is not None and outer._task is not task:
             # A savepoint on another task's transaction commits with it, and
@@ -704,9 +742,13 @@ class _SQLiteTransaction:
                 db = backend._db()
                 try:
                     await db.execute("BEGIN")
+                except GeneratorExit:
+                    raise
                 except BaseException:
                     await _roll_back(db)
                     raise
+            except GeneratorExit:
+                raise
             except BaseException:
                 lock.release()
                 raise
@@ -718,8 +760,9 @@ class _SQLiteTransaction:
         self._conn = db
         self._depth = depth + 1
         self._task = task
+        self._outer = outer
         self._active = True
-        self._token = _CURRENT_TXN.set((backend, self))
+        self._token = _CURRENT_TXN.set({**_CURRENT_TXN.get(), id(backend): self})
         return self
 
     async def __aexit__(
@@ -734,12 +777,9 @@ class _SQLiteTransaction:
         try:
             await self._finish(exc_type)
         finally:
-            try:
-                _CURRENT_TXN.reset(self._token)
-            except ValueError:
-                # Exited from another context, as when the loop finalizes an
-                # abandoned async generator; that context never set the marker.
-                pass
+            if _destroyed():
+                raise
+            _reset_var(_CURRENT_TXN, self._token)
 
     async def _finish(self, exc_type: Optional[type]) -> None:
         if self._backend._conn is not self._conn:
@@ -758,7 +798,17 @@ class _SQLiteTransaction:
         try:
             if exc_type is None:
                 if self._savepoint_name is None:
-                    await db.execute("COMMIT")
+                    try:
+                        await db.execute("COMMIT")
+                    except GeneratorExit:
+                        raise
+                    except BaseException:
+                        # A COMMIT that fails (a deferred foreign key, a full
+                        # disk) leaves the transaction open on the one
+                        # connection, where the next write would fail on it or
+                        # commit this block's rows.
+                        await _roll_back(db)
+                        raise
                 else:
                     await db.execute(f"RELEASE SAVEPOINT {self._savepoint_name}")
             else:
@@ -768,6 +818,8 @@ class _SQLiteTransaction:
                     await db.execute(f"ROLLBACK TO SAVEPOINT {self._savepoint_name}")
                     await db.execute(f"RELEASE SAVEPOINT {self._savepoint_name}")
         finally:
+            if _destroyed():
+                raise
             if self._lock is not None:
                 self._lock.release()
                 self._lock = None

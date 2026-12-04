@@ -4,14 +4,15 @@
 import asyncio
 import inspect
 import logging
-import re
 from typing import ClassVar, Dict
 
 import discord
 
 from ..state.actions import ActionCreators
+from ..utils.guards import _require_int
 from ..utils.responses import DISCORD_CALL_ERRORS
-from .base import _class_path
+from ._common import _checked_timeout
+from .base import _class_path, _settle_private_names
 from .layout import StatefulLayoutView
 from .view import StatefulView
 
@@ -61,8 +62,19 @@ class _PersistentMixin:
     # Describes the constructor's shape, which is the class's.
     _CLASS_ONLY_ATTRS: ClassVar[tuple] = ("kwargs_schema_version",)
 
-    # discord.py auto-generates custom_ids as 32-char hex strings (os.urandom(16).hex())
-    _AUTO_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+    @staticmethod
+    def _id_not_given(item) -> bool:
+        """Whether *item* carries an id discord.py or the library generated.
+
+        discord.py's own ``is_persistent()`` answers from whether the caller
+        passed ``custom_id``, so a given id of any shape passes (a 32-hex id
+        such as ``uuid4().hex`` included). An id the library's stabilizer wrote
+        sets that flag too, so the stabilizer's own mark is read first.
+        """
+        if getattr(item, "_cascadeui_stabilized", False):
+            return True
+        is_persistent = getattr(item, "is_persistent", None)
+        return callable(is_persistent) and not is_persistent()
 
     @classmethod
     def _validate_attribute_value(cls, name: str, value) -> None:
@@ -74,24 +86,28 @@ class _PersistentMixin:
         would not be restored after the next restart.
         """
         if name == "kwargs_schema_version":
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{cls.__name__}.{name} must be a positive int, got {value!r}")
+            _require_int(
+                value, f"{cls.__name__}.{name} must be a positive int, got {value!r}", minimum=1
+            )
             return
         super()._validate_attribute_value(name, value)
 
     @classmethod
     def _validate_class_attributes(cls) -> None:
         super()._validate_class_attributes()
-        if "kwargs_schema_version" in cls.__dict__:
+        declared = cls._declarations()
+        if "kwargs_schema_version" in declared:
             cls._validate_attribute_value(
-                "kwargs_schema_version", cls.__dict__["kwargs_schema_version"]
+                "kwargs_schema_version", declared["kwargs_schema_version"]
             )
 
     def __init_subclass__(cls, **kwargs):
         """Auto-register every concrete subclass so restore can find it by name."""
         # Checked before super() runs, because super() registers the class in
         # the view registry: a rejection that has already mutated a registry
-        # leaves the refused class resolvable by a later pop.
+        # leaves the refused class resolvable by a later pop. The private names
+        # first, since the two calls below reach the class's own.
+        _settle_private_names(cls)
         cls._validate_session_class_key()
         key = cls._class_session_key()
         existing = _persistent_view_classes.get(key)
@@ -111,7 +127,8 @@ class _PersistentMixin:
         _persistent_view_classes[key] = cls
 
     def __init__(self, *args, **kwargs):
-        # Persistent views never time out
+        # A persistent view never times out; a timeout other than None or 0 is refused.
+        _checked_timeout(type(self), kwargs.get("timeout"))
         kwargs["timeout"] = None
 
         super().__init__(*args, **kwargs)
@@ -155,9 +172,8 @@ class _PersistentMixin:
         """Ensure every interactive component has an explicit custom_id.
 
         Non-interactive items (Container, TextDisplay, Separator) have
-        ``custom_id=None`` and are intentionally skipped -- only items
-        with a discord.py auto-generated ID (32-char hex) indicate a
-        missing explicit custom_id.
+        ``custom_id=None`` and are skipped; an item whose id was generated
+        rather than given is missing one.
         """
         for item in self._iter_persistent_items():
             custom_id = getattr(item, "custom_id", None)
@@ -165,9 +181,7 @@ class _PersistentMixin:
                 # V1 treats None as an error; V2 treats None as non-interactive.
                 # The V1 override handles the stricter check before calling super.
                 continue
-            if getattr(item, "_cascadeui_stabilized", False) or self._AUTO_ID_PATTERN.match(
-                custom_id
-            ):
+            if self._id_not_given(item):
                 raise ValueError(
                     f"Component {item!r} in {self.__class__.__name__} is missing a custom_id. "
                     "All interactive components in a persistent view must have an explicit "
@@ -225,6 +239,8 @@ class _PersistentMixin:
         self._registry_message_id = str(message.id)
         try:
             await self.dispatch("PERSISTENT_VIEW_REGISTERED", payload)
+        except GeneratorExit:
+            raise
         except BaseException:
             # Not registered: the view keeps the entry it had, which its exit()
             # removes. Only while the id is still the one written above: a bot's
@@ -239,8 +255,8 @@ class _PersistentMixin:
 
         # Retired after this view owns the key, so each predecessor's exit()
         # unregisters a message the entry no longer points at and removes
-        # nothing. Retiring first let that exit clear the key and hand it to
-        # the next live panel under it, which is this one, mid-registration.
+        # nothing. Retiring first would let that exit clear the key and hand it
+        # to the next live panel under it: this one, mid-registration.
         if (
             self.retire_previous_on_send
             and existing
@@ -377,6 +393,8 @@ class _PersistentMixin:
         # restart.
         try:
             await self._register_persistent(message)
+        except GeneratorExit:
+            raise
         except BaseException as e:
             key = f"persistence_key {self.persistence_key!r}"
             if not isinstance(e, Exception):
@@ -513,9 +531,9 @@ class _PersistentMixin:
                 self.db = bot.db
 
         Call ``super().on_bind(bot)`` first: a pattern class binds its own
-        dependencies there. When the library calls the hook, it stores the
-        bot on the view first, and the leaderboard pattern exposes it as its
-        ``bot`` property.
+        dependencies there. When the library calls the hook, it has already
+        set the view's ``bot`` property, so an override need not keep the
+        bot itself.
 
         The library calls ``on_bind(bot)`` automatically at two points: during
         ``send()`` and during restore on restart, before :meth:`on_restore`.
@@ -565,7 +583,7 @@ class _PersistentMixin:
         while the bot is up as well as after a restart.
 
         Override this to perform post-restore setup like fetching fresh data
-        or updating the embed. The view's ``_message`` is already set when
+        or updating the embed. The view's ``message`` is already set when
         this is called, and any attributes ``on_bind`` injects are set. A
         panel that should not stay can call :meth:`exit` here, which closes it
         and retires its registration.
@@ -577,11 +595,9 @@ class _PersistentMixin:
         routing is registered earlier, during reattach, so the view is
         clickable before this render runs.
 
-        .. warning::
-            If this method raises an exception, the view will be unregistered
-            from CascadeUI's state system but will remain in discord.py's
-            internal view store (there is no public API to remove it). Avoid
-            raising from this method unless recovery is not possible.
+        An exception raised here is logged at ERROR and the view stays
+        registered and clickable, showing what its message showed before
+        the restart. To take it down instead, call :meth:`exit`.
 
         .. note::
             ``attachment://`` references already present in the persisted
@@ -613,7 +629,8 @@ class PersistentView(_PersistentMixin, StatefulView):
         - Must provide a ``persistence_key`` at init (used to track the view in state).
         - All components must have an explicit ``custom_id`` (discord.py requirement
           for persistent views).
-        - ``timeout`` is forced to ``None`` so the view never expires.
+        - The view never expires: ``timeout`` takes ``None`` or ``0``; any
+          other number raises ``ValueError``, and anything else ``TypeError``.
 
     After sending, the view's message location is saved to state. On bot
     restart, :class:`~cascadeui.state.middleware.PersistenceMiddleware`
@@ -637,11 +654,7 @@ class PersistentView(_PersistentMixin, StatefulView):
             if getattr(item, "url", None) is not None or getattr(item, "sku_id", None) is not None:
                 continue
             custom_id = getattr(item, "custom_id", None)
-            if (
-                custom_id is None
-                or getattr(item, "_cascadeui_stabilized", False)
-                or self._AUTO_ID_PATTERN.match(custom_id)
-            ):
+            if custom_id is None or self._id_not_given(item):
                 raise ValueError(
                     f"Component {item!r} in {self.__class__.__name__} is missing a custom_id. "
                     "All components in a PersistentView must have an explicit custom_id "

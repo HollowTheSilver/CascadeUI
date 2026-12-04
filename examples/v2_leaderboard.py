@@ -36,11 +36,12 @@ Demonstrates:
     - ``build_footer`` renders a ``-#`` caption folded inside the rankings
       card on every page, so the caption reads as the card's footer rather
       than floating below it.
-    - Symmetric ``title=`` + ``subtitle=`` constructor kwargs: both are
-      three-tier (class default -> subclass override -> explicit arg).
-      This example passes both at init -- ``title`` to splice in the
-      guild name, and ``subtitle=None`` to suppress the H3 since the
-      Overview card from ``build_header`` already carries its own heading.
+    - The ``title=`` constructor kwarg, three-tier like ``subtitle``
+      (class default -> subclass override -> explicit arg), passed at init
+      to splice in the guild name
+    - ``build_subtitle(page)`` returning ``""``: no line and no gap above
+      the rankings, since the Overview card from ``build_header`` already
+      carries its own heading
     - ``leaderboard_top_n`` + ``leaderboard_per_page`` for multi-page nav
     - The ``(user_id, stats_dict)`` tuple contract the pattern consumes
     - ``render_progress`` used inline for a live win-rate cell
@@ -179,16 +180,13 @@ class ServerLeaderboard(LeaderboardLayoutView):
     leaderboard_top_n = _TARGET_SIZE
     leaderboard_per_page = 5
     # Jump buttons (first / last / go-to-page) appear at >= jump_threshold
-    # pages. At 6 this 5-page board shows only prev / next, which keeps
-    # headroom under Discord's 40-component cap: every page carries two cards
-    # (the Overview stats card and the rankings card) plus the nav row.
+    # pages. At 6 this 5-page board shows only prev / next. A page is 37 of
+    # Discord's 40 components (39 with the jump buttons), and a sixth row
+    # costs four more, so five rows a page is what fits beside the Overview card.
     jump_threshold = 6
     entry_layout = "sections"
 
     def __init__(self, *args, mode: str = "", icon_url=None, **kwargs):
-        # ``bot=`` flows through to the base view, which stores it for the
-        # default ``get_avatar_url``. This example passes no avatar hook of its
-        # own -- the library resolves thumbnails from the bot's user cache.
         self._mode = mode
         # Guild icon URL for the Overview card heading; ``None`` when the guild
         # has no icon, which ``build_header`` degrades to a plain heading.
@@ -255,6 +253,14 @@ class ServerLeaderboard(LeaderboardLayoutView):
             ),
         )
 
+    def build_subtitle(self, page: int) -> str:
+        """Leave out the line above the rankings: the Overview card heads the page.
+
+        ``""`` renders no line and no gap. ``subtitle=None`` would still leave
+        a gap, which counts toward the page's 40-component limit.
+        """
+        return ""
+
     def build_footer(self, page: int):
         """Render an in-card caption below the entries on every page.
 
@@ -286,6 +292,7 @@ class LeaderboardCog(commands.Cog, name="v2_leaderboard_example"):
         name="leaderboard",
         description="Show the server leaderboard",
     )
+    @commands.guild_only()
     async def leaderboard(self, context: Context):
         """Build the leaderboard with real members when available.
 
@@ -295,10 +302,6 @@ class LeaderboardCog(commands.Cog, name="v2_leaderboard_example"):
         fully synthetic so the example still produces a
         complete five-page display.
         """
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         intent_enabled = context.bot.intents.members
         members = list(context.guild.members) if intent_enabled else []
         entries, mode = _build_entries(members)
@@ -307,7 +310,6 @@ class LeaderboardCog(commands.Cog, name="v2_leaderboard_example"):
             context=context,
             entries=entries,
             title=f"Leaderboard - {context.guild.name}",
-            subtitle=None,
             mode=mode,
             bot=context.bot,
             icon_url=context.guild.icon.url if context.guild.icon else None,

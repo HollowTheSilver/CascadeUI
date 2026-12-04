@@ -20,7 +20,7 @@ class TestPaginatedStyleValidation:
     """Invalid pagination button styles raise at class definition time."""
 
     def test_invalid_style_raises_at_definition(self):
-        with pytest.raises(ValueError, match="must be a discord.ButtonStyle"):
+        with pytest.raises(TypeError, match="must be a discord.ButtonStyle"):
 
             class BadPaginated(PaginatedLayoutView):
                 next_button_style = "secondary"  # str, not enum
@@ -68,6 +68,121 @@ class TestPaginatedLayoutCustomization:
 
 
 # // ========================================( indicator_button_format )======================================== // #
+
+
+class TestAPageTurnThatRaises:
+    async def test_the_error_names_the_page_turned_to(self):
+        # The rewind redraws the page left, which fails the same way when a
+        # setting broke every page; its error replaced the first one.
+        def page(n):
+            return [TextDisplay(f"t{i}") for i in range(n)]
+
+        view = PaginatedLayoutView(pages=[page(36), page(36), page(36)], user_id=1)
+        view._message = MagicMock(id=9, edit=AsyncMock())
+        # Assigned past set_class_attribute(), which sizes the pages first.
+        view.auto_exit_button = True
+        with pytest.raises(ValueError, match=r"page 2"):
+            await view._go_to_page(1)
+        assert view.current_page == 0
+
+
+async def _noop(interaction):
+    pass
+
+
+class TestASettingIsSizedWhenSet:
+    """A setting that puts more beside a page is checked against the pages
+    given when it is set, so the call fails rather than a later page turn."""
+
+    @staticmethod
+    def _page(n):
+        return [TextDisplay(f"t{i}") for i in range(n)]
+
+    @pytest.mark.parametrize("name, value", [("jump_threshold", 2), ("auto_exit_button", True)])
+    def test_a_v2_setting_a_page_has_no_room_for_is_refused(self, name, value):
+        view = PaginatedLayoutView(
+            pages=[self._page(30), self._page(36), self._page(30)], user_id=1
+        )
+        before = (getattr(view, name), list(view._extra_items), view.total_components)
+
+        with pytest.raises(ValueError, match=rf"\('{name}', {value}\) on .* no room for page 2:"):
+            view.set_class_attribute(name, value)
+
+        assert (getattr(view, name), list(view._extra_items), view.total_components) == before
+        assert name not in view._class_overrides
+
+    @pytest.mark.parametrize("name, value", [("jump_threshold", 2), ("auto_exit_button", True)])
+    async def test_a_v2_setting_the_pages_have_room_for_is_drawn_at_the_next_turn(
+        self, name, value
+    ):
+        view = PaginatedLayoutView(pages=[self._page(30) for _ in range(3)], user_id=1)
+        view._message = MagicMock(id=9, edit=AsyncMock())
+
+        view.set_class_attribute(name, value)
+        await view._go_to_page(1)
+
+        # Thirty blocks and the page row, with two more page buttons or the Exit row.
+        assert (view.current_page, view.total_components) == (1, 36)
+
+    def test_a_v1_jump_threshold_row_0_has_no_room_for_is_refused(self):
+        from cascadeui import StatefulButton
+
+        class Pages(PaginatedView):
+            def build_extra_items(self):
+                for label in ("Help", "Info"):
+                    self.add_item(StatefulButton(label=label, row=0, callback=_noop))
+
+        view = Pages(pages=["a", "b", "c"], interaction=_make_interaction())
+
+        with pytest.raises(ValueError, match=r"5 page buttons, and row 0 has room for 3"):
+            view.set_class_attribute("jump_threshold", 2)
+
+        assert view.jump_threshold == PaginatedView.jump_threshold
+        assert len(view._nav_buttons) == 3
+
+    async def test_a_v1_rebuilt_nav_keeps_its_place_on_row_0(self):
+        """Discord orders a row by the view's children, and the rebuilt
+        buttons went to the end, behind an extra that shared row 0."""
+        from cascadeui import StatefulButton
+
+        class Pages(PaginatedView):
+            def build_extra_items(self):
+                self.add_item(StatefulButton(label="Help", callback=_noop))
+
+        view = Pages(pages=["a", "b", "c"], interaction=_make_interaction())
+        await view.send()
+
+        view.set_class_attribute("next_button_label", "More")
+        await view._go_to_page(1)
+
+        labels = [c.get("label") for c in view.to_components()[0]["components"]]
+        assert labels == ["◀", "Page 2/3", "More", "Help"]
+
+    async def test_pop_sets_back_settings_accepted_together(self):
+        """pop() replayed the settings one at a time in the order each was
+        first set, and the room check refused an Exit beside five page
+        buttons that the later jump_threshold had already cut to three."""
+        from helpers import RenderableLayoutView
+
+        class _Detail(RenderableLayoutView):
+            pass
+
+        # Five page buttons fit beside 33 components, or three and an Exit,
+        # not five and an Exit.
+        view = PaginatedLayoutView(
+            pages=[self._page(33) for _ in range(6)], interaction=_make_interaction(user_id=1)
+        )
+        await view.send()
+        view.set_class_attribute("auto_exit_button", False)
+        view.set_class_attribute("jump_threshold", None)
+        view.set_class_attribute("auto_exit_button", True)
+        detail = await view.push(_Detail, interaction=_make_interaction(user_id=1))
+
+        back = await detail.pop(interaction=_make_interaction(user_id=1))
+
+        assert type(back) is PaginatedLayoutView
+        assert (back.jump_threshold, back.auto_exit_button) == (None, True)
+        assert back.total_components == 39
 
 
 class TestIndicatorButtonFormat:
@@ -225,6 +340,37 @@ class TestOnPageChangedHook:
         await view.set_page(1)
         assert calls == [1]
 
+    @pytest.mark.parametrize(
+        "cls,formatter",
+        [
+            (PaginatedLayoutView, lambda chunk: [TextDisplay(str(chunk))]),
+            (PaginatedView, lambda chunk: {"content": str(chunk)}),
+        ],
+        ids=["v2", "v1"],
+    )
+    async def test_a_jump_to_the_page_shown_redraws_without_the_hook(self, cls, formatter):
+        """A turn that did not happen is not reported, as a click on the open tab."""
+        calls = []
+
+        class Tracked(cls):
+            async def on_page_changed(self, page):
+                calls.append(page)
+
+        view = await Tracked.from_data(list(range(30)), per_page=5, formatter=formatter)
+        view.interaction = _make_interaction()
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+
+        await view.set_page(0)
+        assert calls == []
+        view._message.edit.assert_awaited()
+
+        await view.set_page(5)
+        assert calls == [5]
+        await view.set_page(99)  # clamped to the last page, already shown
+        assert calls == [5]
+        assert view.current_page == 5
+
 
 # // ========================================( V2 nav identity + extra_items preservation )======================================== // #
 
@@ -261,7 +407,7 @@ class TestPaginatedLayoutButtonIdentity:
         extra_marker = Container(TextDisplay("EXTRA"))
 
         class WithExtras(PaginatedLayoutView):
-            def _build_extra_items(self_inner):
+            def build_extra_items(self_inner):
                 self_inner.add_item(extra_marker)
 
         view = WithExtras(
@@ -514,6 +660,25 @@ class TestPaginatedLayoutNavInsideContainer:
         wrapper_items = list(wrappers[0].walk_children())
         assert view._nav_row in wrapper_items
 
+    async def test_a_component_page_takes_the_themes_accent_as_a_text_page_does(self):
+        """A page of components was wrapped in a plain container with no accent
+        bar while a text page was a card in the theme's accent."""
+        from cascadeui import Theme
+
+        class _Wrapped(PaginatedLayoutView):
+            nav_inside_container = True
+
+        theme = Theme("accented", {"accent_colour": 0x3BA55D})
+        accents = []
+        for page in ([TextDisplay("A")], "A"):
+            view = _Wrapped(interaction=_make_interaction(), theme=theme, pages=[page, "B"])
+            await view.send()
+            wrapper = next(c for c in view.children if isinstance(c, Container))
+            accents.append(getattr(wrapper.accent_colour, "value", None))
+            view.stop()
+
+        assert accents == [0x3BA55D, 0x3BA55D]
+
     def test_flag_no_op_on_single_page(self):
         """Single-page views never render a nav row, so wrapping has nothing
         to compose -- the page content stays as a normal top-level child.
@@ -628,6 +793,7 @@ class TestPaginatedLayoutNavInsideContainer:
         # Simulate what _navigate_to does on push: V2 path adds an
         # ActionRow holding the back button. The seam stashes the row
         # on the view as ``_auto_back_item``.
+        view.set_class_attribute("auto_back_button", True)
         view._add_back_button()
         back_row = view._auto_back_item
 
@@ -709,6 +875,69 @@ class TestPaginatedLayoutNavInsideContainer:
         # No Container nesting anywhere -- the composed tree is send-legal.
         validate_placement(view)
 
+    def test_a_spoiler_page_keeps_its_buttons_outside(self):
+        """A spoiler page took the nav row inside it, hiding the page buttons
+        until the page was revealed."""
+        from cascadeui import card
+
+        class _Wrapped(PaginatedLayoutView):
+            nav_inside_container = True
+
+        view = _Wrapped(
+            interaction=_make_interaction(),
+            pages=[[card("Hidden", spoiler=True)], [TextDisplay("B")]],
+        )
+        children = list(view.children)
+        assert view._nav_row in children
+        assert children[0].spoiler is True and view._nav_row not in children[0].children
+
+    @pytest.mark.parametrize("lines, wrapped", [(35, True), (36, False)])
+    def test_a_page_that_fits_only_beside_its_buttons_keeps_them_beside(self, lines, wrapped):
+        """The card that holds page and buttons is one component more, so a
+        page that fit Discord's 40 beside its buttons raised once wrapped."""
+        from cascadeui.views.layout import count_components
+
+        class _Wrapped(PaginatedLayoutView):
+            nav_inside_container = True
+
+        view = _Wrapped(
+            interaction=_make_interaction(),
+            pages=[[TextDisplay(f"line {n}") for n in range(lines)], [TextDisplay("B")]],
+        )
+        assert (len(view.children) == 1) is wrapped
+        assert sum(count_components(item) for item in view.children) == 40
+
+    async def test_a_container_subclass_keeps_its_check(self):
+        """The wrapper copied a subclass's children into a plain Container,
+        so its interaction_check over them stopped running."""
+
+        class HostOnly(Container):
+            async def interaction_check(self, interaction):
+                return False
+
+        class _Wrapped(PaginatedLayoutView):
+            nav_inside_container = True
+
+        start = discord.ui.Button(label="Start", custom_id="start")
+        page_a = HostOnly(TextDisplay("A"), discord.ui.ActionRow(start))
+        view = _Wrapped(interaction=_make_interaction(), pages=[[page_a], [TextDisplay("B")]])
+
+        children = list(view.children)
+        assert page_a in children, "the subclass was copied into the wrapper"
+        assert view._nav_row in children
+        assert await start._run_checks(_make_interaction()) is False
+
+    def test_the_wrapper_keeps_the_source_cards_id(self):
+        class _Wrapped(PaginatedLayoutView):
+            nav_inside_container = True
+
+        page_a = Container(TextDisplay("A"), id=42)
+        view = _Wrapped(interaction=_make_interaction(), pages=[[page_a], [TextDisplay("B")]])
+
+        (wrapper,) = view.children
+        assert wrapper is not page_a
+        assert wrapper.id == 42
+
     def test_wrapped_page_follows_runtime_theme_switch(self):
         """The fresh nav wrapper inherits the source card's theme marker,
         so the render-time accent resolution reaches wrapped pages the
@@ -738,6 +967,36 @@ class TestPaginatedLayoutNavInsideContainer:
         view.theme = blue
         view._apply_theme_defaults()
         assert wrapper.accent_color == discord.Color.blue()
+
+    def test_wrapped_page_with_its_own_color_keeps_it_through_a_theme_switch(self):
+        """A card the formatter colored itself is not theme-managed, and the
+        fresh nav wrapper copies that too: a live theme switch leaves the
+        wrapped card the color the formatter gave it.
+        """
+        import discord
+
+        from cascadeui.components.patterns.v2 import card
+        from cascadeui.theming.core import Theme
+
+        red = Theme("red", {"accent_colour": discord.Color.red()})
+        blue = Theme("blue", {"accent_colour": discord.Color.blue()})
+        green = discord.Color.green()
+
+        class _Wrapped(PaginatedLayoutView):
+            nav_inside_container = True
+            theme = red
+
+        view = _Wrapped(
+            interaction=_make_interaction(),
+            pages=[[card("A", color=green)], [card("B", color=green)]],
+        )
+        view._apply_theme_defaults()
+        wrapper = list(view.children)[0]
+        assert wrapper.accent_color == green
+
+        view.theme = blue
+        view._apply_theme_defaults()
+        assert wrapper.accent_color == green
 
     def test_multi_item_page_without_container_still_wraps(self):
         """Container-free multi-item pages keep the wrapped layout."""
@@ -855,6 +1114,50 @@ class TestSetPage:
         await view.set_page(1)
         assert calls == [1]
         assert view.current_page == 1
+
+    @pytest.mark.parametrize("page", [1.5, "2", True], ids=["float", "str", "bool"])
+    async def test_a_page_that_is_not_an_int_is_refused_before_the_hook(self, page):
+        """A float fired on_page_changed(1.5) before the page lookup raised;
+        a str raised a bare comparison error naming no parameter."""
+        calls = []
+
+        class Tracked(PaginatedLayoutView):
+            async def on_page_changed(self, page):
+                calls.append(page)
+
+        view = Tracked(
+            interaction=_make_interaction(),
+            pages=[[Container(TextDisplay("A"))], [Container(TextDisplay("B"))]],
+        )
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+
+        with pytest.raises(TypeError, match="set_page: page must be an int"):
+            await view.set_page(page)
+
+        assert calls == []
+        assert view.current_page == 0
+        view._message.edit.assert_not_awaited()
+
+    @pytest.mark.parametrize("cls", [PaginatedView, PaginatedLayoutView])
+    @pytest.mark.parametrize("pages", ["abc", 5, {"a": 1}], ids=["str", "int", "mapping"])
+    def test_pages_that_are_not_a_list_of_pages_are_refused(self, cls, pages):
+        """A str paged one character at a time; an int raised len()'s message."""
+        with pytest.raises(TypeError, match=rf"{cls.__name__}: pages must be a list of pages"):
+            cls(interaction=_make_interaction(), pages=pages)
+
+    @pytest.mark.parametrize("cls", [PaginatedView, PaginatedLayoutView])
+    def test_a_refused_pages_leaves_no_subscriber(self, cls):
+        """A refused constructor leaves nothing holding the view alive."""
+        from cascadeui.state.singleton import get_store
+
+        store = get_store()
+        before = set(store._view_subscriptions)
+
+        with pytest.raises(TypeError, match=rf"{cls.__name__}: pages must be a list of pages"):
+            cls(interaction=_make_interaction(), pages="abc")
+
+        assert set(store._view_subscriptions) == before
 
     async def test_v1_reload_ships_the_embed(self):
         view = PaginatedView(

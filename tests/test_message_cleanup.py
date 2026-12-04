@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from discord.ui import ActionRow
-from helpers import RenderableLayoutView, make_interaction, until
+from helpers import NoWalk, RenderableLayoutView, make_interaction, until
 
 from cascadeui.components.base import StatefulButton
 from cascadeui.state.store import StateStore
@@ -76,6 +76,23 @@ class TestInstallMessageCleanup:
         # through one skipped the rest of its last stage.
         store = StateStore()
         client = discord.Client(intents=discord.Intents.none())
+        store._install_message_cleanup(client)
+
+        assert client in store._cleanup_listener_bots
+
+    async def test_a_bot_class_defining_eq_is_wired(self):
+        """The wired bots sat in a weak set, which hashes its members, so a bot
+        class defining ``__eq__`` (and with it no ``__hash__``) made every send
+        raise TypeError."""
+
+        class _ComparableClient(discord.Client):
+            def __eq__(self, other):
+                return self is other
+
+        store = StateStore()
+        client = _ComparableClient(intents=discord.Intents.none())
+        assert _ComparableClient.__hash__ is None
+        store._install_message_cleanup(client)
         store._install_message_cleanup(client)
 
         assert client in store._cleanup_listener_bots
@@ -312,31 +329,42 @@ class TestOnMessageGoneHook:
         assert view.is_finished()
         assert not view._edits_pending
 
-    async def test_a_webhook_edit_that_falls_through_after_a_concurrent_404(self):
-        """The webhook edit awaited, a concurrent refresh found the message
-        deleted and cleared it, and the fall-through to the channel endpoint
-        then raised AttributeError on the cleared reference."""
+    async def test_a_click_edit_that_falls_through_after_the_message_was_deleted(self):
+        """The click's one-request edit was on the wire when the message was
+        deleted; the deletion cleared the view's message, and the fall-through
+        to the channel endpoint then raised AttributeError on the cleared
+        reference."""
+        from cascadeui.state.store import _CURRENT_INTERACTION
+
         store = StateStore()
-        view = _make_view(store)
+        bot = _make_bot()
+        store._install_message_cleanup(bot)
+        view = _make_view(store, message_id=555)
         view._check_placement = lambda: None
+        view.exit = AsyncMock()
+        posted = view._message
+        posted.edit = AsyncMock()
         gate = asyncio.Event()
 
-        async def webhook_edit(**kwargs):
+        async def interaction_edit(**kwargs):
             await gate.wait()
-            raise discord.HTTPException(MagicMock(status=401), "token expired")
+            raise discord.HTTPException(MagicMock(status=500), "server error")
 
-        view._webhook_message = MagicMock()
-        view._webhook_message.edit = AsyncMock(side_effect=webhook_edit)
-        view._message.edit = AsyncMock(
-            side_effect=discord.NotFound(MagicMock(status=404), "Not Found")
-        )
+        click = make_interaction(message=posted)
+        click.response.edit_message = AsyncMock(side_effect=interaction_edit)
 
-        embed_refresh = asyncio.create_task(view.refresh(embed=discord.Embed(title="a")))
-        await asyncio.sleep(0)
-        assert await view.refresh(content="b") == "no_message"
+        token = _CURRENT_INTERACTION.set(click)
+        try:
+            rendering = asyncio.create_task(view.refresh(embed=discord.Embed(title="a")))
+        finally:
+            _CURRENT_INTERACTION.reset(token)
+        await until(lambda: click.response.edit_message.await_count == 1)
+        await bot._listeners["on_raw_message_delete"](MagicMock(message_id=555))
+        assert view._message is None
         gate.set()
 
-        assert await asyncio.wait_for(embed_refresh, timeout=2) == "no_message"
+        assert await asyncio.wait_for(rendering, timeout=2) == "no_message"
+        posted.edit.assert_not_awaited()
 
 
 # // ========================================( Channel and Thread Delete )======================================== // #
@@ -448,6 +476,102 @@ class TestCleanupIsolation:
         second.exit.assert_awaited_once()
 
 
+# // ========================================( Lookup By Message )======================================== // #
+
+
+class TestADeleteLooksUpItsOwnMessage:
+    """A message delete finds its views by the deleted message's id, so its cost
+    does not grow with the number of live views; only a deleted channel or
+    thread, which names no message, walks them."""
+
+    async def test_a_lone_delete_does_not_walk_the_live_views(self):
+        store = StateStore()
+        bot = _make_bot()
+        store._install_message_cleanup(bot)
+        target = _make_view(store, message_id=555, user_id=1)
+        target.exit = AsyncMock()
+        for number in range(20):
+            _make_view(store, message_id=1000 + number, user_id=10 + number)
+        store._active_views = NoWalk(store._active_views)
+
+        # A chat message no panel is on, then the panel's own.
+        await bot._listeners["on_raw_message_delete"](MagicMock(message_id=1))
+        await bot._listeners["on_raw_message_delete"](MagicMock(message_id=555))
+
+        target.exit.assert_awaited_once_with(delete_message=False)
+
+    async def test_a_bulk_delete_does_not_walk_the_live_views(self):
+        store = StateStore()
+        bot = _make_bot()
+        store._install_message_cleanup(bot)
+        target = _make_view(store, message_id=555, user_id=1)
+        target.exit = AsyncMock()
+        for number in range(20):
+            _make_view(store, message_id=1000 + number, user_id=10 + number)
+        store._active_views = NoWalk(store._active_views)
+
+        await bot._listeners["on_raw_bulk_message_delete"](MagicMock(message_ids=[1, 555, 2]))
+
+        target.exit.assert_awaited_once_with(delete_message=False)
+
+    async def test_a_bulk_delete_reaches_views_in_the_order_they_registered(self):
+        """Discord's list of deleted ids sets no order, so the parent registered
+        first still closes its attached child before the sweep reaches it."""
+        store = StateStore()
+        bot = _make_bot()
+        store._install_message_cleanup(bot)
+        parent = _make_view(store, message_id=100, user_id=1)
+        child = _make_view(store, message_id=200, user_id=1)
+        child._attached_to = parent
+        parent.attach_child(child)
+        child.on_message_delete = AsyncMock(wraps=child.on_message_delete)
+
+        await bot._listeners["on_raw_bulk_message_delete"](MagicMock(message_ids=[200, 100]))
+
+        assert child.is_finished()
+        child.on_message_delete.assert_not_awaited()
+
+    async def test_a_view_sent_again_is_found_on_its_new_message_only(self):
+        first, _ = TestAMessageTheViewHasLeft._interaction(1)
+        view = TestAMessageTheViewHasLeft._panel(first)
+        await view.send()
+        bot = _make_bot()
+        view.state_store._install_message_cleanup(bot)
+        second, new = TestAMessageTheViewHasLeft._interaction(2)
+        view.interaction = second
+        assert await view.send() is not None
+        assert view._message is new
+
+        await bot._listeners["on_raw_message_delete"](MagicMock(message_id=1))
+        assert not view._torn_down()
+
+        await bot._listeners["on_raw_message_delete"](MagicMock(message_id=2))
+        assert view._torn_down()
+
+    async def test_a_pushed_view_is_found_on_the_message_it_took_over(self):
+        class _Src(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.go = StatefulButton(label="Go", custom_id="go", callback=self._go)
+                self.add_item(ActionRow(self.go))
+
+            async def _go(self, interaction):
+                self.pushed = await self.push(RenderableLayoutView, interaction=interaction)
+
+        view = _Src(interaction=make_interaction(user_id=1, guild_id=100))
+        await view.send()
+        bot = _make_bot()
+        view.state_store._install_message_cleanup(bot)
+        message_id = view._message.id
+        await view._scheduled_task(view.go, make_interaction(user_id=1, guild_id=100))
+        assert view._message is None
+        assert view.pushed._message is not None
+
+        await bot._listeners["on_raw_message_delete"](MagicMock(message_id=message_id))
+
+        assert view.pushed._torn_down()
+
+
 # // ========================================( Edit-Observed Deletion )======================================== // #
 
 
@@ -469,8 +593,11 @@ class TestTeardownAfterAnEditFindsTheMessageGone:
         out the push, found the panel handed on, and did nothing but warn,
         leaving the new view live with no message."""
 
+        pushed_in = asyncio.Event()
+
         class _Dst(RenderableLayoutView):
             async def on_load(self):
+                pushed_in.set()
                 await asyncio.sleep(0.05)
 
         class _Src(RenderableLayoutView):
@@ -482,6 +609,11 @@ class TestTeardownAfterAnEditFindsTheMessageGone:
             async def _go(self, interaction):
                 self.pushed = await self.push(_Dst, interaction=interaction)
 
+            async def on_message_gone(self):
+                # The teardown goes on once the push is in flight, whichever
+                # task the loop starts first.
+                await asyncio.wait_for(pushed_in.wait(), 2)
+
         view = _Src(interaction=make_interaction(user_id=1, guild_id=100))
         await view.send()
         view._message.edit = AsyncMock(
@@ -490,11 +622,8 @@ class TestTeardownAfterAnEditFindsTheMessageGone:
         view._last_tree_digest = None
 
         with caplog.at_level(logging.WARNING, logger="cascadeui"):
-            pushing = asyncio.create_task(
-                view._scheduled_task(view.go, make_interaction(user_id=1, guild_id=100))
-            )
             await view.refresh()
-            await pushing
+            await view._scheduled_task(view.go, make_interaction(user_id=1, guild_id=100))
             await view._message_gone_task
 
         assert view.pushed._torn_down()
@@ -709,7 +838,7 @@ class TestAMessageTheViewHasLeft:
         await asyncio.wait_for(posting.wait(), 1)
         # The gateway reports each event on a task of its own.
         cleanup = asyncio.create_task(
-            view.state_store._clean_up_deleted(lambda message: message.id == 1)
+            view.state_store._clean_up_deleted(lambda message: message.id == 1, message_ids=(1,))
         )
         for _ in range(5):
             await asyncio.sleep(0)
@@ -911,7 +1040,7 @@ class TestARenderTellsADeletionFromAClose:
         interaction, _ = self._interaction(1)
         view = self._panel(interaction)
         await view.send()
-        await view.state_store._clean_up_deleted(lambda message: message.id == 1)
+        await view.state_store._clean_up_deleted(lambda message: message.id == 1, message_ids=(1,))
 
         assert view._torn_down()
         assert await view.reload() == "no_message"
@@ -939,7 +1068,7 @@ class TestARenderTellsADeletionFromAClose:
 
         view = self._panel(first, _Reposts)
         await view.send()
-        await view.state_store._clean_up_deleted(lambda message: message.id == 1)
+        await view.state_store._clean_up_deleted(lambda message: message.id == 1, message_ids=(1,))
         assert not view._torn_down()
         await view.exit(delete_message=False)
 
@@ -955,7 +1084,7 @@ class TestARenderTellsADeletionFromAClose:
 
         view = self._panel(first, _KeepsTheView)
         await view.send()
-        await view.state_store._clean_up_deleted(lambda message: message.id == 1)
+        await view.state_store._clean_up_deleted(lambda message: message.id == 1, message_ids=(1,))
         await view.exit(delete_message=False)
 
         assert await view.reload() == "closed"
@@ -972,7 +1101,7 @@ class TestARenderTellsADeletionFromAClose:
 
         view = self._panel(interaction, _ClearsThroughTheSetter)
         await view.send()
-        await view.state_store._clean_up_deleted(lambda message: message.id == 1)
+        await view.state_store._clean_up_deleted(lambda message: message.id == 1, message_ids=(1,))
 
         assert view._torn_down()
         assert await view.reload() == "no_message"
@@ -993,7 +1122,7 @@ class TestARenderTellsADeletionFromAClose:
         push = asyncio.create_task(source.push(_Destination))
         await until(lambda: source._away_for_navigation)
         cleanup = asyncio.create_task(
-            source.state_store._clean_up_deleted(lambda message: message.id == 1)
+            source.state_store._clean_up_deleted(lambda message: message.id == 1, message_ids=(1,))
         )
         for _ in range(5):
             await asyncio.sleep(0)

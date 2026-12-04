@@ -101,6 +101,31 @@ class TestBuilderCustomIdsSurviveRestart:
         with pytest.raises(ValueError, match="missing a custom_id"):
             view._validate_custom_ids()
 
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    @pytest.mark.parametrize("given", [True, False])
+    def test_a_given_id_of_32_hex_characters_counts_as_given(self, version, given):
+        """The check read any 32-hex id as one discord.py generated, so a panel
+        whose id was ``uuid4().hex`` or an md5 was refused as missing one.
+        discord.py decides from whether the id was passed, as the check now does."""
+        import uuid
+
+        import discord
+
+        from cascadeui import PersistentView
+        from cascadeui.components.base import StatefulButton
+
+        base = PersistentView if version == "v1" else PersistentLayoutView
+        custom_id = uuid.uuid4().hex if given else None
+        button = StatefulButton(label="Open", custom_id=custom_id, callback=self._cb)
+        view = base(persistence_key="p")
+        view.add_item(button if version == "v1" else discord.ui.ActionRow(button))
+
+        if given:
+            view._validate_custom_ids()
+        else:
+            with pytest.raises(ValueError, match="missing a custom_id"):
+                view._validate_custom_ids()
+
     def test_builder_with_custom_id_yields_ids_stable_across_instances(self):
         from cascadeui.components.patterns.v2 import button_row, confirm_section, tab_nav
 
@@ -131,6 +156,78 @@ class TestBuilderCustomIdsSurviveRestart:
         ]
         # A restart builds a new instance; the ids Discord holds must still match.
         assert ids_for_a_fresh_instance() == first
+
+    def test_a_keyed_button_keeps_its_id_after_a_restart_with_a_row_changed(self):
+        """A panel kept its posted ids by position, so a deploy that removed a
+        button moved the next one onto the removed button's id."""
+        from cascadeui.components.patterns.v2 import RowButton, button_row
+
+        cb = TestBuilderCustomIdsSurviveRestart._cb
+
+        class _Feed(PersistentLayoutView):
+            labels = ()
+
+            def build_ui(self):
+                self.clear_items()
+                entries = [RowButton(label, cb, key=label.lower()) for label in self.labels]
+                self.add_item(button_row(entries, custom_id="feed"))
+
+        def ids_after_a_restart(labels):
+            view = _Feed(persistence_key="feed")
+            view.labels = labels
+            view.build_ui()
+            view._validate_custom_ids()
+            return {
+                c.label: c.custom_id for c in view.walk_children() if getattr(c, "custom_id", None)
+            }
+
+        before = ids_after_a_restart(("Wins", "Biggest", "Near"))
+        after = ids_after_a_restart(("Wins", "Near"))
+
+        assert after == {"Wins": "feed_wins", "Near": "feed_near"}
+        assert after["Near"] == before["Near"]
+
+    def test_keyed_tabs_and_choices_keep_their_ids_after_a_restart_with_one_removed(self):
+        """tab_nav and choice_row numbered by position as button_row did, and a
+        dropdown's option values were positions too."""
+        from discord.ui import Button, Select
+
+        from cascadeui.components.patterns.v2 import Choice, RowButton, choice_row, tab_nav
+
+        cb = TestBuilderCustomIdsSurviveRestart._cb
+
+        async def pick(interaction, value):
+            pass
+
+        class _Panel(PersistentLayoutView):
+            labels = ()
+
+            def build_ui(self):
+                self.clear_items()
+                keyed = [(label, label.lower()) for label in self.labels]
+                self.add_item(tab_nav([RowButton(l, cb, key=k) for l, k in keyed], custom_id="tab"))
+                choices = [Choice(l, k, key=k) for l, k in keyed]
+                self.add_item(choice_row(choices, on_select=pick, custom_id="pick"))
+                self.add_item(
+                    choice_row(choices, on_select=pick, custom_id="menu", button_threshold=0)
+                )
+
+        def after_a_restart(labels):
+            view = _Panel(persistence_key="p")
+            view.labels = labels
+            view.build_ui()
+            view._validate_custom_ids()
+            buttons = [c for c in view.walk_children() if isinstance(c, Button)]
+            (menu,) = [c for c in view.walk_children() if isinstance(c, Select)]
+            return sorted(b.custom_id for b in buttons), [o.value for o in menu.options]
+
+        before_ids, before_values = after_a_restart(("Stats", "Gone", "Help"))
+        after_ids, after_values = after_a_restart(("Stats", "Help"))
+
+        assert after_ids == ["pick_help", "pick_stats", "tab_help", "tab_stats"]
+        assert set(after_ids) <= set(before_ids)
+        assert after_values == ["stats", "help"]
+        assert set(after_values) <= set(before_values)
 
     def test_stabilization_leaves_non_interactive_items_alone(self):
         """Every discord.ui.Item sets _provided_custom_id, so the walk must
@@ -216,3 +313,100 @@ class TestPersistentValidateCoversIds:
         view = _Panel(persistence_key="panel:explicit")
         view.build_ui()
         view.validate()
+
+
+class TestBuildAsRestored:
+    """``build_as_restored()`` runs the restore's own steps, in its order, offline."""
+
+    @staticmethod
+    def _panel_class(seen):
+        from discord.ui import ActionRow
+
+        from cascadeui import StatefulButton
+
+        class _Restored(PersistentLayoutView):
+            def build_ui(self):
+                seen.append(("build_ui", self.bot))
+                self.clear_items()
+
+                async def cb(interaction):
+                    pass
+
+                self.add_item(
+                    ActionRow(StatefulButton(label="Open", custom_id="restored_open", callback=cb))
+                )
+
+            async def on_bind(self, bot):
+                seen.append(("on_bind", bot))
+
+        return _Restored
+
+    async def test_a_class_with_a_read_only_bot_builds_as_at_a_restart(self):
+        # The restore stores the bot in the private slot; the helper wrote the
+        # public property, which a class may make read-only.
+        from cascadeui.testing import build_as_restored, stub_client
+
+        own = stub_client()
+
+        class ReadOnly(self._panel_class([])):
+            @property
+            def bot(self):
+                return own
+
+        bot = stub_client()
+        view = await build_as_restored(ReadOnly, "readonly", bot=bot)
+        assert view.bot is own and view._bot is bot
+
+    async def test_the_panel_is_drawn_from_build_ui_before_on_bind(self):
+        from cascadeui.testing import build_as_restored, stub_client
+
+        seen = []
+        bot = stub_client()
+
+        view = await build_as_restored(
+            self._panel_class(seen), "restored:1", bot=bot, user_id=7, guild_id=8
+        )
+
+        # As at a restart: the draw runs with no bot yet, on_bind after it.
+        assert seen == [("build_ui", None), ("on_bind", bot)]
+        assert [b.custom_id for row in view.children for b in row.children] == ["restored_open"]
+        assert (view.user_id, view.guild_id, view.bot) == (7, 8, bot)
+        assert view._message is None
+
+    async def test_the_restore_and_the_helper_share_their_steps(self, monkeypatch):
+        # A change to what a restore does before the message is reached by both.
+        from cascadeui.persistence import manager
+        from cascadeui.testing import build_as_restored
+
+        ran = []
+
+        async def ready(view):
+            ran.append(view)
+
+        monkeypatch.setattr(manager, "_ready_as_restored", ready)
+
+        view = await build_as_restored(self._panel_class([]), "restored:2")
+
+        assert ran == [view]
+
+    async def test_a_panel_whose_ids_a_restart_cannot_route_raises(self):
+        from discord.ui import ActionRow
+
+        from cascadeui import StatefulButton
+        from cascadeui.testing import build_as_restored
+
+        class _Unkeyed(PersistentLayoutView):
+            def build_ui(self):
+                async def cb(interaction):
+                    pass
+
+                self.add_item(ActionRow(StatefulButton(label="Open", callback=cb)))
+
+        with pytest.raises(ValueError, match="custom_id"):
+            await build_as_restored(_Unkeyed, "restored:3")
+
+    async def test_a_view_that_is_not_persistent_is_refused(self):
+        from cascadeui.testing import build_as_restored
+
+        with pytest.raises(TypeError, match="takes a persistent view class"):
+            await build_as_restored(StatefulLayoutView, "restored:4")

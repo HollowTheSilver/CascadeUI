@@ -8,11 +8,27 @@ from typing import Optional
 import aiohttp
 import discord
 
+from ..components.base import StatefulButton
 from ..state.actions import ActionCreators
 from ..state.store import _CURRENT_INTERACTION
 from ..utils.hooks import await_maybe
-from ..utils.responses import DISCORD_CALL_ERRORS, _rewind_files, describe_discord_error
-from ..utils.tasks import _in_teardown_scope
+from ..utils.identity import _holds
+from ..utils.responses import (
+    DISCORD_CALL_ERRORS,
+    _refused_as_malformed,
+    _reply_on_its_way,
+    _rewind_files,
+    describe_discord_error,
+)
+from ..utils.tasks import _destroyed, _in_teardown_scope, _is_own_task
+from ._common import (
+    _ACTING_INTERACTION_TYPES,
+    _MESSAGE_FREEZE,
+    _MESSAGE_UPDATES,
+    _NO_OWNER,
+    _class_path,
+    _view_class_registry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +37,11 @@ logger = logging.getLogger(__name__)
 # many times a user walks it.
 _exit_policy_mismatch_warned: set = set()
 
-# The reload-turn label a navigation holds on its destination; base.py reads
-# it to give a reload from a rebuild hook its own fix text.
+# Classes already warned that their tree has no room for the auto Back button.
+_back_without_room_warned: set = set()
+
+# The reload-turn label a navigation holds on its destination; _loading.py
+# reads it to give a reload from a rebuild hook its own fix text.
 _NAVIGATION_TURN = "push() or pop()"
 
 # How a push or pop's edit ended. "unknown" is an edit that timed out or was
@@ -35,14 +54,24 @@ _NAV_UNKNOWN = "unknown"
 _NAVIGATION_WAIT_WARN_SECONDS = 30.0
 
 
+def _stack_seqs(stack) -> tuple:
+    """The commit stamps of an undo or redo stack's entries, in stack order."""
+    return tuple(entry.get("seq", -1) for entry in stack or ())
+
+
+def _rebuild_with_build_ui(view):
+    """A V1 destination's default rebuild: its ``build_ui()``, as the state render calls it."""
+    return view.build_ui()
+
+
 # // ========================================( Mixin )======================================== // #
 
 
 class _NavigationMixin:
-    """Navigation and attachment machinery for stateful views.
+    """Navigation machinery for stateful views.
 
-    Houses the push/pop/replace engine, the back button helper, undo/redo
-    dispatch wrappers, and the parent/child attachment cascade. Every
+    Houses the push/pop/replace engine, the back button helpers, the state a
+    view keeps across a pop, and undo/redo with what it carries. Every
     entry point routes through ``_navigate_to`` so cleanup and kwarg
     forwarding stay consistent.
 
@@ -133,11 +162,10 @@ class _NavigationMixin:
                     f"already been sent, pushed, or closed. A view instance goes on one "
                     f"message once. Fix: construct a new instance, or pass the class."
                 )
+            new_view._adopt_running_loop()
         else:
             view_class = view_or_class
             new_view = None  # constructed inside the batch below
-
-        from .base import _class_path
 
         current_interaction = interaction or self.interaction
 
@@ -172,6 +200,14 @@ class _NavigationMixin:
         was_closing = self._closing
         if not defer_teardown:
             self._closing = True
+        # An owner or guild passed by the caller is the destination's own, as an
+        # argument or given to an instance when it was built.
+        if is_instance:
+            copies_user = not view_or_class._explicit_user_id
+            copies_guild = not view_or_class._explicit_guild_id
+        else:
+            copies_user = "user_id" not in kwargs
+            copies_guild = "guild_id" not in kwargs
 
         # Reducers still run inline in the batch, so the destination registers
         # before the source is destroyed. An abort would leave replace()'s
@@ -187,12 +223,13 @@ class _NavigationMixin:
                         kwargs["state_store"] = self.state_store
                     if "session_id" not in kwargs:
                         kwargs["session_id"] = self.session_id
-                    if "user_id" not in kwargs:
-                        kwargs["user_id"] = self.user_id
-                    if "guild_id" not in kwargs:
+                    if copies_user:
+                        # A chain with no owner stays without one: the click
+                        # does not hand the new screen to whoever made it.
+                        kwargs["user_id"] = _NO_OWNER if self.user_id is None else self.user_id
+                    if copies_guild:
                         kwargs["guild_id"] = self.guild_id
 
-                    # Create new view
                     new_view = view_class(interaction=current_interaction, **kwargs)
                     if defer_teardown:
                         new_view._arriving_from = self
@@ -202,14 +239,12 @@ class _NavigationMixin:
                     # instance's own identity yet. Without the source's session,
                     # the source's teardown would delete it (last member) and
                     # its shared_data with it.
-                    if not new_view._init_kwargs.get("session_id"):
-                        new_view.session_id = self.session_id
-                    if not new_view._init_kwargs.get("user_id"):
+                    new_view.session_id = self.session_id
+                    if copies_user:
                         new_view.user_id = self.user_id
-                    if not new_view._init_kwargs.get("guild_id"):
+                    if copies_guild:
                         new_view.guild_id = self.guild_id
-                    if not new_view._init_kwargs.get("state_store"):
-                        new_view.state_store = self.state_store
+                    new_view.state_store = self.state_store
 
                     # The class path constructs with the acting interaction; the
                     # instance path binds it here, or a later navigation from
@@ -237,7 +272,12 @@ class _NavigationMixin:
                 # the message (self.message would be None on the new view).
                 if action_type in ("NAVIGATION_PUSH", "NAVIGATION_POP") and self._message:
                     new_view._message = self._message
-                    new_view._webhook_message = self._webhook_message
+                    # And the newest click that can edit it, past the send's token.
+                    new_view._handle = self._handle
+                    new_view._token_expires = self._token_expires
+                    # The files on the message, so the destination uploads only
+                    # what it shows and the message lacks.
+                    new_view._files_shown = self._files_shown
                     # A persistent panel's registration is owned by the message it
                     # registered under. Carried through non-persistent hops too, so
                     # a panel popped back to still exits as that registration's
@@ -312,8 +352,19 @@ class _NavigationMixin:
                 # replace() is a one-way transition -- participants don't carry over.
                 # The membership-check guard makes the propagation idempotent for
                 # pre-constructed instances that already hold participants.
-                if action_type != "NAVIGATION_REPLACE" and self._participants:
+                carried = None
+                if action_type != "NAVIGATION_REPLACE":
+                    held = set(new_view._participants)
                     self._carry_participants_to(new_view)
+                    carried = new_view._participants - held
+                # What changes on this view from here until the hand-over follows
+                # the destination: the commit for push and pop, the exit below for
+                # replace().
+                copied = self._identity_copy(
+                    user_id=copies_user, guild_id=copies_guild, carried=carried
+                )
+                if defer_teardown:
+                    new_view._identity_copied = copied
 
                 # Before the source is destroyed, so the session always keeps a
                 # member and is not deleted mid-transition.
@@ -333,7 +384,10 @@ class _NavigationMixin:
                 # replace() closes the source through exit() once the destination
                 # is registered; push() and pop() settle it in _navigate_in_place.
                 if not defer_teardown:
+                    self._carry_identity_changes_to(new_view, copied)
                     await self.exit()
+            except GeneratorExit:
+                raise
             except BaseException:
                 # A cancel leaves the destination half-registered as a raise does.
                 # Inside the batch, since an abort still flushes the inline
@@ -372,9 +426,10 @@ class _NavigationMixin:
                 pre-constructed instance to use directly.
             interaction: Discord interaction for the new view.
             rebuild: Optional pre-edit hook ``callable(view)`` for views
-                that need post-construction setup (V2 views that build
-                empty and need ``v.build_ui()``; V1 views that need to
-                return an ``embed`` / ``content`` dict for the edit).
+                that need post-construction setup (a V2 view's tree, or
+                a V1 view's ``embed`` / ``content`` dict for the edit). A
+                V2 view still empty afterwards is drawn from its
+                ``build_ui()``.
                 Accepts sync or async callables. When the callable
                 returns a dict, its contents flow into
                 ``edit_original_response`` as extra kwargs (e.g.
@@ -394,8 +449,6 @@ class _NavigationMixin:
                 new view's ``on_load()`` or a rebuild hook, or from inside this
                 view's own ``send()``, which has not finished with its message.
         """
-        from .base import _class_path
-
         await self._wait_to_navigate("push()")
         self._refuse_navigation("push()")
 
@@ -417,8 +470,7 @@ class _NavigationMixin:
             )
 
         def prepare(new_view):
-            if new_view.auto_back_button:
-                new_view._add_back_button()
+            new_view._add_auto_back_button()
 
         return await self._navigate_in_place(
             build, interaction, rebuild, prepare=prepare, inherit_handoff=True
@@ -432,8 +484,8 @@ class _NavigationMixin:
         Args:
             interaction: Discord interaction.
             rebuild: Optional pre-edit hook ``callable(view)`` for the
-                restored view. Same shape as ``push(rebuild=...)``: V2
-                views run ``v.build_ui()``, V1 views return an
+                restored view. Same shape as ``push(rebuild=...)``: a V2
+                view's hook changes its tree, a V1 view's returns an
                 ``embed`` / ``content`` dict for the edit. The message
                 is edited with the restored view regardless of whether
                 ``rebuild`` is supplied.
@@ -451,9 +503,6 @@ class _NavigationMixin:
         await self._wait_to_navigate("pop()")
         self._refuse_navigation("pop()")
 
-        if not self.session_id:
-            return None
-
         if not self._nav_stack:
             return None
 
@@ -466,12 +515,6 @@ class _NavigationMixin:
         waited out any navigation in flight and checked this view may navigate.
         """
         entry = self._nav_stack[depth]
-
-        # Resolve the view class before navigating. Lazy import avoids a
-        # circular import: base.py imports this module, and the registry
-        # lives there alongside _register_view_class which __init_subclass__
-        # uses at class-definition time.
-        from .base import _view_class_registry
 
         class_name = entry.get("class_name")
         view_cls = _view_class_registry.get(class_name)
@@ -506,6 +549,8 @@ class _NavigationMixin:
             new_view._refresh_handoff_resolved = entry.get("refresh_handoff_resolved")
             if entry.get("nav_rebuild") is not None:
                 new_view.nav_rebuild = entry["nav_rebuild"]
+            # A return to a view that is itself pushed keeps its way back.
+            new_view._add_auto_back_button()
 
         return await self._navigate_in_place(
             build, interaction, rebuild, prepare=prepare, inherit_handoff=False
@@ -532,9 +577,14 @@ class _NavigationMixin:
         ``build`` constructs and registers the new view; ``prepare`` runs on it
         before the edit. ``inherit_handoff`` lets a push destination adopt this
         view's refresh-handoff policy; a pop hands the restored view its own.
+
+        An edit Discord refused for its body (code 50035) is raised once the
+        rollback has settled, as ``refresh()`` raises it: every route carries
+        the same body, and the caller, or ``on_error()`` for a click, is told.
         """
         self._begin_navigation()
         outcome = _NAV_FAILED
+        refused = None
         try:
             # An edit this view already started lands before this one, or the
             # older render would arrive last and cover the new view.
@@ -542,13 +592,20 @@ class _NavigationMixin:
             new_view = await build()
             prepare(new_view)
             outcome = await self._apply_navigation_edit(new_view, interaction, rebuild)
+        except GeneratorExit:
+            raise
         except BaseException:
             if self._nav_edit_started:
                 outcome = _NAV_UNKNOWN
             raise
         finally:
+            if _destroyed():
+                raise
             new_view = self._navigation_destination
             self._navigation_destination = None
+            # Read before the destroy below awaits: a navigation queued behind
+            # this one can run meanwhile and record a refusal of its own.
+            refused, self._nav_refused = self._nav_refused, None
             if outcome == _NAV_LANDED:
                 self._commit_navigation(new_view, inherit_handoff)
                 loser = self
@@ -557,6 +614,8 @@ class _NavigationMixin:
                 loser = new_view
             if loser is not None:
                 await self._destroy_settled(loser, discarded=loser is not self)
+        if refused is not None:
+            raise refused
         return new_view
 
     async def _apply_navigation_edit(self, new_view, interaction, rebuild) -> str:
@@ -591,10 +650,23 @@ class _NavigationMixin:
         interaction at all (a push or pop from a background task). A view never
         sent has no message, and nothing is edited.
 
+        Once the interaction is acknowledged, the edit goes through its
+        original response only when that is the clicked message: the click
+        was answered by updating it, or the response type is still unset
+        with no library reply on its way, which means this navigation's own
+        stalled edit or the timer's defer answered first (both message
+        updates). After a reply, or with one on its way (a callback that
+        gathered ``respond()`` with a push), even after a stall of the
+        navigation's own, the original response may be the reply, so the
+        edit goes through the channel, where the worst case is a rollback
+        rather than the destination over the reply. An edit that fails takes
+        the channel too.
+
         ``rebuild`` is an optional pre-edit hook for callers whose
-        views need post-construction setup (V2 views that build empty
-        and need ``v.build_ui()``, V1 views that need to return an
-        ``embed``/``content`` dict). When ``rebuild`` returns a dict,
+        views need post-construction setup (a V2 view's tree, a V1
+        view's ``embed``/``content`` dict); a V2 destination still
+        empty after it is drawn from its ``build_ui()``. When
+        ``rebuild`` returns a dict,
         its contents flow into the edit as extra kwargs, limited to the
         ones every edit endpoint accepts (``content``, ``embed``,
         ``embeds``, ``attachments``, ``allowed_mentions``).
@@ -617,10 +689,15 @@ class _NavigationMixin:
 
         # Fall back to the destination's own default rebuild. pop() passes no
         # rebuild (the back button is library code with nothing to hand it), so
-        # a V1 destination names its own edit through nav_rebuild. A V2
-        # destination leaves it None and ships components alone.
+        # a V1 destination names its own edit through nav_rebuild, else ships
+        # the dict build_ui() returns, as its state renders and its first send
+        # do: an edit keeps the embed it does not name, so without either the
+        # message keeps the previous screen's. A V2 destination ships its
+        # components alone.
         if rebuild is None:
             rebuild = getattr(new_view, "nav_rebuild", None)
+        if rebuild is None and not new_view._is_layout() and getattr(new_view, "build_ui", None):
+            rebuild = _rebuild_with_build_ui
 
         edit_kwargs: dict = {}
         if rebuild is not None:
@@ -631,6 +708,10 @@ class _NavigationMixin:
                 # the runtime picks, so it is held to the same portable set
                 # refresh() enforces.
                 new_view._reject_non_portable_edit_kwargs(edit_kwargs)
+        # A V2 destination whose __init__ and on_load() left it empty, popped
+        # back from its constructor keywords or pushed by class, is drawn as
+        # its first send would draw it.
+        await new_view._draw_if_empty()
 
         # The pre-flight check a send and a refresh run, on the finished tree,
         # after stabilizing ids and resolving theme accents as the send does.
@@ -643,13 +724,19 @@ class _NavigationMixin:
         # where raising at the commit would leave the navigation unsettled.
         self._check_hand_off(new_view)
 
+        # The source's message, carried onto new_view in the navigation batch
+        # above, is the edit target; the docstring says which endpoint edits it.
+        target_message = new_view._message or self._message
+        # Asked once before the first request, so a get_files() that raises
+        # or returns something else rolls the navigation back as the
+        # placement check does; each edit asks again as it is made.
+        if current_interaction is not None and new_view._defines_get_files():
+            new_view._files_from_hook()
+
         # Requests leave from here, so a raise or cancel past this point may
         # follow an edit Discord applied.
         self._nav_edit_started = True
 
-        # The source's message, carried onto new_view in the navigation batch
-        # above, is the edit target; the docstring says which endpoint edits it.
-        target_message = new_view._message or self._message
         interaction_msg_id = getattr(getattr(current_interaction, "message", None), "id", None)
         if current_interaction is None and target_message is None:
             return _NAV_LANDED
@@ -665,12 +752,15 @@ class _NavigationMixin:
             # The deferral keeps the click from failing; refresh() re-checks the
             # message match before its own fast path.
             if current_interaction is not None:
-                await self.safe_defer(current_interaction)
+                await self._defer_for_library(current_interaction)
             if new_view._message is None:
                 new_view._message = target_message
             try:
                 result = await new_view.refresh(**edit_kwargs)
             except discord.HTTPException as e:
+                if _refused_as_malformed(e):
+                    self._nav_refused = e
+                    return _NAV_FAILED
                 # refresh() absorbs NotFound, 429, and an expired ephemeral's 401.
                 # Any other error leaves a reachable message, so the navigation
                 # rolls back to the live source rather than strand a dead view.
@@ -692,27 +782,29 @@ class _NavigationMixin:
             direct_kwargs["allowed_mentions"] = nav_mentions
         # A file the hook returned may have gone out with an earlier edit.
         _rewind_files(direct_kwargs)
+        target_id = getattr(target_message, "id", None)
+        # A stalled one-request edit may have landed all the same, so a
+        # failure after it rolls back as unknown and this view redraws.
+        stalled = False
 
         # One request edits and acks, so it is bounded at the ack deadline, not
         # edit_timeout. Gated on type because edit_message does nothing for a
         # slash-command interaction.
-        fast_eligible = current_interaction.type in (
-            discord.InteractionType.component,
-            discord.InteractionType.modal_submit,
-        )
+        fast_eligible = current_interaction.type in _ACTING_INTERACTION_TYPES
         if fast_eligible and not current_interaction.response.is_done():
             try:
                 new_view._last_tree_digest = await self._ack_bounded(
                     new_view._edit_and_digest(
-                        lambda: current_interaction.response.edit_message(
-                            view=new_view, **direct_kwargs
-                        )
+                        lambda **kw: current_interaction.response.edit_message(view=new_view, **kw),
+                        dict(direct_kwargs),
+                        target_id,
                     )
                 )
                 new_view._has_rendered = True
                 new_view._redrive_dynamic_items()
                 return _NAV_LANDED
             except asyncio.TimeoutError:
+                stalled = True
                 # Ack window blown -- fall through to the deferred path (the
                 # auto-defer timer has likely acked by now) to recover the edit
                 # via the original-response endpoint.
@@ -730,45 +822,56 @@ class _NavigationMixin:
                 )
             except DISCORD_CALL_ERRORS as e:
                 # A 429 rolls back to the live source rather than retry against
-                # the limit; other failures fall through to the deferred edit.
+                # the limit, as does a refused body, which every route carries;
+                # other failures fall through to the deferred edit.
                 if self._handle_rate_limit(e):
+                    return _NAV_FAILED
+                if _refused_as_malformed(e):
+                    self._nav_refused = e
                     return _NAV_FAILED
 
         # Deferred path: the interaction is already acked (auto-defer timer, a
-        # caller pre-defer, or a fast-path fall-through). Edit through the
-        # original-response endpoint. A fast path that ran streamed any file
-        # the edit carries.
+        # caller pre-defer, or a fast-path fall-through). The docstring sets
+        # out which endpoint the edit goes through.
+        # A fast path that ran streamed any file the edit carries.
         _rewind_files(direct_kwargs)
-        await self.safe_defer(current_interaction)
+        await self._defer_for_library(current_interaction)
+        failed = _NAV_UNKNOWN if stalled else _NAV_FAILED
         sent = {}
 
-        async def edit_original():
-            sent["message"] = await current_interaction.edit_original_response(
-                view=new_view, **direct_kwargs
-            )
+        async def edit_original(**kw):
+            sent["message"] = await current_interaction.edit_original_response(view=new_view, **kw)
 
-        try:
-            new_view._last_tree_digest = await self._bounded(
-                new_view._edit_and_digest(edit_original)
-            )
-            new_view._has_rendered = True
-            # Preserve the parent's plain Message ref. The edit response
-            # is an InteractionMessage / WebhookMessage bound to the
-            # 15-minute interaction token; subsequent edits need the
-            # channel endpoint, which the plain ref provides.
-            if new_view._message is None:
-                new_view._message = sent["message"]
-            new_view._redrive_dynamic_items()
-            return _NAV_LANDED
-        except DISCORD_CALL_ERRORS as e:
-            # edit_timeout or aiohttp's total timeout ran out, and Discord may
-            # have applied the edit. aiohttp's connect timeouts are also
-            # ClientError: those never left the host and fall through.
-            if isinstance(e, asyncio.TimeoutError) and not isinstance(e, aiohttp.ClientError):
-                logger.warning(
-                    f"Navigation edit timed out in {type(self).__name__}; rolling back to source."
+        answered = current_interaction.response.type
+        if answered in _MESSAGE_UPDATES or (
+            answered is None and not _reply_on_its_way(current_interaction)
+        ):
+            try:
+                new_view._last_tree_digest = await self._bounded(
+                    new_view._edit_and_digest(edit_original, dict(direct_kwargs), target_id)
                 )
-                return _NAV_UNKNOWN
+                new_view._has_rendered = True
+                # Preserve the parent's plain Message ref. The edit response
+                # is an InteractionMessage / WebhookMessage bound to the
+                # 15-minute interaction token; subsequent edits need the
+                # channel endpoint, which the plain ref provides.
+                if new_view._message is None:
+                    new_view._message = sent["message"]
+                new_view._redrive_dynamic_items()
+                return _NAV_LANDED
+            except DISCORD_CALL_ERRORS as e:
+                # edit_timeout or aiohttp's total timeout ran out, and Discord
+                # may have applied the edit. aiohttp's connect timeouts are also
+                # ClientError: those never left the host and fall through.
+                if isinstance(e, asyncio.TimeoutError) and not isinstance(e, aiohttp.ClientError):
+                    logger.warning(
+                        f"Navigation edit timed out in {type(self).__name__}; "
+                        f"rolling back to source."
+                    )
+                    return _NAV_UNKNOWN
+                if _refused_as_malformed(e):
+                    self._nav_refused = e
+                    return failed
 
         # Any other failure (an expired token, a rate-limited ack, a dropped
         # connection): edit through the channel via refresh().
@@ -776,6 +879,9 @@ class _NavigationMixin:
             try:
                 result = await new_view.refresh(**edit_kwargs)
             except discord.HTTPException as e:
+                if _refused_as_malformed(e):
+                    self._nav_refused = e
+                    return failed
                 # refresh() already absorbs NotFound, 429, and an expired
                 # ephemeral's 401; remaining HTTP errors mean the channel
                 # endpoint also failed on a message still worth retrying.
@@ -784,9 +890,10 @@ class _NavigationMixin:
                     f"{type(self).__name__}: status={getattr(e, 'status', '?')} "
                     f"code={getattr(e, 'code', '?')}; rolling back to source."
                 )
-                return _NAV_FAILED
-            return self._refresh_outcome(new_view, result, "Navigation channel-endpoint edit")
-        return _NAV_FAILED
+                return failed
+            outcome = self._refresh_outcome(new_view, result, "Navigation channel-endpoint edit")
+            return failed if outcome == _NAV_FAILED else outcome
+        return failed
 
     def _refresh_outcome(self, new_view, result, where: str) -> str:
         """Read a navigation edit made through ``refresh()`` as an outcome.
@@ -795,8 +902,20 @@ class _NavigationMixin:
         cannot: the source is torn down on the strength of this edit. A
         transport failure never reached Discord, a stall may have, and a
         deferral under a rate limit sent nothing. A missing message still
-        commits: there is nothing left to show the source on.
+        commits: there is nothing left to show the source on. An ephemeral
+        message past its token is still there, showing the source, and no
+        endpoint left to this navigation can edit it, so it rolls back.
         """
+        if (
+            result == "no_message"
+            and new_view._message is not None
+            and not new_view._message_deleted
+        ):
+            logger.debug(
+                f"{where} could not reach the ephemeral message of {type(self).__name__} "
+                f"past its token; rolling back to the source view."
+            )
+            return _NAV_FAILED
         if result == "dropped":
             if new_view._refresh_degraded:
                 logger.warning(
@@ -845,9 +964,8 @@ class _NavigationMixin:
         """Whether this instance was already sent, pushed, or closed.
 
         A view instance goes on one message once: placing a used one again
-        (a cached instance handed to ``push()``, ``replace()``, or returned by
-        ``build_reopen_view()``) would take it off its own message or bring a
-        closed view back.
+        (a cached instance handed to ``push()`` or ``replace()``) would take it
+        off its own message or bring a closed view back.
         """
         return (
             self._message is not None
@@ -876,7 +994,7 @@ class _NavigationMixin:
         source = self._navigation_in_flight()
         if source is None:
             return
-        if source._navigation_task is asyncio.current_task():
+        if _is_own_task(source._navigation_task):
             self._raise_inside_navigation(method, source)
         watchdog = asyncio.get_running_loop().call_later(
             _NAVIGATION_WAIT_WARN_SECONDS, self._warn_long_navigation_wait, method
@@ -886,17 +1004,17 @@ class _NavigationMixin:
                 await source._navigation_settled.wait()
                 source = self._navigation_in_flight()
         finally:
+            if _destroyed():
+                raise
             watchdog.cancel()
 
     async def _wait_to_navigate(self, method: str) -> None:
-        """Wait until no send of this view, push or pop it takes part in, or Continue on it runs.
+        """Wait until no send of this view, or push or pop it takes part in, runs.
 
         A click reaches a view once its message is posted, while the send is
         still fetching the message back and attaching the view to its
         parent. A push or pop run then would move the message out from
         under the send, which would report a view already torn down as sent.
-        A Continue wins as it does over a close: a navigation from code that
-        lands meanwhile finds the panel handed on to the replacement.
 
         Raises:
             RuntimeError: The call comes from inside the send or the
@@ -905,18 +1023,14 @@ class _NavigationMixin:
         while True:
             await self._wait_out_send(method)
             await self._wait_out_navigation(method)
-            await self._wait_out_reopen(method)
-            reopening = (
-                self._reopen_task is not None and self._reopen_task is not asyncio.current_task()
-            )
-            if not self._lifecycle_sending and not reopening:
+            if not self._lifecycle_sending:
                 return
 
     async def _wait_out_send(self, method: str) -> None:
         """Wait for a send of this view in another task; raise inside the send itself."""
         if not self._lifecycle_sending:
             return
-        if self._lifecycle_task is asyncio.current_task():
+        if _is_own_task(self._lifecycle_task):
             raise RuntimeError(
                 f"{method} on {type(self).__name__} was called inside its own send(): "
                 f"from its on_pre_send(), on_load(), seed_initial_state(), or a hook the "
@@ -929,6 +1043,8 @@ class _NavigationMixin:
         try:
             await self._send_finished()
         finally:
+            if _destroyed():
+                raise
             watchdog.cancel()
 
     def _warn_long_send_wait(self, method: str) -> None:
@@ -959,9 +1075,9 @@ class _NavigationMixin:
         the cascade would reach it only after this view had begun closing,
         and could not wait on the navigation it is part of.
         """
+        await self._deliver_queued_renders(method)
         await self._wait_out_navigation(method)
-        await self._wait_out_reopen(method)
-        # After the waits, so a push or Continue that lands meanwhile is caught.
+        # After the waits, so a push that lands meanwhile is caught.
         self._warn_if_handed_over(method)
         self._refuse_cascade_into_own_navigation("A parent's exit()")
         self._closing = True
@@ -972,7 +1088,6 @@ class _NavigationMixin:
         Checked before anything closes, so a refused call leaves every
         attached view as it was.
         """
-        current = asyncio.current_task()
         pending = list(self._attached_children)
         seen = set()
         while pending:
@@ -981,7 +1096,7 @@ class _NavigationMixin:
                 continue
             seen.add(id(view))
             source = view._navigation_in_flight()
-            if source is not None and source._navigation_task is current:
+            if source is not None and _is_own_task(source._navigation_task):
                 view._raise_inside_navigation(method, source)
             pending.extend(view._attached_children)
             if view._successor is not None:
@@ -1036,6 +1151,8 @@ class _NavigationMixin:
                     pending = set(self._edits_pending)
             return True
         finally:
+            if _destroyed():
+                raise
             watchdog.cancel()
 
     def _warn_long_edit_wait(self, action: str) -> None:
@@ -1048,9 +1165,8 @@ class _NavigationMixin:
     def _last_successor(self):
         """The view this one's panel passed to, following each hand-off, or this view.
 
-        A hand-off is a ``push()`` or ``pop()``, an ephemeral panel's
-        Continue button, or a restart in the same process that restored the
-        panel.
+        A hand-off is a ``push()`` or ``pop()``, or a restart in the same
+        process that restored the panel.
         """
         view = self
         while view._successor is not None:
@@ -1078,7 +1194,7 @@ class _NavigationMixin:
         self._warned_handed_over = True
         logger.warning(
             f"{type(self).__name__}.{method} was called on a view that handed its panel "
-            f"on (a push() or pop() from it, an ephemeral panel's Continue button, or a "
+            f"on (a push() or pop() from it, or a "
             f"restart that restored the panel), so "
             f"it did nothing: the panel now shows {type(self._last_successor()).__name__}. "
             f"Call it on current_view to reach that view."
@@ -1089,9 +1205,8 @@ class _NavigationMixin:
         """The view now showing this view's panel.
 
         This view, or the view it handed the panel to, following each
-        hand-off in turn: a ``push()`` or ``pop()``, the Continue button of
-        an ephemeral panel, whose replacement goes on a new message, or a
-        restart in the same process that restored the panel. Code
+        hand-off in turn: a ``push()`` or ``pop()``, or a restart in the
+        same process that restored the panel. Code
         that keeps a reference to a panel reaches the screen now on it
         through this: the library returns the new view only to the callback
         that ran the hand-off, and the old view's ``exit()`` and navigation
@@ -1118,12 +1233,14 @@ class _NavigationMixin:
                 return False
             choice = delete_message(view) if callable(delete_message) else delete_message
             # Marks the view, not the context, so tasks the exit spawns and
-            # later calls from user code still warn. A count, since a Continue
-            # on the view can be running a library exit of its own.
+            # later calls from user code still warn. A count, since two library
+            # cleanups can exit the view at once.
             view._library_exits += 1
             try:
                 await view.exit(delete_message=choice)
             finally:
+                if _destroyed():
+                    raise
                 view._library_exits -= 1
             if view._successor is None:
                 return True
@@ -1163,7 +1280,7 @@ class _NavigationMixin:
         )
         raise RuntimeError(
             f"{name}.{method} was called on a view that already handed its panel on "
-            f"(a push() or pop() from it, an ephemeral panel's Continue button, or a restart "
+            f"(a push() or pop() from it, or a restart "
             f"that restored the panel). "
             f"The panel belongs to the view current_view gives. Fix: {fix}{concurrent}"
         )
@@ -1200,11 +1317,24 @@ class _NavigationMixin:
         whether: a push destination with no policy of its own adopts this
         view's, and a pop destination adopts nothing, since ``pop()`` hands
         the restored view the resolution it held.
+
+        An owner, guild, or participant set on this view while the destination
+        loaded goes to the destination too.
         """
+        copied = new_view.__dict__.pop("_identity_copied", None)
+        if copied is not None:
+            self._carry_identity_changes_to(new_view, copied)
         self._carry_attachments_to(new_view)
         self._settle_undo_carry(new_view)
         self._message = None
-        self._webhook_message = None
+        self._handle = None
+        # A click still running reaches the message through the destination now.
+        if self._clicks_in_flight:
+            new_view._clicks_in_flight = {
+                **(new_view._clicks_in_flight or {}),
+                **self._clicks_in_flight,
+            }
+            self._clicks_in_flight = None
         self._registry_message_id = None
         self._successor = new_view
         self._end_navigation()
@@ -1228,8 +1358,7 @@ class _NavigationMixin:
             if handoff is not None:
                 new_view._refresh_handoff_resolved = handoff
         if (
-            handoff is not False
-            and new_view._ephemeral_arm_deadline is not None
+            new_view._ephemeral_arm_deadline is not None
             and not new_view._refresh_armed
             and not new_view.is_finished()
         ):
@@ -1248,6 +1377,9 @@ class _NavigationMixin:
         if new_view is not None:
             self._discard_destination(new_view)
         self._end_navigation()
+        if reclaim:
+            # The destination's edit may have replaced the message's files.
+            self._files_shown = None
         # Before another task can render: the message stays as this view's
         # last render left it, and refreshes held meanwhile come after that.
         self._take_held_rules(self._mention_rules[1])
@@ -1271,8 +1403,6 @@ class _NavigationMixin:
                 # Content held while it was away ships under the frozen controls.
                 self._deliver_later(self._replay_render())
             if not self._timed_out and not self._torn_down():
-                from .base import _MESSAGE_FREEZE
-
                 self._resume_close(True, _MESSAGE_FREEZE)
             return
         if reclaim:
@@ -1281,16 +1411,10 @@ class _NavigationMixin:
         elif missed:
             self._deliver_later(self._replay_render())
         # A timer that came due while this view was away stood down; the one
-        # scheduled again waits only the time left. Every ephemeral send stamps
-        # a deadline, so _refresh_handoff decides whether this view engaged.
+        # scheduled again waits only the time left.
         arm = self._arm_after_rollback
         self._arm_after_rollback = False
-        if (
-            arm
-            and self._refresh_handoff is not False
-            and self._ephemeral_arm_deadline is not None
-            and not self._refresh_armed
-        ):
+        if arm and self._ephemeral_arm_deadline is not None and not self._refresh_armed:
             self._schedule_ephemeral_refresh()
 
     def _owe_redraw(self) -> None:
@@ -1318,7 +1442,7 @@ class _NavigationMixin:
         Its state row is destroyed by the caller.
         """
         new_view._message = None
-        new_view._webhook_message = None
+        new_view._handle = None
         new_view._registry_message_id = None
         new_view._arriving_from = None
         new_view._discarded = True
@@ -1350,6 +1474,8 @@ class _NavigationMixin:
                     await view._cleanup_attached_children()
                 await self.state_store._destroy_view(view.id, source_id=view.id)
             finally:
+                if _destroyed():
+                    raise
                 view._destroy_in_flight = False
 
         await asyncio.shield(destroy())
@@ -1379,12 +1505,15 @@ class _NavigationMixin:
         """
         _CURRENT_INTERACTION.set(None)
         armed = self._refresh_armed
+        rendered = False
         if render and not armed:
             # Without a missed render, a deferred state render is a turn's to
-            # replay at its release.
+            # replay at its release. A V1 view's redraw without a hook is its
+            # state render, so the missed one runs as that redraw.
             origin, self._deferred_origin = self._deferred_origin, 0
             held, self._held = self._held, {}
-            await self._run_deferred(origin, held)
+            await self._run_deferred(origin, held, from_state=self._redraws_from_state())
+            rendered = bool(origin)
         if self._closing or self._torn_down():
             self._reclaim_declined = True
             return
@@ -1407,10 +1536,19 @@ class _NavigationMixin:
                 if armed:
                     self._put_children(shown)
                 if isinstance(result, dict):
+                    # refresh() drops these too; dropping them here lets the
+                    # check below see that nothing is left to send.
                     kwargs = self._without_parts(result, newer)
         if not kwargs and self._deferred_origin:
-            # A render deferred behind a reload ships it at that reload's
-            # release; one already shipped is skipped by refresh().
+            # A render deferred behind the reload turn ships the tree when
+            # the turn is released; one already shipped is skipped by refresh().
+            # One that sends nothing leaves this redraw's tree to ship.
+            self._reclaim_tree_owed = self._reclaim_began
+            return
+        # A V1 view's content lives outside its tree, and with no hook naming
+        # it the view's own on_state_changed() renders it, as for a redraw.
+        from_state = self._redraws_from_state()
+        if from_state and rendered:
             return
         try:
             # Numbered as the navigation began, so refresh() leaves out content
@@ -1418,7 +1556,9 @@ class _NavigationMixin:
             # The cooldown is waived because its deferred re-render would ship
             # without this content.
             await self._render_late(
-                self.refresh(**kwargs), self._reclaim_began, waive_cooldown=True
+                self._redraw_from_state() if from_state else self.refresh(**kwargs),
+                self._reclaim_began,
+                waive_cooldown=True,
             )
         except Exception as e:
             self._log_reclaim_failure(e)
@@ -1472,6 +1612,41 @@ class _NavigationMixin:
                 f"{describe_discord_error(e)}"
             )
 
+    def _add_auto_back_button(self) -> None:
+        """Add the ``auto_back_button`` Back to a view with somewhere to go back to."""
+        if (
+            self._nav_stack
+            and self.auto_back_button
+            and getattr(self, "_auto_back_item", None) is None
+        ):
+            self._add_back_button()
+
+    def _place_back_item(self, item) -> None:
+        """Add the auto Back item, or render without it when the tree has no room.
+
+        A V1 Back takes row 4 when it has room, else the first row that does.
+        A tree with no room at all renders without Back and logs one warning
+        per class: raising here refused every render of a panel one item
+        short of the limit.
+        """
+        for row in (None,) if self._is_layout() else (4, None):
+            item.row = row
+            try:
+                self.add_item(item)
+                return
+            except ValueError as error:
+                refused = error
+        name = type(self).__qualname__
+        if name in _back_without_room_warned:
+            return
+        _back_without_room_warned.add(name)
+        reason = str(refused).splitlines()[0] if str(refused) else type(refused).__name__
+        logger.warning(
+            f"{name} has no room for its auto Back button, so it renders without "
+            f"one ({reason}). Fix: leave room for it, or set auto_back_button = "
+            f"False and place make_back_button() in the tree yourself."
+        )
+
     def _add_back_button(self):
         """Add a back button that pops the nav stack."""
         button = self.make_back_button(custom_id=f"nav_back_{self.id[:8]}", row=4)
@@ -1479,7 +1654,92 @@ class _NavigationMixin:
         # call ``clear_items()`` can restore the navigation back button
         # after recomposing their own component tree.
         self._auto_back_item = button
-        self.add_item(button)
+        self._place_back_item(button)
+
+    def make_back_button(
+        self,
+        label="Back",
+        style=discord.ButtonStyle.secondary,
+        emoji="◀",
+        custom_id=None,
+        row=None,
+    ):
+        """Return a back button without attaching it to the view.
+
+        Mirrors :meth:`make_exit_button`. The callback pops the navigation
+        stack via :meth:`pop`. Pack the returned button into a caller-owned
+        container -- an ``ActionRow`` or a tab builder's return list (V2
+        views can also use ``make_nav_row`` to build the Back+Exit footer in
+        one call).
+
+        The button renders disabled while the stack is empty, resolved at
+        each render seam rather than here: a pushed view is constructed
+        before ``_navigate_to`` assigns its stack, so reading it at build
+        time would disable a button that works. A press that still reaches
+        an empty stack (a persistent view restored after a restart, whose
+        message shows the pre-restart render) is acknowledged without
+        modifying the message. Close a panel with :meth:`exit` or an Exit
+        button.
+
+        When the destination view defines :meth:`on_load`, the restored
+        parent reloads its DATA automatically on pop, so the back button
+        needs no rebuild wiring for that. Selection state is a separate
+        question: ``pop`` reconstructs the parent rather than restoring it,
+        so anything chosen after construction returns to its default unless
+        the view names it in :meth:`get_nav_state`.
+
+        For ``PersistentView``/``PersistentLayoutView`` subclasses, pass
+        ``custom_id`` so the button survives a restart.
+        """
+
+        async def back_callback(interaction):
+            # No pre-defer: pop() routes through _apply_navigation_edit, whose
+            # fast path edits + acks in one round-trip. Deferring here would
+            # consume the response slot and force the slow two-call path.
+            prev_view = await self.pop(interaction)
+            if prev_view is None:
+                await self._clear_on_empty_back(interaction)
+
+        button = StatefulButton(
+            label=label,
+            style=style,
+            row=row,
+            emoji=emoji,
+            custom_id=custom_id,
+            callback=back_callback,
+        )
+        # Marked so the render seams can disable it when the stack is empty.
+        # The stack is not readable here: a pushed view is constructed before
+        # ``_navigate_to`` assigns it.
+        button._cascadeui_back_button = True
+        return button
+
+    def _sync_back_buttons(self) -> None:
+        """Put back the auto Back button, and disable every Back button when the stack is empty.
+
+        A ``build_ui()`` that clears and rebuilds the tree drops the auto
+        Back button with everything else, which would leave a pushed view with
+        no way back after its first redraw. The patterns restore it after their
+        own recompose; this restores it at every render seam, for any view,
+        except one that is closing or armed (its tree is the close's or the
+        Continue button's).
+
+        A Back button is only meaningful with somewhere to go back to, and
+        the paginated and wizard controls beside it already derive their
+        disabled state from their own cursor. This is the same rule applied
+        to the navigation stack.
+
+        Runs at the render seams rather than at construction because the
+        stack is not known when the button is built: ``_navigate_to``
+        constructs the destination view and assigns ``_nav_stack``
+        afterwards, so a pushed view that composes its tree in ``__init__``
+        would read an empty stack and disable a button that works.
+        """
+        if not self._closed() and not self._refresh_armed:
+            self._restore_navigation_artifacts()
+        for item in self.walk_children():
+            if getattr(item, "_cascadeui_back_button", False):
+                item.disabled = not self._nav_stack
 
     def _warn_on_exit_policy_mismatch(self, new_view) -> None:
         """Warn once when a navigation step changes ``exit_policy``.
@@ -1524,11 +1784,104 @@ class _NavigationMixin:
         sits as a top-level child and would be lost on every rebuild
         without this restore step. Idempotent: a no-op when no back
         button is registered or when the rebuild path already re-added
-        the item by other means.
+        the item by other means. Turning ``auto_back_button`` off on the
+        instance stops the restore, so the next rebuild leaves it out.
         """
         back_item = getattr(self, "_auto_back_item", None)
-        if back_item is not None and back_item not in self.children:
-            self.add_item(back_item)
+        if back_item is not None and self.auto_back_button and not _holds(self.children, back_item):
+            self._place_back_item(back_item)
+
+    # // ==================( Navigation State )================== // #
+
+    def get_nav_state(self) -> dict:
+        """Return the view state that should survive a :meth:`pop`.
+
+        ``pop`` does not restore the parent object -- it reconstructs one
+        from the keyword arguments captured at construction and re-runs
+        :meth:`on_load`. Data is therefore fresh, but anything the view
+        selected *since* construction is not a constructor kwarg and reverts
+        to its default: the page a user paged to, the tab they opened, the
+        tier they picked. The failure is quiet and lands far from its cause,
+        because the rebuilt view renders its defaults without complaint.
+
+        Override to name what should carry across. ``push`` captures this on
+        the view being pushed away from, and the matching :meth:`pop` hands
+        it back to :meth:`restore_nav_state` on the reconstruction, before
+        ``on_load`` runs::
+
+            def get_nav_state(self):
+                return {"severity": self._severity}
+
+            def restore_nav_state(self, state):
+                self._severity = state.get("severity", self._severity)
+
+        The returned mapping is held on the navigation stack and never
+        serialized, so it may carry live objects. It lives as long as the
+        stack entry does.
+
+        This is for view-local selection state. Data genuinely shared
+        *between* a parent and its child belongs in ``shared_data`` (via
+        ``update_session``), which lives on the session and already outlives
+        both views.
+
+        Default returns an empty mapping, so a view that needs none of this
+        pays nothing.
+        """
+        return {}
+
+    def restore_nav_state(self, state: dict) -> None:
+        """Reapply the state captured by :meth:`get_nav_state`.
+
+        Called on a view reconstructed by :meth:`pop`, after ``__init__`` and
+        before :meth:`on_load`, so a preload reads the restored selection
+        rather than the constructor's default. Receives whatever
+        ``get_nav_state`` returned at push time (an empty mapping when the
+        view did not override it).
+
+        Read defensively -- treat every key as optional. The stack entry was
+        written by an earlier version of this view, and a key the class no
+        longer sets is the caller's to tolerate.
+
+        Args:
+            state: The mapping captured at push time.
+        """
+        return
+
+    def _capture_nav_state(self) -> dict:
+        """Run ``get_nav_state``, degrading to an empty mapping on failure.
+
+        A broken override costs the restore, never the navigation: the user
+        still reaches the view they clicked toward, and lands on the
+        constructor's defaults rather than on an error.
+        """
+        try:
+            state = self.get_nav_state()
+        except Exception as exc:
+            logger.warning(f"get_nav_state raised in {type(self).__name__}: {exc}")
+            return {}
+        if state is None:
+            return {}
+        if not isinstance(state, dict):
+            logger.warning(
+                f"get_nav_state in {type(self).__name__} returned "
+                f"{type(state).__name__}, expected dict; nav state discarded"
+            )
+            return {}
+        return state
+
+    def _apply_nav_state(self, state: dict) -> None:
+        """Run ``restore_nav_state``, swallowing a raising override.
+
+        Same containment as :meth:`_capture_nav_state`: a failed restore
+        leaves the view on its defaults instead of stranding the user
+        mid-navigation with no way back.
+        """
+        if not state:
+            return
+        try:
+            self.restore_nav_state(state)
+        except Exception as exc:
+            logger.warning(f"restore_nav_state raised in {type(self).__name__}: {exc}")
 
     # // ==================( Undo/Redo )================== // #
 
@@ -1544,13 +1897,32 @@ class _NavigationMixin:
         views = self.state_store.state.get("views", {})
         return len(views.get(self.id, {}).get("redo_stack", []))
 
+    def _require_undo_middleware(self, method: str) -> None:
+        """Refuse ``method`` while no ``UndoMiddleware`` is installed.
+
+        Without it no change is recorded, so the call could never do anything.
+
+        Raises:
+            RuntimeError: ``UndoMiddleware`` is not installed on the view's store.
+        """
+        if self.state_store._undo_middleware is None:
+            raise RuntimeError(
+                f"{type(self).__name__}.{method}() needs UndoMiddleware, which is not "
+                f"installed, so no change was recorded."
+                f"\n  Fix: await setup_middleware(UndoMiddleware()) in the bot's setup_hook."
+            )
+
     async def undo(self):
         """Undo the last state change for this view.
 
         Dispatches an UNDO action whose reducer pops the view's undo stack,
         pushes current application state to the redo stack, and restores
         the snapshot. All state changes happen inside the reducer pipeline.
+
+        Raises:
+            RuntimeError: ``UndoMiddleware`` is not installed.
         """
+        self._require_undo_middleware("undo")
         handed = self._successor is not None
         # A batch still collecting this view's steps adds its step at its exit.
         await self.state_store._wait_for_undo_batches(self.id)
@@ -1571,7 +1943,11 @@ class _NavigationMixin:
         Dispatches a REDO action whose reducer pops the view's redo stack,
         pushes current application state to the undo stack, and restores
         the snapshot. All state changes happen inside the reducer pipeline.
+
+        Raises:
+            RuntimeError: ``UndoMiddleware`` is not installed.
         """
+        self._require_undo_middleware("redo")
         handed = self._successor is not None
         await self.state_store._wait_for_undo_batches(self.id)
         if not handed and self._successor is not None:
@@ -1583,6 +1959,80 @@ class _NavigationMixin:
             return
 
         await self.dispatch("REDO", {"view_id": self.id, "session_id": self.session_id})
+
+    async def _carry_undo_stacks_to(self, new_view) -> None:
+        """Move this view's undo/redo timeline onto a successor.
+
+        Call between the successor's registration and this view's
+        teardown, while both state rows exist. Routed through a
+        ``VIEW_UPDATED`` dispatch so the transfer runs through the reducer
+        rather than writing into the live ``state["views"]`` row in place.
+        """
+        old_view_state = self.state_store.state.get("views", {}).get(self.id, {})
+        # What was carried, so the navigation's commit can bring the successor
+        # up to date with steps this view takes while it loads.
+        new_view._undo_carried = (
+            self,
+            _stack_seqs(old_view_state.get("undo_stack")),
+            _stack_seqs(old_view_state.get("redo_stack")),
+        )
+        stack_updates = {}
+        if old_view_state.get("undo_stack"):
+            stack_updates["undo_stack"] = list(old_view_state["undo_stack"])
+        if old_view_state.get("redo_stack"):
+            stack_updates["redo_stack"] = list(old_view_state["redo_stack"])
+        if stack_updates:
+            await new_view.dispatch(
+                "VIEW_UPDATED",
+                ActionCreators.view_updated(new_view.id, **stack_updates),
+            )
+
+    def _settle_undo_carry(self, new_view) -> None:
+        """Bring a navigation's destination up to date with undo steps taken since the carry.
+
+        The stacks are carried when the destination is built, so a change or
+        an Undo on this view while the destination loads would otherwise be
+        missing from the timeline, or a step already undone kept. The
+        destination keeps the steps it recorded itself since.
+        """
+        carried, new_view._undo_carried = new_view._undo_carried, None
+        if carried is None or carried[0] is not self:
+            return
+        _, carried_undo, carried_redo = carried
+        store = self.state_store
+
+        def write() -> None:
+            views = store.state.get("views", {})
+            source, destination = views.get(self.id), views.get(new_view.id)
+            if source is None or destination is None:
+                return
+            source_undo = list(source.get("undo_stack") or ())
+            source_redo = list(source.get("redo_stack") or ())
+            if (
+                _stack_seqs(source_undo) == carried_undo
+                and _stack_seqs(source_redo) == carried_redo
+            ):
+                return
+            own = [
+                entry
+                for entry in destination.get("undo_stack") or ()
+                if entry.get("seq", -1) not in carried_undo
+            ]
+            undo = sorted(source_undo + own, key=lambda entry: entry.get("seq", -1))
+            limit = new_view.undo_limit
+            if limit and len(undo) > limit:
+                undo = undo[-limit:]
+            # A step the destination recorded itself cleared its redo history.
+            redo = [] if own else source_redo
+            store.state = {
+                **store.state,
+                "views": {
+                    **views,
+                    new_view.id: {**destination, "undo_stack": undo, "redo_stack": redo},
+                },
+            }
+
+        store._write_when_free(write)
 
     # // ==================( Transitions )================== // #
 
@@ -1602,7 +2052,9 @@ class _NavigationMixin:
         The new view has no message yet: send it. This view closes as its
         ``exit()`` would, so its ``exit_policy`` freezes or deletes its
         message, a persistent panel's registration is removed, and views
-        attached to it close. A swap that fails leaves this view working.
+        attached to it close. A state change dispatched before the call is
+        rendered on this view first, unless a ``batch()`` it was dispatched in
+        is still open. A swap that fails leaves this view working.
 
         Waits for a ``push()`` or ``pop()`` from this view that is still in
         flight. If it failed, this view is replaced as usual. If it landed,
@@ -1615,6 +2067,7 @@ class _NavigationMixin:
         which is how an ``on_timeout()`` override swaps the panel for a new
         message.
         """
+        await self._deliver_queued_renders("replace()")
         # Run beside a push in flight, its teardown and its failure path would
         # take the navigation's own state apart.
         await self._wait_to_navigate("replace()")
@@ -1635,201 +2088,3 @@ class _NavigationMixin:
             action_payload=replace_payload,
             **kwargs,
         )
-
-    def _has_other_users_attached(self, requester_id) -> bool:
-        """Check if any participant or attached child belongs to a different user."""
-        if any(p != requester_id for p in self._participants):
-            return True
-        return any(
-            c.user_id is not None and c.user_id != requester_id
-            for c in self._attached_children
-            if not c.is_finished()
-        )
-
-    def _check_attachment(self, child_view) -> None:
-        """Raise if attaching ``child_view`` would corrupt the parent chain.
-
-        Split out of ``attach_child`` so the ``parent=`` kwarg can be
-        checked before the Discord send rather than after it. ``send()``
-        attaches once the message is live, and a rejection there would
-        report a failure for a message that had already arrived.
-        """
-        if child_view is self:
-            raise ValueError("A view cannot attach itself as its own child")
-
-        # A cycle (A->B->C->A) would make every walk up the parent chain, this
-        # one included, loop forever. The chain is collected for the message,
-        # which names views by id since two instances of one class share a
-        # type name.
-        ancestor = self._attached_to
-        chain = [self]
-        while ancestor is not None:
-            if ancestor is child_view:
-                chain.append(ancestor)
-                path = " -> ".join(f"{type(v).__name__}({v.id})" for v in reversed(chain))
-                raise ValueError(
-                    f"Circular attachment: {type(child_view).__name__}({child_view.id}) "
-                    f"is already an ancestor of {type(self).__name__}({self.id}). "
-                    f"Chain: {path} -> {type(child_view).__name__}({child_view.id}). "
-                    f"Fix: detach the existing link, or attach to a view outside this chain."
-                )
-            chain.append(ancestor)
-            ancestor = ancestor._attached_to
-
-    def attach_child(self, child_view):
-        """Register a child view for automatic cleanup on exit or timeout.
-
-        When this view exits or times out, all attached children that
-        haven't already finished are exited with ``delete_message=True``.
-
-        Prefer the ``parent=`` kwarg on the child's constructor for the
-        common case -- ``send()`` will call ``attach_child`` automatically
-        on success. Use this method directly when attaching after send or
-        when the child was not constructed with ``parent=``.
-
-        Calling ``attach_child`` with a view that is already attached to
-        this parent is a no-op. Calling it with a view attached to a
-        *different* parent re-parents the child (removes it from the old
-        parent's list first).
-
-        A view that navigated away with ``push()`` or ``pop()`` stands for
-        the view that took its place, on either side: that is the one that
-        exits later, and the one a cascade has to reach.
-
-        Args:
-            child_view: The child view to attach.
-        """
-        parent = self._last_successor()
-        child_view = child_view._last_successor()
-        parent._check_attachment(child_view)
-
-        if child_view in parent._attached_children:
-            return
-
-        # Re-parent: detach from old parent if attached elsewhere
-        old_parent = child_view._attached_to
-        if old_parent is not None and old_parent is not parent:
-            try:
-                old_parent._attached_children.remove(child_view)
-            except ValueError:
-                pass
-
-        parent._attached_children.append(child_view)
-        child_view._attached_to = parent
-
-    async def exit_children(self, *, delete_message: bool | None = True) -> None:
-        """Exit every view attached to this one, and leave this view open.
-
-        The same cascade this view's own ``exit()`` and timeout run, for a
-        parent that stays up while its companions go: a game view closing
-        its players' private panels when a round ends. A child with a push
-        or pop in flight is waited out, and the view that took its place is
-        the one closed. A view attached while this runs, or afterwards,
-        belongs to a new set, closed by the next call or by this view's own
-        exit.
-
-        A view that handed its panel on (a ``push()`` or ``pop()`` from it,
-        or an ephemeral panel's Continue button) handed its children to the
-        view that took its place, so on it this closes nothing. A Continue
-        still running when this is called is waited out first.
-
-        Args:
-            delete_message: Passed to the ``exit()`` of each child still
-                open. ``True`` (the default, as in the cascade) deletes its
-                message, ``False`` freezes it, and ``None`` leaves it to the
-                child's ``exit_policy``. A child that already closed, by its
-                own timeout or ``exit()``, keeps what that close left.
-
-        Raises:
-            RuntimeError: Called from inside a push or pop a child takes
-                part in: from the new view's ``on_load()`` or a ``rebuild=``
-                or ``nav_rebuild`` hook.
-        """
-        await self._wait_out_reopen("exit_children()")
-        self._warn_if_handed_over("exit_children()")
-        method = "A parent's exit_children()"
-        self._refuse_cascade_into_own_navigation(method)
-        await self._cleanup_attached_children(
-            delete_message=delete_message, method=method, leave_new=True
-        )
-
-    async def _cleanup_attached_children(
-        self,
-        *,
-        delete_message: bool | None = True,
-        method: str = "A parent's exit()",
-        leave_new: bool = False,
-    ):
-        """Exit all tracked child views that are still alive.
-
-        Finished entries are dropped silently. Stale references can accumulate
-        across long-lived parents (e.g. a game view whose ephemeral fleet
-        panels were refreshed via ``auto_refresh_ephemeral``); pruning here
-        keeps the list bounded without requiring callers to manually untrack.
-
-        Each child stays in the list until its close returns, so another
-        cascade running at the same time (the parent's own exit during an
-        ``exit_children()``), the scan ``exit()`` makes first, and a later
-        cleanup after a cancel all still find it. A view attached while the
-        cascade runs is closed too, unless ``leave_new`` is set: that is
-        ``exit_children()``, where this view stays open and a view attached
-        after the call began belongs to the next set.
-
-        The cascade is wrapped in ``store.batch()`` so N cascading
-        ``VIEW_DESTROYED`` dispatches collapse into one ``BATCH_COMPLETE``
-        notification. Subscribers see the final post-cleanup state once.
-
-        No ``source_id`` is threaded: every child unsubscribes before its own
-        ``VIEW_DESTROYED`` dispatch, so no subscriber in the fan-out owns the
-        interaction's ack, and fire-and-forget is the right shape for this
-        batch.
-        """
-        async with self.state_store.batch():
-            # id -> view: holding the view keeps its id from being reused by
-            # one attached later in the same cascade.
-            seen = {}
-            pending = [c for c in self._attached_children if c is not None]
-            while True:
-                if not pending:
-                    if leave_new:
-                        break
-                    pending = [
-                        c for c in self._attached_children if c is not None and id(c) not in seen
-                    ]
-                    if not pending:
-                        break
-                listed = pending.pop(0)
-                if id(listed) in seen:
-                    continue
-                seen[id(listed)] = listed
-                # A push or pop in flight hands the child's place to its
-                # destination if the edit lands, reading the parent link, so the
-                # link stays until the outcome is known.
-                await listed._wait_out_navigation(method)
-                child = listed
-                while child._successor is not None and id(child._successor) not in seen:
-                    child = child._successor
-                    seen[id(child)] = child
-                # Cleared before the close, not after: a child that kept the
-                # back-pointer while tearing down would name a parent that is
-                # dropping it.
-                child._attached_to = None
-                if child.is_finished():
-                    # Torn down fully, not only unsubscribed: later cleanups skip
-                    # a view that reads as torn down, so one left in the
-                    # registries would stay there. Its own close runs it once,
-                    # and a timeout still to run freezes it afterwards.
-                    await child._close_stopped()
-                else:
-                    try:
-                        await child._exit_or_successor(delete_message=delete_message)
-                    except Exception as e:
-                        # Dropped below either way, so a child that cannot
-                        # tear itself down leaves nothing else to find it by.
-                        logger.debug(
-                            f"Attached child {type(child).__name__} failed to exit "
-                            f"under {type(self).__name__}: {type(e).__name__}: {e}"
-                        )
-                for view in (listed, child):
-                    if view in self._attached_children:
-                        self._attached_children.remove(view)

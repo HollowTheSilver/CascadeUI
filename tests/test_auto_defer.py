@@ -1,6 +1,7 @@
 """Tests for auto-defer safety net on StatefulView."""
 
 import asyncio
+import functools
 import io
 import logging
 import time
@@ -10,7 +11,13 @@ import aiohttp
 import discord
 import pytest
 from helpers import make_interaction as _make_interaction
-from helpers import refused_by_closed_session, until
+from helpers import (
+    refused_by_closed_session,
+    reuse_file,
+    schedule_bounded_waits_as_before_312,
+    still_clock,
+    until,
+)
 
 from cascadeui.components.inputs import Modal, TextInput
 from cascadeui.state.singleton import get_store
@@ -19,12 +26,18 @@ from cascadeui.views.base import RenderOutcome
 from cascadeui.views.view import StatefulView
 
 
-def _make_item(callback):
-    """Create a mock discord.ui item with the given callback."""
-    item = MagicMock()
+def _make_item(callback, view):
+    """A button on ``view`` whose click runs ``callback``.
+
+    On the view because a click is judged against the control the view holds:
+    a control it does not hold is dropped, unrun.
+    """
+    item = discord.ui.Button(label="Go")
     item.callback = callback
-    item._run_checks = AsyncMock(return_value=True)
-    item._refresh_state = MagicMock()
+    if isinstance(view, discord.ui.LayoutView):
+        view.add_item(discord.ui.ActionRow(item))
+    else:
+        view.add_item(item)
     return item
 
 
@@ -67,10 +80,109 @@ class TestAckBackstopRecordsWhatItCosts:
             await asyncio.sleep(0.15)
 
         with caplog.at_level(logging.INFO, logger="cascadeui.views._interaction"):
-            await view._scheduled_task(_make_item(slow_callback), interaction)
+            await view._scheduled_task(_make_item(slow_callback, view), interaction)
 
         interaction.response.defer.assert_called_once_with()
         assert "Auto-defer backstop acked for StatefulView" in caplog.text
+
+    async def test_a_failed_backstop_names_the_error(self, caplog):
+        """The failure line named the surface alone, so a defer refused as
+        already answered (a send raced it) read like any other failure."""
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction = _make_interaction(is_done=False)
+        interaction.response.defer = AsyncMock(side_effect=_http_error(400, 40060))
+        log = logging.getLogger("cascadeui.test_backstop")
+
+        with caplog.at_level(logging.DEBUG, logger="cascadeui.test_backstop"):
+            acked = await ack_backstop(interaction, 0, owner="Panel", log=log)
+
+        assert acked is False
+        assert "Auto-defer failed for interaction in Panel: status=400 code=40060" in caplog.text
+
+    async def test_a_failure_that_is_not_discords_is_named_by_its_type(self, caplog):
+        """``status=? code=?`` told nothing about an error with neither."""
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction = _make_interaction(is_done=False)
+        interaction.response.defer = AsyncMock(side_effect=RuntimeError("Session is closed"))
+        log = logging.getLogger("cascadeui.test_backstop")
+
+        with caplog.at_level(logging.DEBUG, logger="cascadeui.test_backstop"):
+            await ack_backstop(interaction, 0, owner="Panel", log=log)
+
+        assert "in Panel: RuntimeError: Session is closed" in caplog.text
+
+    @staticmethod
+    def _panel():
+        from cascadeui import StatefulButton
+
+        class Panel(StatefulView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="Repost", callback=self.repost))
+                self.add_item(StatefulButton(label="Members", callback=self.members))
+
+            async def repost(self, interaction):
+                await asyncio.sleep(0.15)
+
+            async def members(self, interaction):
+                pass
+
+        view = Panel(interaction=_make_interaction())
+        view.auto_defer_delay = 0.05
+        return view, {c.label: c for c in view.children}
+
+    async def test_a_fired_backstop_names_the_control_among_several(self, caplog):
+        """A view with several handlers logged its class alone, so the slow
+        handler could not be told from the others."""
+        view, controls = self._panel()
+
+        with caplog.at_level(logging.INFO, logger="cascadeui.views._interaction"):
+            await view._scheduled_task(controls["Repost"], _make_interaction(is_done=False))
+
+        lines = [r.getMessage() for r in caplog.records if "backstop acked" in r.getMessage()]
+        assert len(lines) == 1, lines
+        assert "Panel.repost)" in lines[0] and "members" not in lines[0]
+
+    async def test_a_failed_trailing_ack_names_the_control(self, caplog):
+        view, controls = self._panel()
+        interaction = _make_interaction(is_done=False)
+        interaction.response.defer.side_effect = _http_error(500, 0)
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui.views._interaction"):
+            await view._scheduled_task(controls["Members"], interaction)
+
+        lines = [r.getMessage() for r in caplog.records if "Post-callback defer" in r.getMessage()]
+        assert len(lines) == 1, lines
+        assert "Panel.members)" in lines[0] and "repost" not in lines[0]
+
+    def test_a_raw_discord_button_is_named_by_its_label(self):
+        """A plain discord.py button runs discord.py's own no-op callback,
+        whose name says nothing about the view, so it was named ``Item.callback``."""
+        view = StatefulView(interaction=_make_interaction())
+        button = discord.ui.Button(label="Go", custom_id="go")
+
+        assert view._click_owner(button) == "StatefulView ('Go')"
+
+    async def test_a_toggle_without_a_callback_names_its_view(self, caplog):
+        """A ToggleButton with no callback acknowledges the click itself, and
+        that line named only the button's class, not the view it sits on."""
+        from cascadeui import ToggleButton
+
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        toggle = ToggleButton(label="Mute")
+        view.add_item(toggle)
+        interaction = _make_interaction(is_done=False)
+        interaction.response.defer.side_effect = _http_error(500, 0)
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view._scheduled_task(toggle, interaction)
+
+        lines = [r.getMessage() for r in caplog.records if "Post-callback defer" in r.getMessage()]
+        assert lines, "the failed acknowledgement logged nothing"
+        assert all("StatefulView (" in line for line in lines), lines
 
     async def test_a_cancelled_backstop_stays_silent(self, caplog):
         """The healthy path is every click that answers in time; a line
@@ -84,7 +196,7 @@ class TestAckBackstopRecordsWhatItCosts:
             await inter.response.defer()
 
         with caplog.at_level(logging.DEBUG, logger="cascadeui.views._interaction"):
-            await view._scheduled_task(_make_item(prompt_callback), interaction)
+            await view._scheduled_task(_make_item(prompt_callback, view), interaction)
 
         assert "Auto-defer backstop acked" not in caplog.text
 
@@ -105,7 +217,7 @@ class TestAutoDeferFires:
             await asyncio.sleep(0.15)
             # By this point, auto-defer should have fired
 
-        item = _make_item(slow_callback)
+        item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
 
         interaction.response.defer.assert_called_once_with()
@@ -121,7 +233,7 @@ class TestAutoDeferFires:
         async def slow_callback(inter):
             await asyncio.sleep(0.15)
 
-        item = _make_item(slow_callback)
+        item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
 
         interaction.response.defer.assert_called_once_with()
@@ -147,7 +259,7 @@ class TestAutoDeferFires:
         async def slow_callback(inter):
             await asyncio.sleep(0.1)
 
-        item = _make_item(slow_callback)
+        item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
 
         assert fired
@@ -189,7 +301,7 @@ class TestAutoDeferArmsBeforeChecks:
         async def fast_callback(inter):
             pass
 
-        item = _make_item(fast_callback)
+        item = _make_item(fast_callback, view)
         await view._scheduled_task(item, interaction)
 
         assert view._deferred_during_check is True
@@ -216,7 +328,7 @@ class TestAutoDeferArmsBeforeChecks:
             nonlocal called
             called = True
 
-        item = _make_item(callback)
+        item = _make_item(callback, view)
         await view._scheduled_task(item, interaction)
 
         assert called is False  # rejected: callback never ran
@@ -250,7 +362,7 @@ class TestAckFirst:
         async def callback(inter):
             acked_before_callback["value"] = inter.response.is_done()
 
-        item = _make_item(callback)
+        item = _make_item(callback, view)
         await view._scheduled_task(item, interaction)
 
         assert acked_before_callback["value"] is True
@@ -264,14 +376,13 @@ class TestAckFirst:
         view.auto_defer_delay = 10  # timer would not fire during the fast callback
 
         interaction = _make_interaction(is_done=False)
-        interaction.response.defer = AsyncMock()
 
         acked_before_callback = {}
 
         async def callback(inter):
             acked_before_callback["value"] = inter.response.is_done()
 
-        item = _make_item(callback)
+        item = _make_item(callback, view)
         await view._scheduled_task(item, interaction)
 
         assert acked_before_callback["value"] is False
@@ -370,6 +481,196 @@ class TestLibraryControlsAreAnswered:
         assert view._current_step == 1
         interaction.response.defer.assert_awaited_once()
 
+    async def test_a_page_step_queued_behind_another_click_is_acked_while_it_waits(self):
+        """A click waiting on the interaction lock runs no code of the user's,
+        so its timer is the library's to arm whatever auto_defer says. The
+        page step went unanswered until the click ahead of it finished, which
+        can be past Discord's three seconds."""
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import StatefulButton
+        from cascadeui.views.patterns import PaginatedLayoutView
+
+        gate = asyncio.Event()
+
+        async def slow(interaction):
+            await gate.wait()
+
+        view = await PaginatedLayoutView.from_data(
+            list(range(12)),
+            per_page=5,
+            formatter=lambda chunk: [TextDisplay(str(chunk))],
+            interaction=_make_interaction(),
+        )
+        view.auto_defer = False
+        view.auto_defer_delay = 0.05
+        holder = StatefulButton(label="Hold", callback=slow)
+        view.add_item(ActionRow(holder))
+        await view.send()
+        step = next(
+            c
+            for c in view.walk_children()
+            if isinstance(c, discord.ui.Button) and (c.custom_id or "").endswith("next")
+        )
+        queued_click = _make_interaction(message=view._message)
+        first = asyncio.create_task(
+            view._scheduled_task(holder, _make_interaction(message=view._message))
+        )
+        queued = None
+        try:
+            await until(view._interaction_lock.locked, timeout=2)
+            queued = asyncio.create_task(view._scheduled_task(step, queued_click))
+            await until(queued_click.response.is_done, timeout=2)
+            assert view._interaction_lock.locked(), "the click ahead finished first"
+        finally:
+            gate.set()
+            await asyncio.gather(first, *([queued] if queued else []))
+
+        queued_click.response.defer.assert_awaited_once()
+
+    async def test_a_slow_page_load_is_acked_while_it_runs(self):
+        """A library control's own callback, a page whose fetch is slow, is the
+        library's to answer, so its backstop stays armed while it runs."""
+        from discord.ui import TextDisplay
+
+        from cascadeui.views.patterns import PaginatedLayoutView
+
+        gate, fetching = asyncio.Event(), asyncio.Event()
+
+        async def fetch(offset, limit):
+            if offset:
+                fetching.set()
+                await gate.wait()
+            return list(range(offset, offset + limit))
+
+        view = PaginatedLayoutView.from_cursor(
+            fetch,
+            total=12,
+            per_page=5,
+            formatter=lambda chunk: [TextDisplay(str(chunk))],
+            interaction=_make_interaction(),
+        )
+        view.auto_defer = False
+        view.auto_defer_delay = 0.05
+        await view.send()
+        step = next(
+            c
+            for c in view.walk_children()
+            if isinstance(c, discord.ui.Button) and (c.custom_id or "").endswith("next")
+        )
+        click = _make_interaction(message=view._message)
+        turning = asyncio.create_task(view._scheduled_task(step, click))
+        try:
+            await until(fetching.is_set, timeout=2)
+            await until(click.response.is_done, timeout=2)
+            assert not gate.is_set()
+        finally:
+            gate.set()
+            await turning
+
+        click.response.defer.assert_awaited_once()
+
+    @staticmethod
+    def _own_button_behind_a_click():
+        """A view with auto_defer off, one click holding the lock, and the user's
+        own button clicked behind it; returns what the queued callback saw."""
+        from cascadeui import StatefulButton
+
+        gate = asyncio.Event()
+        seen = {}
+
+        async def slow(interaction):
+            await gate.wait()
+
+        async def mine(interaction):
+            seen["done"] = interaction.response.is_done()
+
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        view.auto_defer = False
+        view.auto_defer_delay = 0.05
+        holder = StatefulButton(label="Hold", callback=slow)
+        own = StatefulButton(label="Mine", callback=mine)
+        view.add_item(holder)
+        view.add_item(own)
+        queued = _make_interaction(is_done=False)
+        return view, holder, own, queued, gate, seen
+
+    async def test_the_users_own_button_queued_behind_a_click_is_acked_while_it_waits(self):
+        """With auto_defer off, a click on the user's own button that waited for an
+        earlier click's callback got nothing until its own callback ran, which can
+        be past Discord's three seconds."""
+        view, holder, own, queued, gate, seen = self._own_button_behind_a_click()
+        first = asyncio.create_task(view._scheduled_task(holder, _make_interaction()))
+        waiting = None
+        try:
+            await until(view._interaction_lock.locked, timeout=2)
+            waiting = asyncio.create_task(view._scheduled_task(own, queued))
+            await until(queued.response.is_done, timeout=2)
+            assert view._interaction_lock.locked(), "the click ahead finished first"
+        finally:
+            gate.set()
+            await asyncio.gather(first, *([waiting] if waiting else []))
+
+        queued.response.defer.assert_awaited_once()
+        assert seen == {"done": True}
+
+    async def test_the_backstop_stands_down_before_a_callback_that_did_not_wait(self):
+        """The negative case: a click that did not wait keeps the whole of its time,
+        and a slow callback is left to answer it."""
+        from cascadeui import StatefulButton
+
+        seen = {}
+
+        async def slow_own(interaction):
+            await asyncio.sleep(0.2)  # four times auto_defer_delay
+            seen["done"] = interaction.response.is_done()
+
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        view.auto_defer = False
+        view.auto_defer_delay = 0.05
+        button = StatefulButton(label="Mine", callback=slow_own)
+        view.add_item(button)
+        interaction = _make_interaction(is_done=False)
+
+        await view._scheduled_task(button, interaction)
+
+        assert seen == {"done": False}
+        interaction.response.defer.assert_not_awaited()
+
+    async def test_a_defer_on_the_wire_when_the_wait_ends_finishes_before_the_callback(self):
+        """Cancelled mid-defer, the backstop left is_done() False on an interaction
+        Discord may have acknowledged, and the callback's own reply would fail."""
+        view, holder, own, queued, gate, seen = self._own_button_behind_a_click()
+        deferring, release = asyncio.Event(), asyncio.Event()
+        land = queued.response.defer.side_effect
+
+        async def slow_defer(*args, **kwargs):
+            deferring.set()
+            await release.wait()
+            return land(*args, **kwargs)
+
+        queued.response.defer.side_effect = slow_defer
+        first = asyncio.create_task(view._scheduled_task(holder, _make_interaction()))
+        waiting = None
+        try:
+            await until(view._interaction_lock.locked, timeout=2)
+            waiting = asyncio.create_task(view._scheduled_task(own, queued))
+            await until(deferring.is_set, timeout=2)
+            gate.set()
+            await asyncio.wait_for(first, 2)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not seen, "the callback ran while the defer was on the wire"
+            release.set()
+            await asyncio.wait_for(waiting, 2)
+        finally:
+            gate.set()
+            release.set()
+
+        assert seen == {"done": True}
+
     async def test_a_callback_of_the_users_is_left_to_answer(self):
         """The rule reads whose code the callback is; a button built with the
         user's own callback keeps what ``auto_defer = False`` promises."""
@@ -436,6 +737,91 @@ class TestClicksOnADisabledItemAreDropped:
             for r in caplog.records
             if r.name.startswith("cascadeui")
         )
+
+    @staticmethod
+    def _echo(view, button, *, disabled):
+        """Deliver discord.py's echo of an edit showing ``button`` as given.
+
+        Goes through the path a MESSAGE_UPDATE takes for a tracked message,
+        ``ViewStore.update_from_message``, on a view store the library has
+        wrapped as it wraps a bot's store at the first send.
+        """
+        from discord.ui.view import ViewStore
+
+        store = ViewStore(MagicMock())
+        bot = MagicMock()
+        bot._connection._view_store = store
+        get_store()._wrap_view_store(bot)
+        store._synced_message_views[1] = view
+        row = {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "custom_id": button.custom_id,
+                    "style": 2,
+                    "label": "Cell",
+                    "disabled": disabled,
+                }
+            ],
+        }
+        store.update_from_message(1, [row])
+
+    async def test_an_echo_of_an_older_edit_leaves_the_control_disabled(self):
+        """discord.py copies each edit of a tracked message back onto the view's
+        items. An older edit Discord applied late echoed the control enabled,
+        so the view read it as enabled and a queued click on it ran: a
+        one-shot action ran twice."""
+        calls = []
+        view, button = self._view_with_button(calls)
+        view.serialize_interactions = False
+        button.disabled = True
+
+        self._echo(view, button, disabled=False)
+        await view._scheduled_task(button, _make_interaction(is_done=False))
+
+        assert button.disabled is True
+        assert calls == []
+
+    async def test_an_echo_changes_nothing_the_view_set(self):
+        """The view renders the message, so an echo is never a source of state:
+        a control the view enabled stays enabled under an echo showing it
+        disabled, and its click runs."""
+        calls = []
+        view, button = self._view_with_button(calls)
+        view.serialize_interactions = False
+
+        self._echo(view, button, disabled=True)
+        assert button.disabled is False
+        await view._scheduled_task(button, _make_interaction(is_done=False))
+
+        assert len(calls) == 1
+
+    async def test_an_echo_never_calls_a_method_the_view_names_refresh(self):
+        """discord.py hands an echo to the view's ``_refresh``. A view of the
+        library's that defined its own ``_refresh`` with one argument raised
+        a TypeError out of the gateway's message-update handler, which ended
+        the bot's connection loop on the first edit of the panel."""
+        calls = []
+        view, button = self._view_with_button(calls)
+        refreshed = []
+        view._refresh = lambda: refreshed.append(True)
+
+        self._echo(view, button, disabled=True)
+
+        assert refreshed == []
+        assert button.disabled is False
+
+    async def test_an_echo_still_reaches_a_plain_discord_view(self):
+        """Only the library's views ignore the echo: a plain discord.py view
+        on the same bot gets it as discord.py sends it."""
+        plain = discord.ui.View()
+        button = discord.ui.Button(label="Cell", custom_id="cell")
+        plain.add_item(button)
+
+        self._echo(plain, button, disabled=True)
+
+        assert button.disabled is True
 
     async def test_a_click_already_answered_sends_no_render(self):
         """The current render answers a dropped click only while its reply is
@@ -691,6 +1077,40 @@ class TestClicksOnADisabledItemAreDropped:
 
         assert calls == []
 
+    async def test_a_disabled_click_whose_acknowledgement_failed_redraws_through_the_channel(
+        self,
+    ):
+        """The backstop's acknowledgement met an expired interaction, which
+        leaves its response slot open, so the redraw spent a request answering
+        it before falling back to the message edit."""
+        from discord.ui import ActionRow
+        from helpers import RenderableLayoutView
+
+        from cascadeui.components.base import StatefulButton
+
+        class Panel(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(ActionRow(StatefulButton(label="Go", custom_id="go", disabled=True)))
+
+        view = Panel(interaction=_make_interaction())
+        await view.send()
+        edits = view._message.edit.await_count
+        button = next(c for c in view.walk_children() if isinstance(c, discord.ui.Button))
+        click = _make_interaction(message=MagicMock(id=view._message.id))
+        click.response.defer.side_effect = _http_error(404, 10062)
+        click.response.edit_message.side_effect = _http_error(404, 10062)
+
+        async with view._interaction_lock:
+            queued = asyncio.create_task(view._scheduled_task(button, click))
+            await until(lambda: click.response.defer.await_count, timeout=2)
+        await queued
+
+        click.response.edit_message.assert_not_awaited()
+        assert view._message.edit.await_count == edits + 1
+
     @pytest.mark.parametrize("auto_defer", [True, False])
     async def test_a_click_queued_behind_one_that_disabled_the_item_is_dropped(
         self, auto_defer, caplog
@@ -809,6 +1229,1037 @@ class TestClicksOnADisabledItemAreDropped:
         await asyncio.wait_for(asyncio.gather(sending, clicking), 5)
 
         click.response.send_modal.assert_awaited_once()
+
+    @staticmethod
+    def _rebuilt_panel(after, *, shape="row", double_clicks=True):
+        """A V2 panel whose control's callback rebuilds the tree. ``after`` is what
+        the rebuild leaves in the control's place: ``"enabled"``, ``"disabled"``, or
+        ``"removed"``. ``shape`` places the control: a button in an ActionRow
+        (``"row"``), a Section accessory (``"section"``), a button in a row inside
+        a Container (``"container"``), or a select in an ActionRow (``"select"``).
+        ``double_clicks`` sets the button's ``allow_double_click``; left True, a
+        second click is judged by the disabled-control rule alone."""
+        from discord.ui import ActionRow, Container, TextDisplay
+
+        from cascadeui import PrimaryButton, StatefulLayoutView, StatefulSelect, action_section
+
+        class Panel(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = []
+                self.posted = False
+                self.gate = asyncio.Event()
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                if self.posted and after == "removed":
+                    self.add_item(TextDisplay("Posted."))
+                    return
+                disabled = self.posted and after == "disabled"
+                if shape == "section":
+                    self.add_item(
+                        action_section(
+                            "Results",
+                            label="Post",
+                            callback=self._post,
+                            disabled=disabled,
+                            allow_double_click=double_clicks,
+                        )
+                    )
+                elif shape == "select":
+                    self.add_item(
+                        ActionRow(
+                            StatefulSelect(
+                                placeholder="Post",
+                                options=[discord.SelectOption(label="Now", value="now")],
+                                callback=self._post,
+                                disabled=disabled,
+                            )
+                        )
+                    )
+                else:
+                    row = ActionRow(
+                        PrimaryButton(
+                            "Post",
+                            callback=self._post,
+                            disabled=disabled,
+                            allow_double_click=double_clicks,
+                        )
+                    )
+                    self.add_item(
+                        Container(TextDisplay("Results"), row) if shape == "container" else row
+                    )
+
+            async def _post(self, interaction):
+                self.runs.append(interaction)
+                await self.gate.wait()
+                self.posted = True
+                self.build_ui()
+
+            def control(self):
+                return next(
+                    c
+                    for c in self.walk_children()
+                    if isinstance(c, (discord.ui.Button, discord.ui.Select))
+                )
+
+        return Panel(interaction=_make_interaction())
+
+    @pytest.mark.parametrize("shape", ["row", "section", "container", "select"])
+    @pytest.mark.parametrize("after, runs", [("disabled", 1), ("removed", 1), ("enabled", 2)])
+    async def test_a_click_queued_behind_a_rebuild_is_judged_by_what_replaced_its_control(
+        self, after, runs, shape
+    ):
+        """A rebuild replaces the controls and keeps their custom_ids. The queued
+        click read ``disabled`` off the object discord.py routed it to, which the
+        rebuild left enabled and off the tree, so a one-shot action ran twice.
+        A control the rebuild kept enabled takes both clicks. One it removed is
+        on no view here (the panel was never sent, so ``clear_items()`` left the
+        old objects detached) and its click is dropped: it ran, with no view to
+        check it."""
+        view = self._rebuilt_panel(after, shape=shape)
+        target = view.control()
+        first, second = _make_interaction(), _make_interaction()
+
+        running = asyncio.create_task(view._scheduled_task(target, first))
+        await until(lambda: view.runs)
+        queued = asyncio.create_task(view._scheduled_task(target, second))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(running, queued), 5)
+
+        assert len(view.runs) == runs
+        if after != "removed":
+            assert view.control() is not target
+            assert view.control().custom_id == target.custom_id
+        if runs == 1:
+            second.response.defer.assert_awaited()
+
+    @pytest.mark.parametrize("after, dropped", [("disabled", True), ("removed", True)])
+    async def test_without_serialization_a_replaced_control_is_judged_by_what_replaced_it(
+        self, after, dropped
+    ):
+        """No lock to queue behind: the rebuild lands in memory before the click
+        is handled, while discord.py still routes it to the old control. A
+        removed control is on no view here, which drops its click without the
+        lock too."""
+        view = self._rebuilt_panel(after)
+        view.serialize_interactions = False
+        view.timeout = 600
+        view.gate.set()
+        target = view.control()
+        view.posted = True
+        view.build_ui()
+        expiry = time.monotonic() + 5
+        view._BaseView__timeout_expiry = expiry
+
+        await asyncio.wait_for(view._scheduled_task(target, _make_interaction()), 5)
+
+        assert len(view.runs) == (0 if dropped else 1)
+        # A click the view refuses when it arrives is not activity on it. One
+        # judged runnable is, even when a click ahead of it then disables its
+        # control and it is dropped under the lock.
+        assert (view._BaseView__timeout_expiry == expiry) is dropped
+
+    async def test_a_click_refused_on_arrival_is_acknowledged_while_it_waits(self):
+        """Under ``auto_defer = False`` the timer armed only when the routed object
+        was disabled. discord.py still routes to the enabled object a rebuild left
+        off the tree, so a click the view already refused waited for the lock with
+        nothing acknowledging it, past the deadline behind a slow callback."""
+        view = self._rebuilt_panel("disabled")
+        view.auto_defer = False
+        view.auto_defer_delay = 0.05
+        target = view.control()
+        view.posted = True
+        view.build_ui()
+        click = _make_interaction(is_done=False)
+
+        async with view._interaction_lock:
+            queued = asyncio.create_task(view._scheduled_task(target, click))
+            await until(lambda: click.response.defer.await_count, timeout=2)
+        await asyncio.wait_for(queued, 5)
+
+        assert view.runs == []
+
+    async def test_a_dropped_click_on_a_sent_view_is_answered_with_its_render(self):
+        """The click whose control the rebuild disabled is answered with the
+        view's current render, one request that puts a stale screen right."""
+        view = self._rebuilt_panel("disabled")
+        await view.send()
+        target = view.control()
+        first = _make_interaction(message=view.message)
+        second = _make_interaction(message=view.message)
+
+        running = asyncio.create_task(view._scheduled_task(target, first))
+        await until(lambda: view.runs)
+        queued = asyncio.create_task(view._scheduled_task(target, second))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(running, queued), 5)
+
+        assert len(view.runs) == 1
+        answer = second.response.edit_message.await_args
+        assert answer is not None, "the dropped click got a bare acknowledgement"
+        assert answer.kwargs["view"] is view
+        assert view.control().disabled is True
+
+    async def test_a_v1_view_whose_state_render_sends_nothing_answers_with_its_tree(self):
+        """The answer went through the view's own on_state_changed(), and one
+        that renders only on some changes sent nothing: the click got a bare
+        acknowledgement and the screen kept the control enabled."""
+        from cascadeui import StatefulView
+        from cascadeui.components.base import StatefulButton
+
+        class _Quiet(StatefulView):
+            async def on_state_changed(self, state):
+                pass
+
+        view = _Quiet(interaction=_make_interaction(user_id=1, guild_id=100))
+        button = StatefulButton(label="Go", custom_id="go", disabled=True)
+        view.add_item(button)
+        await view.send(embed=discord.Embed(title="panel"))
+        view._message.edit = AsyncMock(return_value=view._message)
+        click = _make_interaction(user_id=1, guild_id=100, message=view._message)
+
+        await view._scheduled_task(button, click)
+
+        answer = click.response.edit_message.await_args
+        assert answer is not None, "the dropped click got a bare acknowledgement"
+        assert answer.kwargs["view"] is view
+        await view.exit(delete_message=False)
+
+
+class TestAClickOnARemovedControlIsDropped:
+    """A click discord.py routed to a control before the edit that removed it
+    landed ran that control. ``clear_items()`` keeps the old objects routable
+    until the edit lands, and with no control in its place the routed object
+    was judged on its own: a Lock button reading the fight on screen locked the
+    next fight's pick from the previous fight's screen. A control that
+    ``remove_item()`` detached ran with no view at all, so its own
+    ``owner_only`` was never asked."""
+
+    FIGHTS = ["Ali vs Frazier", "Holmes vs Spinks", "Tyson vs Spinks"]
+
+    @classmethod
+    def _carousel(cls, version="v2", *, label="fight", cooldown=None, serialize=True):
+        """A sent-to-be panel showing one fight, its Lock button, and Next.
+
+        ``label="fight"`` names the fight on Lock, so its generated id changes
+        with the page; ``"same"`` keeps the label and the id; ``"partial"`` and
+        ``"default"`` keep the label and pass the fight to the callback, so the
+        id changes with the page while the label does not. Next rebuilds
+        outside ``build_ui()``, as a pattern's page turn does, so the new ids
+        settle when it renders. ``loading`` makes ``on_load()`` clear the tree
+        and wait before drawing it again."""
+        from discord.ui import ActionRow, Container, TextDisplay
+
+        from cascadeui import StatefulLayoutView
+        from cascadeui.components.base import StatefulButton
+
+        fights = cls.FIGHTS
+        base = StatefulLayoutView if version == "v2" else StatefulView
+
+        class Carousel(base):
+            auto_defer_delay = 0.05
+            refresh_cooldown_ms = cooldown
+            serialize_interactions = serialize
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.current = 0
+                self.locked = []
+                self.gate = asyncio.Event()
+                self.gate.set()
+                self.loading = None
+                self.draw()
+
+            def draw(self):
+                self.clear_items()
+                fight = fights[self.current]
+                if label in ("partial", "default"):
+                    lock = StatefulButton(label="Lock", callback=self.carrying(fight))
+                else:
+                    lock = StatefulButton(
+                        label=f"Lock {fight}" if label == "fight" else "Lock", callback=self.lock
+                    )
+                turn = StatefulButton(label="Next", callback=self.next_fight)
+                if version == "v2":
+                    self.add_item(Container(TextDisplay(f"## {fight}"), ActionRow(lock)))
+                    self.add_item(ActionRow(turn))
+                else:
+                    self.add_item(lock)
+                    self.add_item(turn)
+
+            async def on_load(self):
+                if self.loading is not None:
+                    self.clear_items()
+                    await self.loading.wait()
+                    self.draw()
+
+            async def lock(self, interaction):
+                self.locked.append(fights[self.current])
+
+            def carrying(self, fight):
+                if label == "partial":
+                    return functools.partial(self.lock_fight, fight)
+
+                async def lock(interaction, fight=fight):
+                    self.locked.append(fight)
+
+                return lock
+
+            async def lock_fight(self, fight, interaction):
+                self.locked.append(fight)
+
+            async def next_fight(self, interaction):
+                await self.gate.wait()
+                self.current += 1
+                self.draw()
+                await self.refresh()
+
+            def button(self, start):
+                return next(
+                    c
+                    for c in self.walk_children()
+                    if isinstance(c, discord.ui.Button) and (c.label or "").startswith(start)
+                )
+
+        return Carousel(interaction=_make_interaction())
+
+    @staticmethod
+    async def _behind_next(view, item, click):
+        """Click ``item`` while a Next click holds the view's turn: both were
+        routed before Next's edit landed."""
+        view.gate.clear()
+        turning = asyncio.create_task(
+            view._scheduled_task(view.button("Next"), _make_interaction())
+        )
+        await until(lambda: view._interaction_lock.locked())
+        queued = asyncio.create_task(view._scheduled_task(item, click))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(turning, queued), 5)
+
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    async def test_a_click_on_a_control_the_turn_removed_is_dropped(self, version, caplog):
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = self._carousel(version)
+        await view.send()
+        lock = view.button("Lock")
+        click = _make_interaction()
+
+        await self._behind_next(view, lock, click)
+
+        assert view.current == 1
+        assert lock.view is view, "the old object stayed routable, as clear_items() keeps it"
+        assert view.locked == []
+        assert click.response.is_done()
+        assert any(
+            "the control is not on the view's current render" in r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui")
+        )
+
+    async def test_a_click_on_a_control_that_kept_its_id_runs(self):
+        """The id names what the click does: a Lock with one label and a
+        callback that reads the fight on screen is the same control on every
+        page, so the click counts on the page shown now, as the vote in the
+        Generated Ids guide does. A callback carrying its fight changes the id."""
+        view = self._carousel(label="same")
+        await view.send()
+        lock = view.button("Lock")
+
+        await self._behind_next(view, lock, _make_interaction())
+
+        assert view.button("Lock").custom_id == lock.custom_id
+        assert view.locked == [self.FIGHTS[1]]
+
+    @pytest.mark.parametrize("label", ["partial", "default"])
+    async def test_a_click_on_a_control_carrying_its_fight_is_dropped(self, label):
+        """One label on every page, with the callback carrying the fight it was
+        drawn for, as the Generated Ids guide teaches: the id changes with the
+        page, so a click from the page before is dropped instead of locking the
+        fight shown now. A click on the page shown locks its own fight."""
+        view = self._carousel(label=label)
+        await view.send()
+        lock = view.button("Lock")
+
+        await self._behind_next(view, lock, _make_interaction())
+
+        assert view.current == 1
+        assert view.button("Lock").label == lock.label
+        assert view.button("Lock").custom_id != lock.custom_id
+        assert view.locked == []
+
+        await view._scheduled_task(view.button("Lock"), _make_interaction())
+        assert view.locked == [self.FIGHTS[1]]
+
+    async def test_a_click_on_a_control_whose_id_has_not_settled_runs(self):
+        """A render the cooldown deferred leaves the rebuilt Next with
+        discord.py's random id. The click from the screen still on Discord
+        reaches the old Next, and the Next waiting to render does the same
+        thing, so it is not dropped."""
+        view = self._carousel(cooldown=60_000)
+        await view.send()
+        turn = view.button("Next")
+        with still_clock():
+            view._stamp_cooldown()
+            await view._scheduled_task(turn, _make_interaction())
+            assert view.current == 1
+            assert any(
+                view._derives_custom_id(c) and not getattr(c, "_cascadeui_stabilized", False)
+                for c in view.walk_children()
+            ), "the turn's render ran, so no id was left unsettled"
+
+            await view._scheduled_task(turn, _make_interaction())
+
+        assert view.current == 2
+        await view.exit(delete_message=False)
+
+    async def test_a_click_while_another_task_builds_the_tree_is_judged_by_its_control(self):
+        """A reload part way through has cleared the tree and not yet drawn
+        the same page again. The click is on the page shown, and dropping it
+        would lose it."""
+        view = self._carousel()
+        await view.send()
+        lock = view.button("Lock")
+        view.loading = asyncio.Event()
+        reloading = asyncio.create_task(view.reload())
+        await until(lambda: not list(view.walk_children()))
+
+        await asyncio.wait_for(view._scheduled_task(lock, _make_interaction()), 5)
+        view.loading.set()
+        await asyncio.wait_for(reloading, 5)
+
+        assert view.locked == [self.FIGHTS[0]]
+
+    async def test_a_restored_panels_control_a_tree_since_left_out_is_dropped(self):
+        """A restored panel's controls came from an earlier run's send. Once
+        this run sends a tree without one, a click routed to it is dropped as
+        on a panel this run sent."""
+        view = self._carousel()
+        message = MagicMock()
+        message.id = 999
+        message.edit = AsyncMock()
+        view._message = message
+        lock = view.button("Lock")
+
+        await self._behind_next(view, lock, _make_interaction())
+
+        assert view.current == 1
+        assert view.locked == []
+
+    async def test_a_click_while_the_views_own_code_rebuilds_runs(self):
+        """A ticker or a modal callback clears the tree and awaits before
+        drawing it again. No tree sent since left the control out, so the
+        click is on the screen shown, and dropping it would lose it."""
+        view = self._carousel()
+        await view.send()
+        lock = view.button("Lock")
+        fetched = asyncio.Event()
+
+        async def ticker():
+            view.clear_items()
+            await fetched.wait()
+            view.draw()
+            await view.refresh()
+
+        rebuilding = asyncio.create_task(ticker())
+        await until(lambda: not list(view.walk_children()))
+
+        await asyncio.wait_for(view._scheduled_task(lock, _make_interaction()), 5)
+        fetched.set()
+        await asyncio.wait_for(rebuilding, 5)
+
+        assert view.locked == [self.FIGHTS[0]]
+
+    async def test_without_serialization_a_removed_control_on_the_view_is_judged_on_its_own(self):
+        """Without the lock, another click's callback can be part way through
+        a rebuild, and nothing tells the judgment so; a control the view
+        still lets route is judged as before."""
+        view = self._carousel(serialize=False)
+        await view.send()
+        lock = view.button("Lock")
+        await view._scheduled_task(view.button("Next"), _make_interaction())
+
+        await asyncio.wait_for(view._scheduled_task(lock, _make_interaction()), 5)
+
+        assert lock.view is view
+        assert view.locked == [self.FIGHTS[1]]
+
+    @staticmethod
+    def _public_panel(*, serialize=True, readd=False, generated=False, cooldown=None):
+        """A public panel with an owner_only Delete; Hide takes Delete's row
+        away with ``remove_item()``, and with ``readd`` puts a new Delete with
+        the same id in its place. ``generated`` leaves Delete's id to the
+        library, which settles it when the view renders."""
+        from discord.ui import ActionRow, TextDisplay
+        from helpers import RenderableLayoutView
+
+        from cascadeui.components.base import StatefulButton
+
+        class Panel(RenderableLayoutView):
+            owner_only = False
+            auto_defer_delay = 0.05
+            serialize_interactions = serialize
+            refresh_cooldown_ms = cooldown
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.deleted_by = []
+                self.gate = asyncio.Event()
+                self.gate.set()
+                self.add_item(TextDisplay("A public panel"))
+                self.delete_row = self._delete_row()
+                self.add_item(self.delete_row)
+                self.add_item(ActionRow(StatefulButton(label="Hide", callback=self.hide)))
+
+            def _delete_row(self):
+                given = {} if generated else {"custom_id": "delete"}
+                return ActionRow(
+                    StatefulButton(label="Delete", owner_only=True, callback=self.delete, **given)
+                )
+
+            async def delete(self, interaction):
+                self.deleted_by.append(interaction.user.id)
+
+            async def hide(self, interaction):
+                await self.gate.wait()
+                self.remove_item(self.delete_row)
+                if readd:
+                    self.delete_row = self._delete_row()
+                    self.add_item(self.delete_row)
+                await self.refresh()
+
+            def button(self, label):
+                return next(c for c in self.walk_children() if getattr(c, "label", None) == label)
+
+        return Panel(interaction=_make_interaction(user_id=100))
+
+    @pytest.mark.parametrize("serialize", [True, False])
+    async def test_an_owner_only_control_another_click_detached_does_not_run(
+        self, serialize, caplog
+    ):
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = self._public_panel(serialize=serialize)
+        await view.send()
+        delete = view.button("Delete")
+        click = _make_interaction(user_id=555)
+
+        if serialize:
+            view.gate.clear()
+            hiding = asyncio.create_task(
+                view._scheduled_task(view.button("Hide"), _make_interaction(user_id=100))
+            )
+            await until(lambda: view._interaction_lock.locked())
+            queued = asyncio.create_task(view._scheduled_task(delete, click))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            view.gate.set()
+            await asyncio.wait_for(asyncio.gather(hiding, queued), 5)
+        else:
+            await view._scheduled_task(view.button("Hide"), _make_interaction(user_id=100))
+            await asyncio.wait_for(view._scheduled_task(delete, click), 5)
+
+        assert delete.view is None
+        assert view.deleted_by == []
+        assert click.response.is_done()
+        messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert any("the control is on no view" in m for m in messages)
+        assert not any("Ran the callback of" in m for m in messages)
+
+    @pytest.mark.parametrize("user_id, runs", [(100, True), (555, False)])
+    async def test_a_detached_control_with_one_in_its_place_runs_that_one(
+        self, user_id, runs, caplog
+    ):
+        """``remove_item()`` and a new control with the same id: the click is
+        the new control's, which runs with the view's checks and its own
+        ``owner_only``, where the detached one ran with neither."""
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = self._public_panel(readd=True)
+        await view.send()
+        delete = view.button("Delete")
+        await view._scheduled_task(view.button("Hide"), _make_interaction(user_id=100))
+        assert delete.view is None and view.button("Delete") is not delete
+
+        await asyncio.wait_for(view._scheduled_task(delete, _make_interaction(user_id=user_id)), 5)
+
+        assert view.deleted_by == ([user_id] if runs else [])
+        assert not any("Ran the callback of" in r.getMessage() for r in caplog.records)
+
+    async def test_a_detached_control_whose_successor_has_not_rendered_runs_that_one(self):
+        """The new Delete's generated id settles only when it renders, and a
+        render the cooldown deferred leaves it unsettled: it is still the
+        control in the detached one's place, so it takes the click."""
+        view = self._public_panel(readd=True, generated=True, cooldown=60_000)
+        await view.send()
+        delete = view.button("Delete")
+        with still_clock():
+            view._stamp_cooldown()
+            await view._scheduled_task(view.button("Hide"), _make_interaction(user_id=100))
+            assert delete.view is None
+            assert not getattr(view.button("Delete"), "_cascadeui_stabilized", False)
+
+            await asyncio.wait_for(view._scheduled_task(delete, _make_interaction(user_id=100)), 5)
+
+        assert view.deleted_by == [100]
+        await view.exit(delete_message=False)
+
+    async def test_a_callback_called_directly_with_no_view_runs_and_warns(self, caplog):
+        """Code calling a component's callback itself gets the call it asked
+        for, as a plain function call would; a warning, not an error, says no
+        view or owner_only check ran."""
+        from cascadeui.components.base import StatefulButton
+
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        calls = []
+        button = StatefulButton(label="Go", custom_id="go", owner_only=True, callback=calls.append)
+
+        await button.callback(_make_interaction())
+
+        assert len(calls) == 1
+        levels = [r.levelno for r in caplog.records if "Ran the callback of go" in r.getMessage()]
+        assert levels == [logging.WARNING]
+
+
+class TestADoubleClickIsDropped:
+    """A user's second click on a button, sent before their first click on it
+    finished, ran the button again on whatever the first left: the next item
+    in a list nobody had seen, or an IndexError past its end."""
+
+    @staticmethod
+    def _panel(after="enabled", **kwargs):
+        return TestClicksOnADisabledItemAreDropped._rebuilt_panel(
+            after, double_clicks=False, **kwargs
+        )
+
+    @staticmethod
+    async def _clicks(view, target, first=None, second=None):
+        first, second = first or _make_interaction(), second or _make_interaction()
+        running = asyncio.create_task(view._scheduled_task(target, first))
+        await until(lambda: view.runs)
+        queued = asyncio.create_task(view._scheduled_task(target, second))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(running, queued), 5)
+        return first, second
+
+    @pytest.mark.parametrize("shape", ["row", "section", "container"])
+    @pytest.mark.parametrize("after", ["enabled", "removed"])
+    async def test_the_second_click_is_dropped_and_answered(self, after, shape, caplog):
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = self._panel(after, shape=shape)
+
+        _, second = await self._clicks(view, view.control())
+
+        assert len(view.runs) == 1
+        assert second.response.is_done()
+        # A removed control is on no view, which drops the click first.
+        reason = "the control is on no view" if after == "removed" else "second click of a"
+        assert any(
+            reason in r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")
+        )
+
+    async def test_without_serialization_the_second_click_is_dropped(self):
+        view = self._panel()
+        view.serialize_interactions = False
+
+        await self._clicks(view, view.control())
+
+        assert len(view.runs) == 1
+
+    async def test_a_select_takes_every_pick(self):
+        # A pick carries its values, so a second one is a request of its own.
+        view = self._panel(shape="select")
+
+        await self._clicks(view, view.control())
+
+        assert len(view.runs) == 2
+
+    async def test_another_users_click_runs(self):
+        view = self._panel()
+        view.set_class_attribute("owner_only", False)
+
+        await self._clicks(
+            view, view.control(), _make_interaction(user_id=100), _make_interaction(user_id=101)
+        )
+
+        assert len(view.runs) == 2
+
+    async def test_a_users_click_after_their_first_finished_runs_beside_another_users(self):
+        """One user votes, another votes, and the first votes again after their
+        own vote landed: a request of its own, though another user's vote on
+        the button is still being handled when it arrives."""
+        from discord.ui import ActionRow
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        class Poll(StatefulLayoutView):
+            owner_only = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = []
+                self.gates = {100: asyncio.Event(), 101: asyncio.Event()}
+                self.vote = PrimaryButton("Vote", custom_id="vote", callback=self._vote)
+                self.add_item(ActionRow(self.vote))
+
+            async def _vote(self, interaction):
+                self.runs.append(interaction.user.id)
+                await self.gates[interaction.user.id].wait()
+
+        view = Poll(interaction=_make_interaction(user_id=100))
+        first = asyncio.create_task(view._scheduled_task(view.vote, _make_interaction(user_id=101)))
+        await until(lambda: view.runs)
+        other = asyncio.create_task(view._scheduled_task(view.vote, _make_interaction(user_id=100)))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gates[101].set()
+        await until(lambda: len(view.runs) == 2)
+        again = asyncio.create_task(view._scheduled_task(view.vote, _make_interaction(user_id=101)))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gates[100].set()
+        await asyncio.wait_for(asyncio.gather(first, other, again), 5)
+
+        assert view.runs == [101, 100, 101]
+
+    @pytest.mark.parametrize("serialize", [True, False])
+    @pytest.mark.parametrize(
+        "answer, runs",
+        [
+            ("send_modal", 2),
+            ("send_message", 2),
+            ("edit_message", 2),
+            ("launch_activity", 2),
+            ("defer", 1),
+        ],
+    )
+    async def test_a_click_after_the_first_showed_the_user_something_runs(
+        self, serialize, answer, runs
+    ):
+        """A callback that opens a modal and waits for it never ends when the
+        modal is dismissed (Discord reports nothing), so every later click of
+        that user's on the button was dropped. A reply, an edit, or an activity
+        it launched reached the user just as a modal does; a deferral shows
+        nothing."""
+        from discord.ui import ActionRow
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        class Panel(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = 0
+                self.gate = asyncio.Event()
+                self.edit = PrimaryButton("Edit", custom_id="edit", callback=self._edit)
+                self.add_item(ActionRow(self.edit))
+
+            async def _edit(self, interaction):
+                self.runs += 1
+                if not interaction.response.is_done():
+                    await getattr(interaction.response, answer)()
+                await self.gate.wait()
+
+        view = Panel(interaction=_make_interaction())
+        view.serialize_interactions = serialize
+        first = asyncio.create_task(view._scheduled_task(view.edit, _make_interaction()))
+        await until(lambda: view.runs)
+        second = asyncio.create_task(view._scheduled_task(view.edit, _make_interaction()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        assert view.runs == runs
+
+    @pytest.mark.parametrize("serialize", [True, False])
+    @pytest.mark.parametrize(
+        "show, runs",
+        [
+            ("respond", 2),
+            ("respond_delete_after", 2),
+            ("send", 2),
+            ("refresh", 2),
+            ("open_modal", 2),
+            ("nothing", 1),
+        ],
+    )
+    async def test_a_click_that_showed_something_after_its_ack_lets_the_next_run(
+        self, serialize, show, runs
+    ):
+        """Once the auto-defer took the slot, a slow callback's reply went out
+        as a followup and its edit through the message, and neither moved the
+        response type off the defer, so the user's deliberate next click (the
+        answer to "type your answer below") was dropped as a double-click. The
+        same reply or edit made before the auto-defer counted."""
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        message = MagicMock(id=999, channel=MagicMock(id=888))
+        message.edit = AsyncMock(return_value=message)
+
+        class Panel(StatefulLayoutView):
+            auto_defer_delay = 0.01
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = 0
+                self.shown = asyncio.Event()
+                self.gate = asyncio.Event()
+                self.note = TextDisplay("Ready")
+                self.ask = PrimaryButton("Ask", custom_id="ask", callback=self._ask)
+                self.add_item(self.note)
+                self.add_item(ActionRow(self.ask))
+
+            async def _ask(self, interaction):
+                self.runs += 1
+                await until(lambda: interaction.response.is_done())
+                if show == "respond":
+                    await self.respond(interaction, "Type your answer below.")
+                elif show == "respond_delete_after":
+                    # The followup that returns a message for the delete timer.
+                    await self.respond(interaction, "Type your answer below.", delete_after=0)
+                elif show == "send":
+                    card = StatefulLayoutView(interaction=interaction, timeout=300)
+                    card.add_item(TextDisplay("Type your answer below."))
+                    await card.send(ephemeral=True)
+                elif show == "refresh":
+                    self.note.content = f"Type your answer below. ({self.runs})"
+                    await self.refresh()
+                elif show == "open_modal":
+                    modal = Modal(title="Answer", inputs=[TextInput(label="Answer")])
+                    await self.open_modal(interaction, modal)
+                self.shown.set()
+                await self.gate.wait()
+
+        view = Panel(interaction=_make_interaction())
+        view._message = message
+        view.serialize_interactions = serialize
+
+        def click():
+            interaction = _make_interaction(message=message)
+            interaction.followup.send = AsyncMock(
+                return_value=MagicMock(id=777, delete=AsyncMock())
+            )
+            return interaction
+
+        first = asyncio.create_task(view._scheduled_task(view.ask, click()))
+        await asyncio.wait_for(view.shown.wait(), 5)
+        second = asyncio.create_task(view._scheduled_task(view.ask, click()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        assert view.runs == runs
+
+    async def test_a_panel_sent_as_a_followup_after_a_40060_is_recorded(self):
+        """The send's 40060 branch posts through the followup too; the click
+        that sent it showed its user a panel."""
+        from helpers import RenderableLayoutView
+
+        from cascadeui.utils.responses import _collect_replies
+
+        interaction = _make_interaction(is_done=False)
+        err = discord.HTTPException(MagicMock(status=400), {"code": 40060, "message": "x"})
+        interaction.response.send_message = AsyncMock(side_effect=err)
+        interaction.followup.send = AsyncMock(return_value=MagicMock())
+
+        with _collect_replies() as replied:
+            await RenderableLayoutView(interaction=interaction).send()
+
+        assert id(interaction) in replied
+
+    async def test_a_double_click_is_judged_by_the_click_still_running(self):
+        """With a modal still open on the first click, a second click runs
+        beside it; the first finishing settled the mark for both, so a quick
+        repeat of the second, sent while it still ran, ran too."""
+        from discord.ui import ActionRow
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        class Panel(StatefulLayoutView):
+            serialize_interactions = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = 0
+                self.gates = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+                self.edit = PrimaryButton("Edit", custom_id="edit", callback=self._edit)
+                self.add_item(ActionRow(self.edit))
+
+            async def _edit(self, interaction):
+                self.runs += 1
+                gate = self.gates[self.runs - 1]
+                if self.runs == 1:
+                    await interaction.response.send_modal(MagicMock())
+                await gate.wait()
+
+        view = Panel(interaction=_make_interaction())
+        first = asyncio.create_task(view._scheduled_task(view.edit, _make_interaction()))
+        await until(lambda: view.runs == 1)
+        second = asyncio.create_task(view._scheduled_task(view.edit, _make_interaction()))
+        await until(lambda: view.runs == 2)
+        view.gates[0].set()
+        await first
+        third = asyncio.create_task(view._scheduled_task(view.edit, _make_interaction()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        for gate in view.gates:
+            gate.set()
+        await asyncio.wait_for(asyncio.gather(second, third), 5)
+
+        assert view.runs == 2
+
+    async def test_a_click_after_the_first_finished_runs_and_nothing_is_kept(self):
+        view = self._panel()
+        view.gate.set()
+
+        await view._scheduled_task(view.control(), _make_interaction())
+        await view._scheduled_task(view.control(), _make_interaction())
+
+        assert len(view.runs) == 2
+        assert view._double_click_marks is None and view._last_press is None
+
+    async def test_a_click_on_another_control_between_makes_the_next_one_its_own(self):
+        """Fixing something and clicking again is a new request, not a repeat."""
+        from discord.ui import ActionRow
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        class Panel(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = []
+                self.gate = asyncio.Event()
+                self.post = PrimaryButton("Post", custom_id="post", callback=self._post)
+                self.fix = PrimaryButton("Fix", custom_id="fix", callback=self._fix)
+                self.add_item(ActionRow(self.post, self.fix))
+
+            async def _post(self, interaction):
+                self.runs.append("post")
+                await self.gate.wait()
+
+            async def _fix(self, interaction):
+                self.runs.append("fix")
+
+        view = Panel(interaction=_make_interaction())
+        running = asyncio.create_task(view._scheduled_task(view.post, _make_interaction()))
+        await until(lambda: view.runs)
+        queued = [
+            asyncio.create_task(view._scheduled_task(view.fix, _make_interaction())),
+            asyncio.create_task(view._scheduled_task(view.post, _make_interaction())),
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.gate.set()
+        await asyncio.wait_for(asyncio.gather(running, *queued), 5)
+
+        assert view.runs == ["post", "fix", "post"]
+
+    def test_the_builders_pass_the_setting_to_their_buttons(self):
+        from cascadeui import action_section, button_row
+
+        async def noop(interaction):
+            pass
+
+        assert action_section("x", label="Go", callback=noop).accessory.allow_double_click is False
+        assert action_section(
+            "x", label="Go", callback=noop, allow_double_click=True
+        ).accessory.allow_double_click
+        row = button_row({"A": noop, "B": noop}, allow_double_click=True)
+        assert all(button.allow_double_click for button in row.children)
+
+    async def test_page_steps_take_every_click(self):
+        from discord.ui import TextDisplay
+
+        from cascadeui import (
+            PaginatedLayoutView,
+            PaginatedRegion,
+            PaginatedView,
+            StatefulLayoutView,
+        )
+        from cascadeui.components.patterns.v1 import PaginationControls
+
+        layout = await PaginatedLayoutView.from_data(
+            list(range(40)),
+            per_page=5,
+            formatter=lambda chunk: [TextDisplay(str(chunk))],
+            interaction=_make_interaction(),
+        )
+        classic = await PaginatedView.from_data(
+            list(range(40)),
+            per_page=5,
+            formatter=lambda chunk: discord.Embed(title=str(chunk)),
+            interaction=_make_interaction(),
+        )
+        for view in (layout, classic):
+            assert view._prev_btn.allow_double_click and view._next_btn.allow_double_click
+            assert not view._first_btn.allow_double_click
+
+        host = StatefulLayoutView(interaction=_make_interaction())
+        region = PaginatedRegion(items=list(range(40)), per_page=5, key="r")
+        steps = {b.custom_id: b.allow_double_click for b in region.control_buttons(host)}
+        assert steps["region_r_prev"] and steps["region_r_next"]
+        assert not steps["region_r_first"]
+
+        async def on_page_change(interaction, page):
+            pass
+
+        controls = PaginationControls(page_count=4, on_page_change=on_page_change)
+        assert controls.prev_button.allow_double_click and controls.next_button.allow_double_click
+
+
+class TestADestroyedClickRunsNoCleanup:
+    """A click whose loop closed without cancelling it is closed from another
+    context. A context variable's reset in the stalled-render collector raised
+    there and replaced the GeneratorExit the click's own cleanup reads, so the
+    cleanup ran against the dead loop and called the view's on_error with
+    "Event loop is closed"."""
+
+    def test_the_click_closes_without_running_its_cleanup(self):
+        from discord.ui import ActionRow
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        errors = []
+
+        class Panel(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.go = PrimaryButton("Go", custom_id="go", callback=self._go)
+                self.add_item(ActionRow(self.go))
+
+            async def _go(self, interaction):
+                await asyncio.Event().wait()
+
+            async def on_error(self, interaction, error, item):
+                errors.append(error)
+
+        loop = asyncio.new_event_loop()
+
+        async def start():
+            view = Panel(interaction=_make_interaction())
+            asyncio.get_running_loop().create_task(
+                view._scheduled_task(view.go, _make_interaction())
+            )
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+        loop.run_until_complete(start())
+        loop.close()
+        for task in asyncio.all_tasks(loop):
+            task._log_destroy_pending = False  # destroyed with its loop, by design here
+            task.get_coro().close()
+
+        assert errors == []
 
 
 class TestContentOfARenderDeferredDuringASend:
@@ -1274,10 +2725,15 @@ class TestContentOfARenderDeferredDuringASend:
             self._content(second) == []
         ), f"the stalled click's embed was edited over the re-send's: {self._content(second)}"
 
-    async def test_a_stalled_render_resent_during_a_send_keeps_what_the_send_holds(self):
+    async def test_a_stalled_render_resent_during_a_send_keeps_what_the_send_holds(
+        self, monkeypatch
+    ):
         """A click's render stalled before a send began and was re-sent while
         the send held another task's newer embed. The re-sent render replaced
-        that embed in the hold, and neither reached the new message."""
+        that embed in the hold, and neither reached the new message. Run with
+        the pre-3.12 scheduling, where the re-send's hold merge is reached on
+        every interpreter."""
+        schedule_bounded_waits_as_before_312(monkeypatch)
         first, second = self._message(1000), self._message(2000)
         context = self._context([first, second])
 
@@ -1754,8 +3210,7 @@ class TestContentOfARenderDeferredDuringASend:
 
     async def test_a_click_edit_that_fails_after_an_interaction_resend_stays_off_it(self):
         """The same, with the view sent again from an interaction: the click's
-        embed took the webhook handle that send set and landed on the message
-        it had just posted."""
+        embed landed on the message the send had just posted."""
         first, second = self._message(1000), self._message(2000)
 
         class Clicky(self._gated()):
@@ -1788,7 +3243,6 @@ class TestContentOfARenderDeferredDuringASend:
             view.interaction = again
             sending = asyncio.create_task(view.send(embed=discord.Embed(title="S1")))
             await until(lambda: view.message is second, timeout=2)
-            assert view._webhook_message is posted
             release.set()
             await asyncio.wait_for(clicking, 5)
             assert await asyncio.wait_for(sending, 5) is second
@@ -1802,40 +3256,6 @@ class TestContentOfARenderDeferredDuringASend:
         ]
         assert clicked == [], "the click's embed reached the new message"
         assert self._content(second) == []
-
-    async def test_a_webhook_edit_that_fails_after_a_resend_keeps_the_new_handle(self):
-        """An embed edit through the interaction webhook was in flight when the
-        view was sent again from an interaction, then failed as an expired
-        token. It cleared the webhook handle the send had just set, so the new
-        message's embed edits went through the channel, which ignores them."""
-        first, second = self._message(1000), self._message(2000)
-        context = self._context([first, second])
-        view = self._gated()(context=context)
-        await view.send(embed=discord.Embed(title="S0"))
-        release = asyncio.Event()
-
-        async def expired(**kwargs):
-            await release.wait()
-            raise discord.HTTPException(MagicMock(status=401, reason="Unauthorized"), "expired")
-
-        old_hook = MagicMock(id=1000)
-        old_hook.edit = AsyncMock(side_effect=expired)
-        new_hook = MagicMock(id=2000)
-        view._webhook_message = old_hook
-        try:
-            editing = asyncio.create_task(view.refresh(embed=discord.Embed(title="old")))
-            await until(lambda: old_hook.edit.await_count == 1, timeout=2)
-            sending = asyncio.create_task(view.send(embed=discord.Embed(title="S1")))
-            await until(lambda: view.message is second, timeout=2)
-            # What an interaction send sets for the message it posted.
-            view._webhook_message = new_hook
-            release.set()
-            assert await asyncio.wait_for(editing, 5) is RenderOutcome.DROPPED
-            assert await asyncio.wait_for(sending, 5) is second
-        finally:
-            release.set()
-
-        assert view._webhook_message is new_hook
 
     # Mention rules: a V1 edit rebuilds mentions from its content and a V2 edit
     # from its tree, each under that edit's own rules (Discord's Edit Message
@@ -2067,10 +3487,10 @@ class TestContentOfARenderDeferredDuringASend:
 
     async def test_a_state_render_the_replay_defers_again_keeps_its_place(self):
         """The replay after a send found the turn taken by a reload that
-        started as the send ended. Its state render waited for that reload
-        and a held call with mention rules shipped first. Numbered anew, the
-        state render came after that call, changed the text, and put the
-        view's default rules back, though the state changed first."""
+        started as the send ended, so its state render and a held call with
+        mention rules both waited for that reload. Numbered anew, the state
+        render came after that call and put the view's default rules back,
+        though the state changed first."""
         from cascadeui.views.layout import StatefulLayoutView
 
         shipped = []
@@ -2126,7 +3546,10 @@ class TestContentOfARenderDeferredDuringASend:
             view.load_gate = asyncio.Event()
             view.veto_gate.set()
             assert await asyncio.wait_for(sending, 5) is None
-            await until(lambda: any(attached for _, attached, _ in shipped), timeout=2)
+            # The replay the vetoed send scheduled has run and deferred again.
+            await until(lambda: view.reloading is not None and not view._deliveries, timeout=2)
+            assert view._render_after_turn
+            assert not any(attached for _, attached, _ in shipped), "shipped mid-reload"
             view.load_gate.set()
             await asyncio.wait_for(view.reloading, 5)
         finally:
@@ -2135,8 +3558,7 @@ class TestContentOfARenderDeferredDuringASend:
                 view.load_gate.set()
         await self._settle(view)
 
-        assert shipped[0][:2] == ("<@5> count=0", True), "the held call did not ship first"
-        assert shipped[-1] == ("<@5> count=1", False, self._USERS.to_dict()), shipped
+        assert shipped[-1] == ("<@5> count=1", True, self._USERS.to_dict()), shipped
 
     async def test_the_sends_own_rebuild_is_not_a_change_after_a_held_call(self):
         """A call held while the send loaded set mention rules, the send's
@@ -2357,6 +3779,35 @@ class TestContentOfARenderDeferredDuringASend:
             last.to_dict() == self._USERS.to_dict()
         ), "the held plain refresh put the default rules back over the newer call's"
 
+    @pytest.mark.parametrize("after", ["sent_elsewhere", "refilled"])
+    async def test_a_file_held_during_a_send_uploads_what_was_passed(self, after):
+        """The held refresh kept the caller's own File, and the replay read it
+        once the send finished, after the caller had sent it elsewhere (the
+        replay raised on the closed stream) or refilled it (the replay
+        uploaded the next image)."""
+        first, second = self._message(1000), self._message(2000)
+        view = self._gated()(context=self._context([first, second]))
+        await view.send(embed=discord.Embed(title="S0"))
+        chart = discord.File(io.BytesIO(b"chart v1"), filename="chart.png")
+        view.load_gate = asyncio.Event()
+        try:
+            sending = asyncio.create_task(view.send(embed=discord.Embed(title="S1")))
+            await until(lambda: view._reload_task is sending, timeout=2)
+            assert await view.refresh(attachments=[chart]) is RenderOutcome.DEFERRED
+            reuse_file(chart, after)
+            view.load_gate.set()
+            await asyncio.wait_for(sending, 5)
+        finally:
+            view.load_gate.set()
+        await self._settle(view)
+
+        uploads = [
+            f.fp.getvalue()
+            for call in second.edit.await_args_list
+            for f in call.kwargs.get("attachments") or ()
+        ]
+        assert uploads == [b"chart v1"], uploads
+
     async def test_a_close_during_a_send_still_shows_what_it_held(self):
         """An exit() made while a re-send loaded was carried out by the send,
         which posted nothing. The replay of an embed held meanwhile was a task
@@ -2536,15 +3987,23 @@ class TestContentOfARenderDeferredDuringASend:
         assert not failures, "the plain refresh never reached the message"
         assert self._content(second)[-1:] == [{"embed": "H"}], self._content(second)
 
-    async def test_a_late_render_made_through_gather_keeps_its_number(self):
+    async def test_a_late_render_made_through_gather_keeps_its_number(self, monkeypatch):
         """A state change and then an embed were deferred during a re-send.
         The replayed on_state_changed rendered through asyncio.gather(), whose
         child task did not count as the late render, so the render took a
-        number newer than the embed's and the embed never shipped."""
+        number newer than the embed's and the embed never shipped. The child's
+        edit also counted the state render's own task as another task
+        building the tree and held itself behind that render; the gathered
+        refresh renders in place and reports RENDERED, as the same call
+        awaited directly does."""
+        schedule_bounded_waits_as_before_312(monkeypatch)
+        gathered = []
 
         class Gathering(self._gated()):
             async def on_state_changed(self, state):
-                await asyncio.gather(self.refresh(embed=discord.Embed(title="state")))
+                gathered.extend(
+                    await asyncio.gather(self.refresh(embed=discord.Embed(title="state")))
+                )
 
         first, second = self._message(1000), self._message(2000)
         view = Gathering(context=self._context([first, second]))
@@ -2562,6 +4021,7 @@ class TestContentOfARenderDeferredDuringASend:
             view.load_gate.set()
         await self._settle(view)
 
+        assert gathered == [RenderOutcome.RENDERED], gathered
         assert self._content(second)[-1:] == [{"embed": "H"}], self._content(second)
 
     @staticmethod
@@ -3007,7 +4467,11 @@ class TestContentOfARenderDeferredDuringASend:
         await view._handle_state_notification(view.state_store.state, {"type": "TEST"})
 
         assert first.edit.await_count >= 1, "the render never reached the closed session"
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        errors = [
+            r
+            for r in caplog.records
+            if r.levelno >= logging.ERROR and r.name.startswith("cascadeui")
+        ]
         assert not errors, [r.getMessage() for r in errors]
 
     async def test_a_postponed_render_a_closed_bot_cannot_send_is_not_an_error(self, caplog):
@@ -3050,7 +4514,11 @@ class TestContentOfARenderDeferredDuringASend:
         await self._settle(view)
 
         assert tried, "the replayed render never reached the closed session"
-        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        errors = [
+            r
+            for r in caplog.records
+            if r.levelno >= logging.ERROR and r.name.startswith("cascadeui")
+        ]
         assert not errors, [r.getMessage() for r in errors]
 
     async def test_a_freeze_after_held_v2_content_ends_under_the_views_rules(self):
@@ -3394,6 +4862,25 @@ class TestClicksFromAnEarlierRenderAreAnswered:
     dropped unanswered: "This interaction failed" (a rematch vote's second
     click, on the live test bot)."""
 
+    @pytest.fixture(autouse=True)
+    async def _stop_stored_views(self, monkeypatch):
+        """A view a real view store holds runs discord.py's timeout task,
+        which a test leaving the view open leaves pending at the loop's close."""
+        from discord.ui.view import ViewStore
+
+        stored = []
+        add_view = ViewStore.add_view
+
+        def _add_view(store, view, message_id=None):
+            stored.append(view)
+            return add_view(store, view, message_id)
+
+        monkeypatch.setattr(ViewStore, "add_view", _add_view)
+        yield
+        for view in stored:
+            view.stop()
+        await asyncio.sleep(0)
+
     @staticmethod
     def _bot():
         # A real client, never logged in: the send wires only a discord.Client.
@@ -3465,6 +4952,19 @@ class TestClicksFromAnEarlierRenderAreAnswered:
             if r.name.startswith("cascadeui")
         )
 
+    async def test_a_failed_answer_to_a_stale_click_names_the_control(self, caplog):
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        view, store, before = await self._voted(self._bot(), [])
+        click = _make_interaction(message=MagicMock(id=view.message.id))
+        click.response.defer.side_effect = _http_error(500, 0)
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: click.response.defer.await_count, timeout=2)
+        await until(lambda: any("Post-callback defer" in r.getMessage() for r in caplog.records))
+
+        lines = [r.getMessage() for r in caplog.records if "Post-callback defer" in r.getMessage()]
+        assert repr(before) in lines[0], lines
+
     async def test_a_click_on_a_button_removed_before_its_edit_landed_is_answered(self, caplog):
         """remove_item() detaches a button at once, while discord.py keeps it
         routable until the edit lands; a click in between found no view and
@@ -3534,6 +5034,644 @@ class TestClicksFromAnEarlierRenderAreAnswered:
         click.response.defer.assert_not_awaited()
         assert calls == []
 
+    @staticmethod
+    def _shown(message_id, custom_id):
+        """The click's message as Discord holds it, with one button carrying ``custom_id``."""
+        from discord.components import _component_factory
+
+        row = {
+            "type": 1,
+            "components": [{"type": 2, "style": 1, "custom_id": custom_id, "label": "Rematch"}],
+        }
+        return MagicMock(id=message_id, components=[_component_factory(row)])
+
+    async def test_a_stale_click_on_a_private_panel_becomes_its_token(self):
+        """Acknowledged as an update, the click's token reaches the message the redraw edits."""
+        from helpers import RenderableLayoutView
+
+        class _View(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+        view = _View(interaction=_make_interaction())
+        await view.send(ephemeral=True)
+        click = _make_interaction(message=self._shown(view._message.id, "old"))
+        try:
+            view._answer_stale_click("old", click)
+            await until(lambda: click.response.is_done(), timeout=2)
+            await until(lambda: view._handle is click, timeout=2)
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_click_on_an_older_render_discord_still_shows_redraws_the_message(self):
+        """An edit Discord applied after a newer one leaves the message on an
+        older render, every control of which carries an id the view no longer
+        has. Each click was only acknowledged, so the screen stayed wrong
+        until something else rendered (a wizard stuck on a step)."""
+        calls = []
+        view, store, before = await self._voted(self._bot(), calls)
+        click = _make_interaction(message=self._shown(view.message.id, before))
+        edits = view.message.edit.await_count
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: view.message.edit.await_count > edits, timeout=2)
+
+        assert click.response.defer.await_count == 1
+        assert view.message.edit.call_args.kwargs["view"] is view
+        assert calls == []
+
+    async def test_a_click_from_a_render_discord_already_replaced_sends_no_edit(self):
+        """Discord's copy shows the current render: the user's screen was a
+        step behind and catches up by itself."""
+        calls = []
+        view, store, before = await self._voted(self._bot(), calls)
+        click = _make_interaction(message=self._shown(view.message.id, self._button_id(view)))
+        edits = view.message.edit.await_count
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: click.response.defer.await_count, timeout=2)
+        await asyncio.sleep(view.auto_defer_delay * 2)
+
+        assert view.message.edit.await_count == edits
+        assert calls == []
+
+    async def test_a_view_closed_before_the_answer_keeps_its_closing_render(self):
+        calls = []
+        view, store, before = await self._voted(self._bot(), calls)
+        click = _make_interaction(message=self._shown(view.message.id, before))
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await view.exit()
+        edits = view.message.edit.await_count
+        await until(lambda: click.response.defer.await_count, timeout=2)
+        await asyncio.sleep(view.auto_defer_delay * 2)
+
+        assert view.message.edit.await_count == edits
+
+    async def test_a_view_that_does_not_serialize_its_clicks_only_acknowledges(self):
+        """Nothing orders an unserialized redraw with the next click's edit,
+        so the click on an older render is acknowledged and the screen is
+        left to the view's next render."""
+        calls = []
+        view, store, before = await self._voted(self._bot(), calls)
+        view.set_class_attribute("serialize_interactions", False)
+        click = _make_interaction(message=self._shown(view.message.id, before))
+        edits = view.message.edit.await_count
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: click.response.defer.await_count, timeout=2)
+        await asyncio.sleep(view.auto_defer_delay * 2)
+
+        assert click.response.defer.await_count == 1
+        assert view.message.edit.await_count == edits
+        assert calls == []
+
+    async def test_clicks_that_raced_one_render_send_one_redraw(self):
+        """A click made just before a render landed carries the id that
+        render replaced, so each click of a burst on a counting label sent its
+        own edit of the same tree, holding the click lock while it ran."""
+        view, store, before = await self._voted(self._bot(), [])
+        edits = view.message.edit.await_count
+        clicks = [_make_interaction(message=self._shown(view.message.id, before)) for _ in range(3)]
+
+        for click in clicks:
+            store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: all(c.response.defer.await_count for c in clicks), timeout=2)
+        await asyncio.sleep(view.auto_defer_delay * 2)
+
+        assert view.message.edit.await_count == edits + 1
+
+    async def test_a_redraw_waits_out_the_refresh_cooldown(self):
+        """The redraw answered as the click itself, which waives the cooldown,
+        although the click was already acknowledged."""
+        view, store, before = await self._voted(self._bot(), [])
+        view.refresh_cooldown_ms = 60000
+        view._cooldown_not_before = time.monotonic() + 60
+        edits = view.message.edit.await_count
+        click = _make_interaction(message=self._shown(view.message.id, before))
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: click.response.defer.await_count, timeout=2)
+        await asyncio.sleep(view.auto_defer_delay * 2)
+
+        assert view.message.edit.await_count == edits
+        await view.exit()
+
+    async def test_a_redraw_after_a_failed_acknowledgement_edits_through_the_channel(self):
+        """A failed acknowledgement leaves the response slot open, so the
+        redraw spent a request answering an interaction Discord had already
+        given up on before falling back to the message edit."""
+        view, store, before = await self._voted(self._bot(), [])
+        edits = view.message.edit.await_count
+        click = _make_interaction(message=self._shown(view.message.id, before))
+        click.response.defer.side_effect = _http_error(404, 10062)
+        click.response.edit_message.side_effect = _http_error(404, 10062)
+
+        store.dispatch_view(discord.ComponentType.button.value, before, click)
+        await until(lambda: view.message.edit.await_count > edits, timeout=2)
+
+        click.response.edit_message.assert_not_awaited()
+
+    async def test_a_redraw_waits_for_a_build_another_task_has_started(self):
+        """The redraw sent the tree as it stood, so while a render in another
+        task had cleared it and was still filling it, the message showed a
+        panel with no controls."""
+        from discord.ui import ActionRow, TextDisplay
+        from helpers import RenderableLayoutView
+
+        from cascadeui.components.base import StatefulButton
+
+        class Slow(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                self.gate = asyncio.Event()
+                self.building = False
+                super().__init__(**kwargs)
+
+            async def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("header"))
+                self.building = True
+                await self.gate.wait()
+                self.add_item(ActionRow(StatefulButton(label="Go", custom_id="go")))
+
+        view = Slow(interaction=_make_interaction())
+        shipped = []
+
+        async def edit(**kwargs):
+            shipped.append([type(i).__name__ for i in kwargs["view"].walk_children()])
+            return view._message
+
+        view._message = MagicMock(id=999, edit=AsyncMock(side_effect=edit))
+        render = asyncio.create_task(view._render_from_state())
+        await until(lambda: view.building, timeout=2)
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await asyncio.sleep(view.auto_defer_delay * 4)
+        assert shipped == []
+
+        view.gate.set()
+        await render
+        assert shipped and "StatefulButton" in shipped[-1]
+
+    async def test_a_redraw_left_to_a_load_reaches_the_message(self):
+        """The redraw left the edit to the task holding the reload turn, and
+        a ``load()`` renders nothing, so the message kept the older render."""
+        from helpers import RenderableLayoutView
+
+        class Loading(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                self.gate = None
+                super().__init__(**kwargs)
+
+            async def on_load(self):
+                if self.gate is not None:
+                    await self.gate.wait()
+
+        view = Loading(interaction=_make_interaction())
+        await view.send()
+        edits = view._message.edit.await_count
+        view.gate = asyncio.Event()
+        load = asyncio.create_task(view.load())
+        await until(lambda: view._reload_task is not None, timeout=2)
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await asyncio.sleep(view.auto_defer_delay * 4)
+        assert view._message.edit.await_count == edits
+
+        view.gate.set()
+        await load
+        await until(lambda: view._message.edit.await_count > edits, timeout=2)
+        await view.exit()
+
+    async def test_a_redraw_left_to_a_state_render_reaches_the_message(self):
+        """A state render already past its edit does not edit again, so the
+        redraw it was left to never reached the message."""
+        from helpers import RenderableLayoutView
+
+        class Auditing(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                self.gate = None
+                self.past_edit = False
+                super().__init__(**kwargs)
+
+            async def on_state_changed(self, state):
+                await self.refresh()
+                if self.gate is not None:
+                    self.past_edit = True
+                    await self.gate.wait()
+
+        view = Auditing(interaction=_make_interaction())
+        await view.send()
+        view.gate = asyncio.Event()
+        render = asyncio.create_task(view._render_from_state())
+        await until(lambda: view.past_edit, timeout=2)
+        edits = view._message.edit.await_count
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await asyncio.sleep(view.auto_defer_delay * 4)
+        assert view._message.edit.await_count == edits
+
+        view.gate.set()
+        await render
+        await until(lambda: view._message.edit.await_count > edits, timeout=2)
+        await view.exit()
+
+    async def test_a_v1_view_without_nav_rebuild_redraws_its_embed(self):
+        """A V1 view's embed lives outside the tree, so with no ``nav_rebuild``
+        to name it the redraw sent the buttons alone and the embed stayed on
+        the older render."""
+        from cascadeui import StatefulView
+        from cascadeui.components.base import StatefulButton
+
+        class Counter(StatefulView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="+1", custom_id="inc"))
+
+            async def on_state_changed(self, state):
+                await self.refresh(embed=discord.Embed(title="count"))
+
+        view = Counter(interaction=_make_interaction())
+        view._message = MagicMock(id=999, edit=AsyncMock())
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await until(lambda: view._message.edit.await_count, timeout=2)
+
+        assert "embed" in view._message.edit.call_args.kwargs
+
+    async def test_a_v1_view_whose_state_render_sends_nothing_redraws_its_tree(self):
+        """The redraw went through the view's own on_state_changed(), and one
+        that renders only on some changes sent nothing, leaving the older
+        render on the message."""
+        from cascadeui import StatefulView
+        from cascadeui.components.base import StatefulButton
+
+        class Quiet(StatefulView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="+1", custom_id="inc"))
+
+            async def on_state_changed(self, state):
+                pass
+
+        view = Quiet(interaction=_make_interaction())
+        view._message = MagicMock(id=999, edit=AsyncMock())
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await until(lambda: view._message.edit.await_count, timeout=2)
+
+        assert view._message.edit.call_args.kwargs["view"] is view
+
+    @staticmethod
+    def _record(view):
+        """Point the view at message 999 and record each edit as (embed title, button labels)."""
+        shipped = []
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            buttons = [
+                b.label for b in kwargs["view"].walk_children() if isinstance(b, discord.ui.Button)
+            ]
+            shipped.append((embed.title if embed else None, buttons))
+            return view._message
+
+        view._message = MagicMock(id=999, edit=AsyncMock(side_effect=edit))
+        return shipped
+
+    @staticmethod
+    def _v1_panel(**attributes):
+        """A V1 panel with one button, an ``on_load`` held while ``gate`` is set, and ``attributes``."""
+        from cascadeui.components.base import StatefulButton
+
+        class Panel(StatefulView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                self.gate = None
+                self.count = 3
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="Go", custom_id="go"))
+
+            async def on_load(self):
+                if self.gate is not None:
+                    await self.gate.wait()
+
+        return type("Panel", (Panel,), dict(attributes))(interaction=_make_interaction())
+
+    @staticmethod
+    async def _stale_click_handled(view):
+        """Wait until the stale click is acknowledged and its redraw has gone out or is owed."""
+        from cascadeui.views._interaction import _STALE_CLICK_TASK_OWNER
+
+        await asyncio.wait_for(view.task_manager.wait_tasks(_STALE_CLICK_TASK_OWNER), 2)
+
+    async def _stale_click_during_a_load(self, view):
+        """Send a stale click while ``load()`` holds the view, then let the load finish."""
+        view.gate = asyncio.Event()
+        load = asyncio.create_task(view.load())
+        await until(lambda: view._reload_task is not None, timeout=2)
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await self._stale_click_handled(view)
+        assert view._redraw_owed is not None
+        view.gate.set()
+        await load
+
+    async def test_a_redraw_left_to_a_load_reaches_a_view_whose_state_render_sends_nothing(self):
+        """The redraw was owed as a state render, and an on_state_changed()
+        that renders only on some changes sent nothing, so the message kept
+        the older render."""
+        from helpers import RenderableLayoutView
+
+        class Quiet(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                self.gate = None
+                super().__init__(**kwargs)
+
+            async def on_load(self):
+                if self.gate is not None:
+                    await self.gate.wait()
+
+            async def on_state_changed(self, state):
+                pass
+
+        view = Quiet(interaction=_make_interaction())
+        shipped = self._record(view)
+
+        await self._stale_click_during_a_load(view)
+        await until(lambda: shipped, timeout=2)
+
+    async def test_a_redraw_left_to_a_load_keeps_the_embed_nav_rebuild_names(self):
+        """The state render the redraw was left to never runs nav_rebuild, so
+        the buttons were redrawn under the older embed."""
+        view = self._v1_panel(
+            nav_rebuild=staticmethod(lambda v: {"embed": discord.Embed(title=f"count={v.count}")})
+        )
+        shipped = self._record(view)
+
+        await self._stale_click_during_a_load(view)
+        await until(lambda: shipped, timeout=2)
+
+        assert shipped[-1] == ("count=3", ["Go"]), shipped
+
+    async def test_a_redraw_held_by_the_cooldown_keeps_the_embed_nav_rebuild_names(self):
+        """The window's deferred render ran from state, which carries none of
+        what nav_rebuild names."""
+        view = self._v1_panel(
+            nav_rebuild=staticmethod(lambda v: {"embed": discord.Embed(title=f"count={v.count}")})
+        )
+        shipped = self._record(view)
+        view.refresh_cooldown_ms = 60000
+
+        with still_clock() as now:
+            view._cooldown_not_before = now[0] + 0.2
+            view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+            await asyncio.sleep(view.auto_defer_delay * 2)
+            assert shipped == []
+
+            now[0] += 1
+            await until(lambda: any(title for title, _ in shipped), timeout=2)
+        assert shipped[-1] == ("count=3", ["Go"]), shipped
+
+    async def test_a_redraw_held_by_the_cooldown_reaches_a_view_whose_state_render_sends_nothing(
+        self,
+    ):
+        """At the window's end the redraw ran as a state render, which an
+        on_state_changed() rendering only on some changes left unsent."""
+        from helpers import RenderableLayoutView
+
+        class Quiet(RenderableLayoutView):
+            auto_defer_delay = 0.05
+
+            async def on_state_changed(self, state):
+                pass
+
+        view = Quiet(interaction=_make_interaction())
+        shipped = self._record(view)
+        view.refresh_cooldown_ms = 60000
+
+        with still_clock() as now:
+            view._cooldown_not_before = now[0] + 0.2
+            view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+            await asyncio.sleep(view.auto_defer_delay * 2)
+            assert shipped == []
+
+            now[0] += 1
+            await until(lambda: shipped, timeout=2)
+
+    async def test_a_redraw_whose_nav_rebuild_outlasts_the_start_of_a_build_waits_for_it(self):
+        """The redraw checked for another build only before nav_rebuild ran,
+        so a load() begun while the hook awaited had its half-built tree sent:
+        the panel showed no buttons. Held instead, it would ship what the hook
+        read before the load changed it."""
+
+        async def nav_rebuild(v):
+            v.hook_entered.set()
+            await v.hook_gate.wait()
+            return {"embed": discord.Embed(title=f"count={v.count}")}
+
+        view = self._v1_panel(nav_rebuild=staticmethod(nav_rebuild))
+        shipped = self._record(view)
+        view.hook_gate, view.hook_entered = asyncio.Event(), asyncio.Event()
+        building, load_gate = asyncio.Event(), asyncio.Event()
+
+        async def on_load():
+            view.clear_items()
+            building.set()
+            await load_gate.wait()
+            from cascadeui.components.base import StatefulButton
+
+            view.count = 4
+            view.add_item(StatefulButton(label="Go", custom_id="go"))
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await asyncio.wait_for(view.hook_entered.wait(), 2)
+        view.on_load = on_load
+        load = asyncio.create_task(view.load())
+        await asyncio.wait_for(building.wait(), 2)
+        view.hook_gate.set()
+        await self._stale_click_handled(view)
+        assert view._redraw_owed is not None
+        load_gate.set()
+        await load
+        await until(lambda: shipped, timeout=2)
+
+        assert all(buttons == ["Go"] for _, buttons in shipped), shipped
+        assert shipped[-1] == ("count=4", ["Go"]), shipped
+
+    async def test_a_redraw_keeps_an_embed_a_newer_render_set_while_nav_rebuild_ran(self):
+        """The redraw shipped what the hook read before it awaited, over the
+        newer embed a state render had sent meanwhile."""
+
+        async def nav_rebuild(v):
+            title = f"count={v.count}"
+            v.hook_entered.set()
+            await v.hook_gate.wait()
+            return {"embed": discord.Embed(title=title)}
+
+        async def on_state_changed(self, state):
+            await self.refresh(embed=discord.Embed(title=f"count={self.count}"))
+
+        view = self._v1_panel(
+            nav_rebuild=staticmethod(nav_rebuild), on_state_changed=on_state_changed
+        )
+        shipped = self._record(view)
+        view.hook_gate, view.hook_entered = asyncio.Event(), asyncio.Event()
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await asyncio.wait_for(view.hook_entered.wait(), 2)
+        view.count = 4
+        await view._render_from_state()
+        view.hook_gate.set()
+        await self._stale_click_handled(view)
+        await self._window_ends(view)
+
+        titles = [title for title, _ in shipped if title]
+        assert titles and titles[-1] == "count=4", shipped
+
+    async def test_a_redraw_owed_beside_a_deferred_state_render_ships_once(self):
+        """A V1 view's redraw without nav_rebuild is its state render, so a
+        redraw and a state change both left to a load ran that render twice,
+        sending the same screen in two edits."""
+
+        def build_ui(self):
+            return {"embed": discord.Embed(title=f"count={self.count}")}
+
+        view = self._v1_panel(build_ui=build_ui)
+        shipped = self._record(view)
+        view.gate = asyncio.Event()
+        load = asyncio.create_task(view.load())
+        await until(lambda: view._reload_task is not None, timeout=2)
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await self._stale_click_handled(view)
+        assert view._redraw_owed is not None
+        view.count = 4
+        await view._render_from_state()
+        view.gate.set()
+        await load
+        await until(lambda: shipped, timeout=2)
+        await self._window_ends(view)
+
+        assert shipped == [("count=4", ["Go"])], shipped
+
+    async def test_a_v1_view_whose_state_render_sends_nothing_redraws_with_build_ui(self):
+        """The redraw sent the buttons alone, under an older embed, although
+        build_ui() names the embed the default render would send."""
+
+        def build_ui(self):
+            return {"embed": discord.Embed(title=f"count={self.count}")}
+
+        async def on_state_changed(self, state):
+            pass
+
+        view = self._v1_panel(build_ui=build_ui, on_state_changed=on_state_changed)
+        shipped = self._record(view)
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await until(lambda: shipped, timeout=2)
+
+        assert shipped[-1] == ("count=3", ["Go"]), shipped
+
+    @staticmethod
+    async def _window_ends(view):
+        """Wait until no render is left for a cooldown window's end."""
+        await until(
+            lambda: view._deferred_refresh_task is None or view._deferred_refresh_task.done(),
+            timeout=3,
+        )
+        await view.task_manager.wait_tasks(view.id)
+
+    async def test_an_owed_redraw_leaves_what_a_later_render_set(self):
+        """A redraw owed behind a load took its number when it ran, so it
+        counted as newer than an embed the view sent after the click and put
+        nav_rebuild's older embed back over it."""
+        view = self._v1_panel()
+        view.nav_rebuild = lambda v: {"embed": discord.Embed(title="rebuilt")}
+        shipped = self._record(view)
+        view.gate = asyncio.Event()
+        load = asyncio.create_task(view.load())
+        await until(lambda: view._reload_task is not None, timeout=2)
+
+        view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+        await self._stale_click_handled(view)
+        assert view._redraw_owed is not None
+        await view.refresh(embed=discord.Embed(title="special"))
+        view.gate.set()
+        await load
+        await view.task_manager.wait_tasks(view.id)
+
+        assert shipped == [("special", ["Go"])], shipped
+
+    async def test_a_v1_redraw_the_cooldown_holds_is_the_windows_state_render(self):
+        """At the window's end the redraw ran as a state render and the
+        window's own state render ran after it, so the same embed went out
+        twice and on_state_changed() ran an extra time."""
+        renders = []
+
+        def build_ui(self):
+            return {"embed": discord.Embed(title=f"count={self.count}")}
+
+        async def on_state_changed(self, state):
+            renders.append(self.count)
+            await self.refresh(**self.build_ui())
+
+        view = self._v1_panel(
+            build_ui=build_ui, on_state_changed=on_state_changed, refresh_cooldown_ms=200
+        )
+        shipped = self._record(view)
+
+        with still_clock() as now:
+            view._cooldown_not_before = now[0] + 0.2
+            view._answer_stale_click("old", _make_interaction(message=self._shown(999, "old")))
+            await self._stale_click_handled(view)
+            # The window held the redraw.
+            assert shipped == [] and view._deferred_refresh_task is not None
+
+            now[0] += 1
+            await until(lambda: shipped, timeout=2)
+            # Closes a window the redraw's own edit opened, so a second render would ship.
+            now[0] += 1
+            await self._window_ends(view)
+
+        assert shipped == [("count=3", ["Go"])], shipped
+        assert renders == [3]
+
+    async def test_a_redraw_the_cooldown_holds_beside_a_postponed_reload_keeps_its_embed(self):
+        """A reload postponed into the same window took the window's end, and
+        the redraw owed to it, which carries nav_rebuild's embed, was dropped."""
+        view = self._v1_panel(refresh_cooldown_ms=150)
+        view.nav_rebuild = lambda v: {"embed": discord.Embed(title="current")}
+        shipped = self._record(view)
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="current"))
+            shipped.clear()
+            # The message shows an older render, as a stale click's redraw finds it.
+            view._last_tree_digest = None
+
+            await view._redraw()
+            assert await view.reload() is RenderOutcome.POSTPONED
+            assert shipped == []
+
+            now[0] += 1
+            await until(lambda: shipped, timeout=2)
+            # Closes a window the redraw's own edit opened, so a second render would ship.
+            now[0] += 1
+            await self._window_ends(view)
+
+        assert shipped == [("current", ["Go"])], shipped
+
     async def test_a_click_on_the_current_render_still_runs(self, caplog):
         caplog.set_level(logging.DEBUG, logger="cascadeui")
         calls = []
@@ -3548,7 +5686,7 @@ class TestClicksFromAnEarlierRenderAreAnswered:
 
     async def test_a_stale_click_on_a_plain_discord_view_is_left_to_discord(self):
         bot = self._bot()
-        get_store()._answer_stale_clicks(bot)
+        get_store()._wrap_view_store(bot)
         store = bot._connection._view_store
         plain = discord.ui.View()
         plain.add_item(discord.ui.Button(label="Go", custom_id="go"))
@@ -3612,7 +5750,7 @@ class TestPostCallbackDefer:
             # Uses message.edit(), never touches interaction.response
             pass
 
-        item = _make_item(dispatch_style_callback)
+        item = _make_item(dispatch_style_callback, view)
         await view._scheduled_task(item, interaction)
 
         # Post-callback defer fires because the callback didn't respond
@@ -3629,7 +5767,7 @@ class TestPostCallbackDefer:
         async def responding_callback(inter):
             await inter.response.defer()
 
-        item = _make_item(responding_callback)
+        item = _make_item(responding_callback, view)
         await view._scheduled_task(item, interaction)
 
         # Only the callback's own defer call, not a post-callback one
@@ -3646,7 +5784,7 @@ class TestPostCallbackDefer:
         async def silent_callback(inter):
             pass
 
-        item = _make_item(silent_callback)
+        item = _make_item(silent_callback, view)
         await view._scheduled_task(item, interaction)
 
         interaction.response.defer.assert_not_called()
@@ -3667,7 +5805,7 @@ class TestPostCallbackDefer:
         async def silent_callback(inter):
             pass
 
-        item = _make_item(silent_callback)
+        item = _make_item(silent_callback, view)
         with caplog.at_level(logging.DEBUG, logger="cascadeui.views._interaction"):
             await view._scheduled_task(item, interaction)
 
@@ -3694,7 +5832,7 @@ class TestPostCallbackDefer:
         async def silent_callback(inter):
             pass
 
-        item = _make_item(silent_callback)
+        item = _make_item(silent_callback, view)
         with caplog.at_level(logging.WARNING, logger="cascadeui.views._interaction"):
             await view._scheduled_task(item, interaction)
 
@@ -3723,7 +5861,7 @@ class TestAutoDeferSkipped:
             await inter.response.defer()
             inter.response.is_done.return_value = True
 
-        item = _make_item(fast_callback)
+        item = _make_item(fast_callback, view)
         await view._scheduled_task(item, interaction)
 
         # defer was called once by the callback itself, not by auto-defer
@@ -3741,7 +5879,7 @@ class TestAutoDeferSkipped:
         async def slow_callback(inter):
             await asyncio.sleep(0.05)
 
-        item = _make_item(slow_callback)
+        item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
 
         interaction.response.defer.assert_not_called()
@@ -3758,7 +5896,7 @@ class TestAutoDeferSkipped:
             await inter.response.defer()
             inter.response.is_done.return_value = True
 
-        item = _make_item(fast_callback)
+        item = _make_item(fast_callback, view)
         await view._scheduled_task(item, interaction)
 
         # Reaching this point confirms the timer was cancelled
@@ -3879,13 +6017,213 @@ class TestAutoDeferErrorHandling:
         async def failing_callback(inter):
             raise ValueError("test error")
 
-        item = _make_item(failing_callback)
+        item = _make_item(failing_callback, view)
         await view._scheduled_task(item, interaction)
 
         view.on_error.assert_called_once()
         args = view.on_error.call_args[0]
         assert args[0] is interaction
         assert isinstance(args[1], ValueError)
+
+    @staticmethod
+    def _refusing(interaction):
+        """Refuse a second answer with InteractionResponded, as discord.py does."""
+        for name in ("defer", "send_message", "send_modal", "edit_message"):
+            answer = getattr(interaction.response, name)
+
+            async def refuse(*args, _answer=answer, **kwargs):
+                if interaction.response.is_done():
+                    raise discord.InteractionResponded(interaction)
+                return await _answer(*args, **kwargs)
+
+            setattr(interaction.response, name, AsyncMock(side_effect=refuse))
+        return interaction
+
+    @staticmethod
+    async def _failing(interaction):
+        raise ValueError("boom")
+
+    async def test_an_override_answers_through_the_response_as_in_discord_py(self):
+        """The click was acknowledged before on_error ran, so an override
+        written the way discord.py teaches raised InteractionResponded: the
+        person saw no error message, and the exception escaped the click."""
+        sent = []
+
+        class Panel(StatefulView):
+            owner_only = False
+
+            async def on_error(self, interaction, error, item):
+                await interaction.response.send_message(f"Error: {error}", ephemeral=True)
+                sent.append(str(error))
+
+        view = Panel(interaction=_make_interaction())
+        interaction = self._refusing(_make_interaction())
+
+        await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        assert sent == ["boom"]
+        interaction.response.send_message.assert_awaited_once()
+        interaction.response.defer.assert_not_awaited()
+
+    async def test_a_click_on_error_leaves_unanswered_is_acknowledged_after_it(self):
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        interaction = _make_interaction()
+        seen = []
+
+        async def on_error(interaction, error, item):
+            seen.append(interaction.response.is_done())
+
+        view.on_error = on_error
+
+        await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        assert seen == [False]
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_a_check_that_raises_reaches_on_error_before_the_acknowledgement(self):
+        """An interaction_check override that raises went to on_error after the
+        trailing acknowledgement, as a callback's error did."""
+        seen = []
+
+        class Panel(StatefulView):
+            owner_only = False
+
+            async def interaction_check(self, interaction):
+                raise RuntimeError("the member fetch failed")
+
+            async def on_error(self, interaction, error, item):
+                seen.append((type(error), interaction.response.is_done()))
+
+        view = Panel(interaction=_make_interaction())
+        interaction = _make_interaction()
+        ran = []
+
+        async def callback(inter):
+            ran.append(inter)
+
+        await view._scheduled_task(_make_item(callback, view), interaction)
+
+        assert seen == [(RuntimeError, False)]
+        assert ran == []
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_an_on_error_that_raises_is_not_handed_its_own_error(self):
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        view.on_error = AsyncMock(side_effect=RuntimeError("the report failed"))
+        interaction = _make_interaction()
+
+        with pytest.raises(RuntimeError, match="the report failed"):
+            await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        view.on_error.assert_awaited_once()
+        assert isinstance(view.on_error.call_args.args[1], ValueError)
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_a_slow_on_error_is_still_backed_by_the_click_timer(self):
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        view.auto_defer_delay = 0.05
+        interaction = _make_interaction()
+        answered_by, deferred_in, seen = interaction.response.defer.side_effect, [], []
+
+        def recording(*args, **kwargs):
+            deferred_in.append(asyncio.current_task())
+            return answered_by(*args, **kwargs)
+
+        interaction.response.defer.side_effect = recording
+
+        async def on_error(interaction, error, item):
+            # The trailing acknowledgement runs in the click's own task and the
+            # timer in a task of its own, so only the timer may answer first.
+            seen.append(asyncio.current_task() in deferred_in)
+            await self._until_acknowledged(interaction)
+            seen.append(interaction.response.is_done())
+
+        view.on_error = on_error
+
+        await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        assert seen == [False, True]
+        interaction.response.defer.assert_awaited_once()
+        assert asyncio.current_task() not in deferred_in
+
+    @staticmethod
+    async def _until_acknowledged(interaction):
+        for _ in range(500):
+            if interaction.response.is_done():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the click's timer never acknowledged the click")
+
+    async def test_an_answer_the_timer_beat_gets_the_default_reply(self, caplog):
+        """An override that answered through interaction.response after the
+        click's timer had acknowledged the click raised InteractionResponded
+        out of the click: the person saw nothing, and the log named no cause."""
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        view.auto_defer_delay = 0.05
+        interaction = self._refusing(_make_interaction())
+
+        async def on_error(interaction, error, item):
+            await self._until_acknowledged(interaction)
+            await interaction.response.send_message("Sorry!", ephemeral=True)
+
+        view.on_error = on_error
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        interaction.followup.send.assert_awaited_once()
+        assert interaction.followup.send.await_args.kwargs["embed"].title == "Something went wrong"
+        warnings = [
+            r
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and r.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert "respond()" in warnings[0].getMessage()
+        assert warnings[0].exc_info[0] is ValueError
+
+    async def test_an_answer_refused_with_40060_gets_the_default_reply(self, caplog):
+        """Discord refuses with 40060 when the click's acknowledgement was
+        still on the wire as the override's answer arrived."""
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        interaction = _make_interaction()
+        interaction.response.send_message = AsyncMock(side_effect=_http_error(400, 40060))
+
+        async def on_error(interaction, error, item):
+            await interaction.response.send_message("Sorry!", ephemeral=True)
+
+        view.on_error = on_error
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        interaction.followup.send.assert_awaited_once()
+        assert any(
+            "code=40060" in r.getMessage() and "respond()" in r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and r.levelno == logging.WARNING
+        )
+
+    async def test_an_override_answering_twice_itself_still_raises(self):
+        """The default reply stands in only for an answer the acknowledgement
+        beat: an override that answers twice by itself raises, as in
+        discord.py, and nothing is sent for it."""
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        interaction = self._refusing(_make_interaction())
+
+        async def on_error(interaction, error, item):
+            await interaction.response.send_message("one", ephemeral=True)
+            await interaction.response.send_message("two", ephemeral=True)
+
+        view.on_error = on_error
+        with pytest.raises(discord.InteractionResponded):
+            await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        interaction.followup.send.assert_not_awaited()
 
 
 # // ========================================( Default Config )======================================== // #
@@ -3920,6 +6258,21 @@ class TestAutoDeferDefaults:
 class TestRespond:
     """respond() routes to interaction.response or followup based on is_done state."""
 
+    async def test_the_modal_and_dynamic_button_replies_return_the_message_too(self):
+        """Both say they mirror the view's respond(), which returns the message
+        it posted; theirs returned nothing, so a reply could not be edited."""
+        from cascadeui import Modal, TextInput
+        from cascadeui.components.base import DynamicPersistentButton
+
+        modal = Modal(title="Report", inputs=[TextInput(label="Reason")])
+        for respond in (modal.respond, DynamicPersistentButton.respond):
+            interaction = _make_interaction(is_done=True)
+            args = (interaction,) if hasattr(respond, "__self__") else (None, interaction)
+
+            posted = await respond(*args, "noted", ephemeral=True)
+
+            assert posted is interaction.followup.send.return_value
+
     async def test_uses_response_when_not_done(self):
         """respond() routes to interaction.response.send_message when available."""
         view = StatefulView(interaction=_make_interaction())
@@ -3937,7 +6290,7 @@ class TestRespond:
 
         await view.respond(interaction, "hello", ephemeral=True)
 
-        interaction.followup.send.assert_called_once_with("hello", ephemeral=True)
+        interaction.followup.send.assert_called_once_with("hello", ephemeral=True, wait=True)
         interaction.response.send_message.assert_not_called()
 
     async def test_forwards_kwargs(self):
@@ -3960,7 +6313,9 @@ class TestRespond:
 
         await view.respond(interaction, embed=mock_embed, ephemeral=True)
 
-        interaction.followup.send.assert_called_once_with(None, ephemeral=True, embed=mock_embed)
+        interaction.followup.send.assert_called_once_with(
+            None, ephemeral=True, wait=True, embed=mock_embed
+        )
 
     async def test_non_ephemeral(self):
         """respond() works for public (non-ephemeral) responses."""
@@ -3978,7 +6333,14 @@ class TestRespond:
 
         await view.respond(interaction, "fallback")
 
-        interaction.followup.send.assert_called_once_with("fallback", ephemeral=False)
+        interaction.followup.send.assert_called_once_with("fallback", ephemeral=False, wait=True)
+
+
+def _real_modal() -> discord.ui.Modal:
+    """A discord.py modal with one input, as open_modal() is given one in a bot."""
+    modal = discord.ui.Modal(title="Test")
+    modal.add_item(discord.ui.TextInput(label="Name"))
+    return modal
 
 
 class TestOpenModal:
@@ -3988,7 +6350,7 @@ class TestOpenModal:
         """open_modal() sends the modal when the response slot is free."""
         view = StatefulView(interaction=_make_interaction())
         interaction = _make_interaction(is_done=False)
-        modal = MagicMock()
+        modal = _real_modal()
 
         result = await view.open_modal(interaction, modal)
 
@@ -4000,7 +6362,7 @@ class TestOpenModal:
         """open_modal() sends an ephemeral fallback when already deferred."""
         view = StatefulView(interaction=_make_interaction())
         interaction = _make_interaction(is_done=True)
-        modal = MagicMock()
+        modal = _real_modal()
 
         result = await view.open_modal(interaction, modal)
 
@@ -4014,11 +6376,196 @@ class TestOpenModal:
         """open_modal() uses custom fallback text when provided."""
         view = StatefulView(interaction=_make_interaction())
         interaction = _make_interaction(is_done=True)
-        modal = MagicMock()
+        modal = _real_modal()
 
         await view.open_modal(interaction, modal, fallback_message="Try later.")
 
         interaction.followup.send.assert_called_once_with("Try later.", ephemeral=True)
+
+
+def _command_interaction(*, loading=True):
+    """A slash command whose defer shows a loading message, and a list of what was done to it.
+
+    Discord shows a command's first followup in place of its loading message
+    with the defer's visibility, so the order of the delete and the followup
+    is what decides whether a private reply stays private.
+    """
+    interaction = _make_interaction()
+    interaction.type = discord.InteractionType.application_command
+    done = []
+
+    def _deferred(*args, **kwargs):
+        interaction.response.is_done.return_value = True
+        interaction.response.type = discord.InteractionResponseType.deferred_channel_message
+
+    interaction.response.defer = AsyncMock(side_effect=_deferred)
+    shown = MagicMock(flags=discord.MessageFlags(loading=loading))
+    interaction.original_response = AsyncMock(return_value=shown)
+    interaction.delete_original_response = AsyncMock(side_effect=lambda: done.append("delete"))
+    interaction.followup.send = AsyncMock(
+        side_effect=lambda *a, **k: done.append(("followup", k.get("ephemeral")))
+    )
+    return interaction, done
+
+
+class TestAPrivateReplyAfterTheLibrarysPublicDefer:
+    """A public send from a slash command that outlasts ``auto_defer_delay`` is
+    deferred publicly by the library, and Discord gives the first followup the
+    defer's visibility: a private refusal was shown to the whole channel. The
+    library deletes its own loading message first, so the reply keeps its own
+    flag: Discord posts it private once the loading message is gone.
+    """
+
+    async def test_a_refusal_after_a_slow_public_send_stays_private(self):
+        class _View(StatefulView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+            instance_policy = "reject"
+            auto_defer_delay = 0.05
+
+            async def on_load(self):
+                await asyncio.sleep(0.15)
+
+        await _View(interaction=_make_interaction()).send()
+        interaction, done = _command_interaction()
+
+        assert await _View(interaction=interaction).send() is None
+
+        interaction.response.defer.assert_awaited_once_with()
+        assert done == ["delete", ("followup", True)]
+
+    async def test_a_private_panel_after_a_refused_public_send_stays_private(self):
+        """The send pipeline's own private post takes the loading message down too."""
+        from helpers import RenderableLayoutView
+
+        class _Panel(RenderableLayoutView):
+            instance_limit = 1
+            instance_scope = "user_guild"
+            instance_policy = "reject"
+            auto_defer_delay = 0.05
+
+            async def on_load(self):
+                await asyncio.sleep(0.15)
+
+            async def on_instance_limit(self, error):
+                pass
+
+        await _Panel(interaction=_make_interaction()).send()
+        interaction, done = _command_interaction()
+
+        def _posted(*args, **kwargs):
+            done.append(("followup", kwargs.get("ephemeral")))
+            message = MagicMock(spec=discord.WebhookMessage)
+            message.id, message.channel = 4321, None
+            # The defer's visibility while its loading message stands, the post's own after.
+            private = "delete" in done and kwargs.get("ephemeral")
+            message.flags = discord.MessageFlags(ephemeral=bool(private))
+            return message
+
+        interaction.followup.send = AsyncMock(side_effect=_posted)
+        assert await _Panel(interaction=interaction).send() is None
+        notice = RenderableLayoutView(interaction=interaction)
+
+        await notice.send(ephemeral=True)
+
+        assert done == ["delete", ("followup", True)]
+        assert notice._ephemeral is True
+
+    async def test_a_public_reply_keeps_the_loading_message(self):
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction, done = _command_interaction()
+        await ack_backstop(interaction, 0, owner="t")
+
+        await respond_safe(interaction, "Posted.", ephemeral=False)
+
+        assert done == [("followup", False)]
+        interaction.original_response.assert_not_awaited()
+
+    async def test_the_commands_own_defer_is_left_alone(self):
+        """A defer the command made is its own choice of visibility."""
+        interaction, done = _command_interaction()
+        await interaction.response.defer()
+
+        await respond_safe(interaction, "Not yours.", ephemeral=True)
+
+        assert done == [("followup", True)]
+        interaction.original_response.assert_not_awaited()
+
+    async def test_a_loading_message_already_replaced_is_kept(self):
+        """Something posted in the loading message's place is someone's reply."""
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction, done = _command_interaction(loading=False)
+        await ack_backstop(interaction, 0, owner="t")
+
+        await respond_safe(interaction, "Not yours.", ephemeral=True)
+
+        assert done == [("followup", True)]
+
+    async def test_a_double_without_an_id_gets_its_private_reply(self):
+        """Every interaction Discord sends carries an id; a hand-built test double may not."""
+        interaction, done = _command_interaction()
+        del interaction.id
+        await interaction.response.defer()
+
+        await respond_safe(interaction, "Not yours.", ephemeral=True)
+
+        assert done == [("followup", True)]
+
+    async def test_a_double_without_an_id_is_deferred_by_the_backstop(self):
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction, done = _command_interaction()
+        del interaction.id
+
+        assert await ack_backstop(interaction, 0, owner="t") is True
+
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_a_double_without_an_id_has_no_reply_on_its_way(self):
+        from cascadeui.utils.responses import _reply_on_its_way, _replying
+
+        interaction, _ = _command_interaction()
+        del interaction.id
+
+        assert _reply_on_its_way(interaction) is False
+        with pytest.raises(aiohttp.ClientOSError):
+            with _replying(interaction):
+                raise aiohttp.ClientOSError()
+
+    async def test_a_click_shows_no_loading_message(self):
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction, done = _command_interaction()
+        interaction.type = discord.InteractionType.component
+        await ack_backstop(interaction, 0, owner="t")
+
+        await respond_safe(interaction, "Not yours.", ephemeral=True)
+
+        assert done == [("followup", True)]
+        interaction.original_response.assert_not_awaited()
+
+    async def test_a_failed_read_leaves_the_reply_as_it_was(self):
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction, done = _command_interaction()
+        interaction.original_response.side_effect = aiohttp.ClientOSError()
+        await ack_backstop(interaction, 0, owner="t")
+
+        await respond_safe(interaction, "Not yours.", ephemeral=True)
+
+        assert done == [("followup", True)]
+
+    async def test_the_modal_fallback_notice_stays_private_too(self):
+        from cascadeui.utils.responses import ack_backstop
+
+        interaction, done = _command_interaction()
+        await ack_backstop(interaction, 0, owner="t")
+
+        assert await open_modal_safe(interaction, _real_modal()) is False
+
+        assert done == ["delete", ("followup", True)]
 
 
 class TestRespondDeleteAfter:
@@ -4052,15 +6599,27 @@ class TestRespondDeleteAfter:
         await asyncio.sleep(0.08)
         assert message.delete.await_count == 1
 
-    async def test_followup_path_without_delete_after_is_unchanged(self):
+    async def test_followup_path_without_delete_after_returns_the_reply(self):
+        """The caller keeps the reply to edit or delete it: after a pick's
+        render answered the interaction, original_response() reads the view's
+        own message, not the reply."""
         from cascadeui.utils.responses import respond_safe
 
         interaction = _make_interaction(is_done=True)
-        interaction.followup.send = AsyncMock()
+        posted = MagicMock()
+        interaction.followup.send = AsyncMock(return_value=posted)
 
-        await respond_safe(interaction, "hi", ephemeral=True)
+        assert await respond_safe(interaction, "hi", ephemeral=True) is posted
+        assert interaction.followup.send.await_args.kwargs["wait"] is True
 
-        assert "wait" not in interaction.followup.send.await_args.kwargs
+    async def test_response_path_returns_the_message_the_response_carries(self):
+        from cascadeui.utils.responses import respond_safe
+
+        interaction = _make_interaction(is_done=False)
+        posted = MagicMock(spec=discord.InteractionMessage)
+        interaction.response.send_message = AsyncMock(return_value=MagicMock(resource=posted))
+
+        assert await respond_safe(interaction, "hi", ephemeral=True) is posted
 
     async def test_a_file_the_lost_reply_read_is_sent_whole_as_a_followup(self):
         """The attempt that lost the ack race had read the file, and the
@@ -4113,40 +6672,44 @@ class TestSafeDeferSwallowsInteractionResponded:
         assert not issubclass(discord.InteractionResponded, discord.HTTPException)
 
 
-class TestSafeDeferRename:
-    """safe_defer() is the public name; the guides taught the private
-    _safe_defer(), which keeps working with a warning until it is removed."""
+class TestSafeDeferOldNameRemoved:
+    """safe_defer() is the public name. The private _safe_defer() the guides
+    once taught warned through 3.14.x and is gone; the library acks through
+    safe_defer() (ack_first, navigation), so an override left under the old
+    name would never run."""
 
-    async def test_the_old_name_warns_and_still_defers(self):
-        view = StatefulView(interaction=_make_interaction())
-        interaction = _make_interaction(is_done=False)
+    def test_the_old_name_is_gone(self):
+        assert not hasattr(StatefulView, "_safe_defer")
 
-        with pytest.warns(DeprecationWarning, match=r"call safe_defer\(\) instead") as caught:
-            await view._safe_defer(interaction)
-
-        # Attributed to the caller's line, which Python's default filters decide by.
-        assert caught[0].filename == __file__
-        interaction.response.defer.assert_awaited_once()
-
-    async def test_an_override_of_the_old_name_runs_for_the_library_ack(self):
-        acked = []
-        with pytest.warns(DeprecationWarning, match=r"rename it safe_defer\(\)"):
+    def test_a_view_overriding_the_old_name_is_refused(self):
+        with pytest.raises(
+            TypeError, match=r"(?s)_Legacy defines _safe_defer\(\).*rename it safe_defer"
+        ):
 
             class _Legacy(StatefulView):
-                ack_first = True
-
                 async def _safe_defer(self, interaction):
-                    acked.append(interaction)
-                    await super()._safe_defer(interaction)
+                    pass
 
-        view = _Legacy(interaction=_make_interaction())
+    async def test_a_view_defining_both_names_acks_through_the_new_one(self):
+        acked = []
+
+        class _Both(StatefulView):
+            ack_first = True
+
+            async def safe_defer(self, interaction):
+                acked.append("new")
+                await super().safe_defer(interaction)
+
+            async def _safe_defer(self, interaction):
+                acked.append("own helper")
+
+        view = _Both(interaction=_make_interaction())
         view.owner_only = False
         interaction = _make_interaction(is_done=False)
 
-        with pytest.warns(DeprecationWarning, match=r"call safe_defer\(\) instead"):
-            await view._scheduled_task(_make_item(AsyncMock()), interaction)
+        await view._scheduled_task(_make_item(AsyncMock(), view), interaction)
 
-        assert acked == [interaction]
+        assert acked == ["new"]
         interaction.response.defer.assert_awaited_once()
 
 

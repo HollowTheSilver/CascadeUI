@@ -92,9 +92,11 @@ class TestClassRegistry:
         assert not [k for k in _view_class_registry if k.endswith("._PinnedB")]
 
     @pytest.mark.parametrize(
-        "pin", [123, ["a"], {"k": 1}, ""], ids=["int", "list", "dict", "empty"]
+        ("pin", "error"),
+        [(123, TypeError), (["a"], TypeError), ({"k": 1}, TypeError), ("", ValueError)],
+        ids=["int", "list", "dict", "empty"],
     )
-    def test_a_wrong_pin_shape_is_refused_before_it_keys_a_registry(self, pin):
+    def test_a_wrong_pin_shape_is_refused_before_it_keys_a_registry(self, pin, error):
         """The persistent registry keys on the pin, so its shape settles first.
 
         An unhashable value reached ``dict.get`` and raised from inside the
@@ -104,7 +106,7 @@ class TestClassRegistry:
         from cascadeui.views.base import _view_class_registry
 
         before = set(_view_class_registry)
-        with pytest.raises(ValueError, match="session_class_key must be a non-empty string"):
+        with pytest.raises(error, match="session_class_key must be a non-empty string"):
 
             class _BadPin(PersistentView):
                 session_class_key = pin
@@ -143,6 +145,55 @@ class TestClassRegistry:
 
         view = _TimeoutView(persistence_key="test:timeout")
         assert view.timeout is None
+
+    def test_a_timeout_is_refused_on_a_persistent_view(self):
+        """The constructor and the class body changed a timeout to None
+        without a word, while ``set_class_attribute()`` and an assignment let
+        it run, so the panel froze for everyone until a restart."""
+        with pytest.raises(ValueError, match="persistent view, which never times out"):
+
+            class _Body(PersistentView):
+                timeout = 300
+
+        class _Timed(StatefulView):
+            timeout = 300
+
+        with pytest.raises(ValueError, match="never times out"):
+
+            class _Inherited(PersistentView, _Timed):
+                pass
+
+        class _Panel(PersistentView):
+            pass
+
+        class _Early(PersistentView):
+            def __init__(self, **kwargs):
+                self.timeout = 300
+                super().__init__(**kwargs)
+
+        with pytest.raises(ValueError, match="never times out"):
+            _Panel(persistence_key="test:ctor", timeout=300)
+        with pytest.raises(ValueError, match="never times out"):
+            _Early(persistence_key="test:early")
+        view = _Panel(persistence_key="test:set")
+        with pytest.raises(ValueError, match="never times out"):
+            view.set_class_attribute("timeout", 300)
+        with pytest.raises(ValueError, match="never times out"):
+            view.timeout = 300
+        assert view.timeout is None
+
+    def test_a_persistent_view_takes_none_or_zero_for_its_timeout(self):
+        class _Zero(PersistentView):
+            timeout = 0
+
+        class _Panel(PersistentView):
+            pass
+
+        assert _Zero(persistence_key="test:zero").timeout is None
+        view = _Panel(persistence_key="test:none", timeout=0)
+        view.timeout = None
+        view.set_class_attribute("timeout", 0)
+        assert not view.timeout
 
 
 # // ========================================( Validation )======================================== // #
@@ -212,6 +263,37 @@ class TestCustomIdValidation:
 
         interaction = make_interaction()
         view = _Panel(interaction=interaction, persistence_key="test:on_load_ids")
+
+        with pytest.raises(ValueError, match="is missing a custom_id"):
+            await view.send()
+
+        interaction.response.send_message.assert_not_called()
+        assert view.id not in get_store()._active_views
+
+    @pytest.mark.parametrize("where", ["seed", "draw"])
+    async def test_a_tree_built_after_registration_is_checked_at_send(self, where):
+        """The check ran before seed_initial_state() and the first draw, so a
+        button built in either went out with an id generated per process,
+        which no restart could reattach (3.14.2 shipped it for the seed)."""
+        from helpers import make_interaction
+
+        from cascadeui.state.singleton import get_store
+
+        def build(view):
+            view.clear_items()
+            view.add_item(discord.ui.ActionRow(StatefulButton(label="Go", callback=AsyncMock())))
+
+        class _Seeded(PersistentLayoutView):
+            async def seed_initial_state(self, state):
+                build(self)
+
+        class _Drawn(PersistentLayoutView):
+            def build_ui(self):
+                build(self)
+
+        cls = _Seeded if where == "seed" else _Drawn
+        interaction = make_interaction()
+        view = cls(interaction=interaction, persistence_key=f"test:late_ids:{where}")
 
         with pytest.raises(ValueError, match="is missing a custom_id"):
             await view.send()
@@ -367,16 +449,20 @@ class TestPersistentViewReducers:
 
 
 class TestSessionRederivation:
-    """Verify that session_id is re-derived when user_id is set after __init__."""
+    """A panel's session follows the owner it has before its send."""
 
-    def test_session_id_none_without_user_id(self):
-        """PersistentView constructed with no user_id has no session."""
+    def test_a_panel_with_no_owner_has_a_session_of_its_own(self):
+        """A panel posted to a channel had no session, so shared_data read
+        nothing and pop() returned without moving."""
 
         class _Panel(PersistentView):
             pass
 
         view = _Panel(persistence_key="panel:test")
-        assert view.session_id is None
+        key = _Panel._class_session_key()
+        assert view.session_id.startswith(f"{key}:")
+        assert ":user_" not in view.session_id
+        assert _Panel(persistence_key="panel:other").session_id != view.session_id
 
     def test_session_id_derived_when_user_id_set_before_init(self):
         """PersistentView with user_id at construction gets a session."""
@@ -388,24 +474,49 @@ class TestSessionRederivation:
         assert view.session_id is not None
         assert "user_12345" in view.session_id
 
-    def test_late_user_id_assignment_needs_manual_rederivation(self):
-        """Setting user_id after __init__ does NOT auto-derive session_id -- PersistenceMiddleware.initialize re-derives it explicitly during restore."""
+    def test_an_owner_set_before_the_send_derives_the_session_again(self):
+        class _Panel(PersistentView):
+            pass
+
+        view = _Panel(persistence_key="panel:test")
+        view.user_id = 12345
+        assert view.session_id.startswith(f"{_Panel._class_session_key()}:user_12345:")
+
+    def test_an_owner_set_before_the_send_keeps_a_session_given_to_the_view(self):
+        class _Panel(PersistentView):
+            pass
+
+        view = _Panel(persistence_key="panel:test", session_id="given")
+        view.user_id = 12345
+        assert view.session_id == "given"
+
+    def test_an_owner_set_before_the_send_keeps_a_session_set_on_the_view(self):
+        """push(instance) sets the chain's session on the instance, then its
+        owner; the owner must not replace the session."""
 
         class _Panel(PersistentView):
             pass
 
         view = _Panel(persistence_key="panel:test")
-        assert view.session_id is None
-
-        # Simulate the restore path: set user_id + re-derive
+        view.session_id = "chain"
         view.user_id = 12345
-        assert view.session_id is None  # still None - no auto-derivation
+        assert view.session_id == "chain"
 
-        # Manual re-derivation (what the restore code does)
-        if view.user_id and not view.session_id:
-            view.session_id = f"{type(view)._class_session_key()}:user_{view.user_id}"
-        assert view.session_id is not None
-        assert "user_12345" in view.session_id
+    def test_continuity_panels_given_different_owners_do_not_share(self):
+        """An owner set after construction must not leave two people on one
+        session. Built in one server with no owner, both hold that server's
+        continuity id until then."""
+
+        class _Panel(PersistentView):
+            session_continuity = True
+
+        first = _Panel(persistence_key="panel:a", guild_id=7)
+        second = _Panel(persistence_key="panel:b", guild_id=7)
+        key = _Panel._class_session_key()
+        assert first.session_id == second.session_id == f"{key}:guild_7"
+        first.user_id = 1
+        second.user_id = 2
+        assert (first.session_id, second.session_id) == (f"{key}:user_1", f"{key}:user_2")
 
 
 # // ========================================( Send Composition )======================================== // #
@@ -1175,7 +1286,74 @@ _pending_persistence_middleware = []
 async def _drain_persistence_middleware():
     yield
     while _pending_persistence_middleware:
-        await _pending_persistence_middleware.pop().flush_all()
+        await _pending_persistence_middleware.pop()._flush_all()
+
+
+class TestADeclaredKeyIsSaved:
+    """A ``persistence_key`` in the class body hid the property: a class with
+    one alone was refused as having no key, and one also given a key at
+    construction registered in memory under the class value while its row
+    never reached the backend, so the panel did not come back after a
+    restart."""
+
+    @staticmethod
+    def _message():
+        message = MagicMock()
+        message.id = 111
+        message.guild = None
+        message.channel.id = 222
+        message.edit = AsyncMock()
+        return message
+
+    async def _rows(self, cls, **kwargs):
+        from cascadeui import setup_middleware
+        from cascadeui.persistence import InMemoryBackend
+        from cascadeui.persistence.schema import TABLE_PERSISTENT_VIEWS
+        from cascadeui.state.middleware.persistence import PersistenceMiddleware
+        from cascadeui.state.singleton import get_store
+
+        backend = InMemoryBackend()
+        await backend.initialize()
+        middleware = PersistenceMiddleware(backend=backend)
+        await setup_middleware(middleware)
+        _pending_persistence_middleware.append(middleware)
+        view = cls(**kwargs)
+        view.add_item(discord.ui.ActionRow(discord.ui.Button(label="Go", custom_id="declared:go")))
+        view._message = self._message()
+        get_store()._register_view(view)
+        await view._register_persistent(view._message)
+        await middleware._flush_all()
+        return [
+            row["persistence_key"] for row in await backend.row_select(TABLE_PERSISTENT_VIEWS, {})
+        ]
+
+    async def test_a_declared_key_alone_is_saved_under_it(self):
+        class _Rules(PersistentLayoutView):
+            persistence_key = "rules:panel"
+
+        assert await self._rows(_Rules) == ["rules:panel"]
+
+    async def test_a_key_passed_beside_a_declared_one_is_saved_under_the_passed_key(self):
+        class _Board(PersistentLayoutView):
+            persistence_key = "board:default"
+
+        assert await self._rows(_Board, persistence_key="board:7") == ["board:7"]
+
+    async def test_a_screen_pushed_from_the_panel_finds_the_declared_key(self):
+        """A screen the panel pushed carries its registration, and builds the
+        panel's row from the arguments it was saved with."""
+        from helpers import RenderableLayoutView
+
+        from cascadeui.state.singleton import get_store
+
+        class _Rules(PersistentLayoutView):
+            persistence_key = "rules:panel"
+
+        await self._rows(_Rules)
+        panel = get_store().get_active_view(persistence_key="rules:panel")
+        child = await panel.push(RenderableLayoutView)
+
+        assert child._registration_source("rules:panel") is not None
 
 
 class TestRetirePreviousOnSend:
@@ -1241,7 +1419,7 @@ class TestRetirePreviousOnSend:
     async def _row(self, backend, middleware):
         from cascadeui.persistence.schema import TABLE_PERSISTENT_VIEWS
 
-        await middleware.flush_all()
+        await middleware._flush_all()
         return await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": self.KEY})
 
     async def test_a_swap_rolled_back_mid_push_hands_the_key_to_the_panel_on_screen(self):
@@ -1393,7 +1571,7 @@ class TestRetirePreviousOnSend:
         assert child._registry_message_id == "111"
 
         await child.exit(delete_message=True)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert self.KEY not in store.state.get("persistent_views", {})
         assert await self._row(backend, middleware) == []
@@ -1407,7 +1585,7 @@ class TestRetirePreviousOnSend:
         assert child._persistent and child._registry_message_id == "111"
 
         await child.exit(delete_message=True)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert self.KEY not in store.state.get("persistent_views", {})
         assert await self._row(backend, middleware) == []
@@ -1448,7 +1626,7 @@ class TestRetirePreviousOnSend:
         child = await old.push(RenderableLayoutView)
 
         await old.exit(delete_message=False)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert store.state["persistent_views"][self.KEY]["message_id"] == "111"
         assert len(await self._row(backend, middleware)) == 1
@@ -1475,7 +1653,7 @@ class TestRetirePreviousOnSend:
         gate.set()
         child = await push
         await closing
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert store.state["persistent_views"][self.KEY]["message_id"] == "111"
         assert len(await self._row(backend, middleware)) == 1
@@ -1494,7 +1672,7 @@ class TestRetirePreviousOnSend:
             await child.exit(delete_message=False)
         else:
             await child.replace(RenderableLayoutView)
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert self.KEY not in store.state.get("persistent_views", {})
         assert await self._row(backend, middleware) == []
@@ -1509,7 +1687,7 @@ class TestRetirePreviousOnSend:
         child = await old.push(RenderableLayoutView)
 
         await child.on_timeout()
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert store.state["persistent_views"][self.KEY]["message_id"] == "111"
         assert len(await self._row(backend, middleware)) == 1
@@ -1669,7 +1847,7 @@ class TestRetirePreviousOnSend:
         assert rows == []
 
     def test_a_non_bool_value_is_refused_at_class_definition(self):
-        with pytest.raises(ValueError, match="retire_previous_on_send must be a bool"):
+        with pytest.raises(TypeError, match="retire_previous_on_send must be a bool"):
 
             class _Bad(PersistentLayoutView):
                 retire_previous_on_send = "no"
@@ -1800,7 +1978,7 @@ class TestPanelExitAndNavigation:
         store._add_middleware(slow_unregister)
         try:
             exiting = asyncio.create_task(old.exit())
-            await suspended.wait()
+            await asyncio.wait_for(suspended.wait(), 5)
             with pytest.raises(RuntimeError, match="has closed"):
                 await old.push(_Child, interaction=make_interaction(user_id=1, guild_id=100))
             release.set()
@@ -1870,7 +2048,7 @@ class TestPanelExitThatFails:
         await child.on_timeout()
         assert setup.KEY in store.state["persistent_views"]
         await child.exit()
-        await middleware.flush_all()
+        await middleware._flush_all()
 
         assert setup.KEY not in store.state.get("persistent_views", {})
         assert await setup._row(backend, middleware) == []
@@ -2044,11 +2222,14 @@ class TestKwargsSchemaVersionValidation:
         rows = await setup._row(backend, middleware)
         assert [row["kwargs_schema_version"] for row in rows] == [3]
 
-    @pytest.mark.parametrize("value", ["two", None, 0, True])
-    def test_a_version_that_is_not_a_positive_int_is_refused(self, value):
+    @pytest.mark.parametrize(
+        ("value", "error"),
+        [("two", TypeError), (None, TypeError), (0, ValueError), (True, TypeError)],
+    )
+    def test_a_version_that_is_not_a_positive_int_is_refused(self, value, error):
         from cascadeui.views.persistent import PersistentLayoutView
 
-        with pytest.raises(ValueError, match="kwargs_schema_version must be a positive int"):
+        with pytest.raises(error, match="kwargs_schema_version must be a positive int"):
 
             class _Panel(PersistentLayoutView):
                 kwargs_schema_version = value
@@ -2261,6 +2442,8 @@ class TestIdlePushedScreenReturnsToPanel:
         setup = TestRetirePreviousOnSend()
         store, backend, middleware, old, new = await setup._setup(retire=True)
         screen = await old.push(self._screen())
+        # The row is on disk before the prune, however the loop ran the flush.
+        await middleware._flush_all()
         await store.persistence_manager.prune_registry(persistence_keys=[setup.KEY])
 
         screen._dispatch_timeout()
@@ -2285,15 +2468,21 @@ class TestIdlePushedScreenReturnsToPanel:
         assert ran == [screen]
         assert screen._successor is None and screen.is_finished()
 
-    async def test_a_return_that_fails_times_out_as_before(self):
+    @pytest.mark.parametrize("refused_for_its_body", [False, True])
+    async def test_a_return_that_fails_times_out_as_before(self, refused_for_its_body):
+        """A pop() Discord refuses for its body raises, and the return times
+        the screen out as it does for any other failure."""
+        from helpers import form_body_refusal
+
         setup = TestRetirePreviousOnSend()
         store, backend, middleware, old, new = await setup._setup(retire=True)
         message = old._message
         screen = await old.push(self._screen())
-        response = MagicMock(status=500, reason="Server Error")
-        message.edit = AsyncMock(
-            side_effect=[discord.HTTPException(response, "down"), message, message]
-        )
+        if refused_for_its_body:
+            failure = form_body_refusal()
+        else:
+            failure = discord.HTTPException(MagicMock(status=500, reason="Server Error"), "down")
+        message.edit = AsyncMock(side_effect=[failure, message, message])
 
         screen._dispatch_timeout()
         await self._settle()
@@ -2306,6 +2495,33 @@ class TestIdlePushedScreenReturnsToPanel:
             if isinstance(button, discord.ui.Button)
         )
         assert store.state["persistent_views"][setup.KEY]["message_id"] == "111"
+
+    async def test_a_failed_return_cancels_a_timer_restarted_while_it_waited(self):
+        """A failed return times the screen out from the return's own task.
+        discord.py stops a view there without cancelling its timer, so a timer
+        restarted during the wait (an assignment, a landed edit) ran on past
+        the closed screen and then started a second return."""
+        from discord.ui.view import ViewStore
+
+        setup = TestRetirePreviousOnSend()
+        store, backend, middleware, old, new = await setup._setup(retire=True)
+        message = old._message
+        screen = await old.push(self._screen())
+        # Stored, as the edit that lands a screen with a button stores it; that
+        # starts discord.py's timer.
+        ViewStore(MagicMock()).add_view(screen, message.id)
+        timer = screen._BaseView__timeout_task
+        assert timer is not None and not timer.done()
+        response = MagicMock(status=500, reason="Server Error")
+        message.edit = AsyncMock(
+            side_effect=[discord.HTTPException(response, "down"), message, message]
+        )
+
+        screen._dispatch_timeout()  # an earlier timer's expiry
+        await self._settle()
+
+        assert screen.is_finished()
+        assert timer.cancelled()
 
     async def test_a_return_that_raises_times_out_as_before(self, caplog):
         """A raise from the return (the panel could not be rebuilt) ended the
@@ -2373,15 +2589,17 @@ class TestIdlePushedScreenReturnsToPanel:
         it to the panel, and still times it out if that exit is cut off."""
         from helpers import RenderableLayoutView
 
+        from cascadeui.views.base import _CLOSE_RESUME_TASK_OWNER
+
         setup = TestRetirePreviousOnSend()
         store, backend, middleware, old, new = await setup._setup(retire=True)
         screen = await old.push(self._screen())
-        closing = asyncio.Event()
+        closing, released = asyncio.Event(), asyncio.Event()
 
         class _Slow(RenderableLayoutView):
             async def exit(self, delete_message=None):
                 closing.set()
-                await asyncio.Event().wait()
+                await released.wait()
 
         screen.attach_child(_Slow())
         exiting = asyncio.create_task(screen.exit())
@@ -2393,6 +2611,10 @@ class TestIdlePushedScreenReturnsToPanel:
         await self._settle()
 
         assert screen.is_finished()  # the timeout still ran
+        # The cut-off close resumes on a task of its own and ends once the
+        # child's exit returns.
+        released.set()
+        await asyncio.wait_for(screen.task_manager.wait_tasks(_CLOSE_RESUME_TASK_OWNER), 2)
 
     async def test_an_exit_that_begins_while_the_return_waits_still_times_out(self):
         """The return gave up on a closing screen without timing it out, and
@@ -2400,10 +2622,13 @@ class TestIdlePushedScreenReturnsToPanel:
         left the screen live with nothing left to close it."""
         from helpers import RenderableLayoutView
 
+        from cascadeui.views.base import _CLOSE_RESUME_TASK_OWNER
+
         setup = TestRetirePreviousOnSend()
         store, backend, middleware, old, new = await setup._setup(retire=True)
         screen = await old.push(self._screen())
         gate, entered, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        released = asyncio.Event()
 
         class _Failing(RenderableLayoutView):
             async def on_load(self):
@@ -2414,7 +2639,7 @@ class TestIdlePushedScreenReturnsToPanel:
         class _Slow(RenderableLayoutView):
             async def exit(self, delete_message=None):
                 closing.set()
-                await asyncio.Event().wait()
+                await released.wait()
 
         screen.attach_child(_Slow())
         pushing = asyncio.create_task(screen.push(_Failing))
@@ -2435,6 +2660,10 @@ class TestIdlePushedScreenReturnsToPanel:
 
         assert screen._successor is None
         assert screen.is_finished()
+        # The cut-off close resumes on a task of its own and ends once the
+        # child's exit returns.
+        released.set()
+        await asyncio.wait_for(screen.task_manager.wait_tasks(_CLOSE_RESUME_TASK_OWNER), 2)
 
 
 class TestPanelSentAgain:
@@ -2863,6 +3092,8 @@ class TestPolicyFollowsTheMessage:
         # cancelled there left the row naming the message it had just frozen.
         from helpers import make_interaction
 
+        from cascadeui.views.base import _CLOSE_RESUME_TASK_OWNER
+
         first = make_interaction()
         first.original_response.return_value.id = 400
         panel = self._panel_class()(persistence_key="policy:moving", interaction=first)
@@ -2886,3 +3117,7 @@ class TestPolicyFollowsTheMessage:
 
         entry = panel.state_store.state["persistent_views"]["policy:moving"]
         assert entry["message_id"] == "500"
+        # The old message's edit never returns, so the close resumed after the
+        # cancel is cancelled here rather than left pending when the loop closes.
+        panel.task_manager.cancel_tasks(_CLOSE_RESUME_TASK_OWNER)
+        await asyncio.wait_for(panel.task_manager.wait_tasks(_CLOSE_RESUME_TASK_OWNER), 2)

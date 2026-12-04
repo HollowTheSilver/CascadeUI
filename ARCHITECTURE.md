@@ -1,3 +1,4 @@
+<!-- The docs site shows this file in three parts, around its own copies of the two drawings below: --8<-- [start:head] -->
 # Architecture
 
 CascadeUI is a state-management and UI framework built on top of
@@ -10,57 +11,58 @@ middleware pipeline) and adapts the pattern to Discord's component model.
 This document describes the load-bearing choices behind the library and
 explains how the pieces fit together. It is written for developers
 evaluating the library for their own bot and for contributors who want
-the architectural "why" before reading the code.
+the architectural "why" before reading the code. The
+[Code Map](https://hollowthesilver.github.io/CascadeUI/contribute/code-map/)
+shows which module holds each piece.
 
-For day-to-day usage, start with the [Quick Start](docs/guide/quickstart.md)
-and the [Core Concepts](docs/guide/concepts.md) guide. Familiarity with
-discord.py's `View`, `LayoutView`, `Interaction`, and `WebhookMessage`
-primitives is assumed.
+For day-to-day usage, start with
+[Your First Panel](https://hollowthesilver.github.io/CascadeUI/learn/first-panel/)
+and [How CascadeUI Thinks](https://hollowthesilver.github.io/CascadeUI/learn/how-it-thinks/).
+Familiarity with discord.py's `View`, `LayoutView`, `Interaction`, and
+`WebhookMessage` primitives is assumed.
 
 ---
 
 ## Unidirectional Data Flow
 
-Every state change in a CascadeUI application follows the same path:
+Every dispatched action, from a click's callback or from the library,
+follows the same path. The middleware chain passes it to the reducer, each
+middleware in the order it was given to `setup_middleware()`. The store
+keeps the reducer's new state and notifies its subscribers. A view hears
+the actions listed in its `subscribed_actions`, and one whose selector
+reports a change, or that has no selector, calls `on_state_changed()`,
+which runs `build_ui()` and then `refresh()` to edit its message.
+<!-- --8<-- [end:head] -->
 
-```
-Component callback
-       │
-       ▼
-dispatch(action)
-       │
-       ▼
-Middleware pipeline  (logging -> persistence -> undo -> custom)
-       │
-       ▼
-Reducer (pure function)
-       │
-       ▼
-Subscriber notifications  (filtered by action + selector)
-       │
-       ▼
-on_state_changed() -> build_ui() -> refresh()
-       │
-       ▼
-Discord message edit
-```
+![Animation: Kael's counter in server 22 and Kael's badge in server 33 both show 2. Kael clicks +1. The callback's dispatch_scoped() sends a SCOPED_UPDATE action to the store. LoggingMiddleware logs it and passes it on. The reducer works on a copy of the state, and the store keeps it, with user:100 now at 3. Both views list SCOPED_UPDATE and their selectors return 3, was 2, so each redraws: the counter's edit answers the click, and the badge edits its own message.](docs/assets/learn/how-it-thinks/flow.svg)
 
-The flow is strict in both directions. Callbacks dispatch actions; they do
-not mutate state. Reducers transform state; they do not perform I/O.
-Subscribers react to state; they do not dispatch during their own
-notification frame. These rules collapse a large class of concurrency
-bugs (racing message edits, stale reads, notification storms) into
-deterministic, testable code paths.
+<!-- --8<-- [start:flow] -->
+The library holds the parts of that path where concurrency bugs start.
+Reducers run one at a time, and a reducer registered with
+`@cascade_reducer` gets a copy of the state to change and return. A
+dispatch made from inside a reducer raises instead of deadlocking.
 
-See [Core Concepts](docs/guide/concepts.md) for the pipeline in full
-detail.
+A view renders one state change at a time and folds the notifications
+that arrive meanwhile into one render of the newest state, so two clicks
+landing together do not race two edits of one message. The rest is
+convention: a callback changes state by dispatching (or through
+`set_scoped()`) rather than by writing to `store.state`, and a reducer
+does no I/O.
+
+See [How CascadeUI Thinks](https://hollowthesilver.github.io/CascadeUI/learn/how-it-thinks/)
+for the pipeline in full detail.
 
 ---
 
 ## The Five Pillars
 
-Every view-layer feature belongs to exactly one of five domains:
+Every view-layer feature belongs to exactly one of five domains, and each
+answers one question about a panel's life:
+<!-- --8<-- [end:flow] -->
 
+![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Settings and is refused: who can click, Pillar 1, owner_only. Kael clicks Settings, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](docs/assets/learn/pillars/life.svg)
+
+<!-- --8<-- [start:rest] -->
 | Pillar | Question answered | Surface |
 |--------|-------------------|---------|
 | **Access Control** | Who can interact? | `owner_only`, `allowed_users`, `on_unauthorized` |
@@ -72,18 +74,17 @@ Every view-layer feature belongs to exactly one of five domains:
 The pillars are independently tunable. A view with `owner_only = True` can
 still have `instance_limit = None`. A view with `instance_limit = 1` can
 still allow multiple users through `allowed_users`. No attribute straddles
-two pillars, so reading the class body produces a stable mental model of
-which data lives where.
+two pillars.
 
-See [The Five Pillar Model](docs/guide/five-pillars.md) for the full
-attribute tables and orthogonality examples.
+See [The Five Pillars](https://hollowthesilver.github.io/CascadeUI/guide/five-pillars/)
+for the full attribute tables and orthogonality examples.
 
 ---
 
 ## The discord.py Boundary
 
 CascadeUI wraps discord.py rather than replacing it. The library adds a
-state layer, a lifecycle layer, and a pattern layer; everything below the
+state layer, a lifecycle layer, and a pattern layer. Everything below the
 component interface remains discord.py.
 
 **Inherited from discord.py (unchanged):**
@@ -94,21 +95,34 @@ component interface remains discord.py.
 - Gateway events, intents, and command registration
 - `Client` / `Bot` / `commands.Cog` infrastructure
 
+The library changes none of these classes. On a bot it is given, it
+changes that one object:
+
+- Its `close()` and `connect()`, so the bot's views are released and
+  persistence finishes its writes and closes before the program ends.
+- Its view store, so a click on an id the panel has since redrawn is
+  acknowledged instead of failing, and Discord's echo of an older edit
+  does not reach a library view.
+- Its listeners, gaining four that close a view when its message,
+  channel, or thread is deleted.
+
 **Added by CascadeUI:**
 
-- `Modal` and the five input wrappers, which collect their own validators and
-  carry an ack backstop, plus the `is_done()`-aware responder helpers
-  (`respond`, `respond_safe`, `open_modal`)
+- `Modal` and the five input wrappers. Each input carries its own
+  validators, and the modal collects them and has its own backstop that
+  acknowledges a slow submission.
+- The `is_done()`-aware responder helpers (`respond()`, `respond_safe()`,
+  `open_modal()`)
 - Centralized `StateStore` with pub/sub subscriptions and a middleware
   pipeline
-- Per-view state integration (`session_id`, `nav_stack`, `shared_data`,
-  `enable_undo`)
-- Class-attribute policy surface for access control, instance
-  constraints, lifecycle, and capacity
-- `_send_pipeline` wrapping the discord.py send/edit cycle with
-  three-tier rollback on failure
-- Seven pre-built pattern classes (Menu, Form, Wizard, Tab, Paginated,
-  Leaderboard, Roles), each with V1 and V2 variants where applicable
+- Per-view state integration (`session_id`, the navigation stack,
+  `shared_data`, `enable_undo`)
+- Class attributes that set access control, instance limits,
+  lifecycle, and capacity
+- `_send_pipeline`, the send with its three-tier rollback on failure
+- Seven pre-built patterns, each in V1 and V2 where both exist: Menu,
+  Form, Wizard, Tabs, Paginated, Leaderboard, and Roles (deprecated,
+  removed in 5.0.0)
 - `PersistenceBackend` Protocol with capability flags and opt-in per-slot
   routing
 - Component convenience wrappers (`StatefulButton`, `StatefulSelect`),
@@ -132,11 +146,11 @@ alternatives considered and the reasons for the final decision.
 
 **Decision:** Centralized store, pure reducers, middleware pipeline.
 
-**Alternatives considered:** Per-view observer callbacks; event emitters;
-direct attribute mutation with explicit `refresh()` calls.
+**Alternatives considered:** Per-view observer callbacks, event emitters,
+or direct attribute mutation with explicit `refresh()` calls.
 
 **Reason:** Observer patterns scale poorly once multiple views share
-state; they produce notification storms and ordering ambiguity. A store
+state: they produce notification storms and ordering ambiguity. A store
 with middleware serializes mutations through a single path, which makes
 debugging (logging middleware), persistence (persistence middleware),
 and undo (undo middleware) composable rather than cross-cutting. Pure
@@ -150,11 +164,11 @@ attribute concurrently.
 declaring `persistent_slots = ("slot_name",)` on the view class or by
 calling `access_slot(..., persistent=True)`.
 
-**Alternatives considered:** Opt-out (persist everything by default);
-all-or-nothing (middleware-wide flag).
+**Alternatives considered:** Opt-out (persist everything by default), or
+all-or-nothing (a middleware-wide flag).
 
 **Reason:** Opt-out is the wrong polarity for a library. Ephemeral UI
-state (hover, focus, transient selections) should never hit disk, and
+state (a paginator's page, a form's answers before Submit) should never hit disk, and
 making users remember to mark data non-persistent leaks state by
 default. All-or-nothing middleware flags force a choice between fully
 ephemeral and fully persisted, which is too coarse for real
@@ -166,36 +180,38 @@ applications that mix both.
 capabilities via a `Capability` flag enum (`KV`, `RELATIONAL`,
 `TTL_INDEX`, `SCHEMA_META`, `RAW_SQL`, `OPEN_ROWS`).
 
-**Alternatives considered:** Abstract base class forcing a SQL-shaped
-interface; hard-coded SQLite integration.
+**Alternatives considered:** An abstract base class forcing a SQL-shaped
+interface, or hard-coded SQLite integration.
 
 **Reason:** A Protocol does not force inheritance, which makes adapting
 existing storage libraries (Redis, Postgres, DynamoDB) a matter of
 implementing the methods. Capability flags prevent the middleware from
 assuming SQL semantics on a KV-only backend, or vice versa.
-`InMemoryBackend` ships as the reference implementation and the
-default for tests; it exercises every Protocol method so downstream
-backend authors have a working contract to match.
+`InMemoryBackend` ships as the reference implementation, and the shared
+backend tests run against it beside SQLite and PostgreSQL. It implements
+every Protocol method (its raw SQL methods raise `NotImplementedError`,
+since it declares no `RAW_SQL`), so downstream backend authors have a
+working contract to match.
 
 ### 4. V1 and V2 component systems are peers, not a migration
 
 **Decision:** Every pattern ships V1 and V2 variants, except Leaderboard
 and Roles, which are V2-only. V1 is not deprecated in favor of V2.
 
-**Alternatives considered:** V2-only with a compatibility shim for V1;
-V1-only with a slow V2 port.
+**Alternatives considered:** A V2-only library with a compatibility shim
+for V1, or a V1-only one with a slow V2 port.
 
 **Reason:** V1 (`View` + embeds) and V2 (`LayoutView` + Containers) are
 both first-class Discord component models, not successive versions of
-one system. V1 is denser for embed-heavy UIs (leaderboards shown in a
-single embed, dashboards with many fields). V2 is better for
-component-first UIs (interactive cards, sectioned layouts, media
-galleries). Forcing migration would make the library useful only for
-one shape of bot.
+one system. V1 is denser for embed-heavy UIs (a table of figures in one
+embed, dashboards with many fields). V2 is better for component-first
+UIs (interactive cards, sectioned layouts, media galleries). Forcing
+migration would make the library useful only for one shape of bot.
 
 ### 5. Single `_StatefulMixin` instead of duplicated V1 and V2 bases
 
-**Decision:** All view-agnostic logic lives in `_StatefulMixin`.
+**Decision:** All view-agnostic logic lives in `_StatefulMixin`, which is
+composed from one mixin per concern (decision 17).
 `StatefulView` and `StatefulLayoutView` are thin subclasses that supply
 their version-specific `send()` signature and component layout overrides.
 
@@ -205,29 +221,39 @@ control, lifecycle, session logic, and navigation.
 
 **Reason:** Duplication would guarantee drift between the two versions
 as the library evolves, and it would push responsibility for feature
-parity onto every future change. The mixin centralizes every policy
-attribute, every hook, and every lifecycle seam, so adding a new
-feature happens in one place and both versions inherit it
-automatically.
+parity onto every future change. The mixin holds every policy
+attribute, hook, and lifecycle seam, so a new feature is added once
+and both versions inherit it.
 
 ### 6. Acting-view fast path for interaction refresh
 
 **Decision:** The subscriber whose view owns the current interaction
 edits the message through `interaction.response.edit_message`,
-collapsing the interaction ack and the UI edit into a single HTTP
+collapsing the acknowledgement and the UI edit into a single HTTP
 request.
 
-**Alternatives considered:** Always defer then edit through the channel
-endpoint (two HTTP calls); always edit through the webhook endpoint.
+**Alternatives considered:** Always defer and then edit through the
+channel endpoint (two HTTP calls), or always edit through the webhook
+endpoint.
 
 **Reason:** The two-call path adds a round-trip to every click, which
 consumes rate-limit budget and widens the window where a second click
-lands mid-edit. The fast path eliminates the extra call for the common
-case (one click, one refresh, one edit) and falls back to the channel
-endpoint for cross-view subscribers and rate-limited seams. The fast
-path is scoped via `contextvars` so only the acting subscriber takes
-it; background subscribers route through the channel endpoint as
-before.
+lands mid-edit. The fast path removes the extra call for the common case
+(one click, one refresh, one edit). Every other render edits the message
+itself: another view's, one made after the click was already answered,
+and one whose fast-path request failed. That edit goes through the channel
+endpoint, or, for a panel reached only through an interaction token (an
+ephemeral one, or a public one the send could not read back through its
+channel), through the newest interaction that updated it.
+
+Three failures are handled apart. A 429 arms the view's backoff and sends
+nothing. A refused body (50035) raises, since the channel edit would
+carry the same body. A request that stalls is not repeated at once, since
+a second attempt would spend the click's three seconds, and the render is
+sent again once the click is acknowledged.
+
+The fast path is scoped with a `contextvars` variable set around the
+interaction's callback, so only the acting subscriber takes it.
 
 ### 7. Scoped state as an organization pattern, not a persistence tier
 
@@ -253,11 +279,11 @@ success stage is passed (instance-limit check, participant
 registration, Discord HTTP). A failure at stage N reverses stages 1
 through N-1.
 
-**Alternatives considered:** Best-effort cleanup with logging; no
-rollback (let user code handle partial failures).
+**Alternatives considered:** Best-effort cleanup with logging, or no
+rollback (user code handles partial failures).
 
 **Reason:** Library code that registers state before talking to Discord
-must reverse those registrations if Discord rejects the send; leaving
+must reverse those registrations if Discord rejects the send. Leaving
 half-registered views in the state store corrupts downstream reads.
 The three-tier model mirrors the acquisition order so every
 partial-failure path has an exact counterpart. The test suite exercises
@@ -265,29 +291,33 @@ each tier against a mock Discord client.
 
 ### 9. Armed ephemeral freeze before the 15-minute cliff
 
-**Decision:** Ephemeral views with `auto_refresh_ephemeral = True`
-install a refresh button at T+810 seconds and suppress state-driven UI
-rebuilds from that point until T+900. On refresh click, the view is
-reconstructed against a fresh interaction token.
+**Decision:** An ephemeral view with its refresh handoff on replaces its
+panel with a Continue Session button `refresh_warning_seconds` (90 seconds) before
+the 15-minute token of the newest interaction that updated it runs out,
+and ignores state-driven rebuilds from then on. A click on the button runs
+`on_load()` and redraws the same view in place through that click's own
+interaction, which becomes the panel's token. The handoff is on when `auto_refresh_ephemeral` is
+True, or when it is left at None and the view's `timeout` is None or
+longer than 900 seconds.
 
-**Alternatives considered:** Let the view expire silently at T+900;
-attempt webhook-token reuse (not supported by Discord).
+**Alternatives considered:** Let the view expire silently at 15 minutes, or
+reuse the webhook token (Discord does not allow it).
 
 **Reason:** Discord's webhook tokens expire 15 minutes after the
 originating interaction. A long-running ephemeral view (a settings
-panel, a multi-step wizard) hits the cliff with no fallback. Freezing
-the UI at T+810 preserves the refresh button so the user can continue
-without losing state; without the freeze, a state notification between
-T+810 and T+900 would rebuild the component tree and discard the
-refresh button before the user reached it.
+panel, a multi-step wizard) hits that limit with no fallback. Freezing
+the UI 13.5 minutes in keeps the Continue Session button on screen, so the user can go
+on without losing state. Without the freeze, a state notification
+in the last 90 seconds would rebuild the component tree and discard the
+button before the user reached it.
 
 ### 10. Class-attribute validation at `__init_subclass__`
 
 **Decision:** Policy enums, numeric ranges, and boolean attributes are
 validated when the subclass is defined, not when the view runs.
 
-**Alternatives considered:** Runtime validation at `__init__`; no
-validation (trust user code).
+**Alternatives considered:** Validation at `__init__`, or none (trust
+user code).
 
 **Reason:** A typo in `instance_policy = "rejct"` should fail at module
 import, not forty clicks into a game when a user triggers the limit.
@@ -299,14 +329,14 @@ right call site with zero runtime cost.
 **Decision:** A `push()` or `pop()` hands the message from one view to the
 next, or leaves it where it was. Only the navigation edits the message
 while it runs. The source stays subscribed, holding its renders, and is
-torn down only once the destination's edit lands; a failed edit discards
+torn down only once the destination's edit lands. A failed edit discards
 the destination and leaves the source as live as it was.
 
-**Alternatives considered:** Tear the source down before the edit;
+**Alternatives considered:** Tear the source down before the edit, or
 unsubscribe the source for the duration and re-subscribe it on failure.
 
 **Reason:** Tearing the source down first meant a failed edit (a missed
-ack, an expired token, a transient 5xx) left the message showing a view
+acknowledgement, an expired token, a transient 5xx) left the message showing a view
 whose handlers were already gone, so every later click was silently
 dropped. Unsubscribing it for the duration needed a stand-in to catch the
 state changes that arrived meanwhile, and the stand-in raced the commit.
@@ -317,66 +347,79 @@ and a persistent registration are handled as in any other close.
 
 ### 12. Duplicate custom_id detection over auto-uniqueness
 
-**Decision:** Two components in one view, or two inputs in one modal, that
-share a `custom_id` raise a directed error at build time. The library
-never rewrites the id to make it unique.
+**Decision:** Two components in one view that share a `custom_id` are
+refused at the view's send, refresh, or navigation edit, and two inputs
+in one modal that share a label are refused when the modal is built. The
+library never rewrites an id the caller chose.
 
-**Alternatives considered:** Auto-uniquify by appending a per-instance
-suffix; leave it to Discord's HTTP 400 at send.
+**Alternatives considered:** Make ids unique by appending a per-instance
+suffix, or leave it to Discord's HTTP 400 at send.
 
 **Reason:** Persistent view reattachment matches the exact `custom_id`
 Discord stored on the original message, so a suffix minted fresh on
-restart dead-ends the button. Raising instead surfaces the collision
-at the call site rather than as a render-time 400 (or, for modal inputs, a
-silent value overwrite). The ids the library generates name what a button
-does (its callback and label) rather than where it sits, and skip any id
-already on the tree, so only caller-supplied ids reach this check, where a
-collision is always a genuine mistake. Naming by behavior also means a
-click sent from an older render runs the action its user saw, not whatever
-now occupies that position.
+restart dead-ends the button. Refusing instead surfaces the collision at
+the send that would carry it, rather than as Discord's 400 (or, for
+modal inputs, a silent value overwrite).
+
+The ids the library generates name what a button does (its callback and
+label) rather than where it sits, and skip any id already on the tree. A
+modal input's generated id comes from its label, and one whose id
+another label already took gets a short code of its own label added. So
+only caller-supplied ids reach the refusal, where a collision is always
+a mistake. Naming by behavior also means a click sent from an older
+render runs the action its user saw, not whatever now occupies that
+position.
 
 ### 13. Pre-flight placement validation over Discord's HTTP 400
 
 **Decision:** V2 component trees are checked against Discord's placement
 and size rules before they ship, at three seams: the initial send, every
-refresh, and each navigation edit.
+refresh, and each navigation edit. V1 trees get the checks that apply to
+them at the same seams: repeated ids and option values, select bounds, a
+button with neither a label nor an emoji, and text lengths.
 
-**Alternatives considered:** Let Discord reject the payload and surface the
-400; validate once at send.
+**Alternatives considered:** Let Discord reject the payload and surface
+the 400, or validate once at send.
 
 **Reason:** A 400 names the request, not the node, so a caller reads
 "Invalid Form Body" and reverse-engineers which of forty components was
 illegal. The validator names the offending node, its path, and the fix.
 All three seams matter because a tree that was legal at send can be made
-illegal by a rebuild; checking only the first render would catch the
+illegal by a rebuild, and checking only the first render would catch the
 mistakes that are easiest to catch anyway.
 
 ### 14. `setup_middleware` as the single install seam
 
-**Decision:** Middleware installs through one awaited call that runs each
-middleware's `initialize(store)` in order. Cogs do not install middleware.
+**Decision:** Middleware installs through one awaited call,
+`setup_middleware()`, which runs each middleware's `initialize(store)` in
+order. The bot's `setup_hook` makes that call. Nothing stops a cog from
+making it too, but none should.
 
-**Alternatives considered:** Per-middleware install functions; a
-constructor-time registry; letting each cog install what it needs.
+**Alternatives considered:** Per-middleware install functions, a
+constructor-time registry, or letting each cog install what it needs.
 
 **Reason:** Ordering is load-bearing and initialization is asynchronous:
 backends connect, migrations apply, and rehydration blocks before the
 first view renders. One awaited seam makes both facts visible at a single
-call site the bot author owns. Cogs are excluded deliberately, since a cog
-that mutated the store's middleware chain would change behavior for every
-other cog in the process without the author's consent.
+call site the bot author owns. The call belongs to the bot rather than to
+a cog, since a cog that changed the store's middleware chain would change
+behavior for every other cog in the process without their authors
+knowing. A restarted bot's `setup_hook` makes the call again, and each
+middleware takes the place of the one of its kind already installed, so
+the chain comes out as a fresh process builds it.
 
 ### 15. Two throttles, split by the question they answer
 
 **Decision:** `refresh_cooldown_ms` paces the re-renders the library
 starts and exempts edits made in answer to a click. `with_cooldown` guards
-one control, for one clicker.
+one control, per clicker by default (`scope="user"`, with `"guild"`,
+`"user_guild"`, and `"global"` for wider ones).
 
 **Alternatives considered:** A single view-wide throttle governing every
-edit; one policy attribute selecting between the two behaviors.
+edit, or one policy attribute selecting between the two behaviors.
 
 **Reason:** One throttle cannot answer both questions. Pacing a background
-re-render is a per-view concern; stopping button-mashing is a per-user
+re-render is a per-view concern, and stopping button-mashing a per-user
 one. A view-wide throttle asked to do the second slows every viewer of a
 shared panel for one person's clicking, and taxes the interaction it was
 never meant to govern. Splitting them lets each tool do the job its name
@@ -390,16 +433,38 @@ all.
 re-runs `on_load()`. Anything else that should survive is named by the
 view through `get_nav_state()` / `restore_nav_state()`.
 
-**Alternatives considered:** Hold the parent instance and restore it;
-mutate the captured `_init_kwargs` so a selection replays as a kwarg.
+**Alternatives considered:** Hold the parent instance and restore it, or
+change the captured `_init_kwargs` so a selection replays as a kwarg.
 
 **Reason:** Holding the instance keeps its subscriptions, tasks, and
 message references alive behind a screen nobody is looking at, which is
-the leak the navigation stack exists to avoid. Mutating captured kwargs
+the leak the navigation stack exists to avoid. Changing captured kwargs
 works until a value is not JSON-serializable, at which point the registry
 row is declined and a persistent view silently fails to reattach.
 `restore_nav_state()` runs before `on_load()`, so a preload reads the
 restored selection rather than fetching twice to correct itself.
+
+### 17. One module per concern behind `_StatefulMixin`
+
+**Decision:** `_StatefulMixin` inherits one mixin per concern, each in its
+own private module under `cascadeui/views/`. Pillars 1 and 2 share
+`_access.py`, pillars 4 and 5 have a module each, and the view lifecycle
+(pillar 3) is split by phase. The [Code Map](https://hollowthesilver.github.io/CascadeUI/contribute/code-map/#the-view-mixins)
+lists each module, what it owns, and the order Python looks names up in.
+
+**Alternatives considered:** Keep one module, or split by V1 and V2.
+
+**Reason:** One module had grown to about 8,000 lines and 245 methods, and
+its section headers no longer said what sat under them, so reviewing one
+part meant reading the others around it. A module per concern lets a change
+to sending or closing be read as one file. Splitting by component version
+was ruled out by decision 5.
+
+Every name `base.py` defined before the split can still be imported from it,
+though, like every module behind the package root, it is internal (see the
+[Stability Policy](https://hollowthesilver.github.io/CascadeUI/stability/)).
+Each module logs under its own name (`cascadeui.views._refresh`, and so on),
+so a level set on `cascadeui.views` covers them all.
 
 ---
 
@@ -408,15 +473,13 @@ restored selection rather than fetching twice to correct itself.
 CascadeUI is designed for bots that ship stateful, interactive UI as a
 first-class concern. The library earns its complexity when:
 
-- Multiple views share state and react to each other (settings hubs with
-  sub-pages, leaderboards with player-specific overlays, games with
-  public boards and private fleet panels).
-- Persistence is required (role panels, ticket systems, dashboards
-  surviving restarts).
-- Patterns repeat across views (forms with validation, wizards with
-  per-step state, paginated lists, tabbed layouts).
+- Multiple views share state and react to each other (a settings hub and
+  its screens, a game's public board and its private fleet panels).
+- Persistence is required (ticket desks and dashboards that survive
+  restarts).
+- Patterns repeat across views (forms with validation, paginated lists).
 - Interaction timing and rate-limit behavior matter (rapid clicking,
-  concurrent players, long-running ephemeral panels).
+  long-running ephemeral panels).
 
 ## When CascadeUI Is Overkill
 
@@ -426,7 +489,7 @@ first-class concern. The library earns its complexity when:
 - **Purely message-based bots.** CascadeUI is about components and
   views. Bots that send only text or embeds without interactive
   elements will not use most of the library.
-- **Multi-tenant plugin isolation.** Reducers are not sandboxed;
+- **Multi-tenant plugin isolation.** Reducers are not sandboxed, and
   middleware has full state access. Applications that need per-plugin
   isolation build that layer above CascadeUI.
 
@@ -434,39 +497,28 @@ first-class concern. The library earns its complexity when:
 
 ## Composition Model
 
-The library composes as a stack of concerns. Each layer depends only
-on the layers below it:
+The library is built in layers. Each row names what a layer holds and
+what it uses. Views and the store meet where a view subscribes to the
+store and dispatches into it.
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  Patterns (Menu, Form, Wizard, Tab, Paginated,          │
-│            Leaderboard, Roles -- V1 / V2 variants)      │
-├─────────────────────────────────────────────────────────┤
-│  StatefulView, StatefulLayoutView, PersistentView       │
-│  (three-tier rollback, auto-defer, refresh throttling)  │
-├─────────────────────────────────────────────────────────┤
-│  _StatefulMixin (access, instance, lifecycle,           │
-│                  session, navigation)                   │
-├─────────────────────────────────────────────────────────┤
-│  StateStore (pub/sub, batching, @computed, middleware   │
-│              chain, active-view registry)               │
-├─────────────────────────────────────────────────────────┤
-│ PersistenceBackend Protocol (InMemory, SQLite, Postgres,│
-│                              custom)                    │
-├─────────────────────────────────────────────────────────┤
-│  discord.py (View, LayoutView, Interaction, Webhook)    │
-└─────────────────────────────────────────────────────────┘
-```
+| Layer | Holds | Uses |
+|-------|-------|------|
+| Patterns | Menu, Form, Wizard, Tabs, Paginated, Leaderboard, Roles (deprecated) | The view classes |
+| Components | `StatefulButton`, `StatefulSelect`, the V2 builders, the wrappers | discord.py's items, and the store for a stateful component's dispatch |
+| View classes | `StatefulView`, `StatefulLayoutView`, and their persistent forms, each supplying its version's `send()` and layout | `_StatefulMixin`, with discord.py's `View` or `LayoutView` |
+| `_StatefulMixin` | Everything a view does in either version: access, instance limits, sending, rendering, closing, sessions, navigation | The store |
+| `StateStore` | State, reducers, subscriptions, batching, `@computed`, the active-view registry | Its middleware chain |
+| Middleware | Logging, undo, persistence, and your own | A backend, for `PersistenceMiddleware` |
+| `PersistenceBackend` | `InMemoryBackend`, `SQLiteBackend`, `PostgresBackend`, or your own | Its database driver, or nothing for `InMemoryBackend` |
 
 Each layer is replaceable:
 
 - Patterns can be subclassed or replaced with custom implementations.
 - `StatefulView` and `StatefulLayoutView` can be extended with new
-  mixins or bypassed entirely; raw discord.py views coexist with
+  mixins or bypassed entirely, and raw discord.py views work beside
   CascadeUI views in the same bot.
-- `StateStore` is a singleton, but tests construct fresh instances;
-  the module-level `@computed` registry re-seeds on every store
-  construction.
+- `StateStore` is a singleton, but tests build fresh instances, and the
+  module-level `@computed` registry re-seeds each new store.
 - `PersistenceBackend` accepts any Protocol-conforming implementation.
   Swapping SQLite for Postgres, or for a backend the library does not
   ship, requires no changes above the backend layer.
@@ -475,19 +527,24 @@ Each layer is replaceable:
 
 ## Further Reading
 
-- **[Core Concepts](docs/guide/concepts.md)** -- data flow, interaction
-  lifecycle, state topology
-- **[Five Pillar Model](docs/guide/five-pillars.md)** -- attribute
-  tables, orthogonality examples, state tree
-- **[View Patterns](docs/guide/patterns.md)** -- Menu, Form, Wizard,
-  Tab, Paginated, Leaderboard reference
-- **[State Management](docs/guide/state.md)** -- reducers, subscribers,
-  scoped state, `@computed`
-- **[Persistence](docs/guide/persistence.md)** -- backend Protocol,
-  opt-in slots, schema migrators
-- **[Performance](docs/guide/performance.md)** -- render-hash, fast
-  path, refresh throttling, profiling
-- **[CHANGELOG](CHANGELOG.md)** -- per-release diffs, with the 3.0.0
-  stable cut carrying a full feature catalog
-- **[CONTRIBUTING](CONTRIBUTING.md)** -- design philosophy, API grammar
-  rules, inclusion bar for new patterns
+- **[How CascadeUI Thinks](https://hollowthesilver.github.io/CascadeUI/learn/how-it-thinks/)**:
+  data flow, the state tree, sessions and navigation
+- **[How Discord Interactions Work](https://hollowthesilver.github.io/CascadeUI/guide/views/interactions/)**:
+  the interaction lifecycle
+- **[The Five Pillars](https://hollowthesilver.github.io/CascadeUI/guide/five-pillars/)**:
+  attribute tables, orthogonality examples
+- **[Patterns](https://hollowthesilver.github.io/CascadeUI/guide/patterns/)**: Menu, Form,
+  Wizard, Tabs, Paginated, Leaderboard, Roles
+- **[State](https://hollowthesilver.github.io/CascadeUI/guide/state/)**: reducers,
+  subscribers, scoped state, `@computed`
+- **[Persistence](https://hollowthesilver.github.io/CascadeUI/guide/persistence/)**: backend
+  Protocol, opt-in slots, schema migrators
+- **[Performance](https://hollowthesilver.github.io/CascadeUI/guide/performance/)**:
+  profiling, selectors that cut renders, timing settings
+- **[Code Map](https://hollowthesilver.github.io/CascadeUI/contribute/code-map/)**: which
+  module owns each concern, the path a click takes, the tests
+- **[Changelog](https://hollowthesilver.github.io/CascadeUI/changelog/)**: per-release
+  diffs
+- **[Contributing](https://hollowthesilver.github.io/CascadeUI/contribute/)**: design
+  philosophy, API grammar, what to discuss before a pull request
+<!-- --8<-- [end:rest] -->

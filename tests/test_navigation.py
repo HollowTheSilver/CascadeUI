@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import inspect
 import io
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -10,7 +11,7 @@ import aiohttp
 import discord
 import pytest
 from discord.ui import ActionRow
-from helpers import RenderableLayoutView, arm
+from helpers import RenderableLayoutView, arm, form_body_refusal, lazy_tasks
 from helpers import make_interaction as _make_interaction
 from helpers import owe_redraw, refused_by_closed_session, until
 
@@ -20,7 +21,6 @@ from cascadeui.state.middleware import UndoMiddleware
 from cascadeui.state.reducers import (
     reduce_navigation_pop,
     reduce_navigation_push,
-    reduce_navigation_replace,
 )
 from cascadeui.state.singleton import get_store
 from cascadeui.views.base import _class_path
@@ -53,7 +53,6 @@ class TestNavigationPushReducer:
                 "user_1": {
                     "id": "user_1",
                     "members": [],
-                    "history": [],
                     "shared_data": {},
                 }
             },
@@ -81,7 +80,7 @@ class TestNavigationPushReducer:
         """Push should not add nav_stack to the session."""
         state = {
             "sessions": {
-                "s1": {"id": "s1", "members": [], "history": [], "shared_data": {}},
+                "s1": {"id": "s1", "members": [], "shared_data": {}},
             },
             "views": {},
         }
@@ -165,47 +164,23 @@ class TestNavigationStackIntegration:
 # // ========================================( Replace Reducer )======================================== // #
 
 
-class TestNavigationReplaceReducer:
-    """NAVIGATION_REPLACE records history and handles missing source views."""
+class TestNavigationReplaceAction:
+    """NAVIGATION_REPLACE announces a replace() and changes no state."""
 
-    async def test_replace_records_history(self):
-        """NAVIGATION_REPLACE should append to session history."""
-        state = {
-            "sessions": {
-                "s1": {"id": "s1", "members": [], "history": [], "shared_data": {}},
-            },
-            "views": {
-                "view_1": {"session_id": "s1"},
-            },
-            "application": {},
-        }
+    async def test_replace_leaves_the_session_as_it_was(self):
+        """The session row once kept a history list that every replace() grew
+        and nothing read."""
+        store = get_store()
+        await store.dispatch("SESSION_CREATED", {"session_id": "s1", "user_id": 1})
+        before = copy.deepcopy(store.state["sessions"]["s1"])
+        heard = []
+        store.on("NAVIGATION_REPLACE", lambda action, state: heard.append(action["payload"]))
 
-        action = {
-            "type": "NAVIGATION_REPLACE",
-            "payload": {"destination": "SettingsView", "params": {}},
-            "source": "view_1",
-            "timestamp": "2026-01-01T00:00:00",
-        }
+        await store.dispatch("NAVIGATION_REPLACE", {"destination": "SettingsView", "params": {}})
 
-        new_state = await reduce_navigation_replace(action, state)
-        history = new_state["sessions"]["s1"]["history"]
-        assert len(history) == 1
-        assert history[0]["to_view_type"] == "SettingsView"
-        assert history[0]["from_view"] == "view_1"
-
-    async def test_replace_no_source_is_noop(self):
-        """Replace without a source view should return state unchanged."""
-        state = {"sessions": {"s1": {"id": "s1"}}, "views": {}}
-
-        action = {
-            "type": "NAVIGATION_REPLACE",
-            "payload": {"destination": "SomeView"},
-            "source": None,
-            "timestamp": "2026-01-01T00:00:00",
-        }
-
-        new_state = await reduce_navigation_replace(action, state)
-        assert new_state is state
+        assert store.state["sessions"]["s1"] == before
+        assert "history" not in store.state["sessions"]["s1"]
+        assert heard == [{"destination": "SettingsView", "params": {}}]
 
 
 # // ========================================( View-Local Nav Stack Integration )======================================== // #
@@ -1014,7 +989,7 @@ class TestExitChildren:
         old = await self._sent(_Child, 1042, parent=parent)
         started, release = self._stall_delete(old)
         closing = asyncio.create_task(parent.exit_children())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
 
         new = await self._sent(_Child, 1043, parent=parent)
         release.set()
@@ -1036,7 +1011,7 @@ class TestExitChildren:
         old = await self._sent(_Child, 1052, parent=parent)
         started, release = self._stall_delete(old)
         exiting = asyncio.create_task(parent.exit())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
 
         late = await self._sent(_Child, 1053)
         parent.attach_child(late)
@@ -1052,12 +1027,14 @@ class TestExitChildren:
         class _Child(StatefulView):
             pass
 
+        from cascadeui.views.base import _CLOSE_RESUME_TASK_OWNER
+
         parent = await self._sent(_Parent, 1061)
         first = await self._sent(_Child, 1062, parent=parent)
         second = await self._sent(_Child, 1063, parent=parent)
-        started, _ = self._stall_delete(first)
+        started, release = self._stall_delete(first)
         closing = asyncio.create_task(parent.exit_children())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
 
         closing.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1066,6 +1043,10 @@ class TestExitChildren:
         assert not second.is_finished()
         assert second in parent._attached_children
         assert second.parent is parent
+        # The first child's close resumes on a task of its own and ends once
+        # its delete is let through.
+        release.set()
+        await asyncio.wait_for(parent.task_manager.wait_tasks(_CLOSE_RESUME_TASK_OWNER), 2)
 
     async def test_an_exit_during_exit_children_closes_every_child(self):
         """The parent's exit cancels its own tasks, the exit_children() one
@@ -1083,7 +1064,7 @@ class TestExitChildren:
         second = await self._sent(_Child, 1093, parent=parent)
         started, release = self._stall_delete(first)
         parent.create_task(parent.exit_children())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
 
         exiting = asyncio.create_task(parent.exit())
         await asyncio.sleep(0)
@@ -1198,6 +1179,603 @@ class TestExitChildren:
         assert raised == [True]
         assert not ahead.is_finished()
         assert ahead in parent._attached_children
+
+
+class TestACloseDeliversWhatWasDispatchedBefore:
+    """A close made right after a dispatch lets the dispatch reach the view first.
+
+    Every view but the acting one is told of a dispatch on a task of its
+    own, so a close that came straight after reached the view first: its
+    render, declined as closing, left the screen from before the change.
+    """
+
+    @staticmethod
+    async def _sent(cls, message_id, **kwargs):
+        interaction = _make_interaction(user_id=1, guild_id=100)
+        interaction.original_response.return_value.id = message_id
+        view = cls(interaction=interaction, **kwargs)
+        await view.send()
+        return view
+
+    @staticmethod
+    def _board():
+        """A view drawing the winner the store holds, and the reducer that sets it."""
+        from cascadeui import cascade_reducer
+
+        @cascade_reducer("CLOSE_TEST_WINNER")
+        async def _winner(action, state):
+            state["application"]["close_test_winner"] = action["payload"]["winner"]
+            return state
+
+        async def _move(interaction):
+            pass
+
+        class _Board(StatefulLayoutView):
+            subscribed_actions = {"CLOSE_TEST_WINNER"}
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.build_ui()
+
+            def build_ui(self):
+                self.draw(self.state_store.state["application"].get("close_test_winner"))
+
+            def draw(self, winner):
+                self.clear_items()
+                self.add_item(discord.ui.TextDisplay(f"winner={winner}"))
+                self.add_item(ActionRow(StatefulButton(label="Move", callback=_move)))
+
+        return _Board
+
+    @staticmethod
+    def _frozen_shipped(message):
+        """The text of each edit that shipped every control disabled, read when it was sent.
+
+        Every edit passes the view itself, so its tree read afterwards is the
+        tree as it ends, whatever each edit carried.
+        """
+        frozen = []
+        returned = message.edit.return_value
+
+        async def edit(*args, **kwargs):
+            view = kwargs.get("view")
+            if view is not None:
+                buttons = [b for b in view.walk_children() if isinstance(b, discord.ui.Button)]
+                if buttons and all(b.disabled for b in buttons):
+                    frozen.append(_tree_text(view))
+            return returned
+
+        message.edit.side_effect = edit
+        return frozen
+
+    async def test_a_dispatch_before_exit_children_reaches_the_children(self):
+        Board = self._board()
+        parent = await self._sent(RenderableLayoutView, 2001)
+        child = await self._sent(Board, 2002, parent=parent)
+        frozen = self._frozen_shipped(child._message)
+
+        await parent.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert parent.state_store._queued_notification_tasks(child.id)
+        await parent.exit_children(delete_message=False)
+
+        assert child.is_finished()
+        assert frozen == ["winner=Kael"]
+
+    async def test_a_dispatch_before_exit_reaches_the_view(self):
+        Board = self._board()
+        dispatcher = await self._sent(RenderableLayoutView, 2003)
+        board = await self._sent(Board, 2004)
+        frozen = self._frozen_shipped(board._message)
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert board.state_store._queued_notification_tasks(board.id)
+        await board.exit()
+
+        assert frozen == ["winner=Kael"]
+
+    async def test_a_dispatch_before_a_timeout_reaches_the_view(self):
+        Board = self._board()
+        dispatcher = await self._sent(RenderableLayoutView, 2005)
+        board = await self._sent(Board, 2006)
+        frozen = self._frozen_shipped(board._message)
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert board.state_store._queued_notification_tasks(board.id)
+        await board.on_timeout()
+
+        assert frozen == ["winner=Kael"]
+
+    async def test_a_dispatch_before_replace_reaches_the_view_it_closes(self):
+        Board = self._board()
+        dispatcher = await self._sent(RenderableLayoutView, 2007)
+        board = await self._sent(Board, 2008)
+        frozen = self._frozen_shipped(board._message)
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert board.state_store._queued_notification_tasks(board.id)
+        await board.replace(RenderableLayoutView)
+
+        assert frozen == ["winner=Kael"]
+
+    async def test_a_render_in_progress_finishes_the_rerun_a_later_dispatch_owes(self):
+        """The second dispatch folded into the render running for the first,
+        and the close declined that render's re-run."""
+        Board = self._board()
+        gate = asyncio.Event()
+        rounds = []
+
+        class _Slow(Board):
+            # Draws the state the round was handed, as a render from the
+            # notification's snapshot does.
+            async def on_state_changed(self, state):
+                winner = state["application"].get("close_test_winner")
+                rounds.append(winner)
+                if len(rounds) == 1:
+                    await gate.wait()
+                else:
+                    await asyncio.sleep(0.01)
+                self.draw(winner)
+                await self.refresh()
+
+        dispatcher = await self._sent(RenderableLayoutView, 2009)
+        board = await self._sent(_Slow, 2010)
+        frozen = self._frozen_shipped(board._message)
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "A"})
+        await until(lambda: rounds == ["A"])
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "B"})
+        await until(lambda: board._update_pending)
+        closing = asyncio.create_task(board.exit())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not closing.done()
+
+        gate.set()
+        await closing
+
+        assert rounds == ["A", "B"]
+        # The close's freeze shows B, not A frozen with B landing after it.
+        assert frozen == ["winner=B"]
+
+    async def test_a_close_from_inside_the_render_does_not_wait_for_it(self):
+        """The render awaits the close, so a close waiting for the render
+        would wait for itself."""
+        Board = self._board()
+
+        class _ClosesItself(Board):
+            async def on_state_changed(self, state):
+                await asyncio.gather(self.exit())
+
+        dispatcher = await self._sent(RenderableLayoutView, 2011)
+        board = await self._sent(_ClosesItself, 2012)
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        await until(board._torn_down, timeout=2)
+
+    async def test_a_view_rendering_without_pause_still_closes(self):
+        """Later renders stand for later dispatches, so the close waits for
+        the round it owes, not for the view to go idle."""
+        Board = self._board()
+
+        class _Busy(Board):
+            async def on_state_changed(self, state):
+                await asyncio.sleep(0.01)
+                await super().on_state_changed(state)
+
+        dispatcher = await self._sent(RenderableLayoutView, 2013)
+        board = await self._sent(_Busy, 2014)
+        stop = asyncio.Event()
+
+        async def tick():
+            winner = 0
+            while not stop.is_set():
+                winner += 1
+                await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": winner})
+                await asyncio.sleep(0.002)
+
+        ticker = asyncio.create_task(tick())
+        try:
+            await until(lambda: board._render_rounds >= 3)
+            await asyncio.wait_for(board.exit(), 3)
+        finally:
+            stop.set()
+            await ticker
+        assert board._torn_down()
+
+    async def test_a_render_that_never_ends_is_left_after_the_bound(self, monkeypatch, caplog):
+        from cascadeui.views import _loading
+
+        monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 0.1)
+        Board = self._board()
+        hang = asyncio.Event()
+
+        class _Stuck(Board):
+            async def on_state_changed(self, state):
+                await hang.wait()
+
+        dispatcher = await self._sent(RenderableLayoutView, 2015)
+        board = await self._sent(_Stuck, 2016)
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        await until(lambda: board._render_task is not None)
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                await asyncio.wait_for(board.exit(), 3)
+        finally:
+            hang.set()
+        await board.state_store._flush_notifications()
+
+        assert board._torn_down()
+        assert [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and "went on without it" in r.getMessage()
+        ]
+
+    async def test_a_render_cut_off_lets_the_close_go_on(self):
+        """The round it owed never finishes, and the close waited out its bound."""
+        Board = self._board()
+        hang = asyncio.Event()
+
+        class _Stuck(Board):
+            async def on_state_changed(self, state):
+                await hang.wait()
+
+        dispatcher = await self._sent(RenderableLayoutView, 2019)
+        board = await self._sent(_Stuck, 2020)
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        await until(lambda: board._render_task is not None)
+        render = board._render_task
+
+        closing = asyncio.create_task(board.exit())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not closing.done()
+        render.cancel()
+        await asyncio.wait_for(closing, 2)
+
+        assert board._torn_down()
+
+    async def test_a_notification_cancelled_before_it_ran_leaves_no_ticket(self):
+        Board = self._board()
+        dispatcher = await self._sent(RenderableLayoutView, 2017)
+        board = await self._sent(Board, 2018)
+        store = board.state_store
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert store._queued_notification_tasks(board.id)
+        store.task_manager.cancel_tasks("state_store_notify")
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        assert board.id not in store._queued_notifications
+
+    @staticmethod
+    def _shipped(message):
+        """Each edit as (frozen or live, its text), read when it was sent."""
+        shipped = []
+        returned = message.edit.return_value
+
+        async def edit(*args, **kwargs):
+            view = kwargs.get("view")
+            if view is not None:
+                buttons = [b for b in view.walk_children() if isinstance(b, discord.ui.Button)]
+                frozen = bool(buttons) and all(b.disabled for b in buttons)
+                shipped.append(("frozen" if frozen else "live", _tree_text(view)))
+            return returned
+
+        message.edit.side_effect = edit
+        return shipped
+
+    @pytest.mark.parametrize("close", ["exit_children", "exit", "on_timeout"])
+    async def test_a_child_reading_its_parent_gets_the_change(self, close, caplog):
+        """The cascade cleared a child's parent link before the child's
+        delivered render ran, so a render reading ``self.parent`` raised and
+        the child kept the screen from before the change."""
+        self._board()
+
+        async def _move(interaction):
+            pass
+
+        class _Game(RenderableLayoutView):
+            result = "pending"
+
+        class _Panel(StatefulLayoutView):
+            subscribed_actions = {"CLOSE_TEST_WINNER"}
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(discord.ui.TextDisplay(f"result={self.parent.result}"))
+                self.add_item(ActionRow(StatefulButton(label="Move", callback=_move)))
+
+        game = await self._sent(_Game, 2021)
+        panel = await self._sent(_Panel, 2022, parent=game)
+        shipped = self._shipped(panel._message)
+
+        game.result = "Kael wins"
+        await game.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert game.state_store._queued_notification_tasks(panel.id)
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            if close == "exit_children":
+                await game.exit_children(delete_message=False)
+            else:
+                await getattr(game, close)()
+            await game.state_store._flush_notifications()
+
+        assert panel.is_finished()
+        assert shipped[0] == ("live", "result=Kael wins")
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+
+    async def test_a_child_its_timer_stopped_gets_the_change_in_the_cascade(self):
+        """The cascade closes a stopped child without an exit(), and that
+        branch delivered nothing."""
+        Board = self._board()
+        parent = await self._sent(RenderableLayoutView, 2023)
+        child = await self._sent(Board, 2024, parent=parent)
+        frozen = self._frozen_shipped(child._message)
+
+        # discord.py's timer: stops the view and schedules on_timeout(), which
+        # starts on a later turn of a default loop. An eager factory would run
+        # it here, before the dispatch, and the cascade would reach no
+        # stopped child.
+        with lazy_tasks():
+            child._time_out()
+        await parent.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        await parent.exit_children(delete_message=False)
+        await parent.state_store._flush_notifications()
+        await until(child._torn_down, timeout=2)
+
+        assert frozen == ["winner=Kael"]
+
+    async def test_a_view_whose_message_was_deleted_is_not_rebuilt_on_its_way_out(self):
+        """on_message_delete() clears the message and then closes, and the close
+        delivered the queued change anyway: the view's own build ran with no
+        message to show it on."""
+        drawn = []
+
+        class _Watched(self._board()):
+            def build_ui(self):
+                drawn.append(self._message is not None)
+                super().build_ui()
+
+        dispatcher = await self._sent(RenderableLayoutView, 2027)
+        board = await self._sent(_Watched, 2028)
+        drawn.clear()
+
+        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+        assert board.state_store._queued_notification_tasks(board.id)
+        await board.on_message_delete()
+        await board.state_store._flush_notifications()
+
+        assert board._torn_down()
+        assert drawn == []
+
+    async def test_renders_that_raised_leave_no_round_owed(self):
+        """A round that raised was never counted as ended, so a close on a
+        view rendering without pause sat through one more round for each."""
+        Board = self._board()
+        failures = {"left": 20}
+
+        class _Busy(Board):
+            async def on_state_changed(self, state):
+                if failures["left"]:
+                    failures["left"] -= 1
+                    raise ValueError("render failed")
+                await asyncio.sleep(0.01)
+                await super().on_state_changed(state)
+
+        dispatcher = await self._sent(RenderableLayoutView, 2025)
+        board = await self._sent(_Busy, 2026)
+        for winner in range(20):
+            await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": winner})
+            await board.state_store._flush_notifications()
+        stop = asyncio.Event()
+
+        async def tick():
+            winner = 0
+            while not stop.is_set():
+                winner += 1
+                await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": f"t{winner}"})
+                await asyncio.sleep(0.002)
+
+        ticker = asyncio.create_task(tick())
+        try:
+            await until(lambda: board._render_rounds >= 23)
+            began = board._render_rounds
+            await asyncio.wait_for(board.exit(), 5)
+            sat_through = board._render_rounds - began
+        finally:
+            stop.set()
+            await ticker
+
+        assert sat_through <= 3
+
+    @pytest.mark.parametrize(
+        "cycle",
+        [
+            "close_completes_it",
+            "reload_completes_it",
+            "child_reloads_parent",
+            "acting_render_closes_child",
+            "two_closes",
+        ],
+    )
+    async def test_a_render_waiting_on_the_close_is_not_waited_for(
+        self, cycle, monkeypatch, caplog
+    ):
+        """Each render below waits, through another view's reload turn or
+        close, on the close that would wait for it, so the close waited out
+        its whole bound and then warned of a render it had been blocking."""
+        from cascadeui.views import _loading
+
+        monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 3.0)
+        Board = self._board()
+        views = {}
+        dispatcher = await self._sent(RenderableLayoutView, 2027)
+
+        class _Child(Board):
+            def __init__(self, game, **kwargs):
+                self.game = game
+                super().__init__(**kwargs)
+
+            async def on_state_changed(self, state):
+                await self.game.reload()
+                await super().on_state_changed(state)
+
+        if cycle == "close_completes_it":
+            gate = asyncio.Event()
+
+            class _A(Board):
+                async def on_state_changed(self, state):
+                    gate.set()
+                    await views["b"].reload()
+                    await super().on_state_changed(state)
+
+            class _B(Board):
+                async def on_state_changed(self, state):
+                    await gate.wait()
+                    await views["a"].exit()
+                    await super().on_state_changed(state)
+
+            # B subscribes first, so its render starts first.
+            views["b"] = await self._sent(_B, 2028)
+            views["a"] = await self._sent(_A, 2029)
+            done = views["a"]._torn_down
+        elif cycle == "reload_completes_it":
+            started, go = asyncio.Event(), asyncio.Event()
+
+            class _X(Board):
+                async def on_state_changed(self, state):
+                    started.set()
+                    await go.wait()
+                    await views["y"].reload()
+                    await super().on_state_changed(state)
+
+            class _Y(Board):
+                async def on_state_changed(self, state):
+                    await started.wait()
+                    # The reload comes once this close already waits.
+                    asyncio.get_running_loop().call_later(0.05, go.set)
+                    await views["x"].exit()
+                    await super().on_state_changed(state)
+
+            views["y"] = await self._sent(_Y, 2028)
+            views["x"] = await self._sent(_X, 2029)
+            done = views["x"]._torn_down
+        elif cycle == "child_reloads_parent":
+
+            class _Parent(Board):
+                async def on_state_changed(self, state):
+                    await self.exit_children(delete_message=False)
+
+            parent = await self._sent(_Parent, 2028)
+            child = await self._sent(_Child, 2029, game=parent, parent=parent)
+            done = child._torn_down
+        elif cycle == "acting_render_closes_child":
+
+            class _Acting(Board):
+                async def on_state_changed(self, state):
+                    await super().on_state_changed(state)
+                    await self.exit_children(delete_message=False)
+
+            dispatcher = await self._sent(_Acting, 2028)
+            child = await self._sent(_Child, 2029, game=dispatcher, parent=dispatcher)
+            done = child._torn_down
+        else:
+            started = []
+
+            class _X(Board):
+                async def on_state_changed(self, state):
+                    started.append(self)
+                    while len(started) < 2:
+                        await asyncio.sleep(0)
+                    await self.other.exit()
+
+            a = await self._sent(_X, 2028)
+            b = await self._sent(_X, 2029)
+            a.other, b.other = b, a
+            done = lambda: a._torn_down() and b._torn_down()  # noqa: E731
+
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+            await until(done, timeout=10)
+            took = loop.time() - began
+            await dispatcher.state_store._flush_notifications()
+
+        assert took < _loading._QUEUED_RENDER_WAIT_SECONDS
+        assert not [r for r in caplog.records if "went on without it" in r.getMessage()]
+
+    @pytest.mark.parametrize("left", ["queued", "rendering", "close_waiting"])
+    def test_a_close_in_a_new_loop_is_not_held_by_a_closed_one(self, left, monkeypatch):
+        """A notification queued, or a render running, when its loop closed
+        never finishes. A close of the view in a later loop waited out its
+        whole bound for it, or raised: an event a waiter had bound to the
+        closed loop, and on Python 3.10 a task of another loop."""
+        from cascadeui.views import _loading
+
+        monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 3.0)
+        Board = self._board()
+        hang = {}
+
+        class _Stuck(Board):
+            async def on_state_changed(self, state):
+                await hang["event"].wait()
+
+        held = {}
+
+        async def first():
+            dispatcher = await self._sent(RenderableLayoutView, 2030)
+            board = held["board"] = await self._sent(Board if left == "queued" else _Stuck, 2031)
+            hang["event"] = asyncio.Event()
+            await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
+            if left == "queued":
+                # The loop stops before the notification takes its first step.
+                asyncio.get_running_loop().stop()
+                await asyncio.Event().wait()
+            await until(lambda: board._render_task is not None, timeout=2)
+            if left == "close_waiting":
+                asyncio.get_running_loop().create_task(board.exit())
+                for _ in range(5):
+                    await asyncio.sleep(0)
+
+        loop = asyncio.new_event_loop()
+        try:
+            # The loop closes with its tasks pending, none of them cancelled.
+            if left == "queued":
+                with pytest.raises(RuntimeError, match="stopped before Future completed"):
+                    loop.run_until_complete(first())
+            else:
+                loop.run_until_complete(first())
+        finally:
+            # Tasks that never took a step hold coroutines Python warns about as
+            # never awaited, during the close or in whichever later test collects
+            # them; closing those coroutines leaves every task pending.
+            for task in asyncio.all_tasks(loop):
+                coro = task.get_coro()
+                if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+                    coro.close()
+            loop.close()
+        board = held["board"]
+        if left == "queued":
+            assert board.state_store._queued_notifications.get(board.id)
+
+        async def second():
+            # A reload anywhere wakes the closes still listed as waiting,
+            # the one the closed loop left among them.
+            other = await self._sent(RenderableLayoutView, 2032)
+            await other.reload()
+            began = asyncio.get_running_loop().time()
+            await asyncio.wait_for(board.exit(), 10)
+            return asyncio.get_running_loop().time() - began
+
+        assert asyncio.run(second()) < _loading._QUEUED_RENDER_WAIT_SECONDS
+        assert board._torn_down()
 
 
 class TestNavigationMessageState:
@@ -1515,6 +2093,487 @@ class TestNavigationOnLoad:
 class TestNavigationFastPath:
     """Push/pop edit + ack in one call via interaction.response.edit_message
     when the response slot is open; defer + edit_original_response otherwise."""
+
+    async def test_a_push_after_a_reply_edits_the_panel_not_the_reply(self):
+        """A click answered with a reply has that reply as its original
+        response, so the deferred edit put the destination on the reply and
+        the panel kept the source's controls, which no longer answered."""
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                await self.respond(interaction, "Opening...", ephemeral=True)
+                await self.push(Dest, interaction)
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+
+        await hub._scheduled_task(hub.children[1].children[0], click)
+
+        click.edit_original_response.assert_not_awaited()
+        panel.edit.assert_awaited_once()
+        assert isinstance(panel.edit.await_args.kwargs["view"], Dest)
+
+    async def test_a_push_whose_defer_is_refused_after_a_stall_lands(self):
+        """The one-request edit stalled while Discord applied it, so the defer
+        after it was refused as already answered and left the response type
+        unset. The edit then went through the channel, whose own one-request
+        attempt stalled as well, and the push rolled back from a destination
+        Discord was showing."""
+        never = asyncio.Event()
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            auto_defer_delay = 1.0
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                self.pushed = await self.push(Dest, interaction)
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        click = _make_interaction(message=hub._message)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+
+        async def stalls(*args, **kwargs):
+            await never.wait()
+
+        async def answered_already(*args, **kwargs):
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        click.response.edit_message.side_effect = stalls
+        click.response.defer.side_effect = answered_already
+        try:
+            await hub._scheduled_task(hub.children[1].children[0], click)
+        finally:
+            never.set()
+
+        click.edit_original_response.assert_awaited_once()
+        assert isinstance(click.edit_original_response.await_args.kwargs["view"], Dest)
+        assert hub.pushed._message is not None and not hub.pushed.is_finished()
+        assert hub.is_finished()
+
+    async def test_a_push_beside_a_reply_still_on_its_way_edits_the_panel(self):
+        """A callback that gathered respond() with push(): the reply answered
+        the click at Discord and had not come back, so the push's one-request
+        edit and its defer were both refused and the response type was still
+        unset. The push edited the original response, which was the reply, and
+        the panel kept the old screen's controls, which no longer answered."""
+        reply_back = asyncio.Event()
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                async def push_then_let_the_reply_return():
+                    try:
+                        await self.push(Dest, interaction)
+                    finally:
+                        reply_back.set()
+
+                await asyncio.gather(
+                    self.respond(interaction, "Opening...", ephemeral=True),
+                    push_then_let_the_reply_return(),
+                )
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+
+        async def answered_already(*args, **kwargs):
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        async def reply_on_its_way(*args, **kwargs):
+            # discord.py sets the response type once the request returns.
+            await reply_back.wait()
+            click.response.is_done.return_value = True
+            click.response.type = discord.InteractionResponseType.channel_message
+
+        click.response.send_message.side_effect = reply_on_its_way
+        click.response.edit_message.side_effect = answered_already
+        click.response.defer.side_effect = answered_already
+
+        await hub._scheduled_task(hub.children[1].children[0], click)
+
+        click.response.send_message.assert_awaited_once()
+        click.edit_original_response.assert_not_awaited()
+        panel.edit.assert_awaited_once()
+        assert isinstance(panel.edit.await_args.kwargs["view"], Dest)
+
+    async def test_a_push_beside_a_reply_lost_in_transport_edits_the_panel(self):
+        """A callback gathered respond() with push(). Discord showed the reply,
+        but the connection dropped before its answer, so the response type
+        stayed unset and the reply was no longer marked on its way: the push
+        edited the original response, which was the reply, and the panel kept
+        the old screen's controls."""
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                await asyncio.gather(
+                    self.respond(interaction, "Opening...", ephemeral=True),
+                    self.push(Dest, interaction),
+                )
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+
+        async def answered_already(*args, **kwargs):
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        click.response.send_message.side_effect = aiohttp.ServerDisconnectedError()
+        click.response.edit_message.side_effect = answered_already
+        click.response.defer.side_effect = answered_already
+
+        await hub._scheduled_task(hub.children[1].children[0], click)
+
+        click.response.send_message.assert_awaited_once()
+        click.edit_original_response.assert_not_awaited()
+        panel.edit.assert_awaited_once()
+        assert isinstance(panel.edit.await_args.kwargs["view"], Dest)
+
+    def test_a_reply_lost_in_transport_stays_marked_until_its_token_expires(self):
+        """The mark is what sends a navigation edit to the panel's own message;
+        a refusal from Discord says the reply did not land, and a token past
+        its life can edit nothing."""
+        import time
+
+        from cascadeui.utils import responses
+
+        lost, refused = _make_interaction(), _make_interaction()
+        with pytest.raises(aiohttp.ClientConnectionError):
+            with responses._replying(lost):
+                raise aiohttp.ClientConnectionError()
+        with pytest.raises(discord.HTTPException):
+            with responses._replying(refused):
+                raise discord.HTTPException(MagicMock(status=400, reason="Bad Request"), "no")
+        try:
+            assert responses._reply_on_its_way(lost)
+            assert not responses._reply_on_its_way(refused)
+            # Kept by id and expiry alone: no reference to the interaction.
+            assert lost not in responses._REPLIES_NEVER_BACK.values()
+            responses._REPLIES_NEVER_BACK[lost.id] = time.monotonic() - 1
+            assert not responses._reply_on_its_way(lost)
+        finally:
+            responses._REPLIES_NEVER_BACK.pop(lost.id, None)
+
+    async def test_a_push_beside_a_reply_cut_off_by_a_cancel_edits_the_panel(self):
+        """The callback did not wait long for its notice (asyncio.wait_for), so
+        a cancel cut the reply off after Discord had shown it. The reply was
+        not marked, the push edited the original response, which was the
+        reply, and the panel kept the old screen's controls."""
+        cut = asyncio.Event()
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                async def notice():
+                    try:
+                        await asyncio.wait_for(
+                            self.respond(interaction, "Opening...", ephemeral=True), 0.05
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    finally:
+                        cut.set()
+
+                await asyncio.gather(notice(), self.push(Dest, interaction))
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+
+        async def answered_already(*args, **kwargs):
+            # Discord applied the reply, so the push's requests are refused,
+            # and they come back once the reply was cut off.
+            await cut.wait()
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        async def reply_slow_to_answer(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        click.response.send_message.side_effect = reply_slow_to_answer
+        click.response.edit_message.side_effect = answered_already
+        click.response.defer.side_effect = answered_already
+
+        await asyncio.wait_for(hub._scheduled_task(hub.children[1].children[0], click), timeout=5)
+
+        click.edit_original_response.assert_not_awaited()
+        panel.edit.assert_awaited_once()
+        assert isinstance(panel.edit.await_args.kwargs["view"], Dest)
+
+    async def test_a_push_that_stalled_beside_a_reply_on_its_way_edits_the_panel(self):
+        """The push's one-request edit stalled while a reply the callback
+        gathered was on its way, and its defer was refused. Either could have
+        answered first; the edit went to the original response, which was the
+        reply when the reply won, so the reply showed the destination and the
+        panel kept the old screen's controls."""
+        never, reply_back = asyncio.Event(), asyncio.Event()
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            auto_defer_delay = 1.0
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                async def push_then_let_the_reply_return():
+                    try:
+                        await self.push(Dest, interaction)
+                    finally:
+                        reply_back.set()
+
+                await asyncio.gather(
+                    self.respond(interaction, "Opening...", ephemeral=True),
+                    push_then_let_the_reply_return(),
+                )
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+        edits = []
+
+        async def answered_already(*args, **kwargs):
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        async def first_stalls(*args, **kwargs):
+            edits.append(kwargs)
+            if len(edits) == 1:
+                await never.wait()
+            await answered_already()
+
+        async def reply_on_its_way(*args, **kwargs):
+            await reply_back.wait()
+            click.response.is_done.return_value = True
+            click.response.type = discord.InteractionResponseType.channel_message
+
+        click.response.send_message.side_effect = reply_on_its_way
+        click.response.edit_message.side_effect = first_stalls
+        click.response.defer.side_effect = answered_already
+        try:
+            await hub._scheduled_task(hub.children[1].children[0], click)
+        finally:
+            never.set()
+
+        click.edit_original_response.assert_not_awaited()
+        panel.edit.assert_awaited_once()
+        assert isinstance(panel.edit.await_args.kwargs["view"], Dest)
+
+    async def test_a_push_beside_a_view_sent_as_the_reply_edits_the_panel(self):
+        """The same with a view sent as the reply: its post had answered the
+        click at Discord and not come back when the push's edit went out."""
+        reply_back = asyncio.Event()
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Note(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                async def push_then_let_the_reply_return():
+                    try:
+                        await self.push(Dest, interaction)
+                    finally:
+                        reply_back.set()
+
+                await asyncio.gather(
+                    Note(interaction=interaction).send(ephemeral=True),
+                    push_then_let_the_reply_return(),
+                )
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+
+        async def answered_already(*args, **kwargs):
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        async def reply_on_its_way(*args, **kwargs):
+            await reply_back.wait()
+            click.response.is_done.return_value = True
+            click.response.type = discord.InteractionResponseType.channel_message
+
+        click.response.send_message.side_effect = reply_on_its_way
+        click.response.edit_message.side_effect = answered_already
+        click.response.defer.side_effect = answered_already
+
+        await hub._scheduled_task(hub.children[1].children[0], click)
+
+        click.response.send_message.assert_awaited_once()
+        click.edit_original_response.assert_not_awaited()
+        panel.edit.assert_awaited_once()
+        assert isinstance(panel.edit.await_args.kwargs["view"], Dest)
+
+    async def test_a_push_beside_the_timers_defer_on_its_way_edits_the_original_response(self):
+        """The click timer's defer answered the click at Discord and had not
+        come back, so the push's one-request edit and its own defer were both
+        refused with the response type unset. With no reply of the library's
+        on its way the original response is the clicked message, so the edit
+        goes there on the click's token instead of spending a channel edit."""
+
+        class Dest(RenderableLayoutView):
+            pass
+
+        class Hub(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(
+                    ActionRow(StatefulButton(custom_id="go", label="Go", callback=self.go))
+                )
+
+            async def go(self, interaction):
+                await self.push(Dest, interaction)
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        panel = hub._message
+        click = _make_interaction(message=panel)
+        click.data = {"component_type": 2, "custom_id": "go"}
+        click.edit_original_response = AsyncMock()
+        panel.edit.reset_mock()
+
+        async def answered_already(*args, **kwargs):
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 40060, "message": "Interaction has already been acknowledged."},
+            )
+
+        click.response.edit_message.side_effect = answered_already
+        click.response.defer.side_effect = answered_already
+
+        await hub._scheduled_task(hub.children[1].children[0], click)
+
+        click.edit_original_response.assert_awaited_once()
+        assert isinstance(click.edit_original_response.await_args.kwargs["view"], Dest)
+        panel.edit.assert_not_awaited()
+
+    async def test_a_push_on_an_ephemeral_past_its_token_rolls_back(self):
+        """A push with no interaction on an ephemeral panel whose token had
+        expired: the edit was refused with a 401, which a repaint reads as no
+        message left, and the push committed. The message still showed the
+        source, which was torn down, so every control on it was dead."""
+
+        class Dest(RenderableLayoutView):
+            auto_refresh_ephemeral = False
+
+        class Hub(RenderableLayoutView):
+            auto_refresh_ephemeral = False
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send(ephemeral=True)
+        assert hub._ephemeral
+        panel = MagicMock(id=4242, channel=MagicMock(id=2))
+        panel.edit = AsyncMock(
+            side_effect=discord.HTTPException(
+                MagicMock(status=401, reason="Unauthorized"),
+                {"code": 50027, "message": "Invalid Webhook Token"},
+            )
+        )
+        hub._message = panel
+
+        dest = await hub.push(Dest)
+
+        panel.edit.assert_awaited()
+        assert dest._discarded
+        assert not hub.is_finished()
+        assert hub._message is panel
 
     async def test_push_uses_edit_message_when_slot_open(self):
         class _Root(StatefulView):
@@ -1939,10 +2998,9 @@ class TestNavigationEditFailureContainment:
 
         root = _Root(interaction=_make_interaction(user_id=1, guild_id=100))
         await root.send()
-        # The reused message also rejects edits (the channel-endpoint fallback).
-        root._message.edit = AsyncMock(side_effect=self._dead_ack())
-
         sub = await root.push(_Sub)
+        # The reused message also rejects edits (the channel-endpoint fallback).
+        sub._message.edit = AsyncMock(side_effect=self._dead_ack())
 
         nav = _make_interaction(user_id=1, guild_id=100, is_done=False)
         nav.response.edit_message = AsyncMock(side_effect=self._dead_ack())
@@ -1997,6 +3055,221 @@ class TestNavigationEditFailureContainment:
         sub = await root.push(_Sub, interaction=confirm)
         assert sub is not None
         dashboard.edit.assert_awaited()  # the view's own message edit was attempted
+
+    @staticmethod
+    async def _root_refusing_the_destination(sub_class):
+        """A sent root whose message refuses any edit carrying ``sub_class`` for its body."""
+
+        class _Root(StatefulView):
+            pass
+
+        root = _Root(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        refused = []
+
+        async def channel_edit(**kwargs):
+            if isinstance(kwargs.get("view"), sub_class):
+                refused.append(kwargs)
+                raise form_body_refusal()
+
+        root._message.edit = AsyncMock(side_effect=channel_edit)
+        return root, refused
+
+    @staticmethod
+    def _rolled_back(root):
+        """The source took the message back: live, not away, and on the panel."""
+        return (
+            root.current_view is root
+            and not root.is_finished()
+            and not root._away_for_navigation
+            and root._navigation_settled.is_set()
+        )
+
+    async def test_a_push_refused_for_its_body_raises_after_one_edit(self):
+        """A 50035 names the request's body, which the deferred and channel
+        edits would carry too: the push rolls back after the first refusal,
+        instead of two more requests, and raises Discord's error once the
+        source is live again, as refresh() raises it."""
+
+        class _Sub(StatefulView):
+            pass
+
+        root, refused = await self._root_refusing_the_destination(_Sub)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=False)
+        nav.response.edit_message = AsyncMock(side_effect=form_body_refusal())
+        nav.edit_original_response = AsyncMock(side_effect=form_body_refusal())
+
+        with pytest.raises(discord.HTTPException, match="Invalid Form Body") as raised:
+            await root.push(_Sub, interaction=nav)
+
+        assert raised.value.code == 50035
+        nav.response.edit_message.assert_awaited_once()
+        nav.edit_original_response.assert_not_called()
+        assert refused == []
+        assert self._rolled_back(root)
+
+    async def test_a_deferred_navigation_edit_refused_for_its_body_skips_the_channel(self):
+        """The same refusal on the edit of the original response, after the
+        click was deferred, rolls back without the channel attempt and raises."""
+
+        class _Sub(StatefulView):
+            pass
+
+        root, refused = await self._root_refusing_the_destination(_Sub)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        nav.edit_original_response = AsyncMock(side_effect=form_body_refusal())
+
+        with pytest.raises(discord.HTTPException, match="Invalid Form Body"):
+            await root.push(_Sub, interaction=nav)
+
+        nav.edit_original_response.assert_awaited_once()
+        assert refused == []
+        assert self._rolled_back(root)
+
+    async def test_a_channel_edit_refused_for_its_body_after_the_deferred_edit_failed_raises(self):
+        """The deferred edit failed for another reason (an expired token), so
+        the channel endpoint was tried, and Discord refused its body."""
+
+        class _Sub(StatefulView):
+            pass
+
+        root, refused = await self._root_refusing_the_destination(_Sub)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        nav.edit_original_response = AsyncMock(side_effect=self._http_error(401))
+
+        with pytest.raises(discord.HTTPException, match="Invalid Form Body"):
+            await root.push(_Sub, interaction=nav)
+
+        nav.edit_original_response.assert_awaited_once()
+        assert len(refused) == 1
+        assert self._rolled_back(root)
+
+    async def test_a_push_from_another_message_refused_for_its_body_raises(self):
+        """A click on another message (a confirmation prompt) edits the panel
+        through the channel, and Discord refused that edit's body."""
+
+        class _Sub(StatefulView):
+            pass
+
+        root, refused = await self._root_refusing_the_destination(_Sub)
+        prompt = MagicMock(id=root._message.id + 1)
+        nav = _make_interaction(user_id=1, guild_id=100, message=prompt)
+
+        with pytest.raises(discord.HTTPException, match="Invalid Form Body"):
+            await root.push(_Sub, interaction=nav)
+
+        assert len(refused) == 1
+        nav.response.edit_message.assert_not_called()
+        assert self._rolled_back(root)
+
+    async def test_each_refused_push_raises_its_own_refusal(self):
+        """A push queued behind a refused one runs, and is refused too, while
+        the first push is still removing its destination. Each push raises
+        the refusal of its own edit."""
+
+        class _Sub(StatefulView):
+            pass
+
+        class _Next(StatefulView):
+            pass
+
+        store = get_store()
+        root, _ = await self._root_refusing_the_destination(_Sub)
+        first_refusal, second_refusal = form_body_refusal(), form_body_refusal()
+        gate, held, queued = asyncio.Event(), [], []
+        first = _make_interaction(user_id=1, guild_id=100, is_done=False)
+
+        async def refuse(**kwargs):
+            await gate.wait()
+            raise first_refusal
+
+        first.response.edit_message = AsyncMock(side_effect=refuse)
+        second = _make_interaction(user_id=1, guild_id=100, is_done=False)
+        second.response.edit_message = AsyncMock(side_effect=second_refusal)
+
+        async def hold_the_settle(action, state):
+            # The first removal is the first push's destination: it waits
+            # until the queued push has run to its end.
+            if not held:
+                held.append(True)
+                await until(lambda: queued[0].done())
+
+        store.on("view_destroyed", hold_the_settle)
+        try:
+            pushing = asyncio.create_task(root.push(_Sub, interaction=first))
+            await until(lambda: root._away_for_navigation)
+            queued.append(asyncio.create_task(root.push(_Next, interaction=second)))
+            await asyncio.sleep(0)
+            gate.set()
+
+            with pytest.raises(discord.HTTPException) as raised_first:
+                await pushing
+            with pytest.raises(discord.HTTPException) as raised_second:
+                await queued[0]
+        finally:
+            store.off("view_destroyed", hold_the_settle)
+
+        assert held == [True]
+        assert raised_first.value is first_refusal
+        assert raised_second.value is second_refusal
+        assert self._rolled_back(root)
+
+    async def test_a_push_refused_for_another_reason_still_returns(self, caplog):
+        """Only a refused body raises. Another failure on the last route rolls
+        back with a warning and returns the discarded view, as before."""
+
+        class _Sub(StatefulView):
+            pass
+
+        class _Root(StatefulView):
+            pass
+
+        root = _Root(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        root._message.edit = AsyncMock(side_effect=self._http_error(403))
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        nav.edit_original_response = AsyncMock(side_effect=self._http_error(401))
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            sub = await root.push(_Sub, interaction=nav)
+
+        assert isinstance(sub, _Sub) and sub.is_finished()
+        assert self._rolled_back(root)
+        assert any("rolling back to source" in r.getMessage() for r in caplog.records)
+
+    async def test_a_click_whose_push_is_refused_for_its_body_gets_on_errors_answer(self):
+        """The click's callback raises Discord's refusal, so on_error() runs
+        and the person who clicked sees the error reply, as for a click whose
+        own render Discord refused, instead of a click that did nothing."""
+        errors = []
+
+        class _Sub(StatefulView):
+            pass
+
+        class _Hub(StatefulView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="Open", callback=self.open, custom_id="open"))
+
+            async def open(self, interaction):
+                await self.push(_Sub, interaction)
+
+            async def on_error(self, interaction, error, item):
+                errors.append(error)
+                await super().on_error(interaction, error, item)
+
+        hub = _Hub(interaction=_make_interaction(user_id=1, guild_id=100))
+        await hub.send()
+        click = _make_interaction(user_id=1, guild_id=100, message=hub._message)
+        click.response.edit_message = AsyncMock(side_effect=form_body_refusal())
+
+        await hub._scheduled_task(hub.children[0], click)
+
+        assert [getattr(e, "code", None) for e in errors] == [50035]
+        assert self._rolled_back(hub)
+        click.response.send_message.assert_awaited_once()
+        reply = click.response.send_message.await_args.kwargs
+        assert reply["embed"].description == hub.error_message and reply["ephemeral"] is True
 
     async def test_deferred_token_expiry_fallback_is_contained(self):
         """Deferred path: edit_original_response 401s (token expired), the
@@ -2166,8 +3439,8 @@ class TestNavigationUndoTransfer:
             "VIEW_UPDATED",
             ActionCreators.view_updated(
                 root.id,
-                undo_stack=[{"application_slots": {}, "shared_data": {}}],
-                redo_stack=[{"application_slots": {}, "shared_data": {}}],
+                undo_stack=[{"application_slots": {}}],
+                redo_stack=[{"application_slots": {}}],
             ),
         )
 
@@ -2191,9 +3464,7 @@ class TestNavigationUndoTransfer:
         store = get_store()
         await store.dispatch(
             "VIEW_UPDATED",
-            ActionCreators.view_updated(
-                root.id, undo_stack=[{"application_slots": {}, "shared_data": {}}]
-            ),
+            ActionCreators.view_updated(root.id, undo_stack=[{"application_slots": {}}]),
         )
 
         child = await root.push(_Sub)
@@ -2555,6 +3826,108 @@ class TestNavigationInstanceForm:
 
         assert replaced.interaction is nav
 
+    async def test_an_owner_given_to_the_instance_is_kept(self):
+        """The instance path copied the source's owner over one the caller
+        named, while the class path kept a user_id= argument."""
+        root = RenderableLayoutView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        child = RenderableLayoutView(interaction=_make_interaction(user_id=1), user_id=7)
+
+        pushed = await root.push(child)
+
+        assert pushed.user_id == 7
+        assert pushed.session_id == root.session_id
+
+    async def test_a_guild_given_to_the_instance_is_kept(self):
+        root = RenderableLayoutView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        child = RenderableLayoutView(interaction=_make_interaction(user_id=1), guild_id=300)
+
+        pushed = await root.push(child)
+
+        assert pushed.guild_id == 300
+
+    async def test_an_instance_built_from_a_click_takes_the_source_owner(self):
+        root = RenderableLayoutView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        child = RenderableLayoutView(interaction=_make_interaction(user_id=9, guild_id=100))
+
+        pushed = await root.push(child)
+
+        assert pushed.user_id == 1
+
+
+def _posted_to_a_channel():
+    """A channel to post a view with no owner to, and the message it posts."""
+    message = MagicMock(spec=discord.Message)
+    message.id = 4242
+    message.edit = AsyncMock(return_value=message)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 77
+    channel.guild = MagicMock(id=200)
+    channel.send = AsyncMock(return_value=message)
+    message.channel = channel
+    return channel, message
+
+
+class TestAChainWithNoOwner:
+    """A panel posted to a channel has no owner, and the screens it pushes
+    have none either: who may click each follows its class, as on the panel.
+    """
+
+    async def test_a_click_does_not_make_the_pushed_screen_the_clickers(self):
+        """The pushed screen took the clicker as its owner, so the default
+        owner_only refused everyone else on a public message, and Back gave
+        the panel itself to the clicker."""
+        channel, _ = _posted_to_a_channel()
+        board = RenderableLayoutView(context=channel)
+        await board.send()
+
+        screen = await board.push(
+            RenderableLayoutView, _make_interaction(user_id=555, message=board.message)
+        )
+
+        assert screen.user_id is None
+        assert screen.session_id == board.session_id
+        assert await screen.interaction_check(_make_interaction(user_id=666)) is True
+        back = await screen.pop(_make_interaction(user_id=666, message=screen.message))
+        assert back.user_id is None
+        assert back.session_id == board.session_id
+
+    async def test_a_screen_pushed_from_code_comes_back(self):
+        """With no session, pop() returned None and Back did nothing."""
+        channel, _ = _posted_to_a_channel()
+        board = RenderableLayoutView(context=channel)
+        await board.send()
+        screen = await board.push(RenderableLayoutView)
+
+        back = await screen.pop(_make_interaction(user_id=555, message=screen.message))
+
+        assert back is not None
+        assert screen.is_finished()
+
+    async def test_an_instance_pushed_by_a_click_comes_back(self):
+        channel, _ = _posted_to_a_channel()
+        board = RenderableLayoutView(context=channel)
+        await board.send()
+        click = _make_interaction(user_id=555, message=board.message)
+        screen = await board.push(RenderableLayoutView(interaction=click), click)
+
+        back = await screen.pop(_make_interaction(user_id=555, message=screen.message))
+
+        assert screen.user_id is None
+        assert back is not None
+
+    async def test_a_screen_about_the_clicker_names_them(self):
+        channel, _ = _posted_to_a_channel()
+        board = RenderableLayoutView(context=channel)
+        await board.send()
+        click = _make_interaction(user_id=555, message=board.message)
+
+        screen = await board.push(RenderableLayoutView, click, user_id=click.user.id)
+
+        assert screen.user_id == 555
+
 
 class TestPatternNavigationState:
     """Every stateful pattern carries its cursor across a pop.
@@ -2626,7 +3999,7 @@ class TestPatternNavigationState:
         sub = await self._child()
 
         async def builder():
-            return {}
+            return None
 
         view = TabView(
             tabs={"Overview": builder, "Stats": builder, "Config": builder},
@@ -2655,7 +4028,7 @@ class TestPatternNavigationState:
         sub = await self._child()
 
         async def builder():
-            return {}
+            return None
 
         steps = [{"name": f"s{i}", "builder": builder} for i in range(4)]
         view = WizardView(steps=steps, interaction=_make_interaction(user_id=1, guild_id=100))
@@ -2678,7 +4051,7 @@ class TestPatternNavigationState:
         sub = await self._child()
 
         async def builder():
-            return {}
+            return None
 
         steps = [
             {"name": "s0", "builder": builder},
@@ -2844,6 +4217,90 @@ class TestNavigationDefaultRebuild:
         shipped = interaction.response.edit_message.await_args.kwargs
         assert "embed" in shipped, "the pop edit shipped no embed"
         assert shipped["embed"].title == "PARENT"
+
+    @pytest.mark.parametrize("move", ["push", "pop"])
+    async def test_a_v1_destination_with_no_nav_rebuild_ships_its_build_ui_embed(self, move):
+        """The edit named no embed, so the message kept the previous screen's
+        under the destination's buttons, while the destination's own first
+        send and every state render used the dict build_ui() returns."""
+
+        class _Parent(StatefulView):
+            def build_ui(self):
+                return {"embed": discord.Embed(title="PARENT")}
+
+        class _Child(StatefulView):
+            def build_ui(self):
+                return {"embed": discord.Embed(title="CHILD")}
+
+        root = _Parent(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        if move == "push":
+            interaction = self._nav_interaction(root._message.id)
+            await root.push(_Child, interaction=interaction)
+        else:
+            child = await root.push(_Child)
+            interaction = self._nav_interaction(child._message.id)
+            await child.pop(interaction=interaction)
+
+        shipped = interaction.response.edit_message.await_args.kwargs
+        assert shipped["embed"].title == ("CHILD" if move == "push" else "PARENT")
+
+    async def test_nav_rebuild_wins_over_build_ui(self):
+        class _Child(StatefulView):
+            nav_rebuild = staticmethod(lambda v: {"embed": discord.Embed(title="NAV")})
+
+            def build_ui(self):
+                return {"embed": discord.Embed(title="BUILD")}
+
+        root = StatefulView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        interaction = self._nav_interaction(root._message.id)
+        await root.push(_Child, interaction=interaction)
+
+        assert interaction.response.edit_message.await_args.kwargs["embed"].title == "NAV"
+
+    async def test_a_v2_destinations_build_ui_is_no_rebuild(self):
+        """Every V2 view has a build_ui(); its tree is the content, so the
+        navigation does not run it again for edit keywords."""
+
+        class _Sub(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(ActionRow(StatefulButton(label="Sub", custom_id="s")))
+                return {"content": "from build_ui"}
+
+        class _Root(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(ActionRow(StatefulButton(label="Root", custom_id="r")))
+
+        root = _Root(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        sub = _Sub(interaction=_make_interaction(user_id=1, guild_id=100))
+        sub.build_ui()
+        interaction = self._nav_interaction(root._message.id)
+        await root.push(sub, interaction=interaction)
+
+        assert "content" not in interaction.response.edit_message.await_args.kwargs
+
+    async def test_a_build_ui_that_loads_is_named_in_the_refusal(self):
+        """The destination's build_ui() runs inside the navigation's reload
+        turn, so a load() there is refused; the message named only on_load()
+        and the rebuild hooks."""
+
+        class _Child(StatefulView):
+            async def build_ui(self):
+                await self.load()
+                return {"embed": discord.Embed(title="CHILD")}
+
+        root = StatefulView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        interaction = self._nav_interaction(root._message.id)
+
+        with pytest.raises(
+            RuntimeError, match=r"or the build_ui\(\) a V1 view with no nav_rebuild"
+        ):
+            await root.push(_Child, interaction=interaction)
 
     async def test_explicit_rebuild_wins_over_the_default(self):
         """The caller's rebuild is not overridden by the destination's."""
@@ -3906,6 +5363,82 @@ class TestSourceAcrossNavigation:
 
         assert shipped[-1:] == ["s"], f"the deferred state change never rendered: {shipped}"
 
+    async def test_a_redraw_with_nothing_left_to_send_leaves_the_message_to_a_deferred_render(
+        self,
+    ):
+        """A push stalled, and the embed asked of the source during it landed
+        first. A state change was deferred behind a load() while the redraw's
+        nav_rebuild ran. The hook's embed was older than the one on the
+        message, so the redraw had nothing left to send, yet it still edited
+        the message with the hook's tree one edit before the deferred render
+        replaced it."""
+        from cascadeui import RenderOutcome
+
+        loading, gate = asyncio.Event(), asyncio.Event()
+        in_hook, hook_gate, load_gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        sub = self._loading_destination(StatefulView, loading, gate)
+
+        async def rebuild(view):
+            view.children[0].label = "hook"
+            in_hook.set()
+            await hook_gate.wait()
+            return {"embed": discord.Embed(title="NR")}
+
+        class _Source(StatefulView):
+            nav_rebuild = staticmethod(rebuild)
+            label = "start"
+            gate_load = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="start", custom_id="go"))
+
+            async def on_load(self):
+                if self.gate_load:
+                    await load_gate.wait()
+
+            def build_ui(self):
+                self.children[0].label = self.label
+
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+        shipped = []
+
+        async def edit(**kwargs):
+            view = kwargs.get("view")
+            if isinstance(view, sub):
+                raise asyncio.TimeoutError()
+            embed = kwargs.get("embed")
+            shipped.append((embed.title if embed else None, view.children[0].label))
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        source = _Source(context=self._by_context(message))
+        await source.send(embed=discord.Embed(title="S0"))
+        try:
+            push = asyncio.create_task(source.push(sub))
+            await asyncio.wait_for(loading.wait(), 2)
+            assert await source.refresh(embed=discord.Embed(title="X")) is RenderOutcome.DEFERRED
+            gate.set()
+            await asyncio.wait_for(in_hook.wait(), 2)
+            source.gate_load = True
+            loading_task = asyncio.create_task(source.load())
+            await until(lambda: source._reload_task is loading_task, timeout=2)
+            source.label = "state"
+            await source._render_from_state()
+            assert source._deferred_origin, "the state render was not deferred"
+            hook_gate.set()
+            await asyncio.wait_for(push, 5)
+            await until(lambda: not source._deliveries, timeout=2)
+            load_gate.set()
+            await asyncio.wait_for(loading_task, 5)
+            await source.task_manager.wait_tasks(source.id)
+        finally:
+            gate.set()
+            hook_gate.set()
+            load_gate.set()
+
+        assert shipped == [("X", "start"), (None, "state")], shipped
+
     async def test_content_asked_of_a_source_during_a_stalled_push_lands_with_the_redraw(self):
         """With a push's outcome unknown, the rollback redraws the source. A
         refresh with keywords made while the push was in flight was not part
@@ -4056,13 +5589,195 @@ class TestSourceAcrossNavigation:
         assert not source.is_finished()
         assert shipped[-1:] == ["_Quiet"], f"the discarded view stayed on the message: {shipped}"
 
-    async def test_a_close_during_the_redraw_runs_the_rebuild_hook_once(self):
+    @staticmethod
+    async def _stalled_push(source, destination, *, between=None, **push_kwargs):
+        """Push ``destination`` from ``source`` with an edit that times out, so the outcome is unknown.
+
+        ``between`` runs while the source is away. Returns the source's edits
+        made after the push began, as (embed title, button labels).
+        """
+        shipped = []
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            labels = [
+                b.label for b in kwargs["view"].walk_children() if isinstance(b, discord.ui.Button)
+            ]
+            shipped.append((embed.title if embed else None, labels))
+            return source._message
+
+        source._message.edit = AsyncMock(side_effect=edit)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        gate = asyncio.Event()
+
+        async def deferred_edit(**kwargs):
+            # The destination may reach the screen; the reply never comes back.
+            await gate.wait()
+            raise asyncio.TimeoutError()
+
+        nav.edit_original_response = AsyncMock(side_effect=deferred_edit)
+        push = asyncio.create_task(source.push(destination, interaction=nav, **push_kwargs))
+        await until(lambda: source._away_for_navigation, timeout=2)
+        if between is not None:
+            await between()
+        gate.set()
+        await push
+        return shipped
+
+    @staticmethod
+    def _v1_source(**attributes):
+        class _Source(StatefulView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(StatefulButton(label="SOURCE", custom_id="src"))
+
+            def build_ui(self):
+                return {"embed": discord.Embed(title="SOURCE")}
+
+            async def on_state_changed(self, state):
+                # Nothing this panel shows changed.
+                return
+
+        return type("_Source", (_Source,), dict(attributes))
+
+    class _V1Sub(StatefulView):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.add_item(StatefulButton(label="SUB", custom_id="sub"))
+
+    async def test_a_v1_redraw_after_a_quiet_missed_render_puts_the_source_back(self):
+        """The missed render ran as an ordinary state render, which the
+        override left unsent, and the redraw took it for its own, so the
+        discarded view stayed on the message."""
+        source = self._v1_source()(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send(embed=discord.Embed(title="SOURCE"))
+
+        shipped = await self._stalled_push(source, self._V1Sub, between=source._render_from_state)
+        await source.task_manager.wait_tasks(source.id)
+
+        assert shipped[-1:] == [("SOURCE", ["SOURCE"])], shipped
+
+    async def test_a_v1_rollback_whose_state_render_sends_nothing_restores_the_build_ui_embed(
+        self,
+    ):
+        """The live redraw sent the buttons alone, so the discarded view's
+        embed stayed above them, while a close coming first restored the
+        embed build_ui() names."""
+        source = self._v1_source()(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send(embed=discord.Embed(title="SOURCE"))
+
+        shipped = await self._stalled_push(
+            source, self._V1Sub, rebuild=lambda v: {"embed": discord.Embed(title="SUB")}
+        )
+        await source.task_manager.wait_tasks(source.id)
+
+        assert shipped[-1:] == [("SOURCE", ["SOURCE"])], shipped
+
+    async def test_a_redraw_left_to_a_load_reaches_a_source_whose_state_render_sends_nothing(self):
+        """The redraw left the tree to the state render deferred behind the
+        load, which the override left unsent, so the discarded view stayed
+        on the message."""
+
+        class _Source(RenderableLayoutView):
+            def __init__(self, **kwargs):
+                self.gate = None
+                super().__init__(**kwargs)
+                self.add_item(ActionRow(StatefulButton(label="SOURCE", custom_id="src")))
+
+            async def on_load(self):
+                if self.gate is not None:
+                    await self.gate.wait()
+
+            async def on_state_changed(self, state):
+                return
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send()
+        load = None
+
+        async def away():
+            nonlocal load
+            await source._render_from_state()
+            source.gate = asyncio.Event()
+            load = asyncio.create_task(source.load())
+            await until(lambda: source._reload_task is not None, timeout=2)
+
+        shipped = await self._stalled_push(source, RenderableLayoutView, between=away)
+        assert shipped == [], "the source shipped while its load was building"
+        source.gate.set()
+        await load
+        await until(lambda: shipped, timeout=2)
+
+        assert shipped[-1] == (None, ["SOURCE"]), shipped
+
+    async def test_a_redraw_held_behind_a_load_is_not_held_by_the_cooldown(self):
+        """Held for the load's release, the redraw lost its cooldown waiver,
+        waited out the window, and then ran as a state render the override
+        left unsent."""
+        import time
+
+        class _Source(RenderableLayoutView):
+            refresh_cooldown_ms = 60000
+
+            def __init__(self, **kwargs):
+                self.gate = None
+                super().__init__(**kwargs)
+                self.add_item(ActionRow(StatefulButton(label="SOURCE", custom_id="src")))
+
+            async def on_load(self):
+                if self.gate is not None:
+                    await self.gate.wait()
+
+            async def on_state_changed(self, state):
+                return
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send()
+        source._cooldown_not_before = time.monotonic() + 60
+        load = None
+
+        async def away():
+            nonlocal load
+            source.gate = asyncio.Event()
+            load = asyncio.create_task(source.load())
+            await until(lambda: source._reload_task is not None, timeout=2)
+
+        shipped = await self._stalled_push(source, RenderableLayoutView, between=away)
+        source.gate.set()
+        await load
+        await until(lambda: shipped, timeout=2)
+
+        assert shipped[-1] == (None, ["SOURCE"]), shipped
+
+    @staticmethod
+    async def _close_during_render(source, render_gate, waits, monkeypatch):
+        """exit() while the source's state render is held at render_gate.
+
+        By default the close waits for that render, which stands for a state
+        change dispatched before it. With waits False the wait gives up at
+        once, so the close runs while the render is still going."""
+        from cascadeui.views import _loading
+
+        if not waits:
+            monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 0.05)
+            assert await asyncio.wait_for(source.exit(delete_message=False), 5) is True
+            render_gate.set()
+            return
+        closing = asyncio.ensure_future(source.exit(delete_message=False))
+        await asyncio.sleep(0.05)
+        assert not closing.done(), "the close did not wait for the render"
+        render_gate.set()
+        assert await asyncio.wait_for(closing, 5) is True
+
+    @pytest.mark.parametrize("waits", [True, False], ids=["close_waits", "wait_gives_up"])
+    async def test_a_close_during_the_redraw_runs_the_rebuild_hook_once(self, waits, monkeypatch):
         """A push stalled, and an exit() began while the rollback's redraw
         replayed a render the source missed. The close's freeze carries what
         nav_rebuild names; the redraw, left running by the close, ran the hook
         again, or had already taken the request and left the freeze without
         the content. An embed asked for during the push ends on the message,
-        since the redraw stands for the screen from before it."""
+        since the redraw stands for the screen from before it. The close
+        waits for that render; once the wait gives up, it runs beside it."""
         from cascadeui import RenderOutcome
 
         loading, gate = asyncio.Event(), asyncio.Event()
@@ -4106,8 +5821,7 @@ class TestSourceAcrossNavigation:
             gate.set()
             await push
             await asyncio.wait_for(rendering.wait(), 2)
-            assert await asyncio.wait_for(source.exit(delete_message=False), 5) is True
-            render_gate.set()
+            await self._close_during_render(source, render_gate, waits, monkeypatch)
             await source.task_manager.wait_tasks(source.id)
         finally:
             gate.set()
@@ -4117,11 +5831,16 @@ class TestSourceAcrossNavigation:
         assert len(rebuilds) == 1, f"nav_rebuild ran {len(rebuilds)} times"
         assert [t for t in shipped if t][-1:] == ["X"], shipped
 
-    async def test_content_asked_during_a_stalled_push_survives_a_close_during_the_redraw(self):
+    @pytest.mark.parametrize("waits", [True, False], ids=["close_waits", "wait_gives_up"])
+    async def test_content_asked_during_a_stalled_push_survives_a_close_during_the_redraw(
+        self, waits, monkeypatch
+    ):
         """A push stalled, the rollback's redraw replayed a render the source
         missed, and an exit() began while that render ran. The close cancelled
         the redraw, which had already taken the embed asked of the source
-        during the push, so the embed never reached the frozen message."""
+        during the push, so the embed never reached the frozen message. The
+        close waits for that render; once the wait gives up, it runs beside
+        it."""
         from cascadeui import RenderOutcome
 
         loading, gate = asyncio.Event(), asyncio.Event()
@@ -4159,8 +5878,7 @@ class TestSourceAcrossNavigation:
             gate.set()
             await push
             await asyncio.wait_for(rendering.wait(), 2)
-            assert await asyncio.wait_for(source.exit(delete_message=False), 5) is True
-            render_gate.set()
+            await self._close_during_render(source, render_gate, waits, monkeypatch)
             await source.task_manager.wait_tasks(source.id)
         finally:
             gate.set()
@@ -4456,7 +6174,7 @@ class TestSourceAcrossNavigation:
     @pytest.mark.parametrize("asked", ["before", "during"])
     @pytest.mark.parametrize("freeze_fails", [False, True], ids=["landed", "failed"])
     async def test_a_state_render_finishing_after_a_freeze_ends_by_when_it_was_asked(
-        self, freeze_fails, asked
+        self, freeze_fails, asked, monkeypatch
     ):
         """A push stalled, so the source owed a redraw, and a state render
         reached it while it was away. An exit landed while the redraw's state
@@ -4466,6 +6184,8 @@ class TestSourceAcrossNavigation:
         and one asked for during the push ships over it. When the freeze edit
         fails, the redraw never reached the message, and the state render
         ships either way."""
+        from cascadeui.views import _loading
+
         loading, gate = asyncio.Event(), asyncio.Event()
         in_state, state_gate = asyncio.Event(), asyncio.Event()
         in_load, load_gate = asyncio.Event(), asyncio.Event()
@@ -4549,6 +6269,8 @@ class TestSourceAcrossNavigation:
             source.gate_state = True
             gate.set()
             await asyncio.wait_for(in_state.wait(), 2)
+            # The exit lands mid-render, so its wait for that render gives up at once.
+            monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 0.05)
             await source.exit()
             state_gate.set()
             await push
@@ -4632,12 +6354,14 @@ class TestSourceAcrossNavigation:
         # message, which must be the ones the freeze shipped.
         assert source._mention_rules[0] is users, source._mention_rules
 
-    async def test_a_late_render_ships_after_a_redraw_that_changed_only_content(self):
+    async def test_a_late_render_ships_after_a_redraw_that_changed_only_content(self, monkeypatch):
         """A V1 source owed a redraw whose nav_rebuild changed only the embed,
         and a state change reached it while away. A timeout landed while the
         redraw's state render waited, carrying the embed. The state render,
         which relabelled a button, was skipped as older than the redraw,
         though the redraw had left the components as they were."""
+        from cascadeui.views import _loading
+
         loading, gate = asyncio.Event(), asyncio.Event()
         in_state, state_gate = asyncio.Event(), asyncio.Event()
         shown = []
@@ -4687,6 +6411,8 @@ class TestSourceAcrossNavigation:
             source.gate_state = True
             gate.set()
             await asyncio.wait_for(in_state.wait(), 2)
+            # The timeout lands mid-render, so its wait for that render gives up at once.
+            monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 0.05)
             await source.on_timeout()
             state_gate.set()
             await push
@@ -4697,6 +6423,92 @@ class TestSourceAcrossNavigation:
 
         assert "NR" in [e for _, e in shown], f"the redraw never shipped: {shown}"
         assert shown[-1][0] == ["st"], f"the late relabel was dropped: {shown}"
+
+    async def test_a_render_asked_before_the_push_ships_after_a_redraw_that_changed_only_content(
+        self, monkeypatch
+    ):
+        """A state change asked for before a push began (queued behind the
+        view's own load()) is older than the redraw the failed push owes. A
+        timeout carried that redraw, whose nav_rebuild changed only the embed,
+        and the queued render, which relabelled a button, was skipped as older
+        than a redraw that had left the components as they were."""
+        from cascadeui.views import _loading
+
+        loading, gate = asyncio.Event(), asyncio.Event()
+        in_load, load_gate = asyncio.Event(), asyncio.Event()
+        in_state, state_gate = asyncio.Event(), asyncio.Event()
+        shown = []
+
+        class _Source(StatefulView):
+            state_text = None
+            gate_state = False
+            hold_load = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.button = StatefulButton(label="go", custom_id="src:go")
+                self.add_item(self.button)
+
+            async def on_load(self):
+                if self.hold_load:
+                    in_load.set()
+                    await load_gate.wait()
+
+            async def on_state_changed(self, state):
+                if self.state_text is None:
+                    return
+                if self.gate_state:
+                    in_state.set()
+                    await state_gate.wait()
+                self.button.label = self.state_text
+                await self.refresh()
+
+            @staticmethod
+            def nav_rebuild(view):
+                return {"embed": discord.Embed(title="NR")}
+
+        sub = self._loading_destination(StatefulView, loading, gate)
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            view = kwargs.get("view")
+            if isinstance(view, sub):
+                raise asyncio.TimeoutError()
+            embed = kwargs.get("embed")
+            labels = [i.label for i in view.children] if view is not None else None
+            shown.append((labels, embed.title if embed is not None else None))
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        source = _Source(context=self._by_context(message))
+        await source.send(embed=discord.Embed(title="S0"))
+        try:
+            source.hold_load = True
+            load = asyncio.create_task(source.load())
+            await asyncio.wait_for(in_load.wait(), 2)
+            # Queued behind the load: asked for before the push begins.
+            source.state_text = "st"
+            await source._render_from_state()
+            push = asyncio.create_task(source.push(sub))
+            await asyncio.wait_for(loading.wait(), 2)
+            load_gate.set()
+            await asyncio.wait_for(load, 2)
+            source.gate_state = True
+            gate.set()
+            await asyncio.wait_for(in_state.wait(), 2)
+            # The timeout lands mid-render, so its wait for that render gives up at once.
+            monkeypatch.setattr(_loading, "_QUEUED_RENDER_WAIT_SECONDS", 0.05)
+            await source.on_timeout()
+            state_gate.set()
+            await push
+            await asyncio.wait_for(source.task_manager.wait_tasks(source.id), 2)
+        finally:
+            load_gate.set()
+            gate.set()
+            state_gate.set()
+
+        assert "NR" in [e for _, e in shown], f"the redraw never shipped: {shown}"
+        assert shown[-1][0] == ["st"], f"the queued relabel was dropped: {shown}"
 
     async def test_an_exit_cut_off_in_its_freeze_still_redraws_the_source(self):
         """A push stalled, and an exit begun while it was in flight took the
@@ -5676,28 +7488,25 @@ class TestSourceAcrossNavigation:
         assert not child.is_finished()
         assert child.id in store.subscribers
 
-    async def test_a_back_button_that_overflows_the_tree_rolls_the_push_back(self):
+    async def test_a_back_button_that_raises_rolls_the_push_back(self):
         """The back button is added after _navigate_to returns; its raise left
         the source unsubscribed and the destination registered."""
-        from discord.ui import TextDisplay
 
-        class _Full(RenderableLayoutView):
+        class _Broken(RenderableLayoutView):
             auto_back_button = True
 
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                for i in range(38):
-                    self.add_item(TextDisplay(f"row {i}"))
+            def make_back_button(self, *args, **kwargs):
+                raise RuntimeError("no back button today")
 
         store = get_store()
         source = await self._live()
 
-        with pytest.raises(ValueError, match="40-component limit"):
-            await source.push(_Full, interaction=_make_interaction(user_id=1, guild_id=100))
+        with pytest.raises(RuntimeError, match="no back button today"):
+            await source.push(_Broken, interaction=_make_interaction(user_id=1, guild_id=100))
 
         assert source.id in store.subscribers
         assert not source._away_for_navigation
-        assert not any(isinstance(v, _Full) for v in store._active_views.values())
+        assert not any(isinstance(v, _Broken) for v in store._active_views.values())
 
     async def test_a_push_cancelled_during_its_edit_rolls_back(self):
         class _Sub(RenderableLayoutView):
@@ -6181,7 +7990,7 @@ class TestNavigationTransaction:
 
         deleted = source._message.id
         cleanup = asyncio.create_task(
-            store._clean_up_deleted(lambda message: message.id == deleted)
+            store._clean_up_deleted(lambda message: message.id == deleted, message_ids=(deleted,))
         )
         for _ in range(5):
             await asyncio.sleep(0)
@@ -6310,7 +8119,6 @@ class TestNavigationTransaction:
 
         source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
         await source.send()
-        source._webhook_message = None
         source._message.edit = AsyncMock(return_value=source._message)
         nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
         nav.edit_original_response = AsyncMock(side_effect=asyncio.TimeoutError())
@@ -6322,6 +8130,112 @@ class TestNavigationTransaction:
         sent = source._message.edit.await_args.kwargs
         assert sent["view"] is source
         assert sent["embed"].title == "SOURCE"
+
+    async def test_a_stalled_v1_push_without_nav_rebuild_reclaims_with_its_render(self):
+        """With no nav_rebuild to name the embed, the redraw sent the buttons
+        alone, under the embed the discarded view may have left."""
+
+        class _Source(StatefulView):
+            async def on_state_changed(self, state):
+                await self.refresh(embed=discord.Embed(title="SOURCE"))
+
+        class _Sub(StatefulView):
+            async def on_state_changed(self, state):
+                pass
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send()
+        source._message.edit = AsyncMock(return_value=source._message)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        nav.edit_original_response = AsyncMock(side_effect=asyncio.TimeoutError())
+
+        await source.push(
+            _Sub, interaction=nav, rebuild=lambda v: {"embed": discord.Embed(title="SUB")}
+        )
+        await source.task_manager.wait_tasks(source.id)
+
+        assert not source.is_finished()
+        sent = source._message.edit.await_args.kwargs
+        assert sent["view"] is source
+        assert sent["embed"].title == "SOURCE"
+
+    async def test_a_stalled_v1_push_whose_state_render_sends_nothing_reclaims_its_tree(self):
+        """The redraw ran the source's own on_state_changed(), and one that
+        renders only on some changes sent nothing: the message kept the
+        discarded view's controls."""
+
+        class _Source(StatefulView):
+            async def on_state_changed(self, state):
+                pass
+
+        class _Sub(StatefulView):
+            async def on_state_changed(self, state):
+                pass
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send(embed=discord.Embed(title="SOURCE"))
+        source._message.edit = AsyncMock(return_value=source._message)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        nav.edit_original_response = AsyncMock(side_effect=asyncio.TimeoutError())
+
+        await source.push(
+            _Sub, interaction=nav, rebuild=lambda v: {"embed": discord.Embed(title="SUB")}
+        )
+        await source.task_manager.wait_tasks(source.id)
+
+        assert not source.is_finished()
+        assert source._message.edit.await_args is not None, "the reclaim sent nothing"
+        assert source._message.edit.await_args.kwargs["view"] is source
+
+    async def test_a_reclaim_waits_for_a_build_another_task_has_started(self):
+        """The redraw after a stalled push sent the tree as it stood, so while
+        a reload of the source had cleared it and was still filling it, the
+        message showed a panel with no controls."""
+        from discord.ui import TextDisplay
+        from helpers import snapshot_edits
+
+        class _Source(RenderableLayoutView):
+            edit_timeout = 0.1
+
+            def __init__(self, **kwargs):
+                self.gate = None
+                self.building = False
+                super().__init__(**kwargs)
+                self.add_item(ActionRow(StatefulButton(label="Open", custom_id="open")))
+
+            async def on_load(self):
+                if self.gate is None:
+                    return
+                self.clear_items()
+                self.add_item(TextDisplay("header"))
+                self.building = True
+                await self.gate.wait()
+                self.add_item(ActionRow(StatefulButton(label="Open", custom_id="open")))
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send()
+        shipped = snapshot_edits(source)
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+        nav.message = MagicMock(id=source._message.id)
+
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(1.0)
+
+        nav.edit_original_response = AsyncMock(side_effect=slow)
+        push = asyncio.create_task(source.push(RenderableLayoutView, interaction=nav))
+        await until(lambda: source._away_for_navigation, timeout=2)
+        source.gate = asyncio.Event()
+        reload = asyncio.create_task(source.reload())
+        await until(lambda: source.building, timeout=2)
+
+        await push
+        await source.task_manager.wait_tasks(source.id)
+        assert shipped == []
+
+        source.gate.set()
+        await reload
+        assert shipped and all(edit["buttons"] for edit in shipped)
+        await source.exit()
 
     async def test_an_armed_source_reclaims_with_its_refresh_button(self):
         """The reclaim runs nav_rebuild for its content, and that hook
@@ -6362,8 +8276,8 @@ class TestNavigationTransaction:
             nav_rebuild = staticmethod(broken)
 
         source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
-        await source.send()
-        source._webhook_message = None
+        # Content of its own, so the send does not ask the hook for it.
+        await source.send(content="panel")
         source._message.edit = AsyncMock(return_value=source._message)
         # What a push that failed with an unknown outcome leaves owed.
         owe_redraw(source)
@@ -6375,6 +8289,47 @@ class TestNavigationTransaction:
         assert source._message.edit.await_count == 1, "the exit shipped no teardown edit"
         assert source._message.edit.await_args.kwargs == {"view": None}
         assert any("teardown edit raised" in r.getMessage() for r in caplog.records)
+
+    async def test_an_exit_owed_a_redraw_whose_hook_returns_a_refused_keyword_still_closes(
+        self, caplog
+    ):
+        """A keyword the hook returned that refresh() refuses raised out of the
+        exit, so the panel kept the discarded view's content and its controls."""
+
+        class _Source(StatefulView):
+            nav_rebuild = staticmethod(lambda view: {"suppress": True})
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send()
+        source._message.edit = AsyncMock(return_value=source._message)
+        owe_redraw(source)
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await source.exit(delete_message=False)
+
+        assert source._torn_down()
+        assert source._message.edit.await_count == 1, "the exit shipped no teardown edit"
+        assert source._message.edit.await_args.kwargs == {"view": None}
+        assert any("teardown edit raised" in r.getMessage() for r in caplog.records)
+
+    async def test_an_exit_owed_a_redraw_without_nav_rebuild_carries_its_build_ui_content(self):
+        """With no nav_rebuild to name the embed, the teardown edit left the
+        message on whatever embed the discarded view had put there."""
+
+        class _Source(StatefulView):
+            def build_ui(self):
+                return {"embed": discord.Embed(title="SOURCE")}
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        await source.send()
+        source._message.edit = AsyncMock(return_value=source._message)
+        owe_redraw(source)
+
+        await source.exit(delete_message=False)
+
+        sent = source._message.edit.await_args.kwargs
+        assert sent["view"] is None
+        assert sent["embed"].title == "SOURCE"
 
     async def test_an_exit_owed_a_redraw_whose_hook_raises_partway_freezes_the_whole_tree(
         self, caplog
@@ -6495,7 +8450,6 @@ class TestNavigationTransaction:
 
         source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
         await source.send()
-        source._webhook_message = None
         source._message.edit = AsyncMock(side_effect=edit)
         owe_redraw(source)
 
@@ -7011,47 +8965,6 @@ async def _seam_ticks(n=5):
 class TestEditsAroundNavigation:
     """Only the navigation edits a message while a push or pop moves it."""
 
-    async def test_a_source_edit_retried_on_the_channel_does_not_follow_the_push(self):
-        """The webhook edit failed after the push had started waiting for it,
-        and the refresh retried through the channel, over the new view."""
-        from cascadeui import RenderOutcome
-
-        class _Src(StatefulView):
-            pass
-
-        class _Dst(StatefulView):
-            pass
-
-        source = await _seam_live(_Src)
-        shipped = []
-        started, release = asyncio.Event(), asyncio.Event()
-
-        async def webhook_edit(**kwargs):
-            started.set()
-            await release.wait()
-            raise _seam_error(401)
-
-        source._webhook_message = MagicMock()
-        source._webhook_message.edit = AsyncMock(side_effect=webhook_edit)
-
-        async def channel_edit(**kwargs):
-            shipped.append(("channel", type(kwargs.get("view")).__name__, False))
-            return source._message
-
-        source._message.edit = AsyncMock(side_effect=channel_edit)
-        nav = _seam_landing_nav(shipped)
-
-        refreshing = asyncio.create_task(source.refresh(embed=discord.Embed(title="t")))
-        await started.wait()
-        pushing = asyncio.create_task(source.push(_Dst, interaction=nav))
-        await _seam_ticks()
-        release.set()
-        outcome = await refreshing
-        await pushing
-
-        assert outcome is RenderOutcome.DEFERRED
-        assert shipped == [("navigation", "_Dst", False)]
-
     async def test_an_acting_edit_retried_on_the_channel_does_not_follow_the_push(self):
         """The same retry, from a failed fast path."""
         from discord.ui import TextDisplay
@@ -7086,7 +8999,7 @@ class TestEditsAroundNavigation:
             return await source.refresh()
 
         refreshing = asyncio.create_task(acting_refresh())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         pushing = asyncio.create_task(source.push(_Dst, interaction=_seam_landing_nav(shipped)))
         await _seam_ticks()
         release.set()
@@ -7096,9 +9009,9 @@ class TestEditsAroundNavigation:
         assert outcome is RenderOutcome.DEFERRED
         assert shipped == [("navigation", "_Dst", False)]
 
-    async def test_an_acting_embed_edit_retried_on_the_webhook_does_not_follow_the_push(self):
-        """An embed edit falls back from the fast path to the webhook, the
-        route an interaction-owned message needs for embeds."""
+    async def test_an_acting_embed_edit_retried_on_the_channel_does_not_follow_the_push(self):
+        """The same retry for a V1 embed edit, whose content the source holds
+        by part while the push decides."""
         from cascadeui import RenderOutcome
         from cascadeui.state.store import _CURRENT_INTERACTION
 
@@ -7120,19 +9033,18 @@ class TestEditsAroundNavigation:
 
         click.response.edit_message = AsyncMock(side_effect=fast_edit)
 
-        async def webhook_edit(**kwargs):
-            shipped.append(("webhook", type(kwargs.get("view")).__name__, False))
+        async def channel_edit(**kwargs):
+            shipped.append(("channel", type(kwargs.get("view")).__name__, False))
             return source._message
 
-        source._webhook_message = MagicMock()
-        source._webhook_message.edit = AsyncMock(side_effect=webhook_edit)
+        source._message.edit = AsyncMock(side_effect=channel_edit)
 
         async def acting_refresh():
             _CURRENT_INTERACTION.set(click)
             return await source.refresh(embed=discord.Embed(title="t"))
 
         refreshing = asyncio.create_task(acting_refresh())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         pushing = asyncio.create_task(source.push(_Dst, interaction=_seam_landing_nav(shipped)))
         await _seam_ticks()
         release.set()
@@ -7204,7 +9116,6 @@ class TestEditsAroundNavigation:
 
         source = _Src(interaction=_make_interaction(user_id=1, guild_id=100))
         await source.send(embed=discord.Embed(title="SRC"))
-        source._webhook_message = None
         edits = []
         in_flight, release = asyncio.Event(), asyncio.Event()
 
@@ -7226,7 +9137,7 @@ class TestEditsAroundNavigation:
         nav.edit_original_response = AsyncMock(side_effect=stall)
 
         pushing = asyncio.create_task(source.push(_Dst, interaction=nav))
-        await in_flight.wait()
+        await asyncio.wait_for(in_flight.wait(), 5)
         await source.refresh()
         release.set()
         await pushing
@@ -7302,7 +9213,7 @@ class TestEditsAroundNavigation:
         nav.edit_original_response = AsyncMock(side_effect=stall)
 
         pushing = asyncio.create_task(source.push(_Dst, interaction=nav))
-        await in_flight.wait()
+        await asyncio.wait_for(in_flight.wait(), 5)
         await source.refresh()
         release.set()
         await pushing
@@ -7425,7 +9336,7 @@ class TestCallsInsideNavigation:
         source._message.edit = AsyncMock(side_effect=channel_edit)
 
         pushing = asyncio.create_task(source.push(_Dst, interaction=_seam_landing_nav(shipped)))
-        await loading.wait()
+        await asyncio.wait_for(loading.wait(), 5)
         dest = source._navigation_destination
         exiting = asyncio.create_task(dest.exit())
         await _seam_ticks()
@@ -7476,7 +9387,7 @@ class TestCallsInsideNavigation:
         child = _SlowChild(interaction=_make_interaction(user_id=1, guild_id=100), parent=parent)
         await child.send()
         exiting = asyncio.create_task(parent.exit())
-        await closing.wait()
+        await asyncio.wait_for(closing.wait(), 5)
 
         with pytest.raises(RuntimeError, match="has closed"):
             await parent.push(_Dst, interaction=_make_interaction(user_id=1, guild_id=100))
@@ -7502,7 +9413,8 @@ class TestCallsInsideNavigation:
             await gate.wait()
             await parent.push(_Child, interaction=interaction)
 
-        button = StatefulButton(label="Go", custom_id="go", callback=go)
+        # Every click runs, so the second one navigates too.
+        button = StatefulButton(label="Go", custom_id="go", callback=go, allow_double_click=True)
         parent.add_item(ActionRow(button))
         errors = []
 
@@ -7934,6 +9846,38 @@ class TestCleanupFollowsNavigation:
         warnings = self._handed_over_warnings(caplog)
         assert len(warnings) == 1 and "exit()" in warnings[0]
 
+    async def test_two_library_exits_at_once_say_nothing(self, caplog):
+        """Two library cleanups exiting one view while a push from it lands
+        each follow the push. The first to finish counts only itself out, so
+        the second, still waiting, is not taken for user code and warned."""
+
+        class _Dst(RenderableLayoutView):
+            pass
+
+        source = await _seam_live()
+        message = source._message
+        gate = asyncio.Event()
+        nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
+
+        async def edit_original(**kwargs):
+            await gate.wait()
+            return message
+
+        nav.edit_original_response = AsyncMock(side_effect=edit_original)
+        pushing = asyncio.create_task(source.push(_Dst, interaction=nav))
+        await _seam_ticks()
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            first = asyncio.create_task(source._exit_or_successor())
+            second = asyncio.create_task(source._exit_or_successor())
+            await _seam_ticks()
+            gate.set()
+            dest = await pushing
+            await asyncio.gather(first, second)
+
+        assert dest._torn_down()
+        assert source._library_exits == 0
+        assert self._handed_over_warnings(caplog) == []
+
     async def test_a_view_that_has_not_navigated_does_not_warn(self, caplog):
         panel = await _seam_live()
 
@@ -7973,7 +9917,7 @@ class TestCleanupFollowsNavigation:
         await _seam_ticks()
         gate.set()
         dest = await pushing
-        await expired.wait()
+        await asyncio.wait_for(expired.wait(), 5)
 
         assert not dest.is_finished()
         message.delete.assert_not_awaited()
@@ -8186,7 +10130,7 @@ class TestNavigationAtItsEdges:
             pushing = asyncio.create_task(
                 root.push(_Child, interaction=_make_interaction(user_id=1, guild_id=100))
             )
-            await held.wait()
+            await asyncio.wait_for(held.wait(), 5)
             available = root_cls.check_instance_available(user_id=1, guild_id=100)
             release.set()
             await pushing
@@ -8269,7 +10213,7 @@ class TestNavigationAtItsEdges:
         message.edit = AsyncMock(side_effect=edit)
         nav, started, release = self._stalling_nav()
         pushing = asyncio.create_task(menu.push(_Dst, interaction=nav))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         release.set()
         await pushing
         await menu.task_manager.wait_tasks(menu.id)
@@ -8315,7 +10259,7 @@ class TestNavigationAtItsEdges:
         message.edit = AsyncMock(side_effect=channel_edit)
         nav, started, release = self._stalling_nav()
         pushing = asyncio.create_task(source.push(_Dst, interaction=nav))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         source._dispatch_timeout()
         release.set()
         await pushing
@@ -8371,7 +10315,7 @@ class TestNavigationAtItsEdges:
 
         waiting = asyncio.create_task(waiter())
         exiting = asyncio.create_task(parent.exit())
-        await closing.wait()
+        await asyncio.wait_for(closing.wait(), 5)
         await _seam_ticks()
 
         assert seen == []
@@ -8404,7 +10348,7 @@ class TestNavigationAtItsEdges:
         child = _SlowChild(interaction=_make_interaction(user_id=1, guild_id=100), parent=parent)
         await child.send()
         exiting = asyncio.create_task(parent.exit())
-        await closing.wait()
+        await asyncio.wait_for(closing.wait(), 5)
 
         click = _make_interaction(user_id=1, guild_id=100, message=parent._message)
         await parent._scheduled_task(button, click)
@@ -8446,7 +10390,7 @@ class TestNavigationAtItsEdges:
         second = asyncio.create_task(parent._scheduled_task(button, click()))
         await _seam_ticks()
         exiting = asyncio.create_task(parent.exit())
-        await closing.wait()
+        await asyncio.wait_for(closing.wait(), 5)
         first_gate.set()
         await first
         await second
@@ -8557,7 +10501,7 @@ class TestNavigationAtItsEdges:
         button = StatefulButton(label="Go", custom_id="go", callback=go)
         parent.add_item(ActionRow(button))
         exiting = asyncio.create_task(parent.exit())
-        await deleting.wait()
+        await asyncio.wait_for(deleting.wait(), 5)
         exiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await exiting
@@ -8566,6 +10510,12 @@ class TestNavigationAtItsEdges:
         click = _make_interaction(user_id=1, guild_id=100, message=parent._message)
         await parent._scheduled_task(button, click)
         assert len(ran) == 1
+        # The child's close resumes on a task of its own and ends once its
+        # delete is let through.
+        from cascadeui.views.base import _CLOSE_RESUME_TASK_OWNER
+
+        release.set()
+        await asyncio.wait_for(parent.task_manager.wait_tasks(_CLOSE_RESUME_TASK_OWNER), 2)
 
     async def test_a_link_the_new_views_on_load_makes_is_checked_before_the_edit(self):
         """The hand-off was checked before on_load() ran, and a cycle on_load()
@@ -8633,7 +10583,6 @@ class TestNavigationAtItsEdges:
 
         source = _Src(interaction=_make_interaction(user_id=1, guild_id=100))
         await source.send(embed=discord.Embed(title="_Src"))
-        source._webhook_message = None
         message = source._message
         embeds = []
 
@@ -8654,7 +10603,7 @@ class TestNavigationAtItsEdges:
 
         nav.edit_original_response = AsyncMock(side_effect=stall)
         pushing = asyncio.create_task(source.push(_Dst, interaction=nav))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         if closer == "timeout":
             source._dispatch_timeout()
             closing = [
@@ -9005,3 +10954,165 @@ class TestNavigationTakesAFreshInstance:
             await view.replace(closed)
         assert not view._torn_down()
         assert not view._closed()
+
+
+def _filed(view) -> list:
+    return sorted(key for (_, key), ids in get_store()._instance_index.items() if view.id in ids)
+
+
+class _Hub(RenderableLayoutView):
+    instance_limit = 2
+    instance_scope = "user_guild"
+
+
+class _Loading(RenderableLayoutView):
+    """A screen whose on_load waits for the test while the test holds its gate."""
+
+    gate = None
+    started = None
+    own_owner = None
+
+    async def on_load(self):
+        if type(self).gate is not None:
+            type(self).started.set()
+            await type(self).gate.wait()
+            if type(self).own_owner is not None:
+                self.user_id = type(self).own_owner
+
+
+class TestIdentitySetDuringAHandOver:
+    """An owner, guild, or participant set on a view while the view taking its
+    place loads follows the panel.
+
+    The new view copied them when it was built, so ``view.user_id = x`` made
+    while its ``on_load()`` ran stayed on the view being closed: the panel
+    landed under the old owner, a promoted participant stayed a participant,
+    and the instance limit counted the wrong user.
+    """
+
+    async def _hub(self):
+        hub = _Hub(interaction=_make_interaction(user_id=100, guild_id=200))
+        await hub.send()
+        await hub.register_participant(300)
+        return hub
+
+    def _gated(self, **attrs):
+        return type(
+            "Screen", (_Loading,), {"gate": asyncio.Event(), "started": asyncio.Event(), **attrs}
+        )
+
+    async def _start_push(self, hub, screen, **kwargs):
+        nav = _make_interaction(user_id=100, guild_id=200, message=MagicMock(id=hub._message.id))
+        push = asyncio.create_task(hub.push(screen, interaction=nav, **kwargs))
+        await asyncio.wait_for(screen.started.wait(), 5)
+        return push
+
+    async def _land(self, task, screen):
+        screen.gate.set()
+        landed = await task
+        await landed.state_store._flush_notifications()
+        await landed.task_manager.wait_tasks(landed.id)
+        return landed
+
+    async def test_an_owner_set_during_a_push_goes_to_the_new_screen(self):
+        hub = await self._hub()
+        screen = self._gated()
+        push = await self._start_push(hub, screen)
+
+        hub.user_id = 300
+        destination = await self._land(push, screen)
+
+        assert destination.user_id == 300
+        assert destination.participants == frozenset()
+        assert _filed(destination) == ["user_guild:300:200"]
+        assert get_store().state["views"][destination.id]["user_id"] == 300
+
+    async def test_participants_set_during_a_push_go_to_the_new_screen(self):
+        hub = await self._hub()
+        screen = self._gated()
+        push = await self._start_push(hub, screen)
+
+        hub.unregister_participant(300)
+        assert await hub.register_participant(400)
+        destination = await self._land(push, screen)
+
+        assert destination.participants == frozenset({400})
+        assert _filed(destination) == ["user_guild:100:200", "user_guild:400:200"]
+
+    async def test_a_guild_set_during_a_push_goes_to_the_new_screen(self):
+        hub = await self._hub()
+        screen = self._gated()
+        push = await self._start_push(hub, screen)
+
+        hub.guild_id = 201
+        destination = await self._land(push, screen)
+
+        assert destination.guild_id == 201
+        assert _filed(destination) == ["user_guild:100:201", "user_guild:300:201"]
+
+    async def test_an_owner_set_during_a_pop_goes_to_the_screen_returned_to(self):
+        class _Root(_Loading):
+            instance_limit = 2
+            instance_scope = "user_guild"
+
+        root = _Root(interaction=_make_interaction(user_id=100, guild_id=200))
+        await root.send()
+        message = MagicMock(id=root._message.id)
+        child = await root.push(
+            RenderableLayoutView,
+            interaction=_make_interaction(user_id=100, guild_id=200, message=message),
+        )
+        _Root.gate, _Root.started = asyncio.Event(), asyncio.Event()
+        pop = asyncio.create_task(
+            child.pop(interaction=_make_interaction(user_id=100, guild_id=200, message=message))
+        )
+        await asyncio.wait_for(_Root.started.wait(), 5)
+
+        child.user_id = 300
+        returned = await self._land(pop, _Root)
+
+        assert isinstance(returned, _Root)
+        assert returned.user_id == 300
+
+    # 100 is the hub's own owner, so only the caller having passed it keeps it.
+    @pytest.mark.parametrize("owner", [100, 500])
+    async def test_an_owner_passed_to_push_is_kept(self, owner):
+        hub = await self._hub()
+        screen = self._gated()
+        push = await self._start_push(hub, screen, user_id=owner)
+
+        hub.user_id = 300
+        destination = await self._land(push, screen)
+
+        assert destination.user_id == owner
+
+    async def test_an_owner_the_new_screen_set_for_itself_is_kept(self):
+        hub = await self._hub()
+        screen = self._gated(own_owner=700)
+        push = await self._start_push(hub, screen)
+
+        hub.user_id = 300
+        destination = await self._land(push, screen)
+
+        assert destination.user_id == 700
+
+    async def test_an_owner_set_while_replace_registers_goes_to_the_new_view(self):
+        class _Next(RenderableLayoutView):
+            pass
+
+        hub = await self._hub()
+        store = get_store()
+
+        async def promote(action, state, next_fn):
+            if action["type"] == "VIEW_CREATED" and hub.user_id == 100:
+                hub.user_id = 300
+                await asyncio.sleep(0)
+            return await next_fn(action, state)
+
+        store._add_middleware(promote)
+        try:
+            new_view = await hub.replace(_Next)
+        finally:
+            store._remove_middleware(promote)
+
+        assert new_view.user_id == 300

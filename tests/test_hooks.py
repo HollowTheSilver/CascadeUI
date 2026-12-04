@@ -4,6 +4,7 @@ import copy
 import functools
 
 import pytest
+from helpers import signatures_compare_with_type, until
 
 from cascadeui.state.singleton import get_store
 from cascadeui.utils.hooks import is_async_callable
@@ -180,9 +181,11 @@ class TestEventHooks:
         await self._run(batched, ["PING", "PONG"])
         assert calls == [("adder", "PING"), ("added", "PONG")]
 
-    async def test_a_hook_whose_eq_expects_its_own_type_is_called(self):
+    async def test_a_hook_whose_eq_expects_its_own_type_is_called(self, monkeypatch):
         # Registrations were compared with ==, which called this __eq__ with
-        # another hook, and dispatch() raised for every action.
+        # another hook, and dispatch() raised for every action. on() reads the
+        # hook's signature too, which compared it with type on 3.12 and earlier.
+        signatures_compare_with_type(monkeypatch)
         store = get_store()
         calls = []
 
@@ -250,6 +253,152 @@ class TestEventHooks:
         store.on("PING", second)
         await store.dispatch("PING", {})
         assert calls == ["remover", "second"]
+
+    def test_a_hook_that_cannot_take_action_and_state_is_refused(self):
+        """It raised on every matching action, logged and skipped, far from
+        the on() that registered it."""
+        store = get_store()
+        before = list(store._hooks.get("VIEW_CREATED", []))
+        with pytest.raises(
+            TypeError, match=r"on\('view_created'\) .* cannot be called with \(action, state\)"
+        ):
+            store.on("view_created", lambda action: None)
+
+        assert store._hooks.get("VIEW_CREATED", []) == before
+
+    @pytest.mark.parametrize(
+        "hook_name, error", [(5, TypeError), (None, TypeError), ("", ValueError)]
+    )
+    def test_a_hook_name_that_names_no_action_is_refused(self, hook_name, error):
+        """Each registered a hook no dispatch could fire, with nothing said."""
+        store = get_store()
+        before = {name: list(hooks) for name, hooks in store._hooks.items()}
+        with pytest.raises(error, match=r"on\(\): an action type must be a non-empty string"):
+            store.on(hook_name, lambda action, state: None)
+
+        assert {name: list(hooks) for name, hooks in store._hooks.items()} == before
+
+
+class TestAHookGetsTheStateItsSubscribersGot:
+    """A hook is handed the state the action's subscribers were handed.
+
+    Hooks run after the dispatching view's redraw, and read the store's state when they
+    ran: a second click's change committed during that redraw reached the first click's
+    hook, so a hook counting votes counted the later one twice.
+    """
+
+    @staticmethod
+    def _store_with_counter():
+        store = get_store()
+
+        async def add(action, state):
+            new = copy.deepcopy(state)
+            new["application"]["count"] = new["application"].get("count", 0) + 1
+            return new
+
+        store._register_reducer("COUNT_ADDED", add)
+        return store
+
+    @pytest.mark.parametrize("profiled", [False, True], ids=["plain", "profiled"])
+    async def test_a_change_committed_during_the_redraw_does_not_reach_the_hook(self, profiled):
+        import asyncio
+
+        store = self._store_with_counter()
+        if profiled:
+            store.enable_perf()
+        heard, rendered = [], []
+        gate = asyncio.Event()
+
+        async def acting(state, action):
+            if action["type"] == "COUNT_ADDED":
+                rendered.append(state["application"]["count"])
+                if len(rendered) == 1:
+                    await gate.wait()
+
+        async def hook(action, state):
+            heard.append(state["application"]["count"])
+
+        store.subscribe("acting-view", acting)
+        store.on("COUNT_ADDED", hook)
+        try:
+            first = asyncio.create_task(store.dispatch("COUNT_ADDED", source_id="acting-view"))
+            await until(lambda: rendered or first.done())
+            assert not first.done(), "the first dispatch ended before its subscriber rendered"
+            await store.dispatch("COUNT_ADDED")
+            gate.set()
+            await first
+            await store._flush_notifications()
+        finally:
+            gate.set()
+            store.unsubscribe("acting-view")
+            store.off("COUNT_ADDED", hook)
+            store.disable_perf()
+
+        assert rendered[0] == 1
+        assert heard == [2, 1], "each hook reads the count its own action left"
+
+    async def test_inside_a_batch_every_hook_gets_the_state_the_batch_left(self):
+        store = self._store_with_counter()
+        heard = []
+
+        async def hook(action, state):
+            heard.append((action["type"], state["application"]["count"]))
+
+        store.on("COUNT_ADDED", hook)
+        store.on("batch_complete", hook)
+        try:
+            async with store.batch():
+                await store.dispatch("COUNT_ADDED")
+                await store.dispatch("COUNT_ADDED")
+        finally:
+            store.off("COUNT_ADDED", hook)
+            store.off("batch_complete", hook)
+
+        assert heard == [("COUNT_ADDED", 2), ("COUNT_ADDED", 2), ("BATCH_COMPLETE", 2)]
+
+    @pytest.mark.parametrize("profiled", [False, True], ids=["plain", "profiled"])
+    async def test_a_change_committed_during_a_batch_redraw_does_not_reach_its_hooks(
+        self, profiled
+    ):
+        import asyncio
+
+        store = self._store_with_counter()
+        if profiled:
+            store.enable_perf()
+        heard, rendered = [], []
+        gate = asyncio.Event()
+
+        async def acting(state, action):
+            if action["type"] == "BATCH_COMPLETE":
+                rendered.append(state["application"]["count"])
+                await gate.wait()
+
+        async def hook(action, state):
+            heard.append((action["type"], state["application"]["count"]))
+
+        async def batched():
+            async with store.batch(source_id="acting-view"):
+                await store.dispatch("COUNT_ADDED")
+                await store.dispatch("COUNT_ADDED")
+
+        store.subscribe("acting-view", acting)
+        store.on("batch_complete", hook)
+        try:
+            batch = asyncio.create_task(batched())
+            await until(lambda: rendered or batch.done())
+            assert not batch.done(), "the batch ended before its subscriber rendered"
+            await store.dispatch("COUNT_ADDED")
+            gate.set()
+            await batch
+            await store._flush_notifications()
+        finally:
+            gate.set()
+            store.unsubscribe("acting-view")
+            store.off("batch_complete", hook)
+            store.disable_perf()
+
+        assert rendered[0] == 2
+        assert heard == [("BATCH_COMPLETE", 2)], "the batch's hooks read the state it left"
 
 
 class TestAwaitMaybe:
@@ -436,7 +585,7 @@ class TestRefusalSeamsShareOnePredicate:
         from cascadeui.views.patterns.types import _normalize_steps
 
         for label, fn in self._shapes():
-            step = {"label": "A", "builder": lambda v: [], "condition": fn}
+            step = {"label": "A", "builder": lambda: [], "condition": fn}
             with pytest.raises(TypeError, match="synchronous"):
                 _normalize_steps([step], None, "W")
 
@@ -462,4 +611,101 @@ class TestRefusalSeamsShareOnePredicate:
 
         for label, fn in (("def", plain), ("lambda", lambda *a: [])):
             Collapsible(label="x", reveal=fn, key=f"sync_{label}")
-            _normalize_steps([{"label": "A", "builder": lambda v: [], "condition": fn}], None, "W")
+            _normalize_steps([{"label": "A", "builder": lambda: [], "condition": fn}], None, "W")
+
+
+# // ========================================( Post-event hook signatures )======================================== // #
+
+
+async def _takes_nothing(self):
+    pass
+
+
+async def _takes_one(self, a):
+    pass
+
+
+async def _takes_two(self, a, b):
+    pass
+
+
+def _hook_cases():
+    from cascadeui import Collapsible, PaginatedRegion, StatefulLayoutView, StatefulView
+    from cascadeui.views.patterns import (
+        FormLayoutView,
+        PaginatedLayoutView,
+        TabLayoutView,
+        WizardLayoutView,
+        WizardView,
+    )
+
+    return [
+        (StatefulLayoutView, "on_replaced", _takes_one),
+        (StatefulLayoutView, "on_session_ended", _takes_nothing),
+        (StatefulLayoutView, "on_state_changed", _takes_two),
+        (StatefulView, "on_state_changed", _takes_nothing),
+        (StatefulLayoutView, "on_message_delete", _takes_one),
+        (StatefulLayoutView, "on_message_gone", _takes_one),
+        (PaginatedLayoutView, "on_page_changed", _takes_nothing),
+        (TabLayoutView, "on_tab_switched", _takes_nothing),
+        (WizardLayoutView, "on_step_entered", _takes_nothing),
+        (WizardLayoutView, "on_step_exited", _takes_two),
+        (WizardLayoutView, "on_validation_failed", _takes_two),
+        (WizardView, "on_validation_failed", _takes_two),
+        (FormLayoutView, "on_field_changed", _takes_two),
+        (PaginatedRegion, "on_page_changed", _takes_nothing),
+        (Collapsible, "on_toggle", _takes_nothing),
+    ]
+
+
+class TestPostEventHookSignatures:
+    """An override of a hook the library runs after an event, which cannot
+    take the hook's arguments, is refused when the class is defined.
+
+    These hooks run where the library logs what a hook raises and goes on
+    (``call_hook_safe``, a state notification, the cleanup of a deleted
+    message), so the override raised ``TypeError`` on every event and never
+    ran, with a log line as the only trace. A view whose ``on_message_delete``
+    could not run was never torn down.
+    """
+
+    @pytest.mark.parametrize(
+        "case", range(len(_hook_cases())), ids=[f"{b.__name__}.{h}" for b, h, _ in _hook_cases()]
+    )
+    def test_a_hook_that_cannot_take_its_arguments_is_refused(self, case):
+        base, hook, bad = _hook_cases()[case]
+        with pytest.raises(TypeError, match=rf"Bad\.{hook}\(\) cannot be called with"):
+            type("Bad", (base,), {hook: bad})
+
+    def test_signatures_that_take_the_arguments_are_accepted(self):
+        from cascadeui import PaginatedRegion
+        from cascadeui.views.patterns import WizardLayoutView
+
+        async def with_default(self, step_index, error, interaction=None):
+            pass
+
+        async def star_args(self, *args):
+            pass
+
+        type("Defaulted", (WizardLayoutView,), {"on_validation_failed": with_default})
+        type("Starred", (WizardLayoutView,), {"on_step_entered": star_args})
+        type("Static", (PaginatedRegion,), {"on_page_changed": staticmethod(lambda page: None)})
+
+        from cascadeui import StatefulLayoutView
+
+        def plain_render(self, state):
+            pass
+
+        async def render_with_default(self, state, action=None):
+            pass
+
+        type("Plain", (StatefulLayoutView,), {"on_state_changed": plain_render})
+        type("Defaulted", (StatefulLayoutView,), {"on_state_changed": render_with_default})
+
+    def test_the_message_names_the_signature_to_write(self):
+        from cascadeui.views.patterns import WizardLayoutView
+
+        with pytest.raises(
+            TypeError, match=r"Fix: async def on_validation_failed\(self, step_index, error, "
+        ):
+            type("Old", (WizardLayoutView,), {"on_validation_failed": _takes_two})

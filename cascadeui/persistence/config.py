@@ -51,14 +51,14 @@ class SlotPolicy:
         pruned on auto-prune cycles. ``None`` means no TTL (slot persists
         indefinitely).
     persistent
-        When ``True``, the slot is written through to the backend. When
-        ``False`` (the default), the slot is in-memory only and skipped
-        by :class:`PersistenceMiddleware`. Opt-in per slot mirrors
-        :class:`~cascadeui.views.persistent.PersistentView`'s explicit
-        subclass opt-in for views.
+        When ``True``, the slot joins the slots :class:`PersistenceMiddleware`
+        saves. ``False`` (the default) adds nothing: the slot is still saved
+        when a view lists it in ``persistent_slots`` or a write passes
+        ``access_slot(persistent=True)``, since that opt-in is kept for the
+        process and a policy does not take it back.
 
-    ``persistent=False`` and ``ttl_days=N`` are mutually exclusive --
-    in-memory slots never reach storage, so a TTL has nothing to prune.
+    ``persistent=False`` and ``ttl_days=N`` are mutually exclusive: the TTL
+    belongs to a policy that saves its slot.
     """
 
     ttl_days: Optional[int] = None
