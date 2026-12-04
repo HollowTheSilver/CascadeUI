@@ -6,7 +6,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 import discord
 from discord import Color
 
-from ..utils.guards import coerce_colour, normalize_mapping
+from ..utils.guards import _refuse_misspelled_keys, coerce_colour, normalize_mapping
 
 # // ========================================( Constants )======================================== // #
 
@@ -20,6 +20,11 @@ _COLOUR_STYLE_KEYS = (
     "danger_color",
     "accent_colour",
 )
+
+_SEPARATOR_SPACINGS = ("small", "large")
+
+# Every style key the library reads.
+_READ_STYLE_KEYS = _COLOUR_STYLE_KEYS + ("separator_spacing", "header_emoji", "footer_text")
 
 # // ========================================( Classes )======================================== // #
 
@@ -38,14 +43,32 @@ class Theme:
         name: str,
         styles: Optional[Union[Mapping[str, Any], Sequence[Tuple[str, Any]]]] = None,
     ) -> None:
+        # The registry and set_default_theme() look a theme up by this name,
+        # and a mapping passed first (the name left out) would otherwise build
+        # a theme of default colours.
+        if not isinstance(name, str):
+            raise TypeError(
+                f"Theme name must be a str; got {type(name).__name__}: {name!r:.60}\n"
+                f"  Fix: Theme(name, styles), e.g. Theme('corporate', {{'primary_color': 0x5865F2}})."
+            )
+        if not name.strip():
+            raise ValueError("Theme name must not be empty; the registry looks a theme up by it.")
         self.name = name
+        owner = f"Theme {name!r}"
         # Copied: the defaults below are written into it, and normalize_mapping
         # returns a mapping as it was given.
         self.styles = (
-            dict(normalize_mapping(styles, owner="Theme", param="styles")) if styles else {}
+            dict(normalize_mapping(styles, owner=owner, param="styles"))
+            if styles is not None
+            else {}
+        )
+        # Before the defaults, which only ever add read keys. Unchecked,
+        # "accent_color" would stay as a key of the caller's own and the card
+        # would show the default accent.
+        _refuse_misspelled_keys(
+            f"{owner} styles", self.styles, _READ_STYLE_KEYS, keep_suffixed=True
         )
 
-        # Set default styles if not provided
         if "primary_color" not in self.styles:
             self.styles["primary_color"] = Color.blue()
         if "secondary_color" not in self.styles:
@@ -66,20 +89,38 @@ class Theme:
         for key in _COLOUR_STYLE_KEYS:
             if key in self.styles:
                 self.styles[key] = coerce_colour(
-                    self.styles[key], owner="Theme", param=f"styles[{key!r}]"
+                    self.styles[key], owner=owner, param=f"styles[{key!r}]"
                 )
+
+        # divider() and gap() read "large" exactly, so any other value would
+        # render small with nothing raised.
+        spacing = self.styles["separator_spacing"]
+        if not isinstance(spacing, str):
+            raise TypeError(
+                f"{owner} styles['separator_spacing'] must be 'small' or 'large'; "
+                f"got {type(spacing).__name__}: {spacing!r:.60}"
+            )
+        if spacing not in _SEPARATOR_SPACINGS:
+            raise ValueError(
+                f"{owner} styles['separator_spacing'] must be 'small' or 'large'; got {spacing!r}"
+            )
 
     def get_style(self, key: str, default: Any = None) -> Any:
         """Get a style value from the theme."""
         return self.styles.get(key, default)
 
     def apply_to_embed(self, embed: discord.Embed) -> discord.Embed:
-        """Apply theme styling to an embed."""
+        """Apply theme styling to an embed.
+
+        Sets the colour to ``primary_color``, prefixes the title with
+        ``header_emoji`` unless it already starts with it (so an embed themed
+        on every render carries the emoji once), and sets ``footer_text`` when
+        the embed has no footer.
+        """
         embed.color = self.get_style("primary_color")
 
-        # Apply other embed styling as needed
         header_emoji = self.get_style("header_emoji")
-        if header_emoji and embed.title:
+        if header_emoji and embed.title and not embed.title.startswith(f"{header_emoji} "):
             embed.title = f"{header_emoji} {embed.title}"
 
         footer_text = self.get_style("footer_text")
@@ -106,8 +147,26 @@ _default_theme: Optional[Theme] = None
 
 
 def register_theme(theme: Theme) -> None:
-    """Register a theme in the global registry."""
+    """Register a theme in the global registry under its name.
+
+    A theme registered under the current default's name becomes the default
+    too, so re-registering ``"default"`` with new colours restyles every view
+    that sets no theme.
+
+    Raises:
+        TypeError: ``theme`` is not a ``Theme`` (a name passed where the
+            object belongs, for one).
+    """
+    global _default_theme
+    if not isinstance(theme, Theme):
+        raise TypeError(
+            f"register_theme() takes a Theme; got {type(theme).__name__}: {theme!r:.60}\n"
+            f"  Fix: register_theme(Theme(name, styles)); a name is what "
+            f"set_default_theme() and get_theme() take."
+        )
     _themes[theme.name] = theme
+    if _default_theme is not None and _default_theme.name == theme.name:
+        _default_theme = theme
 
 
 def get_theme(name: str) -> Optional[Theme]:
@@ -115,13 +174,35 @@ def get_theme(name: str) -> Optional[Theme]:
     return _themes.get(name)
 
 
-def set_default_theme(name: str) -> bool:
-    """Set the default theme used when no per-view theme is specified."""
+def set_default_theme(theme: Union[str, Theme]) -> bool:
+    """Set the default theme used when no per-view theme is specified.
+
+    Takes a registered theme's name, or a ``Theme``, which is registered
+    under its name first. Returns ``True``.
+
+    Raises:
+        ValueError: No theme of that name is registered.
+        TypeError: ``theme`` is neither a str nor a ``Theme``.
+    """
     global _default_theme
-    if name in _themes:
-        _default_theme = _themes[name]
+    if isinstance(theme, Theme):
+        register_theme(theme)
+        _default_theme = theme
         return True
-    return False
+    if not isinstance(theme, str):
+        raise TypeError(
+            f"set_default_theme() takes a theme's name or a Theme; "
+            f"got {type(theme).__name__}: {theme!r:.60}"
+        )
+    if theme not in _themes:
+        registered = ", ".join(repr(name) for name in sorted(_themes)) or "none"
+        raise ValueError(
+            f"set_default_theme(): no theme named {theme!r} is registered "
+            f"(registered: {registered}).\n"
+            f"  Fix: register_theme() it first, or pass the Theme itself."
+        )
+    _default_theme = _themes[theme]
+    return True
 
 
 def get_default_theme() -> Optional[Theme]:

@@ -1,120 +1,123 @@
 # API: Theming
 
-## `Theme`
+Every name here is importable from `cascadeui`. The [Theming guide](../guide/theming.md) shows them working
+together.
 
-```python
-Theme(name, styles=None)
-```
+## `Theme(name, styles=None)` { #theme }
 
-- `name` (str): Theme identifier
-- `styles` (dict, optional): Style properties. Missing keys are filled with defaults.
+A named set of styles a view renders with.
 
-### Default Style Properties
+- `name` (str): the name the registry keeps it under. Must be non-empty.
+- `styles` (mapping or `(key, value)` pairs, optional): the styles to set. It is copied, so the caller's mapping
+  is never written to, and a style left out takes its default.
 
-| Property | Type | Default |
-|----------|------|---------|
-| `primary_color` | `discord.Color` or `int` | `Color.blue()` |
-| `secondary_color` | `discord.Color` or `int` | `Color.light_grey()` |
-| `success_color` | `discord.Color` or `int` | `Color.green()` |
-| `danger_color` | `discord.Color` or `int` | `Color.red()` |
-| `accent_colour` | `discord.Color` or `int` | same as `primary_color` |
-| `separator_spacing` | `str` | `"small"` |
+Raises `TypeError` for:
 
-Additional properties can be set freely via the `styles` dict (e.g.
-`header_emoji`, `footer_text`, or custom keys).
+- a `name` that is not a str
+- `styles` that are not a mapping or pairs (even when falsy)
+- a color that is not a `discord.Colour`, an int, or `None` (no color)
+- a `separator_spacing` that is not a str
+- a style key a letter or two off one the library reads (`"accent_color"`, naming `"accent_colour"`)
 
-An `int` is stored as a `discord.Colour`, so `get_style()` returns the
-`Colour` for a style written as an int. Code comparing that value against the
-literal it passed needs `.value`; `Colour(0x5865F2) == 0x5865F2` is `False`
-rather than an error. A value outside `0x000000`-`0xFFFFFF` raises
-`ValueError` and a non-colour type raises `TypeError`, both naming the theme
-and the style key, at the point the style is set rather than at render.
+Raises `ValueError` for:
 
-### Instance Attributes
+- an empty name
+- a color int outside `0x000000` to `0xFFFFFF`
+- a `separator_spacing` other than `"small"` or `"large"`
+- pairs that repeat a key
 
-- `name` (str): Theme identifier
-- `styles` (dict): Full stylesheet dict
+Each message names the theme and the style.
 
-### Methods
+### Default Style Properties { #default-style-properties }
 
-#### `get_style(key, default=None)`
+| Style | Default |
+|---|---|
+| `primary_color` | `Colour.blue()` |
+| `secondary_color` | `Colour.light_grey()` |
+| `success_color` | `Colour.green()` |
+| `danger_color` | `Colour.red()` |
+| `accent_colour` | the theme's `primary_color` |
+| `separator_spacing` | `"small"` |
 
-Returns the value of a style property, or `default` if not set.
+`header_emoji`, `footer_text`, and custom keys have no default. An int given for one of the five colors
+is stored as a `discord.Colour`, so `get_style()` returns the `Colour`: compare its `.value` with the int that
+was given. [Style Properties](../guide/theming.md#style-properties) says what reads each one.
 
-#### `apply_to_embed(embed)`
+### Instance Attributes { #instance-attributes }
 
-Applies the theme to a `discord.Embed` (V1):
+- `name` (str): the theme's name
+- `styles` (dict): every style, defaults included
 
-1. Sets `embed.color` to `primary_color`
-2. Prepends `header_emoji` to `embed.title` (if defined and title exists)
-3. Sets `embed.set_footer(text=footer_text)` if the embed has no footer and `footer_text` is defined
+<a id="methods"></a><a id="get_stylekey-defaultnone"></a>
 
-**Returns:** The modified embed.
+### `get_style(key, default=None)` { #get_style }
 
-#### `apply_to_container(container)`
+Returns the style named `key`, or `default` when the theme has none.
 
-Applies the theme to a V2 `Container`:
+<a id="apply_to_embedembed"></a>
 
-1. Sets `container.accent_colour` to the theme's `accent_colour` style
+### `apply_to_embed(embed)` { #apply_to_embed }
 
-**Returns:** The modified container.
+Sets `embed.color` to `primary_color`, puts `header_emoji` and a space before `embed.title` when both are set
+and the title does not start with them already, and sets `footer_text` as the footer when it is set and the
+embed has none. Returns the embed.
 
----
+<a id="apply_to_containercontainer"></a>
 
-## Functions
+### `apply_to_container(container)` { #apply_to_container }
 
-### `register_theme(theme)`
-
-Registers a `Theme` in the global registry by name.
-
-### `get_theme(name)`
-
-Looks up a registered theme by name. Returns `None` if not found.
-
-### `set_default_theme(name)`
-
-Sets the global default theme. Returns `True` if the theme exists, `False` otherwise.
-
-### `get_default_theme()`
-
-Returns the current default `Theme` instance, or `None` if no default is set.
-
-### `get_current_theme()`
-
-Returns the `Theme` active in the current execution context. Inside any view
-render seam (`build_ui()`, `on_load()`, wizard step builders, tab builders,
-paginated page formatters, the leaderboard page build), returns the view's
-theme. Outside a view context, returns `None`.
-
-Builder functions call this internally: `card()` and `stats_card()` as the
-accent fallback when no explicit `color=` is passed, `divider()` and `gap()`
-for the theme's `separator_spacing` style. Cards built with no explicit color
-also stay theme-managed after construction: the view re-resolves their accent
-against its current theme at every render seam (send, refresh, navigation
-edit), so a card built outside any context still renders themed and a runtime
-theme change lands on the next refresh.
+Sets the container's `accent_colour` to the theme's `accent_colour` and returns the container. The color is
+the container's from then on (see [A Container of Your Own](../guide/theming.md#v2-container-theming)).
 
 ---
 
-## Built-in Themes
+## Functions { #functions }
 
-All three are auto-registered on import. `"default"` is set as the default theme.
+<a id="register_themetheme"></a>
 
-| Name | Import | Primary Color | Accent Colour | Header Emoji |
-|------|--------|--------------|---------------|--------------|
-| `default` | `default_theme` | Blue | Blue | *(none)* |
-| `dark` | `dark_theme` | Purple | Purple | Moon |
-| `light` | `light_theme` | Gold | Gold | Sun |
+### `register_theme(theme)` { #register_theme }
 
-The two columns are not interchangeable. The name is a string and is what
-`get_theme()` and `set_default_theme()` take; the import is the `Theme` object
-and is what a view's `theme=` kwarg or class-level `theme` attribute takes.
+Registers `theme` under its name, replacing a theme registered under that name. A theme registered under the
+default theme's name becomes the default. Raises `TypeError` for anything that is not a `Theme`.
 
-```python
-from cascadeui import dark_theme, set_default_theme
+<a id="get_themename"></a>
 
-set_default_theme("dark")           # by name
+### `get_theme(name)` { #get_theme }
 
-class Panel(StatefulLayoutView):
-    theme = dark_theme              # by object
-```
+Returns the theme registered under `name`, or `None`. This is the registry's lookup. A view's
+[`get_theme()`](views.md#get_theme) returns the theme that view renders with.
+
+<a id="set_default_themename"></a>
+
+### `set_default_theme(theme)` { #set_default_theme }
+
+Makes a theme the default, which a view with no theme of its own renders with. Takes a registered theme's name,
+or a `Theme`, which is registered first. Returns `True`. Raises `ValueError` for a name no theme is registered
+under, naming the ones that are, and `TypeError` for anything that is neither a str nor a `Theme`.
+
+### `get_default_theme()` { #get_default_theme }
+
+Returns the default theme, or `None` when none is set.
+
+### `get_current_theme()` { #get_current_theme }
+
+Returns the theme of the view building now: inside `build_ui()`, `on_load()`, a wizard step's or a tab's
+builder, a paginator's formatter, and the leaderboard's page build. Returns `None` anywhere else, and inside a
+`from_data()` formatter of a class that overrides `get_theme()`, which runs before the view exists.
+`card()` and `stats_card()` read it for their accent and `divider()` and `gap()` for their spacing (see
+[How Cards Follow the Theme](../guide/theming.md#automatic-theme-propagation)).
+
+---
+
+## Built-in Themes { #built-in-themes }
+
+All three are registered on import, and `default` is the default.
+
+| Name | Import | Primary and accent | Secondary | Success | Danger | Header emoji |
+|---|---|---|---|---|---|---|
+| `default` | `default_theme` | blue `0x3498DB` | light grey `0x979C9F` | green `0x2ECC71` | red `0xE74C3C` | none |
+| `dark` | `dark_theme` | purple `0x9B59B6` | dark grey `0x607D8B` | blue `0x3498DB` | orange `0xE67E22` | moon |
+| `light` | `light_theme` | gold `0xF1C40F` | light grey `0x979C9F` | green `0x2ECC71` | orange `0xE67E22` | sun |
+
+The name is what `get_theme()` and `set_default_theme()` take, and the import is the `Theme` a view's `theme=` or
+class attribute takes.

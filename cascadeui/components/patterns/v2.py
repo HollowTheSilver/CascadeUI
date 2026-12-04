@@ -4,6 +4,8 @@
 import contextlib
 import inspect
 import logging
+import math
+from fractions import Fraction
 from typing import (
     Any,
     Callable,
@@ -34,25 +36,61 @@ from discord.ui import (
     Thumbnail,
 )
 
-from ...utils.guards import coerce_colour, normalize_mapping
+from ...utils.guards import (
+    _ACTION_ROW_MAX_ITEMS,
+    _ATTACHMENT_SCHEME,
+    _CUSTOM_ID_MAX_CHARS,
+    _MEDIA_GALLERY_MAX_ITEMS,
+    _OPTION_TEXT_MAX_CHARS,
+    _TEXTDISPLAY_MAX_CHARS,
+    _UNSET,
+    _as_frame_items,
+    _called_too_soon,
+    _check_button_label,
+    _check_custom_id_length,
+    _check_emoji,
+    _class_declarations,
+    _is_blank,
+    _items_of,
+    _pairs_in_order,
+    _require_callable,
+    _require_custom_id,
+    _require_int,
+    _require_nonempty_str,
+    coerce_colour,
+    normalize_mapping,
+)
 from ...utils.hooks import (
+    _check_hook_override,
     accepts_second_positional,
     await_maybe,
     call_hook_safe,
     can_accept_positional,
     is_async_callable,
 )
+from ...utils.overrides import check_private_names
 from ..base import (
     StatefulButton,
     StatefulSelect,
     _answer_buttons,
+    _arrow_label,
+    _check_button_styles,
     _describe_callback,
+    _drop_refused_choice,
+    _require_bool,
+    _show_own_change,
     refuse_wrong_arity,
     require_url,
     require_value_callback,
     run_unless_repeat,
 )
-from ..types import MAX_COMPONENT_ID, MAX_SELECT_OPTIONS, EmojiInput, MediaInput
+from ..types import (
+    MAX_COMPONENT_ID,
+    MAX_MESSAGE_COMPONENTS,
+    MAX_SELECT_OPTIONS,
+    EmojiInput,
+    MediaInput,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,33 +104,6 @@ async def _guard_hook(hook, *args, owner) -> None:
     protection through ``_StatefulMixin._call_hook_safe``.
     """
     await call_hook_safe(hook, *args, owner=type(owner).__name__, log=logger)
-
-
-# Discord content-length ceiling for a single TextDisplay component.
-_TEXTDISPLAY_MAX_CHARS = 4000
-
-# Discord's custom_id ceiling. discord.py stores the value unchecked, so an
-# oversized id constructs cleanly and fails only at HTTP send.
-_CUSTOM_ID_MAX_CHARS = 100
-
-
-def _check_custom_id_length(base: Optional[str], builder: str) -> Optional[str]:
-    """Reject an oversized ``custom_id`` the builder passes through unchanged.
-
-    The sibling of :func:`_stamp_custom_id` for builders that emit one
-    button and append no suffix. Both paths owe the caller the same
-    construction-time error: routing only the composing builders through a
-    check leaves the others reporting the same mistake as a later, less
-    directed failure.
-    """
-    if base is not None and len(base) > _CUSTOM_ID_MAX_CHARS:
-        raise ValueError(
-            f"{builder}: custom_id {base!r} is {len(base)} characters, over "
-            f"Discord's {_CUSTOM_ID_MAX_CHARS}-character cap.\n"
-            f"  Fix: shorten custom_id to at most {_CUSTOM_ID_MAX_CHARS} "
-            f"characters."
-        )
-    return base
 
 
 def _stamp_custom_id(base: Optional[str], suffix: str) -> Optional[str]:
@@ -116,6 +127,22 @@ def _stamp_custom_id(base: Optional[str], suffix: str) -> Optional[str]:
             f"{_CUSTOM_ID_MAX_CHARS - len(suffix) - 1} characters."
         )
     return composed
+
+
+def _check_composed_ids(owner: str, custom_ids, fix: str) -> None:
+    """Refuse an id a composite builds from its caller's ``key`` past Discord's cap.
+
+    discord.py stores an id unchecked, so without this check a V1 view would
+    send the long id and Discord would refuse the send with HTTP 400 naming no
+    component, and a V2 view's placement check would refuse it at send naming
+    the id, not the ``key``.
+    """
+    for custom_id in custom_ids:
+        if len(custom_id) > _CUSTOM_ID_MAX_CHARS:
+            raise ValueError(
+                f"{owner}: custom_id {custom_id!r} is {len(custom_id)} characters, over "
+                f"Discord's {_CUSTOM_ID_MAX_CHARS}-character cap.\n  Fix: {fix}."
+            )
 
 
 def _composed(item):
@@ -158,25 +185,6 @@ def _require_sync_result(value, owner: str, param: str):
     return value
 
 
-def _check_button_styles(builder: str, **styles) -> None:
-    """Reject a button style that is not a ``discord.ButtonStyle``.
-
-    discord.py stores whatever it is handed and reads ``.value`` only when
-    the payload is built, so a bare string like ``"danger"`` constructs
-    cleanly and fails at send with an attribute error naming neither the
-    builder nor the parameter. The class-attribute validator has always
-    checked the same type on ``*_button_style`` attributes; this is that
-    check for the values passed straight to a builder.
-    """
-    for name, value in styles.items():
-        if not isinstance(value, discord.ButtonStyle):
-            raise TypeError(
-                f"{builder}: {name} must be a discord.ButtonStyle, got "
-                f"{type(value).__name__}: {value!r}\n"
-                f"  Fix: pass a member, e.g. discord.ButtonStyle.danger."
-            )
-
-
 def _check_label_pair(labels, builder: str) -> None:
     """Reject a toggle's ``labels`` that is not an on/off pair of strings.
 
@@ -187,16 +195,21 @@ def _check_label_pair(labels, builder: str) -> None:
     label list that does not match its values; this is the same check for
     the fixed pair the toggles take.
     """
-    if isinstance(labels, str) or not isinstance(labels, (tuple, list)) or len(labels) != 2:
-        raise ValueError(
-            f"{builder}: labels must be a two-item sequence of "
-            f"(active, inactive) strings, got {labels!r}"
-        )
+    message = (
+        f"{builder}: labels must be a two-item sequence of "
+        f"(active, inactive) strings, got {labels!r}"
+    )
+    if isinstance(labels, str) or not isinstance(labels, (tuple, list)):
+        raise TypeError(message)
+    if len(labels) != 2:
+        raise ValueError(message)
     if not all(isinstance(label, str) for label in labels):
         raise TypeError(
             f"{builder}: both labels must be strings, got "
             f"({', '.join(type(label).__name__ for label in labels)})"
         )
+    for index, label in enumerate(labels):
+        _check_button_label(f"{builder}: labels[{index}]", label)
 
 
 def _with_id(component, component_id: Optional[int], builder: str):
@@ -246,10 +259,10 @@ def _require_text(value: str, builder: str, param: str) -> str:
     parameter points at the formatter; the pre-flight validator that
     backstops this can only name the primitive.
     """
-    if not value:
+    if not value or _is_blank(value):
         raise ValueError(
-            f"{builder}: {param} is empty. Discord rejects a TextDisplay with "
-            f"no content, and the whole message fails with it.\n"
+            f"{builder}: {param} is empty or only whitespace. Discord rejects a TextDisplay "
+            f"with no content, and the whole message fails with it.\n"
             f"  Fix: pass a non-empty string, or skip the component when the "
             f"formatter has nothing to render."
         )
@@ -282,16 +295,14 @@ def _resolve_media_ref(
     ``member.display_avatar``) resolves to that URL; anything else raises
     ``TypeError``.
 
-    Only the ``.uri`` is extracted -- the ``description`` and ``spoiler``
-    attributes of the source :class:`discord.File` are NOT forwarded.
-    Builders that wrap the reference in a component carrying those
-    fields (``image_section``, ``file_attachment``) accept them as
-    explicit kwargs, so the metadata is never silently lost on the
-    documented call paths.
+    Only the reference is resolved here. A File's ``description`` and
+    ``spoiler`` reach the item through ``_file_extras``, which each media
+    builder calls beside this.
 
     Resolution only; ``_coerce_media_ref`` layers the empty-reference
     check on top. The leaderboard's optional ``banner=`` resolves through
-    this function directly and maps an empty reference to absence.
+    this function directly, maps an empty reference to absence, and
+    carries a File banner's description and spoiler into its gallery itself.
     """
     if isinstance(value, discord.File):
         return value.uri
@@ -309,14 +320,30 @@ def _resolve_media_ref(
     )
 
 
+def _file_extras(value, description: Optional[str], spoiler) -> Tuple[Optional[str], Any]:
+    """The description and spoiler a media item drawn from *value* takes.
+
+    An argument given wins. Left out (``None``), a :class:`discord.File`
+    gives its own, as its upload carries them: the attachment's description
+    and its ``SPOILER_`` name. Any other reference gives none; a spoiler left
+    as ``None`` reads as ``False`` where discord.py builds the item.
+    """
+    if isinstance(value, discord.File):
+        if description is None:
+            description = value.description
+        if spoiler is None:
+            spoiler = value.spoiler
+    return description, spoiler
+
+
 def _coerce_media_ref(
     value: MediaInput, *, owner: str, param: str
 ) -> Union[str, discord.UnfurledMediaItem]:
     """Resolve a ``MediaInput``, rejecting a reference with no URL.
 
-    The text builders reject an empty string at construction, but an
-    empty media reference shipped silently: discord.py stores the URL
-    unvalidated, so the failure surfaced as an HTTP 400 at send carrying
+    The text builders reject an empty string at construction, and a media
+    reference needs the same check: discord.py stores the URL unvalidated,
+    so an empty one would ship and fail as an HTTP 400 at send, carrying
     Discord's numeric component path and naming neither the builder nor
     the parameter. Whitespace-only is rejected along with empty because a
     URL is machine-consumed: no reading of Discord's contract can resolve
@@ -345,6 +372,11 @@ _NUMERIC_LABELS = [f"{d}\ufe0f\u20e3" for d in "123456789"] + ["\U0001f51f"]
 # Default fill / corner glyph: black large square. Matches the visual weight
 # of most emoji cells and provides a clean default for pure play-area grids.
 _DEFAULT_FILL = "\u2b1b"
+
+
+def _is_regional_indicator(char: str) -> bool:
+    return len(char) == 1 and 0x1F1E6 <= ord(char) <= 0x1F1FF
+
 
 # // ========================================( Cards )======================================== // #
 
@@ -430,6 +462,97 @@ def card(
     )
 
 
+def _builder_items(content: Any, owner: str) -> list:
+    """A V2 tab or wizard step builder's return as the components it shows.
+
+    Text alone is a ``card()`` in the theme's accent, as a paginator's text
+    page is. Anything else reads as :func:`_as_frame_items` reads it, so text
+    inside a list stays a plain ``TextDisplay``.
+    """
+    if isinstance(content, str):
+        return [card(content)]
+    return _as_frame_items(content, owner, "builder")
+
+
+def _card_from(source: Container, *children) -> Optional[Container]:
+    """A card of ``children`` styled as ``source``, or ``None`` when ``source`` is not a plain Container.
+
+    A pattern that adds its own items to a card the caller built copies the
+    card instead of changing it, since the caller may return the same card on
+    every build. Only a plain ``Container`` (what ``card()`` builds) is
+    copied: a subclass may check clicks on its children through its own
+    ``interaction_check``, which a plain copy would not carry. The copy keeps
+    the source's accent, spoiler, ``id``, and whether the theme manages the
+    accent.
+    """
+    if type(source) is not Container:
+        return None
+    copy = card(*children, spoiler=source.spoiler, id=source.id)
+    copy.accent_color = source.accent_color
+    copy._cascadeui_theme_accent = getattr(source, "_cascadeui_theme_accent", False)
+    return copy
+
+
+def _composable(container: Container) -> bool:
+    """Whether a header card may give its children to the card below it.
+
+    Only a ``card()`` in the theme's accent, with no spoiler or ``id``: one
+    the caller built with ``discord.ui.Container`` or gave a colour keeps
+    its own place, as plain discord.py draws it.
+    """
+    return (
+        getattr(container, "_cascadeui_theme_accent", False)
+        and not container.spoiler
+        and container.id is None
+    )
+
+
+def _join_plan(head: Optional[Container], items: list, tail: tuple = ()) -> Optional[tuple]:
+    """How ``head``'s children, ``items``, and ``tail`` would join into one card, or ``None``.
+
+    Returns ``(source, children)``: the card that lends its look (``None``
+    for a new card in the theme's accent) and the joined card's children.
+    It builds nothing that adopts an item, so a caller can count the joined
+    card against the message's components before choosing it.
+
+    ``items`` of one plain Container keep that card's look and give their
+    children; ``items`` holding no Container join ``head``'s card, or a new card
+    in the theme's accent when there is no head. A divider separates the head
+    from the items. A Container subclass, or a Container beside other items,
+    returns ``None``: Discord refuses a card inside a card, and joining cards
+    the caller kept apart would merge them. So does a join that would take
+    apart a head the caller built (see :func:`_composable`) or hide what
+    joins a spoiler card.
+    """
+    if head is not None and type(head) is not Container:
+        return None
+    above = []
+    if head is not None:
+        above = [*head.children, divider()] if items else list(head.children)
+    if len(items) == 1 and isinstance(items[0], Container):
+        source = items[0]
+        if type(source) is not Container:
+            return None
+        if head is not None and not _composable(head):
+            return None
+        if source.spoiler and (head is not None or tail):
+            return None
+        return source, [*above, *source.children, *tail]
+    if any(isinstance(item, Container) for item in items):
+        return None
+    if head is not None:
+        if head.spoiler and (items or tail):
+            return None
+        return head, [*above, *items, *tail]
+    return None, [*items, *tail]
+
+
+def _built_join(plan: tuple) -> Container:
+    """The card a :func:`_join_plan` describes."""
+    source, children = plan
+    return card(*children) if source is None else _card_from(source, *children)
+
+
 # // ========================================( Sections )======================================== // #
 
 
@@ -442,6 +565,8 @@ def action_section(
     emoji: EmojiInput = None,
     custom_id: Optional[str] = None,
     disabled: bool = False,
+    allow_double_click: bool = False,
+    owner_only: bool = False,
     id: Optional[int] = None,
 ) -> Section:
     """Build a Section with a StatefulButton accessory.
@@ -459,13 +584,19 @@ def action_section(
             non-interactive (default: ``False``). Use for a card-embedded
             action that is not yet available (an incomplete form, a no-op
             transition) instead of accepting the click and rejecting it.
+        allow_double_click: Run every click, the second of a double-click
+            included, which is dropped by default (see ``StatefulButton``).
+        owner_only: Only the view's owner may press the button; anyone else
+            gets ``on_unauthorized()`` (see ``StatefulButton``).
 
     Returns:
         A ``Section`` with a ``TextDisplay`` and ``StatefulButton`` accessory.
 
     Raises:
         TypeError: ``callback`` cannot be called with ``(interaction)``
-            alone; this button passes no second value.
+            alone (this button passes no second value),
+            ``allow_double_click`` or ``owner_only`` is not a bool, or
+            ``custom_id`` is not a str.
 
     Example::
 
@@ -477,12 +608,16 @@ def action_section(
         )
     """
     _check_button_styles("action_section", style=style)
+    _require_bool("action_section", "allow_double_click", allow_double_click)
+    _require_bool("action_section", "owner_only", owner_only)
     button_kwargs = {
         "label": label,
         "style": style,
         "emoji": emoji,
         "callback": callback,
         "disabled": disabled,
+        "allow_double_click": allow_double_click,
+        "owner_only": owner_only,
     }
     _check_custom_id_length(custom_id, "action_section")
     if custom_id is not None:
@@ -533,7 +668,9 @@ def toggle_section(
 
     Raises:
         TypeError: ``callback`` can accept neither ``(interaction)`` nor
-            ``(interaction, active)``.
+            ``(interaction, active)``, ``labels`` is a str or not a
+            sequence, or ``custom_id`` is not a str.
+        ValueError: ``labels`` does not hold exactly two strings.
 
     Example::
 
@@ -553,6 +690,7 @@ def toggle_section(
         f"called with (interaction) or (interaction, active).\n"
         f"  Fix: accept (interaction), or (interaction, active) to receive "
         f"the new state.",
+        where="toggle_section: callback",
     )
     requested = not active
 
@@ -587,7 +725,7 @@ def image_section(
     *more_text: str,
     url: MediaInput,
     description: Optional[str] = None,
-    spoiler: bool = False,
+    spoiler: Optional[bool] = None,
     id: Optional[int] = None,
 ) -> Section:
     """Build a Section with a Thumbnail accessory.
@@ -613,7 +751,9 @@ def image_section(
             File-backed references require the same ``discord.File`` to
             be passed via ``view.send(files=[...])``.
         description: Optional alt text for the thumbnail (up to 1024 chars).
-        spoiler: Whether the thumbnail is hidden behind a spoiler.
+            ``None`` takes a ``discord.File``'s own description.
+        spoiler: Whether the thumbnail is hidden behind a spoiler. ``None``
+            takes a ``discord.File``'s own spoiler flag, else ``False``.
 
     Returns:
         A ``Section`` with a ``Thumbnail`` accessory.
@@ -640,6 +780,7 @@ def image_section(
             f"3-children-per-Section limit. Merge lines with a newline, or "
             f"move the overflow into its own component."
         )
+    description, spoiler = _file_extras(url, description, spoiler)
     kwargs = {
         "media": _coerce_media_ref(url, owner="image_section", param="url"),
         "spoiler": spoiler,
@@ -694,6 +835,7 @@ def link_section(
         )
     """
     require_url(url, "link_section", label)
+    _check_emoji(f"link_section {label!r}", emoji)
     return _with_id(
         Section(
             TextDisplay(_require_text(text, "link_section", "text")),
@@ -731,8 +873,8 @@ def confirm_section(
     the prompt text; the ActionRow holds the confirm and cancel buttons,
     green and red by default and restyled through the two style
     parameters below. The prompt takes one answer: once one button's
-    callback runs, a click on either button sent before its result was on
-    screen is dropped.
+    callback runs, a click on either button sent before that callback
+    finishes is dropped, whoever sent it.
 
     Args:
         text: Prompt text shown above the buttons (supports markdown).
@@ -763,6 +905,9 @@ def confirm_section(
     Raises:
         TypeError: ``on_confirm`` or ``on_cancel`` cannot be called with
             ``(interaction)`` alone; these buttons pass no second value.
+            Also raised when ``custom_id`` is not a str.
+        ValueError: ``custom_id`` is too long for its suffixed ids to fit
+            Discord's 100-character cap.
 
     Example::
 
@@ -780,6 +925,7 @@ def confirm_section(
         )
     """
     _check_button_styles("confirm_section", confirm_style=confirm_style, cancel_style=cancel_style)
+    _require_custom_id(custom_id, "confirm_section")
     confirm, cancel = _answer_buttons(
         "confirm_section",
         (
@@ -809,41 +955,210 @@ def confirm_section(
 # // ========================================( Buttons & Rows )======================================== // #
 
 
+class RowButton(NamedTuple):
+    """One button in a :func:`button_row`, or one tab in a :func:`tab_nav`.
+
+    The rich form of an entry. Both builders also accept a plain
+    ``{label: callback}`` mapping for the common case; ``RowButton`` adds a
+    per-button emoji, style, and ``disabled``, and a ``key`` the button's
+    ``custom_id`` is built from.
+
+    Attributes:
+        label: Display text for the button, or ``None`` for a button that
+            shows its emoji alone.
+        callback: Async callback, called with ``(interaction)``.
+        emoji: This button's emoji; ``None`` takes the row's ``emoji``.
+        style: This button's style; ``None`` takes the row's ``style``.
+            ``tab_nav`` refuses one, since its tabs take ``active_style``
+            and ``inactive_style``.
+        disabled: Whether the button renders disabled.
+        key: Suffix for this button's ``custom_id`` (``{custom_id}_{key}``)
+            in place of its position. In a persistent view, give every
+            button a key: its id then stays with it when a button before it
+            is removed or the row is reordered, so a press on a copy of the
+            message drawn before the change still reaches the button it
+            shows. Without the row's ``custom_id`` it names no id, though a
+            key that is not a non-empty string is still refused.
+        owner_only: Only the view's owner may press this button; anyone
+            else gets ``on_unauthorized()``, as on ``StatefulButton``.
+    """
+
+    label: Optional[str]
+    callback: Callable
+    emoji: EmojiInput = None
+    style: Optional[discord.ButtonStyle] = None
+    disabled: bool = False
+    key: Optional[str] = None
+    owner_only: bool = False
+
+
+def _normalize_row_buttons(buttons, owner: str, param: str) -> List[RowButton]:
+    """Resolve a row builder's ``{label: callback}`` input into a list of ``RowButton``.
+
+    A sequence is read entry by entry, ``(label, callback)`` pairs and
+    ``RowButton`` entries alike, so two entries sharing a label stay two
+    (folding pairs into a dict would keep the last one and drop the other
+    unseen). One ``RowButton`` on its own is a row of one; a mapping, or
+    anything else, goes through the shared mapping rules.
+    """
+    if isinstance(buttons, RowButton):
+        return [buttons]
+    if (
+        hasattr(buttons, "items")
+        or isinstance(buttons, (str, bytes))
+        or not hasattr(buttons, "__iter__")
+    ):
+        mapping = normalize_mapping(buttons, owner=owner, param=param)
+        return [RowButton(label, callback) for label, callback in mapping.items()]
+    resolved = []
+    for entry in buttons:
+        if isinstance(entry, RowButton):
+            resolved.append(entry)
+        elif isinstance(entry, (tuple, list)) and len(entry) == 2:
+            resolved.append(RowButton(*entry))
+        else:
+            raise TypeError(
+                f"{owner}: {param} must be a mapping of {{label: callback}}, "
+                f"(label, callback) pairs, or RowButton entries; got "
+                f"{type(entry).__name__}: {entry!r}"
+            )
+    return resolved
+
+
+def _check_button_faces(builder: str, entries, noun: str, row_emoji=None) -> None:
+    """Refuse an entry that would draw a button with neither a label nor an emoji.
+
+    Discord refuses such a button when the message is sent (400, "label: This
+    field is required"), naming a position in the payload rather than the
+    builder. An empty label is no label: discord.py leaves it out. A label or
+    emoji of spaces alone counts as none, and an emoji Discord refuses (a
+    word, or a custom emoji written wrong) is refused naming the entry.
+    """
+    for position, entry in enumerate(entries):
+        emoji = row_emoji if entry.emoji is None else entry.emoji
+        where = f"key {entry.key!r}" if entry.key is not None else f"at position {position}"
+        if (not entry.label or _is_blank(entry.label)) and (not emoji or _is_blank(emoji)):
+            raise ValueError(
+                f"{builder}: the {noun} {where} has neither a label nor an emoji, and "
+                f"Discord refuses a button without one.\n"
+                f"  Fix: give the {noun} a label, an emoji, or both."
+            )
+        _check_emoji(f"{builder}: the {noun} {where}", emoji)
+
+
+def _entry_suffixes(
+    builder: str, entries, custom_id: Optional[str], noun: str, *, as_values: bool = False
+) -> List[str]:
+    """Each entry's ``custom_id`` suffix: its ``key``, else its position.
+
+    With ``custom_id`` set, a key too long for ``{custom_id}_{key}`` to fit
+    Discord's id cap, and two entries that would share a suffix (a key
+    repeated, or a key equal to another entry's position), raise here rather
+    than at send naming no builder. ``as_values`` (``choice_row``, whose
+    dropdown carries each suffix as an option value) applies both checks
+    without a ``custom_id`` too, against the option value cap. One rule for
+    every form, so a ``choice_row`` that turns into a dropdown takes the same
+    keys.
+    """
+    _require_custom_id(custom_id, builder)
+    if custom_id is not None:
+        room = _CUSTOM_ID_MAX_CHARS - len(custom_id) - 1
+        carrier = (
+            f"its custom_id {custom_id!r} + '_' + key to fit Discord's id cap at "
+            f"{_CUSTOM_ID_MAX_CHARS} characters"
+        )
+        widen = ", or custom_id"
+    elif as_values:
+        room = _OPTION_TEXT_MAX_CHARS
+        carrier = (
+            f"the dropdown option value that carries it, which Discord caps at "
+            f"{_OPTION_TEXT_MAX_CHARS} characters"
+        )
+        widen = ""
+    else:
+        room = carrier = widen = None
+    suffixes = []
+    for i, entry in enumerate(entries):
+        if entry.key is not None and not isinstance(entry.key, str):
+            raise TypeError(
+                f"{builder}: key must be a string, got "
+                f"{type(entry.key).__name__}: {entry.key!r} ({noun} {entry.label!r})"
+            )
+        if entry.key == "":
+            raise ValueError(f"{builder}: key must not be empty ({noun} {entry.label!r}).")
+        if entry.key is not None and room is not None and len(entry.key) > room:
+            fix = (
+                f"shorten the key to at most {room} characters{widen}"
+                if room > 0
+                else "shorten custom_id, which leaves no room for a key"
+            )
+            raise ValueError(
+                f"{builder}: key {entry.key!r} ({noun} {entry.label!r}) is {len(entry.key)} "
+                f"characters, too long for {carrier}.\n  Fix: {fix}."
+            )
+        suffixes.append(str(i) if entry.key is None else entry.key)
+    if room is not None:
+        shared = sorted({suffix for suffix in suffixes if suffixes.count(suffix) > 1})
+        if shared:
+            what = "the custom_id suffix" if custom_id is not None else "the key"
+            raise ValueError(
+                f"{builder}: {noun}s would share {what} "
+                f"{', '.join(map(repr, shared))} (a key repeats, or equals another "
+                f"{noun}'s position).\n  Fix: give each {noun} its own key."
+            )
+    return suffixes
+
+
 def button_row(
-    buttons: Union[Mapping[str, Callable], Sequence[Tuple[str, Callable]]],
+    buttons: Union[
+        Mapping[str, Callable], Sequence[Union[Tuple[str, Callable], RowButton]], RowButton
+    ],
     *,
     style: discord.ButtonStyle = discord.ButtonStyle.secondary,
     emoji: EmojiInput = None,
     custom_id: Optional[str] = None,
+    allow_double_click: bool = False,
     id: Optional[int] = None,
 ) -> ActionRow:
-    """Build an ActionRow from a ``{label: callback}`` mapping.
+    """Build an ActionRow from a ``{label: callback}`` mapping or ``RowButton`` entries.
 
     Common shorthand for the hand-rolled ``ActionRow(StatefulButton(...),
     StatefulButton(...), ...)`` pattern repeated across dashboards,
-    settings panels, and wizard nav rows. Every button in the row
-    shares ``style`` and ``emoji``; for per-button customization,
-    build the ``ActionRow`` by hand.
+    settings panels, and wizard nav rows. A mapping gives every button the
+    row's ``style`` and ``emoji``; a :class:`RowButton` entry sets its own
+    emoji, style, ``disabled``, and id ``key``.
 
     Args:
-        buttons: Mapping of ``label -> async callback``. Dict insertion
-            order determines button order.
-        style: Shared button style (default: secondary).
-        emoji: Shared button emoji.
-        custom_id: Base id for the row, suffixed per button as
-            ``{custom_id}_0``, ``{custom_id}_1``, and so on in mapping
-            order. Required inside a ``PersistentLayoutView``; omit it
-            anywhere else.
+        buttons: Mapping of ``label -> async callback``, a sequence of
+            ``(label, callback)`` pairs or :class:`RowButton` entries, or
+            one ``RowButton``. Order determines button order.
+        style: Button style for entries that set none (default: secondary).
+        emoji: Button emoji for entries that set none.
+        custom_id: Base id for the row, suffixed per button with its
+            ``key``, else its position: ``{custom_id}_0``,
+            ``{custom_id}_1``, and so on. Required inside a
+            ``PersistentLayoutView``, where keyed buttons keep their ids
+            when the row changes; omit it anywhere else.
+        allow_double_click: Run every click on every button in the row,
+            the second of a double-click included (dropped by default; see
+            ``StatefulButton``).
 
     Returns:
         A single ``ActionRow`` containing one ``StatefulButton`` per
-        mapping entry.
+        entry.
 
     Raises:
-        ValueError: If ``buttons`` is empty or exceeds Discord's 5
-            buttons-per-ActionRow limit.
+        ValueError: If ``buttons`` is empty, exceeds Discord's 5
+            buttons-per-ActionRow limit, or, with ``custom_id``, gives two
+            buttons the same id suffix (a repeated ``key``, or a ``key``
+            equal to another button's position) or holds a ``key`` too long
+            for ``{custom_id}_{key}`` to fit Discord's 100-character cap; or
+            a ``key`` is empty.
         TypeError: A callback cannot be called with ``(interaction)``
-            alone; these buttons pass no second value.
+            alone (these buttons pass no second value), an entry is not a
+            pair or a ``RowButton``, a style is not a ``discord.ButtonStyle``,
+            ``disabled`` or ``allow_double_click`` is not a bool, a ``key``
+            is not a string, or ``custom_id`` is not a str.
 
     Example::
 
@@ -855,29 +1170,49 @@ def button_row(
             },
             style=discord.ButtonStyle.primary,
         )
+
+        # Per-button emoji and ids that stay with their buttons:
+        button_row(
+            [
+                RowButton("Wins", self._wins, emoji="\\N{MONEY BAG}", key="wins"),
+                RowButton("Full Record", self._full, emoji="\\N{CLIPBOARD}", key="full"),
+            ],
+            custom_id="feed",
+        )
     """
     _check_button_styles("button_row", style=style)
-    buttons = normalize_mapping(buttons, owner="button_row", param="buttons")
-    if not buttons:
+    _require_bool("button_row", "allow_double_click", allow_double_click)
+    entries = _normalize_row_buttons(buttons, "button_row", "buttons")
+    if not entries:
         raise ValueError("button_row: buttons mapping must not be empty.")
-    if len(buttons) > 5:
+    if len(entries) > _ACTION_ROW_MAX_ITEMS:
         raise ValueError(
-            f"button_row: {len(buttons)} buttons exceeds Discord's "
-            f"5-per-ActionRow limit. Split into multiple rows."
+            f"button_row: {len(entries)} buttons exceeds Discord's "
+            f"{_ACTION_ROW_MAX_ITEMS}-per-ActionRow limit. Split into multiple rows."
         )
+    for entry in entries:
+        if entry.style is not None:
+            _check_button_styles("button_row", style=entry.style)
+        _require_bool("button_row", "disabled", entry.disabled)
+        _require_bool("button_row", "owner_only", entry.owner_only)
+    _check_button_faces("button_row", entries, "button", row_emoji=emoji)
+    suffixes = _entry_suffixes("button_row", entries, custom_id, "button")
     return _with_id(
         ActionRow(
             *(
                 _composed(
                     StatefulButton(
-                        label=label,
-                        style=style,
-                        emoji=emoji,
-                        custom_id=_stamp_custom_id(custom_id, str(i)),
-                        callback=callback,
+                        label=entry.label,
+                        style=style if entry.style is None else entry.style,
+                        emoji=emoji if entry.emoji is None else entry.emoji,
+                        disabled=entry.disabled,
+                        custom_id=_stamp_custom_id(custom_id, suffix),
+                        callback=entry.callback,
+                        allow_double_click=allow_double_click,
+                        owner_only=entry.owner_only,
                     )
                 )
-                for i, (label, callback) in enumerate(buttons.items())
+                for entry, suffix in zip(entries, suffixes)
             )
         ),
         id,
@@ -889,6 +1224,7 @@ def cycle_button(
     *,
     values: Sequence[Any],
     on_change: Callable,
+    selected: Any = _UNSET,
     labels: Optional[Sequence[str]] = None,
     style: discord.ButtonStyle = discord.ButtonStyle.secondary,
     emoji: EmojiInput = None,
@@ -898,11 +1234,12 @@ def cycle_button(
 ) -> StatefulButton:
     """Build a button that cycles through a fixed list of values.
 
-    The first genuinely stateful V2 helper. The button tracks its own
-    index on the returned instance (``button._cycle_index``); clicking
+    The button tracks its own index on the returned instance
+    (``button._cycle_index``); clicking
     advances to the next value (wrapping) and updates the button's
-    label before the user's ``on_change`` callback runs. The caller
-    is responsible for the view refresh that reflects the new state.
+    label before the user's ``on_change`` callback runs. On a CascadeUI
+    view, a click the callback leaves unanswered is answered with the
+    view's current render, so the new label shows without a refresh.
 
     Common use case: a single "Preset" button that cycles through
     ``["Low", "Medium", "High"]`` instead of three radio-style toggles
@@ -913,11 +1250,17 @@ def cycle_button(
             non-empty.
         on_change: Async callback ``(interaction, value) -> None``
             called with the *new* value after the index advances.
+        selected: The value the button shows when built, one of
+            ``values``. A view that builds the button again on each redraw
+            passes the value it holds (``selected=self.current``); left
+            out, every redraw shows the first value (or ``start``).
         labels: Optional display labels, one per value. Defaults to
             ``str(value)`` for each entry.
         style: Button style (default: secondary).
         emoji: Optional button emoji.
-        start: Index to start at (default: 0).
+        start: Index to start at (default: 0), for a caller that holds a
+            position rather than a value. Pass ``selected`` or ``start``,
+            not both.
         custom_id: Explicit id for the button. Required inside a
             ``PersistentLayoutView``; omit it anywhere else.
 
@@ -926,30 +1269,77 @@ def cycle_button(
         and ``_cycle_labels`` attributes set for introspection.
 
     Raises:
-        ValueError: If ``values`` is empty, ``start`` is out of range,
-            or ``labels`` length does not match ``values`` length.
+        ValueError: If ``values`` is empty, ``selected`` is not one of
+            them, ``start`` is out of range, or ``labels`` length does not
+            match ``values`` length.
         TypeError: ``on_change`` cannot accept ``(interaction, value)``;
-            this control reports the new value on every click.
+            this control reports the new value on every click. Also raised
+            when ``values`` or ``labels`` is a str or not iterable,
+            ``start`` is not an int, both ``selected`` and a ``start``
+            other than ``0`` are given, or ``custom_id`` is not a str.
 
     Example::
 
         cycle_button(
             values=["Low", "Medium", "High"],
+            selected=self.preset,
             on_change=self._on_preset_changed,
             emoji="\u2699\ufe0f",
         )
     """
     _check_button_styles("cycle_button", style=style)
+    values = _items_of(
+        values,
+        f"cycle_button: values must be a list or other iterable of values, got "
+        f"{type(values).__name__}: {values!r}"
+        + (
+            "\n  Fix: a str would cycle its characters; pass a list."
+            if isinstance(values, str)
+            else ""
+        ),
+    )
     if not values:
         raise ValueError("cycle_button: values must not be empty.")
+    if isinstance(start, bool) or not isinstance(start, int):
+        raise TypeError(
+            f"cycle_button: start must be an int, got {type(start).__name__}: {start!r}"
+        )
+    if selected is not _UNSET:
+        if start != 0:
+            raise TypeError(
+                f"cycle_button: got both selected={selected!r} and start={start}.\n"
+                f"  Fix: pass selected (the value to show) or start (its position), not both."
+            )
+        position = next((i for i, value in enumerate(values) if value == selected), None)
+        if position is None:
+            raise ValueError(
+                f"cycle_button: selected={selected!r} is not one of the values {values!r}.\n"
+                f"  Fix: pass one of the values, or leave selected out to show the first."
+            )
+        start = position
     _check_custom_id_length(custom_id, "cycle_button")
     require_value_callback(on_change, "cycle_button", "on_change", "value")
-    resolved_labels = list(labels) if labels is not None else [str(v) for v in values]
+    resolved_labels = (
+        [str(v) for v in values]
+        if labels is None
+        else _items_of(
+            labels,
+            f"cycle_button: labels must be a list of labels, one per value, got "
+            f"{type(labels).__name__}: {labels!r}"
+            + (
+                "\n  Fix: a str would label each character; pass a list."
+                if isinstance(labels, str)
+                else ""
+            ),
+        )
+    )
     if len(resolved_labels) != len(values):
         raise ValueError(
             f"cycle_button: labels length ({len(resolved_labels)}) must "
             f"match values length ({len(values)})."
         )
+    for index, label in enumerate(resolved_labels):
+        _check_button_label(f"cycle_button: the label for values[{index}]", label)
     if not 0 <= start < len(values):
         raise ValueError(
             f"cycle_button: start={start} is out of range for " f"{len(values)} values."
@@ -958,6 +1348,7 @@ def cycle_button(
     async def _advance(interaction):
         button._cycle_index = (button._cycle_index + 1) % len(button._cycle_values)
         button.label = button._cycle_labels[button._cycle_index]
+        _show_own_change(button, interaction)
         await await_maybe(on_change(interaction, button._cycle_values[button._cycle_index]))
 
     async def _cycle_callback(interaction):
@@ -971,8 +1362,9 @@ def cycle_button(
         callback=_cycle_callback,
     )
     button._cycle_index = start
-    button._cycle_values = list(values)
+    button._cycle_values = values
     button._cycle_labels = resolved_labels
+    button._cascadeui_flips_itself = True
     return _with_id(
         button,
         id,
@@ -998,7 +1390,9 @@ def toggle_button(
 
     The button tracks its own state on the returned instance
     (``button._toggle_active``) and flips it before calling the
-    user's ``on_toggle`` callback with the *new* state.
+    user's ``on_toggle`` callback with the *new* state. On a CascadeUI
+    view, a click the callback leaves unanswered is answered with the
+    view's current render, so the flip shows without a refresh.
 
     Args:
         active: Initial state. ``True`` renders a green "active" button,
@@ -1017,15 +1411,18 @@ def toggle_button(
 
     Raises:
         TypeError: ``on_toggle`` cannot accept ``(interaction, active)``;
-            this control reports the new state on every click.
+            this control reports the new state on every click. Also raised
+            when ``labels`` is a str or not a sequence, or ``custom_id`` is
+            not a str.
+        ValueError: ``labels`` does not hold exactly two strings.
 
     Example::
 
-        button_row({}) + [toggle_button(
-            active=True,
+        ActionRow(toggle_button(
+            active=self.dark_mode,
             on_toggle=self._on_dark_mode_toggled,
             labels=("Dark", "Light"),
-        )]
+        ))
     """
 
     _check_custom_id_length(custom_id, "toggle_button")
@@ -1038,6 +1435,7 @@ def toggle_button(
         button.style = (
             discord.ButtonStyle.success if button._toggle_active else discord.ButtonStyle.danger
         )
+        _show_own_change(button, interaction)
         await await_maybe(on_toggle(interaction, button._toggle_active))
 
     async def _toggle_callback(interaction):
@@ -1051,6 +1449,7 @@ def toggle_button(
         callback=_toggle_callback,
     )
     button._toggle_active = active
+    button._cascadeui_flips_itself = True
     return _with_id(
         button,
         id,
@@ -1066,7 +1465,8 @@ class Choice(NamedTuple):
 
     The rich form of a choice. ``choice_row`` also accepts a plain
     ``{label: value}`` dict for the common case; ``Choice`` adds a
-    per-option emoji and a per-option dropdown description.
+    per-option emoji, a per-option dropdown description, and a ``key``
+    the option's id is built from.
 
     Attributes:
         label: Display text for the option.
@@ -1078,12 +1478,19 @@ class Choice(NamedTuple):
         description: Optional second line shown on the select option.
             Ignored when the control renders as buttons (buttons have no
             description slot).
+        key: Stands for the option in place of its position: its button's
+            ``custom_id`` is ``{custom_id}_{key}``, and its dropdown option
+            carries the key as its value. In a persistent view, give every
+            option a key: a pick made on a copy of the message drawn before
+            the options changed then reaches the option it shows, and a pick
+            of an option since removed reaches none.
     """
 
     label: str
     value: Any
     emoji: EmojiInput = None
     description: Optional[str] = None
+    key: Optional[str] = None
 
 
 def _normalize_choices(
@@ -1129,7 +1536,7 @@ def _selected_values(selected: Any, multi: bool) -> list:
 
     A list rather than a set because ``Choice.value`` is documented as any
     Python object, and membership against a set requires every value to be
-    hashable: a list or dict value failed on the containment test even when
+    hashable: a list or dict value would fail the containment test even when
     nothing was selected. Options cap at 25, so the linear scan costs
     nothing measurable and equality is the comparison the caller expects.
     """
@@ -1156,13 +1563,14 @@ def choice_row(
     on_select: Callable,
     selected: Any = None,
     multi: bool = False,
+    min_values: int = 0,
     disabled: bool = False,
     allow_reselect: bool = False,
     button_threshold: int = 5,
     active_style: discord.ButtonStyle = discord.ButtonStyle.primary,
     inactive_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
     placeholder: Optional[str] = None,
-    custom_id: str = "choice",
+    custom_id: Optional[str] = "choice",
     id: Optional[int] = None,
 ) -> ActionRow:
     """Build a "choose one" (or "choose any") control from a set of options.
@@ -1178,7 +1586,8 @@ def choice_row(
     ``on_select`` again, for a control whose callback has a side effect
     beyond selection (re-opening the active option's editor). In
     multi-select the buttons become toggles, so an active option can be
-    clicked to turn it off. ``on_select`` receives the picked value (single)
+    clicked to turn it off unless that would leave fewer than
+    ``min_values`` selected. ``on_select`` receives the picked value (single)
     or the full list of currently-selected values (multi). Discord requires
     select option values to be strings; the builder maps to and from that
     string form, so ``on_select`` always sees the real Python value.
@@ -1187,19 +1596,40 @@ def choice_row(
     renders the active option(s) from it. The host view owns the selection:
     the ``on_select`` callback stores the new value and rebuilds the row
     (``build_ui()`` then ``refresh()``, or a state dispatch) so the next
-    render reflects the pick. Without a rebuild the control snaps back to the
-    build-time ``selected`` on the following click.
+    render reflects the pick. Without a rebuild the buttons keep showing the
+    build-time ``selected``, and a dropdown goes back to it when the pick is
+    answered.
 
     Args:
         options: Either a ``{label: value}`` dict (the common case) or a
-            sequence of :class:`Choice` (when an option needs an emoji or
-            a dropdown description). Insertion order is preserved.
+            sequence of :class:`Choice` (when an option needs an emoji, a
+            dropdown description, or an id ``key``). Insertion order is
+            preserved.
         on_select: Async callback. Single-select: ``(interaction, value)``.
             Multi-select: ``(interaction, values)`` where ``values`` is the
             full list of selected values after the toggle.
         selected: The active value (single-select) or a collection of
             active values (multi-select). ``None`` means nothing selected.
+            In multi-select it may be a zero-argument callable returning
+            the collection (``lambda: self.picked``), read at build and
+            again at every toggle, so a toggle merges into the selection
+            the host holds even when the render of an earlier toggle has
+            not been built yet (a background ``reload()`` holding it back).
+            A class is never read this way: an ``Enum`` class stands for
+            its members.
         multi: When ``True``, multiple options can be active at once.
+        min_values: The fewest values a multi-select may hold (default
+            ``0``). The dropdown passes it to Discord as the select's
+            minimum; options sharing a value count as one value, so a pick
+            of them that holds fewer values is answered with the view's
+            current render and reaches no ``on_select``, which receives
+            each value once. The button form disables the active options
+            while the selection holds that many values or fewer, and a
+            toggle that would still leave fewer is answered with the view's
+            current render and reaches no ``on_select``. A selection that
+            starts below it can grow to it. Must be an int from ``0`` to
+            the number of distinct option values; a single-select takes
+            only ``0`` or ``1``, since its pick is always one option.
         disabled: When ``True``, every button or the dropdown renders
             greyed out and non-interactive. Use it for a read-only,
             locked, or closed state where the selection still shows but
@@ -1207,8 +1637,8 @@ def choice_row(
         allow_reselect: Single-select only. When ``True``, the active option
             stays clickable and a re-pick fires ``on_select`` with the active
             value again. Default ``False`` keeps the active option inert (a
-            re-pick is a no-op). Ignored in multi-select, where active options
-            are always clickable toggles.
+            re-pick is a no-op). Ignored in multi-select, where an active
+            option is a toggle that turns it off (see ``min_values``).
         button_threshold: Render as buttons when the option count is at or
             below this (default 5, Discord's per-row button cap); render as
             a dropdown above it. ``0`` forces a dropdown for every count.
@@ -1219,22 +1649,40 @@ def choice_row(
             secondary). Applies only to the button form.
         placeholder: Placeholder text for the dropdown form.
         custom_id: Base custom_id for the control in a persistent view,
-            where each option's id is ``{custom_id}_{n}`` and must survive a
-            restart; pass a distinct value to every ``choice_row`` in one
-            persistent view. Those ids name positions, so keep a persistent
-            control's options in a fixed order. In any other view the ids
-            are derived from what each option does and need no base.
+            where each option's id is ``{custom_id}_{key}`` (its position
+            when it has no ``key``) and must survive a restart; pass a
+            distinct value to every ``choice_row`` in one persistent view.
+            Give a persistent control's options keys, or keep them in a
+            fixed order: a position names whichever option is there now. A
+            dropdown pick naming an option the control no longer has is
+            dropped whole and answered with the view's current render. In
+            any other view the ids are derived from what each option does
+            and need no base.
 
     Returns:
         A single ``ActionRow`` holding either the buttons or the dropdown.
 
     Raises:
         ValueError: ``options`` is empty, exceeds Discord's 25-option limit
-            for a single control, or ``button_threshold`` is out of ``0..5``.
+            for a single control, ``button_threshold`` is out of ``0..5``,
+            ``min_values`` is negative, more than the distinct option
+            values, or above ``1`` without ``multi=True``; or two options
+            would share a key (a repeated ``key``, or a ``key`` equal to
+            another option's position), or a ``key`` is
+            empty or too long for ``{custom_id}_{key}`` to fit Discord's
+            100-character cap (with ``custom_id=None``, too long for the
+            dropdown option value that carries it). The key rules hold in
+            both forms, so a row that grows into a dropdown takes the same
+            keys. A dropdown also refuses a ``custom_id`` longer than
+            Discord's 100 characters.
         TypeError: ``on_select`` is not callable or cannot accept
             ``(interaction, value)`` (this control reports the pick on
             every click), an option is neither a ``Choice`` nor part of a
-            dict, or a multi-select ``selected`` is not a collection.
+            dict, a multi-select ``selected`` is not a collection or a
+            plain callable returning one, a single-select ``selected`` is a
+            callable that is no option's value, a ``key`` is not a string,
+            ``custom_id`` is not a str, or ``button_threshold`` or
+            ``min_values`` is not an int (a ``bool`` included).
 
     Example::
 
@@ -1254,38 +1702,88 @@ def choice_row(
             f"{MAX_SELECT_OPTIONS}-option limit for a single control. "
             f"Paginate or split the choices."
         )
-    if (
-        not isinstance(button_threshold, int)
-        or isinstance(button_threshold, bool)
-        or not 0 <= button_threshold <= 5
-    ):
+    _require_int(
+        button_threshold,
+        f"choice_row: button_threshold must be an int in 0..{_ACTION_ROW_MAX_ITEMS}, "
+        f"got {button_threshold!r}",
+        minimum=0,
+        maximum=_ACTION_ROW_MAX_ITEMS,
+    )
+    # The ceiling is checked below, where the message can name it.
+    _require_int(
+        min_values,
+        f"choice_row: min_values must be a non-negative int, got {min_values!r}",
+        minimum=0,
+    )
+    if not multi and min_values > 1:
         raise ValueError(
-            f"choice_row: button_threshold must be an int in 0..5, got {button_threshold!r}"
+            f"choice_row: min_values={min_values} asks for several picks, and a "
+            f"single-select pick is always one option.\n  Fix: pass multi=True."
         )
-    if not callable(on_select):
-        raise TypeError(f"choice_row: on_select must be callable, got {type(on_select).__name__}")
+    # The floor counts values, so options sharing one cannot reach a minimum
+    # set by the option count: every pick would be refused.
+    option_values = [choice.value for choice in choices]
+    distinct = _options_picked(option_values, option_values)
+    if min_values > distinct:
+        raise ValueError(
+            f"choice_row: min_values={min_values} is more than the {distinct} distinct "
+            f"values its {len(choices)} options hold; options sharing a value count as "
+            f"one.\n  Fix: pass min_values={distinct} or fewer."
+        )
     require_value_callback(on_select, "choice_row", "on_select", "value")
+    suffixes = _entry_suffixes("choice_row", choices, custom_id, "option", as_values=True)
 
+    read_selected = None
+    # A class is callable too, and means its members (an Enum) or a value.
+    reader = callable(selected) and not isinstance(selected, type)
+    if multi and reader:
+        if is_async_callable(selected):
+            raise TypeError(
+                f"choice_row: selected must be a plain callable returning the selected "
+                f"values, got the async {selected!r}. Read the selection the host keeps."
+            )
+        read_selected = selected
+        selected = selected()
+    elif not multi and reader and selected not in [c.value for c in choices]:
+        raise TypeError(
+            f"choice_row: with multi=False, selected is the active option's value, got the "
+            f"callable {selected!r}, which is no option's value. A callable selection is "
+            f"read only with multi=True."
+        )
     active = _selected_values(selected, multi)
+    # A single-select pick is always one option, so 0 and 1 there say the same.
+    floor = min_values if multi else 0
     if len(choices) <= button_threshold:
         return _with_id(
             _choice_button_row(
                 choices,
+                suffixes,
                 active,
                 on_select,
                 multi,
+                floor,
                 active_style,
                 inactive_style,
                 custom_id,
                 disabled,
                 allow_reselect,
+                read_selected,
             ),
             id,
             "choice_row",
         )
     return _with_id(
         _choice_select_row(
-            choices, active, on_select, multi, placeholder, custom_id, disabled, allow_reselect
+            choices,
+            suffixes,
+            active,
+            on_select,
+            multi,
+            floor,
+            placeholder,
+            custom_id,
+            disabled,
+            allow_reselect,
         ),
         id,
         "choice_row",
@@ -1299,94 +1797,225 @@ def _make_single_choice_callback(value: Any, on_select: Callable):
     return callback
 
 
-def _make_multi_choice_callback(value: Any, active: list, on_select: Callable, holder: dict):
-    # ``active`` is the render's snapshot; a click hands on_select the whole
-    # new selection. A list, not a set, since a Choice.value may be unhashable.
+def _choice_link(custom_id: Optional[str], suffixes: List[str], on_select: Callable) -> tuple:
+    """What every render of one multi-select ``choice_row`` shares.
+
+    The base id, the options' suffixes, and what ``on_select`` does,
+    compared as generated ids compare callbacks: a lambda or ``partial``
+    rebuilt each render matches its earlier self, and two controls a host
+    tells apart by their callbacks never match.
+    """
+    from ...views._custom_ids import _signature_of
+
+    return (custom_id, tuple(suffixes), _signature_of(on_select, None, ()))
+
+
+def _options_picked(option_values: list, selection: list) -> int:
+    """How many of ``selection``'s values an option holds, each value once.
+
+    A value the host still holds for a removed option shows nothing picked,
+    and two options sharing a value light together for one pick, so the
+    count is of values the options hold, not of lit options.
+    """
+    held: list = []
+    for value in selection:
+        if value in option_values and value not in held:
+            held.append(value)
+    return len(held)
+
+
+def _newest_selection(button: StatefulButton, seen: list) -> list:
+    """The selection the newest render of ``button``'s control shows, else ``seen``.
+
+    A click runs on the button discord.py routed it to, and a click queued
+    behind another toggle finds that button replaced by the render the
+    other toggle drew, so its own snapshot misses that toggle. The view's
+    tree holds the newest render. Two renders of one control on a tree have
+    no single answer, so ``seen`` stands.
+    """
+    link = button._cascadeui_choice[0]
+    view = button.view
+    if view is None:
+        return seen
+    newest = None
+    for item in view.walk_children():
+        mark = getattr(item, "_cascadeui_choice", None)
+        if mark is None or mark[1] is newest or mark[0] != link:
+            continue
+        if newest is not None:
+            return seen
+        newest = mark[1]
+    return seen if newest is None else newest
+
+
+def _multi_choice_button(
+    value: Any,
+    active: list,
+    link: tuple,
+    on_select: Callable,
+    read_selected: Optional[Callable],
+    floor: int,
+    option_values: list,
+    **button_kwargs,
+) -> StatefulButton:
+    # ``active`` is the render's snapshot, what the user saw; a click hands
+    # on_select the whole new selection. A list, not a set, since a
+    # Choice.value may be unhashable.
     async def callback(interaction: discord.Interaction):
         async def toggle():
-            # ``in`` is what the render path uses to decide which options draw
-            # active, so toggling reads membership the same way and the two
-            # cannot disagree about what is selected.
-            if value in active:
-                new = [v for v in active if v != value]
+            # The option clicked flips what its render showed, and every other
+            # option keeps the selection as it stands (``selected()`` when it
+            # is a callable, else the newest render), so a toggle queued
+            # behind another keeps the other's result. ``in`` matches the
+            # render path's test for an active option.
+            _, shown, read, floor, option_values = button._cascadeui_choice
+            if read is not None:
+                newest = _selected_values(read(), True)
             else:
-                new = [*active, value]
+                newest = _newest_selection(button, shown)
+            if value in shown:
+                new = [v for v in newest if v != value]
+            else:
+                new = [*newest] if value in newest else [*newest, value]
+            # The render disables an active option at the floor, but a toggle
+            # drawn above it can find another toggle from that render already
+            # applied; an add is never refused, so a selection can grow to it.
+            left = _options_picked(option_values, new)
+            if len(new) < len(newest) and left < floor:
+                await _drop_refused_choice(
+                    button,
+                    button.view,
+                    interaction,
+                    f"turning it off would leave {left} selected, fewer than the "
+                    f"control's minimum of {floor}",
+                )
+                return
             await await_maybe(on_select(interaction, new))
 
-        # The ids hold across renders in a persistent view, so the second
-        # click of a double-click reaches the rebuilt option, whose snapshot
-        # already has the first click's result, and would toggle it back.
-        await run_unless_repeat(holder["button"], toggle)
+        # The ids hold across renders, so the second click of a double-click
+        # reaches the rebuilt option, whose snapshot already has the first
+        # click's result, and would toggle it back.
+        await run_unless_repeat(button, toggle)
 
-    return callback
+    # The closure holds the button itself, and what the toggle reads rides on
+    # it: generated ids compare what a callback's closure holds, so the
+    # snapshot there would give every option a new id whenever the selection
+    # changed, and the option list whenever another option's value did.
+    button = StatefulButton(callback=callback, **button_kwargs)
+    button._cascadeui_choice = (link, active, read_selected, floor, option_values)
+    return button
 
 
 def _choice_button_row(
     choices: List[Choice],
+    suffixes: List[str],
     active: set,
     on_select: Callable,
     multi: bool,
+    floor: int,
     active_style: discord.ButtonStyle,
     inactive_style: discord.ButtonStyle,
-    custom_id: str,
+    custom_id: Optional[str],
     disabled: bool,
     allow_reselect: bool,
+    read_selected: Optional[Callable],
 ) -> ActionRow:
     buttons = []
-    for i, choice in enumerate(choices):
+    link = _choice_link(custom_id, suffixes, on_select) if multi else None
+    option_values = [choice.value for choice in choices]
+    at_floor = _options_picked(option_values, active) <= floor
+    for choice, suffix in zip(choices, suffixes):
         is_active = choice.value in active
-        holder: dict = {}
+        button_kwargs = dict(
+            label=choice.label,
+            emoji=choice.emoji,
+            style=active_style if is_active else inactive_style,
+            custom_id=_stamp_custom_id(custom_id, suffix),
+        )
         if multi:
-            callback = _make_multi_choice_callback(choice.value, active, on_select, holder)
-            # Whole-control disable only; a multi toggle is never self-disabled.
-            button_disabled = disabled
+            # A toggle is disabled with the whole control, or while it is
+            # active and turning it off would leave fewer than the minimum.
+            button = _multi_choice_button(
+                choice.value,
+                active,
+                link,
+                on_select,
+                read_selected,
+                floor,
+                option_values,
+                disabled=disabled or (is_active and at_floor),
+                **button_kwargs,
+            )
         else:
-            callback = _make_single_choice_callback(choice.value, on_select)
             # The active option is disabled (re-picking is a no-op) unless the
             # caller opts into allow_reselect; the whole control is disabled
             # when the caller passes disabled=True.
-            button_disabled = disabled or (is_active and not allow_reselect)
-        holder["button"] = _composed(
-            StatefulButton(
-                label=choice.label,
-                emoji=choice.emoji,
-                style=active_style if is_active else inactive_style,
-                disabled=button_disabled,
-                custom_id=_stamp_custom_id(custom_id, str(i)),
-                callback=callback,
+            button = StatefulButton(
+                disabled=disabled or (is_active and not allow_reselect),
+                callback=_make_single_choice_callback(choice.value, on_select),
+                **button_kwargs,
             )
-        )
-        buttons.append(holder["button"])
+        buttons.append(_composed(button))
     return ActionRow(*buttons)
 
 
 def _choice_select_row(
     choices: List[Choice],
+    suffixes: List[str],
     active: set,
     on_select: Callable,
     multi: bool,
+    floor: int,
     placeholder: Optional[str],
-    custom_id: str,
+    custom_id: Optional[str],
     disabled: bool,
     allow_reselect: bool,
 ) -> ActionRow:
-    idx_to_value = [choice.value for choice in choices]
+    _check_custom_id_length(custom_id, "choice_row")
+    by_suffix = {suffix: choice.value for choice, suffix in zip(choices, suffixes)}
+    # A single select holds one pick, so of options sharing the active value
+    # only the first is marked; marking each would send two defaults.
+    first = next((i for i, choice in enumerate(choices) if choice.value in active), None)
     options = [
         discord.SelectOption(
             label=choice.label,
-            value=str(i),
+            value=suffix,
             emoji=choice.emoji,
             description=choice.description,
-            default=choice.value in active,
+            default=choice.value in active if multi else i == first,
         )
-        for i, choice in enumerate(choices)
+        for i, (choice, suffix) in enumerate(zip(choices, suffixes))
     ]
+
+    def resolve(values: List[str]) -> list:
+        # Options sharing a value give it once, as the buttons count it.
+        resolved: list = []
+        for value in (by_suffix[v] for v in values):
+            if value not in resolved:
+                resolved.append(value)
+        return resolved
+
+    def pick_refusal(values: List[str]) -> Optional[str]:
+        unknown = [v for v in values if v not in by_suffix]
+        if unknown:
+            return f"the pick names options the control no longer has ({', '.join(unknown)})"
+        least = select._cascadeui_pick_state[1]
+        held = len(resolve(values))
+        if held < least:
+            return f"the pick holds {held}, fewer than the control's minimum of {least}"
+        return None
 
     async def callback(interaction: discord.Interaction, values: List[str]):
         # StatefulSelect's 2-param protocol passes the raw Discord string
-        # values (the str(i) option values), not the real choices. Resolve
-        # each back to its Python value before handing it to on_select.
-        resolved = [idx_to_value[int(v)] for v in values]
+        # values (each option's key or position), not the real choices.
+        # discord.py checks them against neither the options nor the
+        # minimum, and a message drawn before the control changed carries
+        # its old ones; the component wrapper drops such a pick before this
+        # runs (applying the known part would deselect what the user saw
+        # selected), and a call that skipped the wrapper runs nothing either.
+        if pick_refusal(values):
+            return
+        resolved = resolve(values)
         # No double-click guard, unlike the buttons: the selection comes from
         # the submission itself, so a repeated one reports the same values
         # rather than toggling a snapshot back.
@@ -1396,21 +2025,34 @@ def _choice_select_row(
             picked = resolved[0] if resolved else None
             # As in the button form, re-picking the active option does nothing
             # unless allow_reselect is set; the post-callback defer acks it.
-            if not allow_reselect and picked in active:
+            # Logged as a drop, so the click is not recorded as applied.
+            if not allow_reselect and picked in select._cascadeui_pick_state[0]:
+                note = getattr(select.view, "_log_dropped_click", None)
+                if note is not None:
+                    note(select, "a re-pick of the active option", interaction)
                 return
             await await_maybe(on_select(interaction, picked))
 
     select = StatefulSelect(
         options=options,
-        custom_id=custom_id,
+        # With no base, discord.py generates the id, as the buttons get one.
+        **({} if custom_id is None else {"custom_id": custom_id}),
         placeholder=placeholder,
-        min_values=0 if multi else 1,
+        min_values=floor if multi else 1,
         max_values=len(choices) if multi else 1,
         disabled=disabled,
         callback=callback,
     )
-    # Its option values are positions too, so the select is re-derived with
-    # the buttons: a changed option list gives it a new id.
+    select._cascadeui_pick_refusal = pick_refusal
+    # The selection shown and the minimum ride on the select, read at pick
+    # time: in the callback's closure they would give the dropdown a new id
+    # whenever the selection changed.
+    select._cascadeui_pick_state = (active, floor)
+    # What the caller wrote, which a warning about the select names: outside a
+    # persistent view the select's own id is generated.
+    select._cascadeui_choice_row = custom_id
+    # Re-derived with the buttons outside a persistent view: a changed option
+    # list gives it a new id.
     return ActionRow(_composed(select))
 
 
@@ -1418,7 +2060,8 @@ def _choice_select_row(
 
 
 def key_value(
-    data: Union[Mapping[str, Any], Sequence[Tuple[str, Any]]], id: Optional[int] = None
+    data: Union[Mapping[str, Any], Sequence[Tuple[str, Any]]],
+    id: Optional[int] = None,
 ) -> TextDisplay:
     """Build a TextDisplay from a dict of key-value pairs.
 
@@ -1426,8 +2069,10 @@ def key_value(
     separated by newlines.
 
     Args:
-        data: Mapping of label to value. Values are converted to
-            strings via ``str()``.
+        data: Mapping of label to value, or a sequence of
+            ``(label, value)`` pairs, where a label may repeat: each pair
+            renders its own line. Values are converted to strings via
+            ``str()``.
 
     Returns:
         A ``TextDisplay`` with formatted key-value text.
@@ -1440,12 +2085,17 @@ def key_value(
         # **Roles:** 5
         # **Channels:** 12
     """
-    data = normalize_mapping(data, owner="key_value", param="data")
-    lines = [f"**{key}:** {value}" for key, value in data.items()]
+    return _key_value(data, id, "key_value", "data")
+
+
+def _key_value(data, id, owner: str, param: str) -> TextDisplay:
+    """``key_value()``, with its errors naming the builder and parameter that took ``data``."""
+    pairs = _pairs_in_order(data, owner=owner, param=param)
+    lines = [f"**{key}:** {value}" for key, value in pairs]
     return _with_id(
-        TextDisplay(_require_text("\n".join(lines), "key_value", "data")),
+        TextDisplay(_require_text("\n".join(lines), owner, param)),
         id,
-        "key_value",
+        owner,
     )
 
 
@@ -1478,6 +2128,11 @@ def alert(message: str, level: str = "info", id: Optional[int] = None) -> Contai
         alert("Settings saved successfully", level="success")
         alert("This action cannot be undone", level="warning")
     """
+    if not isinstance(level, str):
+        raise TypeError(
+            f"alert: level must be one of {list(_ALERT_STYLES)}, "
+            f"got {type(level).__name__}: {level!r}"
+        )
     if level not in _ALERT_STYLES:
         raise ValueError(f"Unknown alert level '{level}'. Expected: {list(_ALERT_STYLES)}")
 
@@ -1548,7 +2203,7 @@ def stats_card(
     if title:
         children.append(TextDisplay(title if title.startswith("#") else f"## {title}"))
         children.append(Separator(visible=True, spacing=SeparatorSpacing.small))
-    children.append(key_value(stats))
+    children.append(_key_value(stats, None, "stats_card", "stats"))
     if footer:
         children.append(TextDisplay(f"-# {footer}"))
     container = Container(*children, accent_colour=color, spoiler=spoiler)
@@ -1569,7 +2224,6 @@ def render_progress(
     filled: str = "\u2588",
     empty: str = "\u2591",
     show_percent: bool = True,
-    _owner: str = "render_progress",
 ) -> str:
     """Render a text progress bar and return it as a string.
 
@@ -1581,7 +2235,9 @@ def render_progress(
     past its intended width as soon as the value exceeds it.
 
     ``value`` is clamped to ``[0, max_value]``, so a caller does not guard
-    against overshoots.
+    against overshoots. The cells and the percent round to the nearest
+    whole, halves up (5 of 8 reads 63%), and a value short of ``max_value``
+    never shows a full bar or 100%.
 
     Args:
         value: Current progress.
@@ -1595,33 +2251,86 @@ def render_progress(
         The rendered bar, e.g. ``"[\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591] 70%"``.
 
     Raises:
-        TypeError: If ``value``, ``max_value``, or ``width`` is not a number.
-        ValueError: If ``max_value <= 0`` or ``width <= 0``.
+        TypeError: If ``value`` or ``max_value`` is not a number,
+            ``width`` is not an int, or ``filled`` or ``empty`` is not a str.
+        ValueError: If ``value`` or ``max_value`` is NaN, or
+            ``max_value <= 0`` or ``width <= 0``.
 
     Example::
 
         f"{name} {render_progress(wins, total, width=5, show_percent=False)}"
     """
-    for name, number in (("value", value), ("max_value", max_value), ("width", width)):
+    return _render_progress(value, max_value, width, filled, empty, show_percent, "render_progress")
+
+
+def _render_progress(value, max_value, width, filled, empty, show_percent, owner: str) -> str:
+    """``render_progress()``, with its errors naming the builder that took the arguments."""
+    for name, number in (("value", value), ("max_value", max_value)):
         # Checked before the comparisons below, which are what fail otherwise:
         # a string operand raises a bare "'<=' not supported" naming neither
         # parameter, and the division further down does the same.
         if isinstance(number, bool) or not isinstance(number, (int, float)):
             raise TypeError(
-                f"{_owner}: {name} must be a number, got " f"{type(number).__name__}: {number!r}"
+                f"{owner}: {name} must be a number, got " f"{type(number).__name__}: {number!r}"
             )
+        # NaN passes every comparison and clamps to a full bar.
+        if number != number:
+            raise ValueError(f"{owner}: {name} must be a number, got nan.")
+    # A count of cells, multiplied into the glyph string.
+    if isinstance(width, bool) or not isinstance(width, int):
+        raise TypeError(f"{owner}: width must be an int, got {type(width).__name__}: {width!r}")
+    for name, glyph in (("filled", filled), ("empty", empty)):
+        # Multiplied by a cell count too: one int glyph would raise Python's
+        # operand error naming neither parameter, and two would draw the bar
+        # as a number.
+        if not isinstance(glyph, str):
+            raise TypeError(f"{owner}: {name} must be a str, got {type(glyph).__name__}: {glyph!r}")
     if max_value <= 0:
-        raise ValueError(f"{_owner}: max_value must be positive, got {max_value}.")
+        raise ValueError(f"{owner}: max_value must be positive, got {max_value}.")
     if width <= 0:
-        raise ValueError(f"{_owner}: width must be positive, got {width}.")
+        raise ValueError(f"{owner}: width must be positive, got {width}.")
 
-    ratio = max(0.0, min(1.0, value / max_value))
-    fill_cells = round(ratio * width)
+    fill_cells, percent = _progress_shown(value, max_value, width)
     bar = filled * fill_cells + empty * (width - fill_cells)
     text = f"[{bar}]"
     if show_percent:
-        text = f"{text} {int(round(ratio * 100))}%"
+        text = f"{text} {percent}%"
     return text
+
+
+def _as_written(number) -> Fraction:
+    """*number* as an exact fraction, a float read as the decimal it prints as.
+
+    The float 0.285 sits a hair under 57/200 and the float 0.1 a hair over
+    1/10, so rounding the binary value moves a half down or a tenth up from the
+    number the caller wrote and the person reads.
+    """
+    if isinstance(number, float):
+        return Fraction(repr(float(number)))
+    return Fraction(number)
+
+
+def _progress_shown(value, total, width: int) -> Tuple[int, int]:
+    """The cells a progress bar fills and the whole percent it shows.
+
+    Both round half up, as people round (5 of 8 reads 63%), on the numbers as
+    written (see :func:`_as_written`) and with exact arithmetic: as floats,
+    57/200 times 100 is 28.499999999999996. A value short of *total* never
+    shows a full bar or 100%, so a full bar means done. A total of zero or less
+    shows an empty bar.
+    """
+    if total <= 0:
+        return 0, 0
+    if value >= total:
+        return width, 100
+    if value <= 0 or math.isinf(total):
+        return 0, 0
+    ratio = _as_written(value) / _as_written(total)
+    half = Fraction(1, 2)
+    return (
+        min(math.floor(ratio * width + half), width - 1),
+        min(math.floor(ratio * 100 + half), 99),
+    )
 
 
 def progress_bar(
@@ -1639,7 +2348,8 @@ def progress_bar(
     V2 equivalent of the V1 ``ProgressBar`` composite. Renders
     ``[████████████░░░░░░░░] 60%`` using Unicode block glyphs by
     default. ``value`` is clamped to ``[0, max_value]`` so callers
-    do not need to guard against overshoots.
+    do not need to guard against overshoots. Rounds as
+    :func:`render_progress` does: halves up, and full only at ``max_value``.
 
     Args:
         value: Current progress.
@@ -1655,7 +2365,10 @@ def progress_bar(
         A ``TextDisplay`` with the rendered bar.
 
     Raises:
-        ValueError: If ``max_value <= 0`` or ``width <= 0``.
+        TypeError: If ``value`` or ``max_value`` is not a number,
+            ``width`` is not an int, or ``filled`` or ``empty`` is not a str.
+        ValueError: If ``value`` or ``max_value`` is NaN, or
+            ``max_value <= 0`` or ``width <= 0``.
 
     Example::
 
@@ -1663,15 +2376,7 @@ def progress_bar(
     """
     return _with_id(
         TextDisplay(
-            render_progress(
-                value,
-                max_value,
-                width=width,
-                filled=filled,
-                empty=empty,
-                show_percent=show_percent,
-                _owner="progress_bar",
-            )
+            _render_progress(value, max_value, width, filled, empty, show_percent, "progress_bar")
         ),
         id,
         "progress_bar",
@@ -1696,43 +2401,50 @@ def _resolve_separator_large(large: Optional[bool]) -> bool:
     return bool(theme) and theme.get_style("separator_spacing") == "large"
 
 
+def _themed_separator(visible: bool, large: Optional[bool], id: Optional[int], builder: str):
+    """A Separator spaced by ``large``, or by the theme when ``large`` is ``None``.
+
+    One left to the theme is marked, and the view re-reads its theme's
+    ``separator_spacing`` at every send, refresh, and navigation edit, as it
+    does a card's accent, so one built outside a view follows the view's
+    theme and a theme changed at runtime moves it.
+    """
+    size = SeparatorSpacing.large if _resolve_separator_large(large) else SeparatorSpacing.small
+    separator = Separator(visible=visible, spacing=size)
+    separator._cascadeui_theme_spacing = large is None
+    return _with_id(separator, id, builder)
+
+
 def divider(large: Optional[bool] = None, id: Optional[int] = None) -> Separator:
     """A visible separator line between content blocks.
 
     Args:
         large: Use large spacing around the divider. ``None`` (default)
-            follows the active theme's ``separator_spacing`` style;
-            outside a theme context it falls back to small spacing.
+            follows the theme's ``separator_spacing`` style: the active
+            theme when built, the view's when the view renders it, small
+            outside both.
     """
-    size = SeparatorSpacing.large if _resolve_separator_large(large) else SeparatorSpacing.small
-    return _with_id(
-        Separator(visible=True, spacing=size),
-        id,
-        "divider",
-    )
+    return _themed_separator(True, large, id, "divider")
 
 
 def gap(large: Optional[bool] = None, id: Optional[int] = None) -> Separator:
     """Invisible spacing between content blocks (no visible line).
 
     Args:
-        large: Use large spacing. ``None`` (default) follows the active
-            theme's ``separator_spacing`` style; outside a theme context
-            it falls back to small spacing.
+        large: Use large spacing. ``None`` (default) follows the theme's
+            ``separator_spacing`` style: the active theme when built, the
+            view's when the view renders it, small outside both.
     """
-    size = SeparatorSpacing.large if _resolve_separator_large(large) else SeparatorSpacing.small
-    return _with_id(
-        Separator(visible=False, spacing=size),
-        id,
-        "gap",
-    )
+    return _themed_separator(False, large, id, "gap")
 
 
 # // ========================================( Navigation )======================================== // #
 
 
 def tab_nav(
-    tabs: Union[Mapping[str, Callable], Sequence[Tuple[str, Callable]]],
+    tabs: Union[
+        Mapping[str, Callable], Sequence[Union[Tuple[str, Callable], RowButton]], RowButton
+    ],
     *,
     active: Optional[str] = None,
     active_style: discord.ButtonStyle = discord.ButtonStyle.primary,
@@ -1748,31 +2460,42 @@ def tab_nav(
     parity). Each tab is just a button the view handles in its own
     callback.
 
-    The tab matching ``active`` renders with ``active_style``; all
-    others render with ``inactive_style``. If ``active`` is not
-    supplied, the first tab is marked active.
+    The tab ``active`` names renders with ``active_style``; all others
+    render with ``inactive_style``. If ``active`` is not supplied, the
+    first tab is marked active.
 
     Args:
-        tabs: Mapping of ``label -> async callback``, or an iterable of
-            ``(label, callback)`` pairs. Insertion order determines
-            display order.
-        active: Label of the tab that should render as active. Must
-            match a key in ``tabs``. Defaults to the first key.
+        tabs: Mapping of ``label -> async callback``, a sequence of
+            ``(label, callback)`` pairs or :class:`RowButton` entries (for
+            a tab's emoji, ``disabled``, or id ``key``), or one
+            ``RowButton``. Order determines display order.
+        active: The key or label of the tab that renders active, naming
+            exactly one tab. Tabs without labels (an emoji alone) are
+            named by their keys. Defaults to the first tab.
         active_style: Style for the active tab (default: primary).
         inactive_style: Style for inactive tabs (default: secondary).
-        custom_id: Base id for the row, suffixed per tab as
-            ``{custom_id}_0``, ``{custom_id}_1``, and so on in mapping
-            order. Required inside a ``PersistentLayoutView``; omit it
-            anywhere else.
+        custom_id: Base id for the row, suffixed per tab with its ``key``,
+            else its position: ``{custom_id}_0``, ``{custom_id}_1``, and
+            so on. Required inside a ``PersistentLayoutView``, where keyed
+            tabs keep their ids when the row changes; omit it anywhere
+            else.
 
     Returns:
         An ``ActionRow`` of ``StatefulButton`` tabs.
 
     Raises:
-        ValueError: If ``tabs`` is empty, exceeds 5 entries, or
-            ``active`` is not a key in ``tabs``.
+        ValueError: If ``tabs`` is empty, exceeds 5 entries, or sets a
+            ``RowButton.style``; if ``active`` names no tab, or more than
+            one (two tabs share the label it names); or if, with
+            ``custom_id``, two tabs would share
+            an id suffix (a repeated ``key``, or a ``key`` equal to another
+            tab's position) or a ``key`` is too long for
+            ``{custom_id}_{key}`` to fit Discord's 100-character cap; or a
+            ``key`` is empty.
         TypeError: A tab callback cannot be called with ``(interaction)``
-            alone; these buttons pass no second value.
+            alone (these buttons pass no second value), an entry is not a
+            pair or a ``RowButton``, ``disabled`` is not a bool, a ``key`` is
+            not a string, or ``custom_id`` is not a str.
 
     Example::
 
@@ -1787,34 +2510,57 @@ def tab_nav(
     """
     _check_button_styles("tab_nav", active_style=active_style, inactive_style=inactive_style)
     # Normalized before anything measures or indexes it: len() cannot answer a
-    # generator of pairs, and ``active`` has to match real keys, not pairs.
-    tabs = normalize_mapping(tabs, owner="tab_nav", param="tabs")
-    if not tabs:
+    # generator of pairs, and ``active`` has to match real labels, not pairs.
+    entries = _normalize_row_buttons(tabs, "tab_nav", "tabs")
+    if not entries:
         raise ValueError("tab_nav: tabs mapping must not be empty.")
-    if len(tabs) > 5:
+    if len(entries) > _ACTION_ROW_MAX_ITEMS:
         raise ValueError(
-            f"tab_nav: {len(tabs)} tabs exceeds Discord's 5-per-ActionRow "
+            f"tab_nav: {len(entries)} tabs exceeds Discord's "
+            f"{_ACTION_ROW_MAX_ITEMS}-per-ActionRow "
             f"limit. Use TabLayoutView for views requiring more tabs."
         )
+    for entry in entries:
+        if entry.style is not None:
+            raise ValueError(
+                f"tab_nav: tab {entry.label!r} sets a style, but tabs take active_style "
+                f"and inactive_style.\n  Fix: drop style= from the RowButton."
+            )
+        _require_bool("tab_nav", "disabled", entry.disabled)
+        _require_bool("tab_nav", "owner_only", entry.owner_only)
+    _check_button_faces("tab_nav", entries, "tab")
+    suffixes = _entry_suffixes("tab_nav", entries, custom_id, "tab")
     if active is None:
-        active = next(iter(tabs))
-    elif active not in tabs:
-        raise ValueError(
-            f"tab_nav: active={active!r} is not a key in tabs " f"(keys: {list(tabs)})."
-        )
+        active_index = 0
+    else:
+        named = [i for i, entry in enumerate(entries) if active in (entry.key, entry.label)]
+        if not named:
+            labels = [entry.label for entry in entries]
+            keys = [entry.key for entry in entries if entry.key is not None]
+            known = f"labels: {labels}" + (f"; keys: {keys}" if keys else "")
+            raise ValueError(f"tab_nav: active={active!r} names no tab ({known}).")
+        if len(named) > 1:
+            raise ValueError(
+                f"tab_nav: active={active!r} names {len(named)} tabs; a tab is named by "
+                f"its key or its label.\n  Fix: give the tabs keys and name one by its key."
+            )
+        active_index = named[0]
 
     return _with_id(
         ActionRow(
             *(
                 _composed(
                     StatefulButton(
-                        label=label,
-                        style=active_style if label == active else inactive_style,
-                        custom_id=_stamp_custom_id(custom_id, str(i)),
-                        callback=callback,
+                        label=entry.label,
+                        emoji=entry.emoji,
+                        style=active_style if i == active_index else inactive_style,
+                        disabled=entry.disabled,
+                        custom_id=_stamp_custom_id(custom_id, suffix),
+                        callback=entry.callback,
+                        owner_only=entry.owner_only,
                     )
                 )
-                for i, (label, callback) in enumerate(tabs.items())
+                for i, (entry, suffix) in enumerate(zip(entries, suffixes))
             )
         ),
         id,
@@ -1825,12 +2571,16 @@ def tab_nav(
 # // ========================================( Pagination )======================================== // #
 
 
-async def _rerender_host(view) -> None:
+async def _rerender_host(view, slot: Optional[tuple] = None) -> Optional[str]:
     """Re-run a host view's render path, then ship the edit.
 
     Shared by the V2 stateful composites (``PaginatedRegion``,
-    ``Collapsible``). Host views rebuild through different seams, and the
-    probe matches each in turn:
+    ``Collapsible``). Returns the edit's ``RenderOutcome``, or ``None`` when
+    nothing rendered. A composite the host's ``build_extra_items()`` drew
+    (``slot`` among the host's extras slots) asks the pattern to run that
+    hook again at the render's put-back, since the pattern otherwise shows
+    the items it kept from ``__init__``. Host views rebuild through different
+    seams, and the probe matches each in turn:
 
     - ``build_ui``-based views rebuild the tree from already-loaded data
       (cheap, no refetch), then ``refresh``.
@@ -1845,13 +2595,15 @@ async def _rerender_host(view) -> None:
     stays free of a ``views`` import.
     """
     if view is None:
-        return
+        return None
     # A host inside its timeout window is intact and its message still
     # editable, so this asks whether teardown has run rather than whether the
     # view stopped. Duck-typed like the render probes below.
     torn_down = getattr(view, "_torn_down", None)
     if torn_down() if torn_down else view.is_finished():
-        return
+        return None
+    if slot is not None and slot in vars(view).get("_cascadeui_extras_slots", ()):
+        vars(view)["_cascadeui_redraw_extras"] = True
     build = getattr(view, "build_ui", None)
     if build is not None:
         # Under the host's reload turn, as a tab or wizard step render runs:
@@ -1867,7 +2619,7 @@ async def _rerender_host(view) -> None:
             # The host can close while this waits for the turn.
             declined = getattr(view, "_declined_render", None)
             if declined is not None and declined() is not None:
-                return
+                return None
             scope = getattr(view, "_render_scope", None)
             with scope() if scope else contextlib.nullcontext() as began:
                 result = build()
@@ -1880,18 +2632,159 @@ async def _rerender_host(view) -> None:
                     # cover it.
                     late = getattr(view, "_declined_late", None)
                     if late is not None and await late(began) is not None:
-                        return
-            await view.refresh()
-        return
+                        return None
+            return await view.refresh()
     refresh_tabs = getattr(view, "_refresh_tabs", None)
     if refresh_tabs is not None:
-        await refresh_tabs(lineage=True)
-        return
+        return await refresh_tabs(lineage=True)
     reload = getattr(view, "_reload_for_composite", None) or getattr(view, "reload", None)
     if reload is not None:
-        await reload()
+        return await reload()
+    return await view.refresh()
+
+
+def _shown_on(view) -> Optional[dict]:
+    """The composite each key of ``view`` holds its state in, by kind and key.
+
+    Kept on the view itself, so it lives and goes with the view: a ``pop``
+    rebuilds the view and starts it empty, a Continue resumes it and keeps it.
+    """
+    if view is None:
+        return None
+    try:
+        return vars(view).setdefault("_cascadeui_composites", {})
+    except TypeError:
+        return None
+
+
+def _hold_state(view, slot: tuple, composite) -> None:
+    """Make ``composite`` the one ``view`` takes the state of ``slot`` from.
+
+    One drawn while a pattern runs ``build_extra_items()`` is noted as drawn
+    there, so its click asks the pattern to run the hook again.
+    """
+    shown = _shown_on(view)
+    if shown is not None:
+        shown[slot] = composite
+        if vars(view).get("_cascadeui_drawing_extras"):
+            vars(view).setdefault("_cascadeui_extras_slots", set()).add(slot)
+
+
+def _items_with_ids(view, ids: frozenset) -> list:
+    """The items in ``view``'s tree whose ``custom_id`` is one of ``ids``."""
+    walk = getattr(view, "walk_children", None)
+    if walk is None:
+        return []
+    try:
+        return [item for item in walk() if getattr(item, "custom_id", None) in ids]
+    except TypeError:
+        return []
+
+
+# (view class, kind, key) already warned about as not drawn again.
+_UNDRAWN_WARNED: set = set()
+
+
+def _warn_if_not_redrawn(composite, ids: frozenset, clicked: list, outcome) -> None:
+    """Warn once when the click's render left the controls it came from on screen.
+
+    ``clicked`` holds the composite's controls the tree showed before the
+    render. Still there afterwards, the render never drew the composite
+    again: the view keeps what drew it (a hook its render does not re-run),
+    so the person's click changed nothing they can see. A reload a cooldown
+    postponed draws at the window's end (a click does not waive a reload's cooldown),
+    and a view that closed has no screen to fix.
+    """
+    view = composite._view
+    if not clicked or outcome == "postponed":
         return
-    await view.refresh()
+    for check in ("_closed", "_torn_down"):
+        read = getattr(view, check, None)
+        if read is not None and read() is True:
+            return
+    still = _items_with_ids(view, ids)
+    if not any(item is shown for item in clicked for shown in still):
+        return
+    kind, key = composite._slot[:2]
+    noted = (type(view).__qualname__, kind, key)
+    if noted in _UNDRAWN_WARNED:
+        return
+    _UNDRAWN_WARNED.add(noted)
+    logger.warning(
+        f"A click on the {type(composite).__name__} {key!r} on {type(view).__name__} "
+        f"did not draw it again: the view's render left the controls the click came "
+        f"from on screen, so the person saw nothing change.\n"
+        f"  Fix: render it from build_ui(), on_load(), or a tab or step builder, "
+        f"which run on every redraw."
+    )
+
+
+# (view class, kind, key) already warned about, so a panel clicked all day logs it once.
+_UNDONE_WARNED: set = set()
+
+
+def _warn_if_undone(composite, shows_click: Callable, setters: str, hook: str) -> None:
+    """Warn once when the host's render built ``composite``'s replacement back in another state.
+
+    The click changed ``composite`` and the render that followed made a new
+    one under the same key for which ``shows_click(new)`` is false: the build
+    set the state itself, so the person's click changed nothing they can see.
+    """
+    view = composite._view
+    shown = _shown_on(view)
+    now = shown.get(composite._slot) if shown else None
+    if now is None or now is composite or shows_click(now):
+        return
+    kind, key = composite._slot[:2]
+    noted = (type(view).__qualname__, kind, key)
+    if noted in _UNDONE_WARNED:
+        return
+    _UNDONE_WARNED.add(noted)
+    logger.warning(
+        f"A click changed the {type(composite).__name__} {key!r} on "
+        f"{type(view).__name__}, and the redraw built one that shows its old state, "
+        f"so the person saw nothing change.\n"
+        f"  Fix: the build sets the state ({setters}); leave that out so the new one "
+        f"takes the click's state, or write the click's change back to the view in "
+        f"{hook}."
+    )
+
+
+def _replaced(slot: tuple) -> Optional[Any]:
+    """The composite a new one made during a render replaces, or ``None``.
+
+    That is the one the rendering view last showed or was clicked through
+    under ``slot``. Outside a library render (a composite made in a view's
+    ``__init__``, even one built while another view draws, or in a callback)
+    nothing is replaced, so two composites made up front keep their own state
+    even when they share a key. Nothing is replaced either once the view's
+    build has set that state itself (:func:`_note_stated`).
+    """
+    from ...theming.context import _rendering_view
+
+    view = _rendering_view()
+    shown = _shown_on(view)
+    if not shown or slot in vars(view).get("_cascadeui_stated", ()):
+        return None
+    return shown.get(slot)
+
+
+def _note_stated(slot: tuple) -> None:
+    """Record that the rendering view's build sets the state under ``slot`` itself.
+
+    The composites it makes under ``slot`` from then on start as they are
+    built: a build that opens one only while its own flag is set relies on
+    the next one starting closed. A call made outside a render (a callback)
+    records nothing.
+    """
+    from ...theming.context import _rendering_view
+
+    view = _rendering_view()
+    if view is not None:
+        try:
+            vars(view).setdefault("_cascadeui_stated", set()).add(slot)
+        except TypeError:
+            pass
 
 
 class PaginatedRegion:
@@ -1905,9 +2798,17 @@ class PaginatedRegion:
     Each instance holds its own page index, so two regions can live in one
     view without sharing a cursor.
 
-    That index lives on the region, and the region is built in the host's
-    ``__init__``, so a ``pop`` that reconstructs the host builds a fresh
-    region on page one. Name it in the host's ``get_nav_state`` to carry it::
+    A region built anew while the host renders (inside ``build_ui()``,
+    ``on_load()``, or a tab or step builder) takes the page of the one the
+    host last showed under the same ``key`` in the same tab or step, so it
+    works built in ``__init__`` or on every render. A build that sets the
+    page itself (:meth:`set_page`) keeps it: each region it makes from then on
+    starts as built. Two made outside a render keep their own pages even when
+    they share a key.
+
+    The index lives with the host, so a ``pop`` that reconstructs the host
+    starts the region on page one. Name it in the host's ``get_nav_state``
+    to carry it::
 
         def get_nav_state(self):
             return {"page": self.pager.page}
@@ -1945,8 +2846,9 @@ class PaginatedRegion:
     ``on_load()`` is rebuilt through ``reload()``. Either way the new
     page's slice is rendered before the refresh. Beyond the bare
     three-button pager, first/last jump buttons and a go-to-page modal
-    appear once the page count reaches ``jump_threshold``, matching the
-    navigation surface of :class:`~cascadeui.PaginatedLayoutView`.
+    appear once the page count reaches ``jump_threshold`` (``None`` never
+    shows them), matching the navigation surface of
+    :class:`~cascadeui.PaginatedLayoutView`.
 
     Customization mirrors ``PaginatedLayoutView`` exactly. Each of the five
     navigation buttons (``first``, ``prev``, ``indicator``, ``next``,
@@ -1961,7 +2863,8 @@ class PaginatedRegion:
 
     The ``async def on_page_changed(self, page)`` hook runs after the page
     index updates and before the refresh -- the seam for analytics, async
-    prefetch, or per-page validation. It mirrors the same hook on
+    prefetch, or per-page validation. A jump to the page already shown
+    redraws and does not call it. It mirrors the same hook on
     ``PaginatedView`` / ``PaginatedLayoutView``. An override that needs
     the host's data or helpers reads them through the read-only
     :attr:`host` property.
@@ -1984,8 +2887,8 @@ class PaginatedRegion:
             regions in the same view must use distinct keys.
     """
 
-    # Page count at which first/last and go-to-page buttons appear.
-    jump_threshold: ClassVar[int] = 5
+    # Page count at which first/last and go-to-page buttons appear; None never shows them.
+    jump_threshold: ClassVar[Optional[int]] = 5
 
     first_button_label: ClassVar[Optional[str]] = "⏮"
     first_button_emoji: ClassVar[EmojiInput] = None
@@ -2010,12 +2913,16 @@ class PaginatedRegion:
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
-        threshold = cls.__dict__.get("jump_threshold")
-        if threshold is not None and (
-            not isinstance(threshold, int) or isinstance(threshold, bool) or threshold < 1
-        ):
-            raise ValueError(
-                f"{cls.__name__}.jump_threshold must be a positive int, got {threshold!r}"
+        check_private_names(cls)
+        # A plain mixin's values count as the subclass's own, as for views.
+        declared = _class_declarations(cls, PaginatedRegion)
+        threshold = declared.get("jump_threshold")
+        if threshold is not None:
+            _require_int(
+                threshold,
+                f"{cls.__name__}.jump_threshold must be a positive int or None, "
+                f"got {threshold!r}",
+                minimum=1,
             )
         for attr in (
             "first_button_style",
@@ -2024,11 +2931,9 @@ class PaginatedRegion:
             "next_button_style",
             "last_button_style",
         ):
-            style = cls.__dict__.get(attr)
-            if style is not None and not isinstance(style, discord.ButtonStyle):
-                raise TypeError(
-                    f"{cls.__name__}.{attr} must be a discord.ButtonStyle, got {style!r}"
-                )
+            style = declared.get(attr)
+            if style is not None:
+                _check_button_styles(cls.__name__, **{attr: style})
         for attr in (
             "first_button_label",
             "prev_button_label",
@@ -2036,9 +2941,10 @@ class PaginatedRegion:
             "next_button_label",
             "last_button_label",
         ):
-            label = cls.__dict__.get(attr)
+            label = declared.get(attr)
             if label is not None and not isinstance(label, str):
                 raise TypeError(f"{cls.__name__}.{attr} must be a str or None, got {label!r}")
+            _check_button_label(f"{cls.__name__}.{attr}", label)
         for attr in (
             "first_button_emoji",
             "prev_button_emoji",
@@ -2046,7 +2952,7 @@ class PaginatedRegion:
             "next_button_emoji",
             "last_button_emoji",
         ):
-            emoji = cls.__dict__.get(attr)
+            emoji = declared.get(attr)
             if emoji is not None and not isinstance(
                 emoji, (str, discord.Emoji, discord.PartialEmoji)
             ):
@@ -2054,7 +2960,8 @@ class PaginatedRegion:
                     f"{cls.__name__}.{attr} must be a str, discord.Emoji, "
                     f"discord.PartialEmoji, or None, got {emoji!r}"
                 )
-        template = cls.__dict__.get("indicator_button_format")
+            _check_emoji(f"{cls.__name__}.{attr}", emoji)
+        template = declared.get("indicator_button_format")
         if template is not None:
             if not isinstance(template, str):
                 raise TypeError(
@@ -2071,6 +2978,8 @@ class PaginatedRegion:
                     f"template ({type(exc).__name__}: {exc}). "
                     f"Valid placeholders: {{page}}, {{total}}."
                 ) from exc
+        if "on_page_changed" in declared:
+            _check_hook_override(cls, "on_page_changed", declared["on_page_changed"], "page")
 
     def __init__(
         self,
@@ -2079,12 +2988,17 @@ class PaginatedRegion:
         per_page: int = 10,
         key: str = "page",
     ) -> None:
-        if not isinstance(per_page, int) or isinstance(per_page, bool) or per_page < 1:
-            raise ValueError(f"per_page must be a positive int, got {per_page!r}")
-        if not isinstance(key, str) or not key:
-            raise ValueError(f"key must be a non-empty str, got {key!r}")
+        _require_int(per_page, f"per_page must be a positive int, got {per_page!r}", minimum=1)
+        _require_nonempty_str(key, f"key must be a non-empty str, got {key!r}")
+        # region_{key}_indicator is the longest id the controls carry.
+        _check_composed_ids(
+            "PaginatedRegion",
+            [f"region_{key}_indicator"],
+            f"shorten key to at most {_CUSTOM_ID_MAX_CHARS - len('region__indicator')} "
+            f"characters",
+        )
 
-        self._items: List[Any] = list(items) if items is not None else []
+        self._items: List[Any] = []
         self._per_page = per_page
         self._key = key
 
@@ -2096,6 +3010,17 @@ class PaginatedRegion:
         # Captured by controls() so click callbacks can rebuild + refresh
         # the host view (mirrors ToggleGroup.add_to_view).
         self._view = None
+        # A region made during its view's render takes over the page of the one
+        # it replaces, before any page is read: built anew each render, it would
+        # otherwise show page one, and a click would move only the old region.
+        from ...theming.context import _rendering_part
+
+        self._part = _rendering_part()
+        before = _replaced(self._slot)
+        if before is not None:
+            self._page, self._from_end = before._page, before._from_end
+        if items is not None:
+            self.items = items
 
     # // ----( Override hook )---- // #
 
@@ -2117,13 +3042,26 @@ class PaginatedRegion:
     # // ----( Data + slice )---- // #
 
     @property
+    def _slot(self) -> tuple:
+        """Where the host keeps the region whose page this key shows, by tab or step."""
+        return ("region", self._key, self._part)
+
+    @property
+    def _control_ids(self) -> frozenset:
+        """The ids the region's page buttons carry, whichever of them show."""
+        return frozenset(
+            f"region_{self._key}_{name}"
+            for name in ("first", "prev", "goto", "indicator", "next", "last")
+        )
+
+    @property
     def items(self) -> List[Any]:
         """The full item list the region paginates."""
         return self._items
 
     @items.setter
     def items(self, value: Sequence[Any]) -> None:
-        self._items = list(value)
+        self._items = self._item_list(value)
         if self._from_end is not None:
             # Resolved against these items' count: the old count would show the
             # second-to-last page when the list grew across a per_page boundary.
@@ -2211,16 +3149,43 @@ class PaginatedRegion:
         last page of whatever the render loads. Any explicit move (a nav
         click, a non-negative ``set_page``) drops the pending index. With
         no items there is one page, so the immediate resolution is zero.
+
+        Called while the host renders, it makes the build the one that sets
+        the page: the regions it builds under this key from then on start on
+        page one instead of taking the last one's page.
+
+        Raises ``TypeError`` for an ``index`` that is not an int (a ``bool``
+        included).
         """
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError(
+                f"PaginatedRegion: a page index must be an int, got "
+                f"{type(index).__name__}: {index!r}"
+            )
         self._from_end = index if index < 0 else None
         if index < 0:
             index += self.page_count
         self._page = max(0, index)
         if self._items:
             self._clamp()
+        _note_stated(self._slot)
 
     def _clamp(self) -> None:
         self._page = max(0, min(self._page, self.page_count - 1))
+
+    @staticmethod
+    def _item_list(value: Any) -> List[Any]:
+        """``value`` as the item list, from the constructor or the ``items`` setter."""
+        return _items_of(
+            value,
+            f"PaginatedRegion: items must be a list or other iterable of items, got "
+            f"{type(value).__name__}: {value!r:.60}"
+            + (
+                "\n  Fix: a str would page its characters; pass a list."
+                if isinstance(value, str)
+                else ""
+            ),
+        )
 
     # // ----( Controls )---- // #
 
@@ -2242,6 +3207,7 @@ class PaginatedRegion:
         a host-owned row with Back/Exit, see :meth:`control_buttons`.
         """
         self._view = view
+        _hold_state(view, self._slot, self)
         if self.page_count <= 1:
             return []
         return [ActionRow(*self._build_nav_buttons(compact=compact))]
@@ -2272,6 +3238,7 @@ class PaginatedRegion:
         the per-row budget.
         """
         self._view = view
+        _hold_state(view, self._slot, self)
         if self.page_count <= 1:
             return []
         return self._build_nav_buttons(compact=compact)
@@ -2291,7 +3258,7 @@ class PaginatedRegion:
         # page_items does keeps the buttons in step with the content.
         self._clamp()
         total = self.page_count
-        show_jump = (not compact) and total >= self.jump_threshold
+        show_jump = not compact and self.jump_threshold is not None and total >= self.jump_threshold
         at_first = self._page == 0
         at_last = self._page >= total - 1
 
@@ -2300,7 +3267,7 @@ class PaginatedRegion:
         if show_jump:
             buttons.append(
                 StatefulButton(
-                    label=self.first_button_label or "⏮",
+                    label=_arrow_label(self.first_button_label, self.first_button_emoji, "⏮"),
                     emoji=self.first_button_emoji,
                     style=self.first_button_style,
                     custom_id=f"region_{self._key}_first",
@@ -2311,12 +3278,13 @@ class PaginatedRegion:
 
         buttons.append(
             StatefulButton(
-                label=self.prev_button_label or "◀",
+                label=_arrow_label(self.prev_button_label, self.prev_button_emoji, "◀"),
                 emoji=self.prev_button_emoji,
                 style=self.prev_button_style,
                 custom_id=f"region_{self._key}_prev",
                 disabled=at_first,
                 callback=self._make_step(-1),
+                allow_double_click=True,
             )
         )
 
@@ -2345,19 +3313,20 @@ class PaginatedRegion:
 
         buttons.append(
             StatefulButton(
-                label=self.next_button_label or "▶",
+                label=_arrow_label(self.next_button_label, self.next_button_emoji, "▶"),
                 emoji=self.next_button_emoji,
                 style=self.next_button_style,
                 custom_id=f"region_{self._key}_next",
                 disabled=at_last,
                 callback=self._make_step(1),
+                allow_double_click=True,
             )
         )
 
         if show_jump:
             buttons.append(
                 StatefulButton(
-                    label=self.last_button_label or "⏭",
+                    label=_arrow_label(self.last_button_label, self.last_button_emoji, "⏭"),
                     emoji=self.last_button_emoji,
                     style=self.last_button_style,
                     custom_id=f"region_{self._key}_last",
@@ -2386,14 +3355,32 @@ class PaginatedRegion:
 
     # // ----( Callbacks )---- // #
 
+    async def _turn(self, previous: int, *, notify: bool = True) -> None:
+        """Announce a move to another page, then re-render the host.
+
+        A jump to the page already shown redraws and fires no hook, as a
+        click on the open tab does. A seek to the last page resolves against
+        the count the host's reload loads, so one that moves the page only
+        then is announced once the render has run.
+        """
+        # The move is the key's state now, so a region the host's render makes
+        # anew takes it from this one.
+        _hold_state(self._view, self._slot, self)
+        pending = self._from_end is not None
+        announced = notify and self._page != previous
+        if announced:
+            await _guard_hook(self.on_page_changed, self._page, owner=self)
+        await self._rerender(previous_page=previous)
+        if notify and pending and not announced and self._page != previous:
+            await _guard_hook(self.on_page_changed, self._page, owner=self)
+
     def _make_step(self, delta: int):
         async def callback(interaction: discord.Interaction):
             previous = self._page
             self._from_end = None
             self._page += delta
             self._clamp()
-            await _guard_hook(self.on_page_changed, self._page, owner=self)
-            await self._rerender(previous_page=previous)
+            await self._turn(previous)
 
         return callback
 
@@ -2405,8 +3392,7 @@ class PaginatedRegion:
             self._from_end = from_end
             self._page = target_fn()
             self._clamp()
-            await _guard_hook(self.on_page_changed, self._page, owner=self)
-            await self._rerender(previous_page=previous)
+            await self._turn(previous)
 
         return callback
 
@@ -2469,6 +3455,8 @@ class PaginatedRegion:
         :meth:`set_page` there instead, before the tree is built.
 
         Raises:
+            TypeError: ``index`` is not an int (a ``bool`` included). Nothing
+                moves and ``on_page_changed`` does not fire.
             RuntimeError: The region has no host yet. Nothing moves; use
                 :meth:`set_page` to seek before the first render. Also raised
                 inside the ``on_load()`` of a host that renders by running it,
@@ -2483,15 +3471,14 @@ class PaginatedRegion:
             )
         previous = self._page
         self.set_page(index)
-        if notify:
-            await _guard_hook(self.on_page_changed, self._page, owner=self)
-        await self._rerender(previous_page=previous)
+        await self._turn(previous, notify=notify)
 
     async def _rerender(self, *, previous_page: Optional[int] = None) -> None:
         # Re-run the host's render path and ship the edit; shared with
         # Collapsible via _rerender_host.
+        clicked = _items_with_ids(self._view, self._control_ids)
         try:
-            await _rerender_host(self._view)
+            outcome = await _rerender_host(self._view, self._slot)
         except Exception:
             # The render failed before its edit, or Discord refused the edit.
             self._rewind(previous_page)
@@ -2500,6 +3487,18 @@ class PaginatedRegion:
             # The host's edit never reached Discord. No second edit here,
             # because the connection is still down.
             self._rewind(previous_page)
+            return
+        _warn_if_not_redrawn(self, self._control_ids, clicked, outcome)
+        if self._from_end is None:
+            # A pending seek to the last page resolves on the region the render
+            # made, against the items it loaded, so only a settled page compares.
+            # Against the new one's own count, since a list that shrank clamps it.
+            _warn_if_undone(
+                self,
+                lambda now: now._page == max(0, min(self._page, now.page_count - 1)),
+                "set_page()",
+                "on_page_changed()",
+            )
 
     def _rewind(self, previous_page: Optional[int]) -> None:
         """Put the cursor back on the slice the region on screen still shows.
@@ -2512,6 +3511,9 @@ class PaginatedRegion:
             return
         self._from_end = None
         self._page = previous_page
+        # A region the failed render made took the new page; the next render
+        # takes this one's again.
+        _hold_state(self._view, self._slot, self)
 
 
 # // ========================================( Collapsible )======================================== // #
@@ -2527,9 +3529,17 @@ class Collapsible:
     its own collapsed/expanded state, so two collapsibles in one view are
     independent.
 
-    That state lives on the collapsible, which the host builds in
-    ``__init__``, so a ``pop`` that reconstructs the host brings it back
-    collapsed. Name it in the host's ``get_nav_state`` to carry it::
+    A collapsible built anew while the host renders (inside ``build_ui()``,
+    ``on_load()``, or a tab or step builder) takes the state of the one the
+    host last showed under the same ``key`` in the same tab or step, so it
+    works built in ``__init__`` or on every render. One given ``expanded=``
+    starts as built, and so does each one a build makes after setting the
+    state itself (:meth:`expand`, :meth:`collapse`). Two made outside a
+    render keep their own state even when they share a key.
+
+    The state lives with the host, so a ``pop`` that reconstructs the host
+    brings it back collapsed. Name it in the host's ``get_nav_state`` to
+    carry it::
 
         def get_nav_state(self):
             return {"open": self.picker.expanded}
@@ -2585,7 +3595,9 @@ class Collapsible:
     Args:
         label: Trigger label while collapsed.
         reveal: Zero-argument synchronous callable returning the revealed
-            content -- a single component or a list. Called on every render
+            content: a single component, text (shown as a ``TextDisplay``),
+            a list or other iterable of them (a tuple, a generator; not a
+            mapping), or ``None`` for nothing. Called on every render
             while expanded, so its callbacks stay fresh across rebuilds.
             Async sources load in the host's ``on_load`` and ``reveal`` reads
             the result synchronously.
@@ -2604,7 +3616,9 @@ class Collapsible:
         expanded_style: Trigger style while expanded (default secondary).
         emoji: Trigger emoji while collapsed.
         expanded_emoji: Trigger emoji while expanded. Defaults to ``emoji``.
-        expanded: Initial state (default collapsed).
+        expanded: The state to show, set by the host on every render. Left
+            out, it starts collapsed, and one built during a render that
+            replaces another under its ``key`` takes that one's state.
         trigger_first: When ``True`` (default), the trigger renders above
             the revealed content; when ``False``, below it (a "Cancel"
             button under the region).
@@ -2615,9 +3629,17 @@ class Collapsible:
         TypeError: ``reveal`` is not callable, ``summary`` is neither a str
             nor callable, either is async, or either requires arguments (both
             run bare on every render); or a non-bool ``expanded`` /
-            ``trigger_first`` / non-ButtonStyle style.
+            ``trigger_first`` / non-ButtonStyle style; or ``label``,
+            ``expanded_label``, or ``key`` is not a str.
         ValueError: ``label``, ``expanded_label``, or ``key`` is empty.
     """
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
+        declared = _class_declarations(cls, Collapsible)
+        if "on_toggle" in declared:
+            _check_hook_override(cls, "on_toggle", declared["on_toggle"], "expanded")
 
     def __init__(
         self,
@@ -2630,20 +3652,25 @@ class Collapsible:
         expanded_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
         emoji: EmojiInput = None,
         expanded_emoji: EmojiInput = None,
-        expanded: bool = False,
+        expanded: bool = _UNSET,
         trigger_first: bool = True,
         key: str = "collapsible",
     ) -> None:
-        if not isinstance(label, str) or not label:
-            raise ValueError(f"label must be a non-empty str, got {label!r}")
-        if expanded_label is not None and (
-            not isinstance(expanded_label, str) or not expanded_label
-        ):
-            raise ValueError(
-                f"expanded_label must be a non-empty str or None, got {expanded_label!r}"
+        # Given, the state is the host's to set on every render, as choice_row's
+        # selected= is; left out, it is the collapsible's own.
+        owned = expanded is _UNSET
+        if owned:
+            expanded = False
+        _require_nonempty_str(label, f"label must be a non-empty str, got {label!r}")
+        if expanded_label is not None:
+            _require_nonempty_str(
+                expanded_label,
+                f"expanded_label must be a non-empty str or None, got {expanded_label!r}",
             )
-        if not callable(reveal):
-            raise TypeError(f"reveal must be callable, got {type(reveal).__name__}")
+        _check_button_label("Collapsible label", label)
+        if expanded_label is not None:
+            _check_button_label("Collapsible expanded_label", expanded_label)
+        _require_callable("Collapsible: reveal", reveal)
         if is_async_callable(reveal):
             raise TypeError(
                 "reveal must be synchronous; load async data in the host's "
@@ -2665,12 +3692,13 @@ class Collapsible:
         if summary is not None:
             if not callable(summary):
                 raise TypeError(
-                    f"summary must be a str, a callable, or None, got {type(summary).__name__}"
+                    f"Collapsible: summary must be a str, a callable, or None, got "
+                    f"{type(summary).__name__}{_called_too_soon(summary)}"
                 )
             if is_async_callable(summary):
                 raise TypeError(
-                    "summary must be synchronous; load async data in the host's "
-                    "on_load() and have summary read the result synchronously"
+                    "Collapsible: summary must be synchronous; load async data in the "
+                    "host's on_load() and have summary read the result synchronously"
                 )
             if can_accept_positional(summary, 0) is False:
                 raise TypeError(
@@ -2679,15 +3707,19 @@ class Collapsible:
                     f"  Fix: take no parameters and close over the host's data -- "
                     f"summary() runs bare on every render."
                 )
-        if not isinstance(key, str) or not key:
-            raise ValueError(f"key must be a non-empty str, got {key!r}")
+        _require_nonempty_str(key, f"key must be a non-empty str, got {key!r}")
+        _check_composed_ids(
+            "Collapsible",
+            [f"{key}_trigger"],
+            f"shorten key to at most {_CUSTOM_ID_MAX_CHARS - len('_trigger')} characters",
+        )
         if not isinstance(expanded, bool):
             raise TypeError(f"expanded must be a bool, got {type(expanded).__name__}")
         if not isinstance(trigger_first, bool):
             raise TypeError(f"trigger_first must be a bool, got {type(trigger_first).__name__}")
-        for name, value in (("style", style), ("expanded_style", expanded_style)):
-            if not isinstance(value, discord.ButtonStyle):
-                raise TypeError(f"{name} must be a discord.ButtonStyle, got {value!r}")
+        _check_button_styles("Collapsible", style=style, expanded_style=expanded_style)
+        _check_emoji(f"Collapsible {key!r} emoji", emoji)
+        _check_emoji(f"Collapsible {key!r} expanded_emoji", expanded_emoji)
 
         self._label = label
         self._reveal = reveal
@@ -2701,6 +3733,15 @@ class Collapsible:
         self._trigger_first = trigger_first
         self._key = key
         self._view = None
+        # A collapsible made during its view's render takes over the state of
+        # the one it replaces: built anew each render, it would otherwise come
+        # back collapsed, and a click would open only the old one.
+        from ...theming.context import _rendering_part
+
+        self._part = _rendering_part()
+        before = _replaced(self._slot) if owned else None
+        if before is not None:
+            self._expanded = before._expanded
 
     # // ----( Override hook )---- // #
 
@@ -2722,17 +3763,33 @@ class Collapsible:
     # // ----( State )---- // #
 
     @property
+    def _slot(self) -> tuple:
+        """Where the host keeps the collapsible whose state this key shows, by tab or step."""
+        return ("collapsible", self._key, self._part)
+
+    @property
     def expanded(self) -> bool:
         """Whether the region is currently revealed."""
         return self._expanded
 
     def expand(self) -> None:
-        """Reveal the region on the next render."""
+        """Reveal the region on the next render.
+
+        Called while the host renders, it makes the build the one that sets
+        the state: the collapsibles it builds under this key from then on
+        start collapsed instead of taking the last one's state.
+        """
         self._expanded = True
+        _note_stated(self._slot)
 
     def collapse(self) -> None:
-        """Hide the region on the next render."""
+        """Hide the region on the next render.
+
+        Called while the host renders, it makes the build the one that sets
+        the state, as :meth:`expand` does.
+        """
         self._expanded = False
+        _note_stated(self._slot)
 
     @property
     def host(self) -> Optional[Any]:
@@ -2762,12 +3819,14 @@ class Collapsible:
         which returns only its nav row while the host renders the content.
         """
         self._view = view
+        _hold_state(view, self._slot, self)
         trigger = self._build_trigger()
         if not self._expanded:
             return [trigger]
 
-        revealed = _require_sync_result(self._reveal(), "Collapsible", "reveal")
-        revealed = revealed if isinstance(revealed, list) else [revealed]
+        revealed = _as_frame_items(
+            _require_sync_result(self._reveal(), "Collapsible", "reveal"), "Collapsible", "reveal"
+        )
         return [trigger, *revealed] if self._trigger_first else [*revealed, trigger]
 
     def _build_trigger(self):
@@ -2815,20 +3874,38 @@ class Collapsible:
     async def _toggle(self, interaction: discord.Interaction) -> None:
         previous = self._expanded
         self._expanded = not self._expanded
+        # The flip is the key's state now, so a collapsible the host's render
+        # makes anew takes it from this one.
+        _hold_state(self._view, self._slot, self)
         await _guard_hook(self.on_toggle, self._expanded, owner=self)
+        ids = frozenset({f"{self._key}_trigger"})
+        clicked = _items_with_ids(self._view, ids)
         try:
-            await _rerender_host(self._view)
+            outcome = await _rerender_host(self._view, self._slot)
         except Exception:
             # The render failed before its edit, or Discord refused the edit,
             # so the trigger on screen still shows the previous state.
-            self._expanded = previous
+            self._flip_back(previous)
             raise
         if getattr(self._view, "refresh_degraded", False):
             # The trigger on screen still shows the previous state, so flip
             # back to match it. Self-healing either way (one more click would
             # resynchronize a binary toggle), but leaving them disagreed makes
             # the next click read as a no-op to the user.
-            self._expanded = previous
+            self._flip_back(previous)
+            return
+        _warn_if_not_redrawn(self, ids, clicked, outcome)
+        _warn_if_undone(
+            self,
+            lambda now: now._expanded == self._expanded,
+            "expanded=, expand(), or collapse()",
+            "on_toggle()",
+        )
+
+    def _flip_back(self, previous: bool) -> None:
+        """Show ``previous`` again, and make it the state a rebuilt collapsible takes."""
+        self._expanded = previous
+        _hold_state(self._view, self._slot, self)
 
 
 # // ========================================( Media )======================================== // #
@@ -2837,7 +3914,7 @@ class Collapsible:
 def gallery(
     *media: MediaInput,
     descriptions: Optional[Sequence[Optional[str]]] = None,
-    spoilers: Optional[Sequence[bool]] = None,
+    spoilers: Optional[Sequence[Optional[bool]]] = None,
     id: Optional[int] = None,
 ) -> MediaGallery:
     """Build a MediaGallery from image references.
@@ -2854,10 +3931,12 @@ def gallery(
             objects to be passed via ``view.send(files=[...])``.
         spoilers: Optional sequence of per-item spoiler flags, one per
             media reference. Matches the parallel-sequence shape
-            ``descriptions`` uses; pad with ``False`` for unblurred items.
+            ``descriptions`` uses. ``None``, or leaving the sequence out,
+            takes a ``discord.File``'s own spoiler flag (else unblurred);
+            ``False`` shows the item unblurred.
         descriptions: Optional sequence of descriptions matching each
-            reference positionally. Use ``None`` for items without a
-            description.
+            reference positionally. ``None``, or leaving the sequence out,
+            takes a ``discord.File``'s own description (else none).
 
     Returns:
         A ``MediaGallery`` component.
@@ -2876,10 +3955,10 @@ def gallery(
             "rejects empty MediaGallery components with HTTP 400 (1-10 "
             "items required)."
         )
-    if len(media) > 10:
+    if len(media) > _MEDIA_GALLERY_MAX_ITEMS:
         raise ValueError(
             f"gallery: too many media references ({len(media)}). Discord "
-            f"caps MediaGallery at 10 items. Split into multiple gallery() "
+            f"caps MediaGallery at {_MEDIA_GALLERY_MAX_ITEMS} items. Split into multiple gallery() "
             f"calls."
         )
     if isinstance(descriptions, str):
@@ -2903,11 +3982,15 @@ def gallery(
 
     items = []
     for i, ref in enumerate(media):
-        desc = descriptions[i] if descriptions is not None else None
+        desc, spoiler = _file_extras(
+            ref,
+            descriptions[i] if descriptions is not None else None,
+            spoilers[i] if spoilers is not None else None,
+        )
         kwargs = {"media": _coerce_media_ref(ref, owner="gallery", param=f"media[{i}]")}
         if desc is not None:
             kwargs["description"] = desc
-        if spoilers is not None and spoilers[i]:
+        if spoiler:
             kwargs["spoiler"] = True
         items.append(MediaGalleryItem(**kwargs))
     return _with_id(
@@ -2920,7 +4003,7 @@ def gallery(
 def file_attachment(
     url: MediaInput,
     *,
-    spoiler: bool = False,
+    spoiler: Optional[bool] = None,
     id: Optional[int] = None,
 ) -> File:
     """Build a File component for attachment display.
@@ -2930,17 +4013,23 @@ def file_attachment(
     V2 content.
 
     Args:
-        url: File reference. Accepts a remote URL, the
-            ``attachment://<filename>`` form, a
-            :class:`discord.UnfurledMediaItem`, or a
-            :class:`discord.File` instance whose ``.uri`` is used. When
-            a file-backed reference is supplied, the same
-            ``discord.File`` must travel via ``view.send(files=[...])``.
-        spoiler: Whether to flag the file as a spoiler.
+        url: File reference: the ``attachment://<filename>`` form, a
+            :class:`discord.File` instance whose ``.uri`` is used, or a
+            :class:`discord.UnfurledMediaItem` carrying an
+            ``attachment://`` URL. The same ``discord.File`` must travel
+            via ``view.send(files=[...])`` or the view's ``get_files()``.
+        spoiler: Whether to flag the file as a spoiler. ``None`` takes a
+            ``discord.File``'s own spoiler flag, else ``False``.
 
     Returns:
         A ``File`` component ready to be added to a Container or
         ``StatefulLayoutView``.
+
+    Raises:
+        ValueError: ``url`` is empty, or names anything other than a file
+            uploaded with the message. Discord's File component supports
+            only ``attachment://`` references.
+        TypeError: ``url`` is not a reference of a supported type.
 
     Example::
 
@@ -2950,11 +4039,19 @@ def file_attachment(
             "Released April 15.",
         )
     """
+    media = _coerce_media_ref(url, owner="file_attachment", param="url")
+    target = _media_ref_url(media)
+    if target is not None and not target.startswith(_ATTACHMENT_SCHEME):
+        raise ValueError(
+            f"file_attachment: url is {target!r}, and Discord's File component shows only "
+            f"a file uploaded with the message.\n"
+            f"  Fix: pass the discord.File itself, or '{_ATTACHMENT_SCHEME}<filename>' with "
+            f"that file sent through send(files=[...]) or get_files(); show an image from "
+            f"a link with gallery() or image_section()."
+        )
+    _, spoiler = _file_extras(url, None, spoiler)
     return _with_id(
-        File(
-            media=_coerce_media_ref(url, owner="file_attachment", param="url"),
-            spoiler=spoiler,
-        ),
+        File(media=media, spoiler=spoiler),
         id,
         "file_attachment",
     )
@@ -2975,30 +4072,54 @@ def _resolve_axis(
     """Resolve an axis-label spec into a concrete list of strings.
 
     Returns ``None`` when no labels are desired. Raises ``ValueError``
-    for preset caps and custom-sequence length mismatches.
+    for preset caps, custom-sequence length mismatches, and a str that is
+    no preset.
     """
     if labels is None:
         return None
+    # Any other str would label one cell per character with nothing raised,
+    # as a mistyped preset ("Alpha") would.
+    if isinstance(labels, str) and labels not in ("alpha", "numeric"):
+        raise ValueError(
+            f"emoji_grid: {axis_name}={labels!r} is not a preset; the presets are 'alpha' "
+            f"and 'numeric'.\n  Fix: pass a preset, or a list of labels."
+        )
     if labels == "alpha":
         if length > 26:
             raise ValueError(
-                f"alpha preset supports up to 26 labels; got {length}. "
-                f"Pass a custom Sequence[str] for larger axes."
+                f"emoji_grid: {axis_name}='alpha' labels up to 26, and the axis has "
+                f"{length}.\n  Fix: pass a list of {length} labels."
             )
         return _ALPHA_LABELS[:length]
     if labels == "numeric":
         if length > 10:
             raise ValueError(
-                f"numeric preset supports up to 10 labels (keycap "
-                f"1\ufe0f\u20e3 through \U0001f51f); got {length}. "
-                f"Pass a custom Sequence[str] for larger axes."
+                f"emoji_grid: {axis_name}='numeric' labels up to 10 (keycap "
+                f"1\ufe0f\u20e3 through \U0001f51f), and the axis has {length}.\n"
+                f"  Fix: pass a list of {length} labels."
             )
         return list(_NUMERIC_LABELS[:length])
-    # Custom sequence path.
-    resolved = list(labels)
+    # Custom sequence path. A label that is not a str would otherwise fail in
+    # the render's str.join, naming neither the axis nor the label.
+    try:
+        resolved = list(labels)
+    except TypeError:
+        raise TypeError(
+            f"emoji_grid: {axis_name} must be 'alpha', 'numeric', a list of labels, or None; "
+            f"got {type(labels).__name__}.\n  Fix: pass one of those."
+        ) from None
+    for index, label in enumerate(resolved):
+        if not isinstance(label, str):
+            raise TypeError(
+                f"emoji_grid: {axis_name}[{index}] is {type(label).__name__}; each label "
+                f"must be a str.\n"
+                f"  Fix: pass the labels as text, for example [str(n) for n in range(1, 13)]."
+            )
     if len(resolved) != length:
+        axis = axis_name.split("_")[0]
         raise ValueError(
-            f"{axis_name} length {len(resolved)} does not match {axis_name.split('_')[0]}s {length}"
+            f"emoji_grid: {axis_name} has {len(resolved)} labels and the grid has "
+            f"{length} {axis}s.\n  Fix: give one label per {axis}."
         )
     return resolved
 
@@ -3021,8 +4142,10 @@ class EmojiGrid(TextDisplay):
     header row is flush-aligned with the data rows (no leading cell).
 
     Cell keys accept either a flat integer index (``row * cols + col``)
-    or a ``(row, col)`` tuple. Bulk assignment accepts any iterable of
-    keys and applies the same value to each:
+    or a ``(row, col)`` tuple. Bulk assignment accepts any other iterable
+    of keys and applies the same value to each; a two-item tuple is always
+    one coordinate, so several cells go in a list. ``fill_rect`` takes
+    either key form for its corners:
 
         grid[3] = "\U0001f525"
         grid[2, 5] = "\U0001f525"
@@ -3036,8 +4159,8 @@ class EmojiGrid(TextDisplay):
             and used as the reset value for ``clear()``.
         row_labels: ``"alpha"`` (\U0001f1e6-\U0001f1ff, up to 26),
             ``"numeric"`` (1\ufe0f\u20e3-\U0001f51f, up to 10), a custom
-            ``Sequence[str]`` of length ``rows``, or ``None`` for no
-            row prefix.
+            list of labels of length ``rows``, or ``None`` for no row
+            prefix. Any other str raises ``ValueError``.
         col_labels: Same options as ``row_labels``, length ``cols``.
         corner: Top-left glyph rendered at the intersection of the row
             and column headers. Defaults to ``fill`` when both axes are
@@ -3046,7 +4169,14 @@ class EmojiGrid(TextDisplay):
             nowhere to render.
         cell_sep: String inserted between cells within a row and between
             the row label and the first cell. Defaults to a single space.
+            Where it leaves two regional indicators touching (an empty
+            ``cell_sep`` with ``"alpha"`` column labels), a zero-width space
+            goes between them, since two that touch render as one flag.
     """
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
 
     def __init__(
         self,
@@ -3059,13 +4189,12 @@ class EmojiGrid(TextDisplay):
         corner: Optional[str] = None,
         cell_sep: str = " ",
     ) -> None:
-        if not isinstance(rows, int) or not isinstance(cols, int):
-            raise TypeError(
-                f"rows and cols must be int, got rows={type(rows).__name__} "
-                f"cols={type(cols).__name__}"
-            )
-        if rows < 1 or cols < 1:
-            raise ValueError(f"rows and cols must be >= 1, got rows={rows} cols={cols}")
+        _require_int(
+            rows, f"emoji_grid: rows must be an int of at least 1; got {rows!r}.", minimum=1
+        )
+        _require_int(
+            cols, f"emoji_grid: cols must be an int of at least 1; got {cols!r}.", minimum=1
+        )
         if not isinstance(fill, str):
             raise TypeError(f"fill must be str, got {type(fill).__name__}")
         # cell_sep joins every row and corner renders into the header, so a
@@ -3130,7 +4259,12 @@ class EmojiGrid(TextDisplay):
         if isinstance(key, tuple) and len(key) == 2:
             r, c = key
             if not isinstance(r, int) or not isinstance(c, int):
-                raise TypeError(f"tuple cell key must be (int, int), got {key!r}")
+                several = (
+                    "\n  Fix: pass a list of keys to set several cells."
+                    if isinstance(r, tuple) or isinstance(c, tuple)
+                    else ""
+                )
+                raise TypeError(f"tuple cell key must be (int, int), got {key!r}{several}")
             if r < 0 or r >= self._rows or c < 0 or c >= self._cols:
                 raise IndexError(
                     f"cell coordinate ({r}, {c}) out of range for "
@@ -3169,23 +4303,24 @@ class EmojiGrid(TextDisplay):
 
     def fill_rect(
         self,
-        top_left: Tuple[int, int],
-        bottom_right: Tuple[int, int],
+        top_left: CellKey,
+        bottom_right: CellKey,
         value: str,
     ) -> None:
-        """Assign ``value`` to every cell in the inclusive rectangle."""
+        """Assign ``value`` to every cell in the inclusive rectangle.
+
+        Each corner is a cell key, a ``(row, col)`` tuple or a flat index,
+        as for ``grid[key] = value``.
+        """
         if not isinstance(value, str):
             raise TypeError(f"cell value must be str, got {type(value).__name__}")
-        r1, c1 = top_left
-        r2, c2 = bottom_right
+        r1, c1 = divmod(self._normalize(top_left), self._cols)
+        r2, c2 = divmod(self._normalize(bottom_right), self._cols)
         if r1 > r2 or c1 > c2:
             raise ValueError(
                 f"fill_rect top_left {top_left} must be <= bottom_right "
                 f"{bottom_right} on both axes"
             )
-        # Bounds-check the corners; _normalize handles the detail.
-        self._normalize((r1, c1))
-        self._normalize((r2, c2))
         for r in range(r1, r2 + 1):
             for c in range(c1, c2 + 1):
                 self._cells[r * self._cols + c] = value
@@ -3198,8 +4333,24 @@ class EmojiGrid(TextDisplay):
 
     # -------------------- Rendering --------------------
 
+    def _join(self, parts: List[str]) -> str:
+        """Join one line's cells with ``cell_sep``.
+
+        Two regional indicators that touch render as one flag, so with an
+        empty ``cell_sep`` the alpha labels C and D would show the Congo's
+        flag. Where one cell ends with a regional indicator and the next
+        begins with one, a zero-width space goes between them.
+        """
+        line = ""
+        for index, part in enumerate(parts):
+            if index:
+                line += self._cell_sep
+                if _is_regional_indicator(line[-1:]) and _is_regional_indicator(part[:1]):
+                    line += "\u200b"
+            line += part
+        return line
+
     def _render(self) -> str:
-        sep = self._cell_sep
         lines: List[str] = []
 
         if self._col_labels is not None:
@@ -3210,14 +4361,14 @@ class EmojiGrid(TextDisplay):
                 header_cells = [self._corner] + list(self._col_labels)
             else:
                 header_cells = list(self._col_labels)
-            lines.append(sep.join(header_cells))
+            lines.append(self._join(header_cells))
 
         for r in range(self._rows):
             row_cells = self._cells[r * self._cols : (r + 1) * self._cols]
             if self._row_labels is not None:
-                lines.append(sep.join([self._row_labels[r]] + row_cells))
+                lines.append(self._join([self._row_labels[r]] + row_cells))
             else:
-                lines.append(sep.join(row_cells))
+                lines.append(self._join(row_cells))
 
         return "\n".join(lines)
 
@@ -3274,12 +4425,14 @@ def button_grid(
     label, style, and ``disabled`` state). The helper owns the iteration
     and ``ActionRow`` packing; per-cell logic stays in user code.
 
-    Discord allows at most 5 rows of components and 5 components per
-    row inside a LayoutView, so both dimensions must fall in ``1..5``.
-    Non-square rectangles (e.g. 3x5, 2x4) are supported.
+    An ActionRow holds at most 5 buttons, so ``cols`` falls in ``1..5``.
+    A LayoutView message holds at most 40 components, and each grid row is
+    an ActionRow plus its buttons, so ``rows`` may run to ``40 // (cols + 1)``:
+    6 rows of 5, 8 of 4, 20 of 1. The rest of the view's tree counts toward
+    the same 40. Non-square rectangles (e.g. 3x5, 2x4) are supported.
 
     Args:
-        rows: Number of button rows (1-5).
+        rows: Number of button rows.
         cols: Number of buttons per row (1-5).
         cell_factory: Callable that produces a ``Button`` for each cell.
 
@@ -3288,19 +4441,28 @@ def button_grid(
         appended to a ``LayoutView`` or spread into ``card(*rows, ...)``.
 
     Raises:
-        ValueError: If ``rows`` or ``cols`` is outside ``1..5``.
-        TypeError: If ``cell_factory`` does not return a ``Button``.
+        TypeError: ``rows`` or ``cols`` is not an int, or ``cell_factory``
+            cannot be called or does not return a ``Button``.
+        ValueError: ``cols`` is outside ``1..5``, or the grid alone passes
+            the 40-component cap.
     """
-    if not isinstance(rows, int) or not isinstance(cols, int):
-        raise TypeError(
-            f"rows and cols must be int, got rows={type(rows).__name__} "
-            f"cols={type(cols).__name__}"
-        )
-    if not (1 <= rows <= 5) or not (1 <= cols <= 5):
-        raise ValueError(
-            f"button_grid exceeds Discord's 5x5 component limit: got "
-            f"{rows}x{cols} (both dimensions must be in 1..5)"
-        )
+    _require_int(
+        cols,
+        f"button_grid: cols must be an int from 1 to {_ACTION_ROW_MAX_ITEMS}, the buttons "
+        f"one ActionRow holds; got {cols!r}.",
+        minimum=1,
+        maximum=_ACTION_ROW_MAX_ITEMS,
+    )
+    most = MAX_MESSAGE_COMPONENTS // (cols + 1)
+    _require_int(
+        rows,
+        f"button_grid: rows must be an int from 1 to {most} for {cols} column(s), since "
+        f"each row is an ActionRow plus its buttons and a message holds at most "
+        f"{MAX_MESSAGE_COMPONENTS} components; got {rows!r}.",
+        minimum=1,
+        maximum=most,
+    )
+    _require_callable("button_grid: cell_factory", cell_factory)
 
     action_rows: List[ActionRow] = []
     for r in range(rows):

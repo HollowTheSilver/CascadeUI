@@ -22,7 +22,17 @@ restart, use :class:`SQLiteBackend` or a custom Protocol implementation.
 
 from typing import Any, AsyncIterator, ClassVar
 
+from ...utils.overrides import check_private_names
 from ..protocols import Capability
+
+# // ========================================( Functions )======================================== // #
+
+
+def _matches(row: dict[str, Any], where: dict[str, Any]) -> bool:
+    """Whether ``row`` equals ``where`` on every column. A ``None`` in ``where``
+    matches no row, as SQL's ``col = NULL`` never does."""
+    return all(val is not None and row.get(col) == val for col, val in where.items())
+
 
 # // ========================================( Class )======================================== // #
 
@@ -62,6 +72,10 @@ class InMemoryBackend:
     )
 
     placeholder_style: ClassVar[str] = "n/a"
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
 
     def __init__(self) -> None:
         self._kv: dict[str, dict[str, bytes]] = {}
@@ -104,6 +118,10 @@ class InMemoryBackend:
         row: dict[str, Any],
         key_columns: list[str],
     ) -> None:
+        if not row:
+            raise ValueError("row_upsert requires at least one column")
+        if not key_columns:
+            raise ValueError("row_upsert requires at least one key column")
         rows = self._rows.setdefault(namespace, [])
         for idx, existing in enumerate(rows):
             if all(existing.get(col) == row.get(col) for col in key_columns):
@@ -119,6 +137,12 @@ class InMemoryBackend:
         rows: list[dict[str, Any]],
         key_columns: list[str],
     ) -> None:
+        if not rows:
+            return
+        if not key_columns:
+            raise ValueError("row_upsert_many requires at least one key column")
+        if not all(rows):
+            raise ValueError("row_upsert_many requires at least one column per row")
         # The snapshot makes the batch all-or-nothing, like the SQL backends'
         # rollback: the middleware's retry re-enqueues the whole batch, so a
         # partial commit would be applied twice.
@@ -152,20 +176,22 @@ class InMemoryBackend:
         rows = self._rows.get(namespace, [])
         if not where:
             return [dict(r) for r in rows]
-        return [dict(r) for r in rows if all(r.get(col) == val for col, val in where.items())]
+        return [dict(r) for r in rows if _matches(r, where)]
 
     async def row_delete(
         self,
         namespace: str,
         where: dict[str, Any],
     ) -> int:
+        if not where:
+            raise ValueError("row_delete requires a non-empty where clause")
         rows = self._rows.get(namespace, [])
         if not rows:
             return 0
         kept: list[dict[str, Any]] = []
         deleted = 0
         for r in rows:
-            if all(r.get(col) == val for col, val in where.items()):
+            if _matches(r, where):
                 deleted += 1
             else:
                 kept.append(r)

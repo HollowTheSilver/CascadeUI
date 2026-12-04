@@ -16,8 +16,8 @@ Mirrors the union accepted by :class:`discord.ui.Button` and
 discord.py boundary via :meth:`discord.PartialEmoji.from_str`:
 
 * Unicode glyph (``"\\u2699\\ufe0f"`` or the literal ``"⚙️"``)
-* Custom guild or application emoji (``"<:fire:1234567890>"``)
-* Animated custom emoji (``"<a:dance:1234567890>"``)
+* Custom guild or application emoji (``"<:fire:1234567890123456789>"``)
+* Animated custom emoji (``"<a:dance:1234567890123456789>"``)
 
 A live :class:`discord.Emoji` (returned by ``bot.get_emoji`` or
 ``bot.fetch_application_emoji``) and a :class:`discord.PartialEmoji`
@@ -88,13 +88,23 @@ toward it while still occupying the message. A screen built mostly of
 labelled controls can therefore approach the cap while the total reads
 well under it.
 
-Nothing enforces it. Discord documents the limit and discord.py exposes
-the counter without raising on it, so a tree over the cap builds cleanly,
-passes the placement validator, and may be refused at send. The library warns
+Nothing enforces it. discord.py documents the limit (Discord's component
+reference states no number for it) and exposes the counter without raising
+on it, so a tree over the cap builds cleanly, passes the placement
+validator, and may be refused at send. The library warns
 at its ship seams rather than raising, because the enforcing side of this
 one is unobserved: refusing a tree Discord would have accepted is the
 worse error. Compare ``content_length()`` against this constant to check a
 budget before composing.
+"""
+
+MAX_MEDIA_DESCRIPTION_CHARACTERS = 1024
+"""Discord's cap on a media item's ``description``, the alt text on a
+``Thumbnail`` and on each ``MediaGalleryItem``.
+
+discord.py's docstrings give 256; Discord's component reference gives 1024,
+which is the number the library's placement check refuses past at every seam
+that ships a V2 tree. Cut a description to this length before building with it.
 """
 
 MAX_COMPONENT_ID = 2**31 - 1

@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 from datetime import datetime
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -567,8 +568,12 @@ class TestAReducerThatAwaits:
     async def test_slots_restored_during_an_awaiting_reducer_are_kept(self):
         # The restore wrote into the live state while a reducer awaited, and
         # that reducer's result, read before it, dropped the restored slot.
+        # The reducer starts while the rows are read: started earlier, the
+        # expired-row drop ahead of the read waits it out, so the write after
+        # the read is never the one that has to wait.
         store = get_store()
-        persistence = PersistenceMiddleware(backend=InMemoryBackend())
+        backend = InMemoryBackend()
+        persistence = PersistenceMiddleware(backend=backend)
         await setup_middleware(persistence)
         try:
             access_slot(store.state, "restored_during", persistent=True)
@@ -579,23 +584,33 @@ class TestAReducerThatAwaits:
 
             store._register_reducer("SAVE", save)
             await store.dispatch("SAVE", {})
-            await persistence.flush_all()
+            await persistence._flush_all()
             application = dict(store.state["application"])
             del application["restored_during"]
             store.state = {**store.state, "application": application}
             started, release = self._snapshotting(store, "SET_SLOW", "slow")
-            slow = asyncio.ensure_future(store.dispatch("SET_SLOW", {}))
-            await asyncio.wait_for(started.wait(), 2)
+            slow = []
+            read = backend.row_select
+
+            async def row_select(*args, **kwargs):
+                rows = await read(*args, **kwargs)
+                if not slow:
+                    slow.append(asyncio.ensure_future(store.dispatch("SET_SLOW", {})))
+                    await asyncio.wait_for(started.wait(), 2)
+                return rows
+
+            backend.row_select = row_select
             restoring = asyncio.ensure_future(store.persistence_manager._rehydrate_application())
+            await asyncio.wait_for(started.wait(), 2)
             await asyncio.sleep(0.01)
             release.set()
-            await asyncio.wait_for(asyncio.gather(slow, restoring), 2)
+            await asyncio.wait_for(asyncio.gather(slow[0], restoring), 2)
 
             assert store.state["application"]["restored_during"] == {"x": 1}
             assert store.state["application"]["slow"] == 1
         finally:
             _slots_module._PERSISTENT_SLOTS.discard("restored_during")
-            await persistence.close()
+            await persistence._flush_for_close()
 
     async def test_registry_rows_restored_during_an_awaiting_reducer_are_kept(self):
         # Seeded in place, the rows vanished from the mirror when that reducer
@@ -621,7 +636,7 @@ class TestAReducerThatAwaits:
             assert store.state["persistent_views"]["restored-panel"]["message_id"] == "7"
             assert store.state["application"]["slow"] == 1
         finally:
-            await persistence.close()
+            await persistence._flush_for_close()
 
     def test_a_turn_left_on_a_closed_loop_holds_nothing(self, caplog):
         # A reducer suspended when its loop closed, never cancelled, still read
@@ -640,6 +655,9 @@ class TestAReducerThatAwaits:
         dead = dead_loop.create_task(store.dispatch("STUCK", {}))
         dead_loop.run_until_complete(asyncio.sleep(0.01))
         dead_loop.close()
+        # Left pending on purpose; asyncio would log it when collected, in
+        # whichever later test the collector runs.
+        dead._log_destroy_pending = False
         wrote, landed, live = [], [], []
 
         async def next_run():
@@ -668,6 +686,44 @@ class TestAReducerThatAwaits:
         # Closed, the reducer stopped: a close taken for a reducer error would
         # have run the rest of its dispatch.
         assert not [r for r in caplog.records if "Error in reducer" in r.getMessage()]
+
+    def test_a_turn_given_back_after_another_loop_took_one_leaves_that_holder_alone(self):
+        # A dispatch on a loop that stopped, not closed, still held its turn when
+        # a dispatch on another loop took one. Giving the old turn back ran the
+        # new holder's queued write before that holder committed, and its commit
+        # then dropped the write.
+        store = get_store()
+        started_a, release_a = self._holding(store, "HOLD_A", "a")
+        started_b, release_b = self._holding(store, "HOLD_B", "b")
+        loop_a, loop_b = asyncio.new_event_loop(), asyncio.new_event_loop()
+
+        def write():
+            store.state = {
+                **store.state,
+                "application": {**store.state["application"], "written": 1},
+            }
+
+        async def queue_write():
+            store._write_when_free(write)
+
+        try:
+            held_a = loop_a.create_task(store.dispatch("HOLD_A", {}))
+            loop_a.run_until_complete(asyncio.wait_for(started_a.wait(), 2))
+            held_b = loop_b.create_task(store.dispatch("HOLD_B", {}))
+            loop_b.run_until_complete(asyncio.wait_for(started_b.wait(), 2))
+            loop_b.run_until_complete(queue_write())
+            assert store._state_pending, "the write ran at once, so the give-back is untested"
+            holder = store._state_holder
+            release_a.set()
+            loop_a.run_until_complete(asyncio.wait_for(held_a, 2))
+            assert store._state_holder is holder
+            release_b.set()
+            loop_b.run_until_complete(asyncio.wait_for(held_b, 2))
+        finally:
+            loop_a.close()
+            loop_b.close()
+
+        assert store.state["application"].get("written") == 1
 
     async def test_views_a_bot_close_released_are_not_written_back(self):
         # The drop at the close landed while a reducer awaited, and its result,
@@ -719,7 +775,7 @@ class TestMiddlewareThatRaisesAfterNextFn:
             with pytest.raises(ConnectionError, match="analytics down"):
                 await store.dispatch("PURCHASE", {})
             await store._flush_notifications()
-            await persistence.flush_all()
+            await persistence._flush_all()
             assert store.state["application"]["orders"] == {"o1": 5}
             assert told == ["PURCHASE"]
             assert hooked == ["PURCHASE"]
@@ -727,7 +783,7 @@ class TestMiddlewareThatRaisesAfterNextFn:
             assert json.loads(rows[0]["payload"]) == {"o1": 5}
         finally:
             _slots_module._PERSISTENT_SLOTS.discard("orders")
-            await persistence.close()
+            await persistence._flush_for_close()
 
     async def test_an_error_before_the_reducer_announces_nothing(self):
         store = get_store()
@@ -1073,9 +1129,73 @@ class TestHasMiddleware:
             if isinstance(mw, UndoMiddleware):
                 store._remove_middleware(mw)
 
+    async def test_a_function_is_found_by_its_code(self):
+        """Given a function, has_middleware raised isinstance()'s bare
+        'arg 2 must be a type' error."""
+        import functools
+
+        def factory():
+            async def middleware(action, state, next_fn):
+                return await next_fn(action, state)
+
+            return middleware
+
+        async def other(action, state, next_fn):
+            return await next_fn(action, state)
+
+        async def tagged(tag, action, state, next_fn):
+            return await next_fn(action, state)
+
+        store = get_store()
+        store._add_middleware(factory())
+        store._add_middleware(functools.partial(tagged, "a"))
+
+        assert store.has_middleware(factory()) is True
+        assert store.has_middleware(functools.partial(tagged, "b")) is True
+        assert store.has_middleware(other) is False
+
+    async def test_a_partial_counts_as_the_function_it_wraps(self):
+        """A bare function did not find an installed partial of it."""
+        import functools
+
+        async def logs(level, action, state, next_fn):
+            return await next_fn(action, state)
+
+        async def counts(action, state, next_fn):
+            return await next_fn(action, state)
+
+        class Calls:
+            async def __call__(self, action, state, next_fn):
+                return await next_fn(action, state)
+
+        store = get_store()
+        store._add_middleware(functools.partial(functools.partial(logs, "INFO")))
+        store._add_middleware(counts)
+        store._add_middleware(functools.partial(Calls()))
+
+        assert store.has_middleware(logs) is True
+        assert store.has_middleware(functools.partial(counts)) is True
+        assert store.has_middleware(Calls) is True
+
+    async def test_a_partial_of_another_function_is_not_found(self):
+        import functools
+
+        async def installed(action, state, next_fn):
+            return await next_fn(action, state)
+
+        async def asked(tag, action, state, next_fn):
+            return await next_fn(action, state)
+
+        store = get_store()
+        store._add_middleware(installed)
+
+        assert store.has_middleware(functools.partial(asked, "a")) is False
+        assert store.has_middleware(asked) is False
+
 
 class TestSetupMiddlewareFunctions:
-    """Function middlewares share one class, so they are matched by identity."""
+    """A repeat install takes the place of the installed middleware of the same
+    kind: its class, or a function's code."""
 
     async def test_every_function_middleware_is_installed_once(self):
         from cascadeui import setup_middleware
@@ -1097,3 +1217,477 @@ class TestSetupMiddlewareFunctions:
 
         assert [m for m in store._middleware if m in (first, second)] == [first, second]
         assert ran == ["first", "second"]
+
+    @pytest.mark.parametrize(
+        "middleware",
+        [
+            lambda action, state: state,
+            type("TwoArgs", (), {"__call__": lambda self, action, state: state})(),
+        ],
+        ids=["function", "instance"],
+    )
+    async def test_a_middleware_that_cannot_take_three_arguments_is_refused(self, middleware):
+        """Every dispatch raised from inside the chain, so one wrong
+        middleware stopped every action."""
+        store = get_store()
+        before = list(store._middleware)
+        with pytest.raises(
+            TypeError,
+            match=r"setup_middleware\(\) .* cannot be called with \(action, state, next_fn\)",
+        ):
+            await setup_middleware(middleware)
+
+        assert store._middleware == before
+
+    async def test_two_of_a_class_in_one_call_both_run(self):
+        """The second instance of a class was set aside at DEBUG, so only the
+        first ran."""
+        ran = []
+
+        class Tag:
+            def __init__(self, name):
+                self.name = name
+
+            async def __call__(self, action, state, next_fn):
+                ran.append(self.name)
+                return await next_fn(action, state)
+
+        store = get_store()
+        await setup_middleware(Tag("a"), Tag("b"))
+        await store.dispatch("PING")
+
+        assert ran == ["a", "b"]
+
+    @staticmethod
+    def _close_a_bot(store):
+        """Release a closed bot's views, as its close does before a restart."""
+        bot = MagicMock()
+        bot.is_closed.return_value = True
+        store._release_views_of(bot)
+
+    async def test_a_new_instance_takes_the_place_of_one_an_earlier_bot_installed(self):
+        ran = []
+
+        class Tag:
+            def __init__(self, name):
+                self.name = name
+
+            async def __call__(self, action, state, next_fn):
+                ran.append(self.name)
+                return await next_fn(action, state)
+
+        async def last(action, state, next_fn):
+            ran.append("last")
+            return await next_fn(action, state)
+
+        store = get_store()
+        await setup_middleware(Tag("a"), Tag("b"), last)
+        self._close_a_bot(store)
+        await setup_middleware(Tag("c"), Tag("d"))
+        await store.dispatch("PING")
+
+        assert ran == ["c", "d", "last"]
+
+    async def test_a_closure_built_again_replaces_the_one_installed(self):
+        """A restart's setup_hook builds its middlewares again. A closure from
+        a factory was a new function each time, so both ran on every action,
+        and the old one held the closed bot."""
+        ran = []
+
+        def counter(bot):
+            async def middleware(action, state, next_fn):
+                ran.append(bot)
+                return await next_fn(action, state)
+
+            return middleware
+
+        store = get_store()
+        await setup_middleware(counter("old bot"))
+        self._close_a_bot(store)
+        await setup_middleware(counter("new bot"))
+        await store.dispatch("PING")
+
+        assert ran == ["new bot"]
+
+    async def test_a_partial_built_again_replaces_the_one_installed(self):
+        """A partial is matched by the function it wraps, so one a restart
+        builds again with the new bot leaves none holding the old bot."""
+        import functools
+
+        ran = []
+
+        async def middleware(bot, action, state, next_fn):
+            ran.append(bot)
+            return await next_fn(action, state)
+
+        store = get_store()
+        await setup_middleware(functools.partial(middleware, "old bot"))
+        self._close_a_bot(store)
+        await setup_middleware(functools.partial(middleware, "new bot"))
+        await store.dispatch("PING")
+
+        assert ran == ["new bot"]
+
+    async def test_a_partial_of_another_function_runs_beside_the_one_installed(self):
+        import functools
+
+        ran = []
+
+        async def first(tag, action, state, next_fn):
+            ran.append(tag)
+            return await next_fn(action, state)
+
+        async def second(tag, action, state, next_fn):
+            ran.append(tag)
+            return await next_fn(action, state)
+
+        store = get_store()
+        await setup_middleware(functools.partial(first, "first"))
+        self._close_a_bot(store)
+        await setup_middleware(functools.partial(second, "second"))
+        await store.dispatch("PING")
+
+        assert ran == ["first", "second"]
+
+    async def test_one_passed_again_keeps_its_place_when_another_cog_installs_its_kind(self):
+        """A middleware passed again kept its install from the earlier run, so
+        another cog's middleware of its kind took its place and the closed
+        bot's own kept running."""
+        ran = []
+
+        class Tag:
+            def __init__(self, name):
+                self.name = name
+
+            async def __call__(self, action, state, next_fn):
+                ran.append(self.name)
+                return await next_fn(action, state)
+
+        shared = Tag("shared")
+        store = get_store()
+        await setup_middleware(shared)
+        await setup_middleware(Tag("cog B, old bot"))
+        self._close_a_bot(store)
+        await setup_middleware(shared)
+        await setup_middleware(Tag("cog B, new bot"))
+        await store.dispatch("PING")
+
+        assert ran == ["shared", "cog B, new bot"]
+
+    async def test_two_cogs_of_one_bot_each_keep_their_middleware(self):
+        """Matched by kind alone, the second cog's middleware took the first's
+        place in the chain and the first stopped running, logged at DEBUG."""
+        ran = []
+
+        class Audit:
+            def __init__(self, name):
+                self.name = name
+
+            async def mw(self, action, state, next_fn):
+                ran.append(self.name)
+                return await next_fn(action, state)
+
+        def counter(name):
+            async def middleware(action, state, next_fn):
+                ran.append(name)
+                return await next_fn(action, state)
+
+            return middleware
+
+        store = get_store()
+        await setup_middleware(Audit("cog A").mw, counter("cog A closure"))
+        await setup_middleware(Audit("cog B").mw, counter("cog B closure"))
+        await store.dispatch("PING")
+
+        assert ran == ["cog A", "cog A closure", "cog B", "cog B closure"]
+
+    async def test_a_logging_level_set_after_setup_logging_takes_effect(self):
+        """setup_logging() installs a LoggingMiddleware at INFO; the DEBUG one
+        passed afterwards was set aside, and the actions stayed at INFO."""
+        from cascadeui.state.middleware import LoggingMiddleware
+
+        store = get_store()
+        store._add_middleware(LoggingMiddleware(level="INFO"))
+        debug = LoggingMiddleware(level="DEBUG")
+        await setup_middleware(debug)
+
+        installed = [m for m in store._middleware if isinstance(m, LoggingMiddleware)]
+        assert installed == [debug]
+
+    async def test_one_undo_middleware_per_store(self):
+        from cascadeui.state.middleware import UndoMiddleware
+
+        store = get_store()
+        first, second = UndoMiddleware(), UndoMiddleware()
+        await setup_middleware(first, second)
+
+        installed = [m for m in store._middleware if isinstance(m, UndoMiddleware)]
+        assert installed == [second]
+        assert store._undo_middleware is second
+
+    async def test_the_same_object_passed_again_stays_where_it_is(self):
+        ran = []
+
+        async def one(action, state, next_fn):
+            ran.append("one")
+            return await next_fn(action, state)
+
+        async def two(action, state, next_fn):
+            ran.append("two")
+            return await next_fn(action, state)
+
+        store = get_store()
+        await setup_middleware(one, two)
+        await setup_middleware(two, two)
+        await store.dispatch("PING")
+
+        assert ran == ["one", "two"]
+
+
+class TestTheActionAMiddlewarePassesOn:
+    """The reducer was chosen from the dispatched type before the chain ran,
+    and subscribers, hooks, and history got the dispatched action, so a new
+    payload reached the reducer alone and a new type ran no reducer."""
+
+    @pytest.mark.parametrize("path", ["plain", "batched", "profiled"])
+    async def test_a_new_payload_is_what_every_listener_gets(self, path):
+        store = get_store()
+        hooked, told = [], []
+
+        async def clamp(action, state, next_fn):
+            if action["type"] == "SCORE":
+                action = {**action, "payload": {"score": max(0, action["payload"]["score"])}}
+            return await next_fn(action, state)
+
+        async def score(action, state):
+            app = {**state["application"], "score": action["payload"]["score"]}
+            return {**state, "application": app}
+
+        async def audit(action, state):
+            hooked.append(action["payload"]["score"])
+
+        async def board(state, action):
+            actions = (
+                action["payload"]["actions"] if action["type"] == "BATCH_COMPLETE" else [action]
+            )
+            told.extend(a["payload"]["score"] for a in actions if a["type"] == "SCORE")
+
+        store._register_reducer("SCORE", score)
+        store._add_middleware(clamp)
+        store.on("SCORE", audit)
+        store.subscribe("board", board)
+        if path == "profiled":
+            store.enable_perf()
+        if path == "batched":
+            async with store.batch():
+                await store.dispatch("SCORE", {"score": -5})
+        else:
+            await store.dispatch("SCORE", {"score": -5})
+        await store._flush_notifications()
+
+        assert store.state["application"]["score"] == 0
+        assert hooked == [0]
+        assert told == [0]
+        assert [a["payload"] for a in store.history if a["type"] == "SCORE"] == [{"score": 0}]
+
+    async def test_a_new_type_runs_its_own_reducer_and_listeners(self):
+        store = get_store()
+        hooked = []
+
+        async def rename(action, state, next_fn):
+            if action["type"] == "PLUS":
+                action = {**action, "type": "ADD"}
+            return await next_fn(action, state)
+
+        async def add(action, state):
+            app = {**state["application"], "n": state["application"].get("n", 0) + 1}
+            return {**state, "application": app}
+
+        async def heard(action, state):
+            hooked.append(action["type"])
+
+        store._register_reducer("ADD", add)
+        store._add_middleware(rename)
+        store.on("ADD", heard)
+        store.on("PLUS", heard)
+        await store.dispatch("PLUS")
+
+        assert store.state["application"]["n"] == 1
+        assert hooked == ["ADD"]
+        assert store.history[-1]["type"] == "ADD"
+
+    async def test_the_dispatchs_own_dict_is_left_alone(self):
+        store = get_store()
+
+        async def clamp(action, state, next_fn):
+            return await next_fn({**action, "payload": {"score": 0}}, state)
+
+        store._add_middleware(clamp)
+        payload = {"score": -5}
+        await store.dispatch("SCORE", payload)
+
+        assert payload == {"score": -5}
+
+    @pytest.mark.parametrize("path", ["plain", "profiled"])
+    async def test_an_action_built_bare_keeps_the_dispatchs_envelope(self, path):
+        """A middleware handing on {"type": ...} alone dropped the source, so
+        the acting view's render left the interaction's request, and the
+        profiler read a timestamp it did not have."""
+        store = get_store()
+        told = []
+
+        async def rename(action, state, next_fn):
+            if action["type"] == "PLUS":
+                return await next_fn({"type": "ADD"}, state)
+            return await next_fn(action, state)
+
+        async def board(state, action):
+            told.append(action)
+
+        store._add_middleware(rename)
+        store.subscribe("board", board)
+        if path == "profiled":
+            store.enable_perf()
+        await store.dispatch("PLUS", source_id="board")
+        await store._flush_notifications()
+
+        assert [a["type"] for a in told] == ["ADD"]
+        assert told[0]["source"] == "board"
+        assert told[0]["payload"] == {}
+        assert told[0]["timestamp"]
+
+    @pytest.mark.parametrize(
+        "handed_on", [None, "ADD", {"payload": {}}], ids=["none", "str", "no-type"]
+    )
+    async def test_passing_on_something_that_is_no_action_names_the_middleware(self, handed_on):
+        store = get_store()
+
+        async def careless(action, state, next_fn):
+            return await next_fn(handed_on, state)
+
+        store._add_middleware(careless)
+        with pytest.raises(
+            TypeError, match=r"Middleware .*careless\(\) passed \w+ on as the action"
+        ):
+            await store.dispatch("PING")
+
+    async def test_swapped_arguments_name_the_middleware(self):
+        store = get_store()
+
+        async def swapped(action, state, next_fn):
+            return await next_fn(state, action)
+
+        store._add_middleware(swapped)
+        with pytest.raises(TypeError, match=r"swapped\(\) passed dict on as the action"):
+            await store.dispatch("PING")
+
+
+class TestAMiddlewareThatBlocksALibraryRecord:
+    """Blocking a library record left the store wrong with nothing said: a
+    blocked VIEW_DESTROYED kept closed views and their instance slots for
+    good, a blocked VIEW_CREATED left a view with no row."""
+
+    @pytest.mark.parametrize(
+        "action_type",
+        [
+            "SESSION_CREATED",
+            "VIEW_CREATED",
+            "VIEW_UPDATED",
+            "VIEW_DESTROYED",
+            "PERSISTENT_VIEW_REGISTERED",
+            "PERSISTENT_VIEW_UNREGISTERED",
+            "REGISTRY_PRUNED",
+            "INSPECTOR_PURGED_STALE",
+        ],
+    )
+    async def test_it_raises_naming_the_middleware_and_the_action(self, action_type):
+        store = get_store()
+
+        async def limiter(action, state, next_fn):
+            return state
+
+        store._add_middleware(limiter)
+        before = store.state
+        with pytest.raises(
+            RuntimeError, match=rf"limiter\(\) returned without passing on {action_type}"
+        ):
+            await store.dispatch(action_type, {})
+
+        assert store.state is before
+
+    async def test_blocking_its_own_action_is_left_to_it(self):
+        store = get_store()
+        hooked = []
+
+        async def limiter(action, state, next_fn):
+            if action["type"] == "VOTE":
+                return state
+            return await next_fn(action, state)
+
+        async def counted(action, state):
+            hooked.append(action["type"])
+
+        store._add_middleware(limiter)
+        store.on("VOTE", counted)
+        await store.dispatch("VOTE")
+
+        assert hooked == []
+
+    async def test_a_send_through_a_middleware_that_blocks_everything_raises(self):
+        from helpers import RenderableLayoutView, make_interaction
+
+        store = get_store()
+
+        async def limiter(action, state, next_fn):
+            return state
+
+        store._add_middleware(limiter)
+        view = RenderableLayoutView(interaction=make_interaction())
+        with pytest.raises(RuntimeError, match=r"limiter\(\) returned without passing on"):
+            await view.send()
+
+        assert view.id not in store.get_active_views()
+
+    async def test_a_send_through_a_middleware_that_renames_its_record_raises(self):
+        """A record passed on under another type reached another reducer, so the
+        view was registered with no row in state["views"]."""
+        from helpers import RenderableLayoutView, make_interaction
+
+        store = get_store()
+
+        async def rename(action, state, next_fn):
+            if action["type"] == "VIEW_CREATED":
+                action = {**action, "type": "MY_VIEW"}
+            return await next_fn(action, state)
+
+        store._add_middleware(rename)
+        view = RenderableLayoutView(interaction=make_interaction())
+        with pytest.raises(RuntimeError, match=r"rename\(\) passed VIEW_CREATED on as 'MY_VIEW'"):
+            await view.send()
+
+        assert view.id not in store.get_active_views()
+
+
+class TestASynchronousMiddleware:
+    """A plain def that stopped an action by returning the state raised
+    "'dict' object can't be awaited" on every block."""
+
+    async def test_it_can_block_by_returning_the_state(self):
+        store = get_store()
+        hooked = []
+
+        def limiter(action, state, next_fn):
+            if action["type"] == "VOTE":
+                return state
+            return next_fn(action, state)
+
+        async def counted(action, state):
+            hooked.append(action["type"])
+
+        store._add_middleware(limiter)
+        store.on("VOTE", counted)
+        store.on("PING", counted)
+        await store.dispatch("VOTE")
+        await store.dispatch("PING")
+
+        assert hooked == ["PING"]

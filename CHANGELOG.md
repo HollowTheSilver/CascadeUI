@@ -1,3 +1,4 @@
+<!-- --8<-- [start:intro] -->
 # Changelog
 
 All notable changes to CascadeUI are documented here. The format follows
@@ -6,20 +7,2803 @@ All notable changes to CascadeUI are documented here. The format follows
 CascadeUI follows [Semantic Versioning](https://semver.org/) starting at
 **3.0.0**. Earlier 1.x and 2.x releases were pre-stable; their entries are
 preserved below for historical reference but are not the supported baseline.
+From 4.0.0 on, the
+[stability policy](https://hollowthesilver.github.io/CascadeUI/stability/)
+defines what is public and how a public name is retired.
 
 ---
 
+<!-- --8<-- [end:intro] -->
 ## [Unreleased]
+
+---
+
+<!-- New release entries go below this line, where the docs site's copy starts: --8<-- [start:released] -->
+## [4.0.0] - 2026-12-04
+
+### Security
+
+- **A click on a control the view just removed no longer runs without its
+  checks.** `remove_item()` detaches a control at once, while discord.py
+  routes clicks to it until the edit lands, and such a click ran the control's
+  callback with no view: the view's checks and the control's own `owner_only`
+  were skipped, so a public panel's owner-only button ran for anyone who
+  clicked it between the removal and the edit, and an ERROR was logged. The
+  click is now dropped, or taken by the control with the same `custom_id` now
+  in its place.
+  A callback called directly on a control no view holds still runs, with a
+  WARNING.
+
+### Breaking
+
+Most bots meet a few of these. Buttons drop a person's second click while
+their first is still running, unless the button sets `allow_double_click=True`.
+A select pick its callback leaves unanswered is answered with the view's
+current render, so a callback that only stores a pick now draws it.
+`on_error()` runs before the click is acknowledged, so an override that
+replied only through `interaction.followup.send()` answers first or uses
+`respond()`. Two changes alter a result without raising: `regex()` matches the
+whole value, and `RetryConfig(max_retries=N)` retries N times. Most of the rest
+refuse, where the mistake is made, input that 3.14.2 accepted and then misread
+or failed on later, and a value of the wrong kind raises `TypeError` where it
+raised `ValueError`. The two methods deprecated in 3.14 are gone (see Removed),
+and the roles pattern is deprecated (see Deprecated). The entries below are
+grouped by subject.
+
+- **A user's second click on a button is dropped while their first click on
+  it is still running and has had no reply, edit, or modal.** It asked for
+  what the first was already doing: an Update button clicked twice on a
+  one-at-a-time review screen updated the next item, one nobody had seen, or
+  raised an `IndexError` past the end of the list. The dropped click is
+  answered with the view's current render. Another user's click runs, and so
+  does a click after the user clicked another control or after Discord
+  accepted the first click's reply, edit, or modal, including one the library
+  sent after the acknowledgement (`respond()`, `send()`, `refresh()`).
+  Discord accepts a reply a moment before the screen shows it, so a click
+  sent in that moment still runs. A reply sent with
+  `interaction.followup.send()` directly is not counted, so reply through
+  `respond()`. A select's pick always runs. For a button where every quick
+  click counts (a counter, a stepper), pass `allow_double_click=True` to
+  `StatefulButton`, `action_section`, or `button_row`, or set it on any
+  button; the library's page turns set it. A `DynamicPersistentButton`
+  follows the same rule per message unless its class sets
+  `allow_double_click = True`.
+- **A select pick its callback leaves unanswered is answered with the view's
+  current render**, in the same one request. A callback that neither rendered
+  nor replied (an `if values:` guard on a cleared pick, a pick refused without
+  a word) left a bare acknowledgement, and the client kept showing the pick
+  over a screen built from the old choice. A callback that only stores a pick
+  for a later step (pick a target, then click Fire) now sees the select go back
+  to its placeholder: draw the pick in the callback by marking the chosen
+  option `default` and calling `refresh()`, as `v2_battleship.py` does. When
+  that answer, or the render a reply through `respond()` sends first, shows
+  the select still offering the value picked and marking none, a WARNING
+  (once per view class) names the select and the fix (`selected=` for a
+  `choice_row()` dropdown). The same answer reaches a pick whose callback
+  raises (ahead of `on_error()`'s reply, unless the raise cut a rebuild short)
+  or opens a modal whose
+  submission renders nothing. When the library acknowledged the pick first
+  (`ack_first`, or a callback slower than `auto_defer_delay`), the callback's
+  change is drawn with an edit of the message instead. A pick answered through
+  `respond()` gets the render first and the reply as a followup, one request
+  more. So does a pick a control's own `owner_only` or a modal's validators
+  refuse, and one whose callback sends a panel with `send()`: that panel posts
+  as a followup, so keep the message `send()` returns, since
+  `interaction.original_response()` reads the picked panel. A reply made while
+  the callback is part way through changing the panel goes out alone, and the
+  callback's own render shows the result. A pick the view's `owner_only` or
+  `allowed_users` refuses gets the refusal alone, as discord.py's
+  `interaction_check` does, and a reply through
+  `interaction.response.send_message()` still takes the answer itself. The
+  answer leaves `refresh_degraded` as it was. It needs
+  `serialize_interactions`, and under `auto_defer = False` a pick on your own
+  select stays yours to answer.
+- **`on_error()` runs before the click is acknowledged, as discord.py runs
+  it.** A callback or check that raised was acknowledged first, so an
+  override that answered through `interaction.response` raised
+  `InteractionResponded`: the person saw no error message, and the exception
+  escaped the click. The override now runs first, so it may answer through
+  `interaction.response` until the click's timer answers, `auto_defer_delay`
+  after the click arrived; with `auto_defer` on, whatever it leaves
+  unanswered is acknowledged after it returns. An answer through
+  `interaction.response` that comes after that is replaced by the default
+  error reply, with a warning naming `respond()`. The override also runs in
+  the click's turn, so with `serialize_interactions` on the view's next click
+  waits for it: do slow work, such as a message to the bot owner, in a task.
+  An override that replied through `interaction.followup.send()` alone relied
+  on the earlier acknowledgement: answer the interaction first, or reply
+  through `respond()`, which works either way.
+- **A screen pushed from a panel with no owner has no owner either.** A panel
+  posted to a channel has no owner, and the screen it pushed took whoever
+  clicked as its owner: with the default `owner_only` everyone else was
+  refused on the public message until that person went Back, and Back left
+  the panel itself owned by them. Navigation now keeps such a chain without
+  an owner, as it keeps an owned chain's owner. A screen about the person who
+  clicked names them: `await self.push(MyStats, interaction,
+  user_id=interaction.user.id)`.
+- **`push()` and `pop()` raise Discord's error when it refuses the new
+  screen's contents** (code 50035, such as an embed description past 4096
+  characters), after the current view has taken the message back, as
+  `refresh()` raises it. They returned the discarded view with a warning, so
+  the person who clicked saw nothing happen; from a click the error now
+  reaches `on_error()` and they get its reply. A push or pop made from a task
+  of your own raises there.
+- **A send whose context returns no message raises `RuntimeError`.** A
+  `context` whose `send()` returned nothing left a registered view with no
+  message, and `send()` returned `None`, which reads as refused. Code that
+  reads `None` from `send()` as a refusal now gets the error for such a
+  context. A `discord.Webhook` is asked for the message it posts, so it no
+  longer returns nothing.
+- **A reload the throttle holds back entirely returns
+  `RenderOutcome.POSTPONED`, not `DEFERRED`.** `on_load()` has not run yet
+  and runs, with the render, at the window boundary. `DEFERRED` from
+  `reload()` now means `on_load()` ran and only its edit waits, except on an
+  ephemeral view armed for its refresh handoff, whose reload runs no
+  `on_load()` at all. Code that compares a
+  reload to `DEFERRED` or `"deferred"`, or counts every outcome outside a list
+  as success, needs `POSTPONED` added where it should match.
+- **A persistent view refuses a timeout.** A number passed as a persistent
+  view's `timeout=` or set in its class body was silently replaced with
+  `None`, and one assigned to `view.timeout` started a timeout that froze the
+  panel for everyone until a restart. Each now raises `ValueError` naming the
+  class; `None` and `0` are accepted. A panel whose stored arguments carry a
+  `timeout` restores without it.
+- **On a class that sets `timeout` in its body, `MyView.timeout` is the
+  property, not the number.** The class-body value is now the constructor's
+  default, so an assignment after the send reaches the view's timer. Read
+  the timeout from an instance (`view.timeout`).
+- **`StatefulButton` and `StatefulSelect` refuse an `owner_only` that is not
+  a bool.** The gate read only `True`, so `owner_only=1` or `"true"` left the
+  control open to every user with nothing raised. It now raises `TypeError`
+  naming the keyword when the control is built, as `owner_only = 1` in a
+  view class now does when the class is defined (see the next entry).
+  `allow_double_click` takes the same check.
+- **A value of the wrong type raises `TypeError`, not `ValueError`.** View
+  class attributes and `set_class_attribute()` (`owner_only = 1`,
+  `instance_limit = "3"`, `edit_timeout = "5"`), the `auto_defer_delay` of a
+  `Modal` and a `DynamicPersistentButton`, `FormField`, `WizardStep`,
+  `RoleCategory`, the page and cache sizes of `from_data()`, `from_cursor()`,
+  and `refresh_pages()` and the totals of the last two (`total=`,
+  `new_total=`), `PaginatedRegion`'s page size, `key`, and `jump_threshold`,
+  `choice_row(button_threshold=)`, `Collapsible`'s label and key, the
+  `labels` of `toggle_button()` and `toggle_section()`, `tab_overflow_policy`,
+  `PersistenceMiddleware`'s `restore_concurrency=` and
+  `prune_unreachable_after_days=`, `prune_unreachable(older_than_days=)`,
+  `alert(level=)`, the `scope` and `message` of `with_cooldown()`, the `scope`
+  of `dispatch_scoped()`, and a value of an enum attribute such as
+  `instance_policy` raised `ValueError` for a value of the wrong kind, while
+  the components and `timeout` already raised `TypeError`. A value of the
+  right kind that is out of range or empty still raises `ValueError`; an empty
+  `scoped_slot` therefore raises `ValueError` where it raised `TypeError`, and
+  empty text given where pairs belong (`key_value("")`, `button_row("")`,
+  `tab_nav("")`) raises `TypeError` where it raised `ValueError` for being
+  empty. The messages for view class attributes are unchanged; those of `alert()`,
+  `with_cooldown()`, and `dispatch_scoped()` now name the values they take and
+  the type given. Code catching `ValueError` from these needs `TypeError` too.
+- **`view.user_id` and `view.guild_id` refuse a value that is not an id.** One
+  assigned after the view was built was stored as given, so under
+  `owner_only` a string user id refused the owner's own clicks. It now raises
+  `TypeError` at the assignment, as the `user_id=` and `guild_id=` arguments
+  already did. A `Member` or a `Guild` assigned there stands for its id (see
+  Fixed).
+- **A value a plain mixin gives a view class is checked when the class is
+  defined**, as one in the class body is. Only the class body was checked, so
+  `owner_only = 1` or `instance_policy = "rejct"` on a mixin was accepted. A
+  mixin listed before the view base (`class Panel(Defaults,
+  StatefulLayoutView)`) gives the class its values; one listed after it gives
+  only what the library leaves unset (`theme`, `build_ui()`) and
+  `subscribed_actions`, which a view reads past the library's default. Both
+  are checked. A pattern's own checks
+  (`tab_overflow_policy`, `step_indicator_label`, the leaderboard's and the
+  roles panel's attributes and hooks, `kwargs_schema_version`, and
+  `PaginatedRegion`'s) read the mixin too. A `session_class_key` on a mixin
+  raises `ValueError`: it pinned nothing, since each class pins its own.
+- **A view whose `__init__` never reaches the library's raises `TypeError`
+  when it is built**, naming the `__init__` that returns without calling
+  `super().__init__()`. Such a view had none of the library's setup: one
+  calling discord.py's own `__init__` directly failed its first click with an
+  `AttributeError` (the callback never ran), and one calling neither failed at
+  its first use.
+- **A class that replaces one of the library's private methods with one the
+  library cannot call raises `TypeError` when it is defined.** The check covers
+  an `async def` where the library calls a plain method, a value where it calls
+  a method, a method where it reads a value, a signature that takes neither
+  the method's required arguments alone nor all of its arguments, and a plain
+  method that cannot be called on the class where the library declares a
+  classmethod, in the class body of a subclass (or a plain mixin) of a view,
+  component, modal, composite, middleware, persistence backend,
+  `PersistenceManager`, `StateStore`, `EmojiGrid`, `DevToolsCog`, or testing
+  stub. Such a class worked until the library reached the name: a status
+  panel's own `async def
+  _disarm(self, ...)`, a name 4.0.0 added, made every send raise from inside
+  the library. The message names the class, the name, and the base; renaming
+  the method is the fix. Any other replacement warns instead (see
+  `PrivateNameWarning` under Added).
+- **Assigning `bot` on a view takes a `discord.Client` or `None`.** Every
+  view now has the `bot` property (see Added), so `self.bot = ...` stores the
+  client the library acts through and raises `TypeError` for anything else,
+  as does a manual `on_bind()` call on a `PersistentLeaderboardLayoutView`,
+  which stored whatever it was given. The property keeps its value in `_bot`,
+  which the library reads as the view's client without the check, so `_bot`
+  is the library's on every view: a view that kept anything else under either
+  name needs another name for it, and one that kept its bot in `_bot` reads
+  and assigns it through `self.bot` instead. A test double
+  passes when it is a `discord.Client`: `cascadeui.testing.stub_client()`, or
+  a `MagicMock` with a `discord.Client` class as its `spec`
+  (`MagicMock(spec=commands.Bot)`); a bare `MagicMock()` or a
+  `SimpleNamespace` raises.
+- **A callable a view or pattern calls on a click is refused where it is
+  passed when it cannot take what it will be given** (`TypeError`). One on a
+  tab, step, page, category, or field nobody had reached constructed without
+  complaint and raised on the click that first reached it. The check covers a
+  tab builder, a wizard step's `builder` or `validator`, and a
+  `PaginatedLayoutView` page given as a callable, that cannot be called with
+  no arguments; a menu category's `rebuild` or a class's `nav_rebuild` that
+  cannot take the view it renders; and a validator on a `FormField`, a form
+  field dict, or a modal input that cannot take `(value, field, all_values)`.
+  Validators passed bare instead of in a list, or as a str, are refused too,
+  naming the field; each raised Python's own message, at Submit or when the
+  modal input was built. An async page callable is refused, since a page is
+  drawn synchronously: `refresh_data()` refuses one where it is called, and a
+  page assigned in `on_load()` when it is drawn. A `staticmethod` named in a
+  class body is checked as the function it holds. A callable whose signature
+  cannot be read is accepted.
+- **`Modal.submit()` refuses a choice value no option has.** A radio group,
+  checkbox group, or select takes its options' values (`"yes"`, not `True`):
+  a list of them for a select or a checkbox group, even a single-pick one, and
+  one value for a radio group. Anything else raises `TypeError` or
+  `ValueError` naming the input and its options, as does a list that names an
+  option twice, or names more options than the control's `max_values`. Such a value
+  was read as no answer, or stored, so a test passed against a submission
+  Discord never sends.
+- **An override of a hook the library runs after an event is refused when
+  its class is defined if it cannot take the hook's arguments** (`TypeError`
+  naming the hook and the signature to write): `on_page_changed`,
+  `on_tab_switched`, `on_step_entered`, `on_step_exited`,
+  `on_validation_failed`, `on_field_changed`, `on_replaced`,
+  `on_session_ended`, `on_state_changed`, `on_message_delete`,
+  `on_message_gone`, and the composites' `on_page_changed` and `on_toggle`.
+  The library goes on past one of these hooks that raises, so an override
+  with the wrong signature raised `TypeError` on every event, was logged, and
+  never ran; a view whose `on_message_delete` could not run was never torn
+  down and kept its instance slot. An
+  `on_validation_failed(self, step_index, error)` written before
+  `interaction` was added is the likeliest case.
+- **An `async def` override of a hook a pattern calls while it builds or
+  draws is refused when its class is defined** (`TypeError` naming the
+  hook): every pattern's `build_extra_items()`, the menu's
+  `build_header()`, `build_footer()`, `build_category_item()`,
+  `build_menu_card()`, `build_category_button()`, and V1 `build_embed()`, a
+  tab view's `build_tab_rows()`, the wizard's `build_progress_header()`, the
+  V1 paginator's `page_kwargs()`, and the roles panel's
+  `build_category_card()`. Nothing awaits them, so an async
+  `build_extra_items()` added nothing and logged only Python's "never
+  awaited" warning, and the rest raised when the view was built or first
+  drawn, two of them with an `AttributeError` naming neither the hook nor
+  the fix. The
+  leaderboard's `build_header()` and `build_footer()`, which it awaits,
+  still take either.
+- **A `refresh_warning_seconds` of `None` is refused when the class is
+  defined.** It passed the check and then made every ephemeral send raise
+  `TypeError`, so only a class that never sent an ephemeral panel worked.
+- **A callable the store or persistence calls later is refused where it is
+  registered when it cannot take what it will be given** (`TypeError`): a
+  `subscribe()` callback that cannot take `(state, action)` or a `selector`
+  that cannot take `(state)`, an `on()` hook that cannot take `(action,
+  state)`, a `@cascade_reducer` function that cannot take `(action, state)`, a
+  `@computed` selector or function that cannot take the state or the selected
+  value, a middleware that cannot take `(action, state, next_fn)`, a view's
+  `state_selector` that cannot take the state (checked when the class is
+  defined), and a `register_hook()` callback that cannot take the hook's
+  arguments. Each raised on every action, read, or flush that reached it: a
+  reducer's change was logged and skipped, a middleware stopped every
+  dispatch, and a view whose selector failed was notified on every action.
+  The same check covers a migrator passed to `register_migrator()`,
+  `register_kwargs_migrator()`, or `migrators=` that cannot take `(backend)` or
+  `(kwargs)`, which failed the start it ran in or every row it migrated; a
+  `PostgresBackend.set_invalidation_callback()` callback that cannot take
+  `(namespace, key)`, whose every notification was logged as a malformed
+  payload; and a `slot_property` whose `key=` cannot take the instance, which
+  logged one WARNING and read its default from then on. A callable whose
+  signature cannot be read is accepted. `register_hook()` also refuses a name
+  other than `on_flush` and `on_error` (`ValueError`), where a misspelled one
+  was stored and never called, and `subscribe(action_filter=)` refuses a str
+  or a mapping: a str matched action types by substring outside a batch and
+  raised inside one.
+- **A component callback that cannot be called is refused when the component
+  is built** (`TypeError`): `callback=` on a `StatefulButton`,
+  `StatefulSelect`, `ToggleButton`, or `Modal`, the callbacks the builders
+  take (`action_section`, `button_row`, `toggle_section`, `choice_row`,
+  `cycle_button`, `toggle_button`, `confirm_section`), and
+  `with_confirmation(on_cancel=)`. Each was accepted and failed on the click
+  that reached it. `button_grid()`'s `cell_factory` and `access_slot()`'s
+  `default_factory` are refused at the call too: the first failed inside the
+  builder with Python's own message, the second only once a key was
+  missing. `with_confirmation()` also refuses an `on_cancel` that
+  cannot take the No click's interaction, as `confirm_section` and
+  `ConfirmationButtons` already did: it raised inside the prompt after the
+  prompt read "Cancelled." A method called by mistake (`callback=self.on_click()`,
+  `builder=self.build_step()`) is named wherever the library refuses one, with
+  a Fix line saying to drop the `()`, and the coroutine it made is closed, so
+  no "was never awaited" warning follows.
+- **An action type must be a non-empty string wherever one is taken.**
+  `@cascade_reducer()` and `store.on()` raise `TypeError` for a type that is
+  not a str and `ValueError` for `""`, naming the call; each registered a
+  reducer or hook that no dispatch could reach, with nothing said.
+  `subscribe(action_filter=)` and a view's `subscribed_actions` already
+  refused an entry that is not a str and now refuse `""` too. `dispatch()`
+  refused both already.
+- **`@cascade_reducer` returns the decorated function unchanged**, as
+  `@computed` does. It returned the store's async wrapper, so calling a plain
+  `def` reducer by name gave back a coroutine. Code that awaits a decorated
+  reducer drops the `await` for a plain `def`, or dispatches the action to
+  run it the way the store does, on a copy of the state.
+- **An `async` `@computed` function is refused when it is decorated**
+  (`TypeError`), as an async selector already was. A read returns the value
+  at once: the first read's coroutine could be awaited once, and the next read
+  with the same state handed back the same coroutine, which raised `cannot
+  reuse already awaited coroutine`. A plain function that returns a coroutine
+  raises `TypeError` at the read, naming the value.
+- **A `@computed` function cannot take a name another function registered**
+  (`ValueError` naming both). `store.computed` holds one value per name, and
+  the second replaced the first with nothing said: the first cog's panel showed
+  the second cog's value, and a function named `total_views`, or another of
+  the inspector's names, took over the inspector's Overview. The same function
+  decorated again, as a reloaded cog does, still replaces its registration.
+  The inspector's own values now carry the library's prefix
+  (`cascadeui_total_views`, `cascadeui_total_sessions`,
+  `cascadeui_application_keys`, `cascadeui_state_size_bytes`), so a bot's own
+  `total_views` keeps its name; code that read the inspector's value under the
+  old name reads it under the new one.
+- **A `slot_property` cannot be assigned.** `view.wins = 5` raises
+  `AttributeError`, as assigning a read-only `@property` does, and
+  `set_class_attribute("wins", 5)` raises `ValueError`, as it does for a
+  property. Either one put the value in front of the store's, and the view
+  read it from then on whatever the store held. `set_class_attribute()`
+  now refuses any descriptor, not only a property, classmethod, or
+  staticmethod.
+- **`access_slot(state, name, key)` refuses a key of `None`** with `TypeError`,
+  before anything is written. `None` meant "no key", so an id that came in as
+  `None` (a `guild_id` in a DM) wrote beside the real entries at the slot's
+  root, skipped `default_factory`, and every read of that entry found nothing.
+  Leave the key out to get the whole slot.
+- **A scoped-state id must be a Discord id.** `StateStore.scope_key()` and
+  every call built on it (`get_scoped()`, `get_scoped_from()`,
+  `set_scoped()`, `merge_scoped()`, `iter_scoped()`'s filters,
+  `dispatch_scoped()`, and `check_instance_available()`) raise `TypeError`
+  for an id that is not an `int`, a string of digits, or an object with an
+  `int` `.id` such as a Member. A name, `True`, or `42.0` built a key no other
+  call reached (`"user:42.0"` beside `"user:42"`): `iter_scoped()` skipped it
+  and `check_instance_available()` answered that a panel could open. A string
+  of digits stands for its number, so `"042"` and `42` read one slice; data
+  written under a zero-padded id before this release stays under that key.
+- **`merge_scoped()` and `SCOPED_UPDATE` raise for an unknown scope or a
+  missing id**, with the message `get_scoped()` gives. They returned the state
+  unchanged and said nothing, so a typo in a reducer wrote nothing; inside a
+  reducer the store logs the error at ERROR, naming the action.
+- **`iter_scoped()` checks its arguments when it is called.** An unknown scope
+  raises `ValueError` at the call rather than when the result is looped over,
+  and a filter the scope's key does not hold (`guild_id=` for `"user"`, or a
+  misspelled name) raises `TypeError`; it was ignored, and every entry was
+  yielded.
+- **`set_scoped()` takes a dict.** Any other value raises `TypeError`; it was
+  stored, and every later `dispatch_scoped()` to the key failed in the reducer.
+- **A session's row has no `history` list.** `replace()` added an entry to it
+  and nothing read it, so a long-lived session grew it with every replace.
+  `NAVIGATION_REPLACE` still goes out to listeners and changes no state, and
+  its reducer, `cascadeui.state.reducers.reduce_navigation_replace`, is gone.
+- **`undo()` and `redo()` raise `RuntimeError` when `UndoMiddleware` is not
+  installed**, naming `setup_middleware(UndoMiddleware())`. A view with
+  `enable_undo = True` recorded nothing without it, and its Undo button did
+  nothing and logged nothing.
+- **A middleware that returns without passing on one of the library's own
+  records, or passes it on under another type, raises `RuntimeError`**,
+  naming the middleware, the action, and the fix: `SESSION_CREATED`, `VIEW_CREATED`, `VIEW_UPDATED`, `VIEW_DESTROYED`,
+  `PERSISTENT_VIEW_REGISTERED`, `PERSISTENT_VIEW_UNREGISTERED`,
+  `REGISTRY_PRUNED`, and `INSPECTOR_PURGED_STALE`. A rate limiter that stopped
+  every second action from a view stopped these too, with nothing said: a
+  closed view kept its row and its instance slot for good, a sent view had no
+  row and no undo history, and a panel missing from the registry was not
+  restored after a restart. Registering a view in a send raises the error;
+  the steps a send takes once Discord has answered, and a close, log it at
+  ERROR and go on, as they do when a middleware raises (a close keeps the
+  view registered). Stopping the bot's own actions works as before.
+- **After a bot closes, `setup_middleware()` replaces each middleware it
+  installed before with the new one of its kind.** A middleware's kind is its
+  class, or for a function its code, so a closure a factory builds again is
+  the same kind; the first new one of a kind takes the first one's place, the
+  second the second's. While one bot runs, a second of a kind is added beside
+  the first, so two cogs that each install their own both run. Before, a new
+  instance of an installed class was set aside at DEBUG, so a call passing two
+  instances of one class ran only the first, and a function middleware a
+  restart's `setup_hook` built again ran twice on every action. A middleware
+  that keeps state of its own starts fresh when a call passes a new instance;
+  pass the same object to keep it and its place. `UndoMiddleware`,
+  `PersistenceMiddleware`, and `LoggingMiddleware` are one per store and
+  always take the installed one's place, so `LoggingMiddleware(level="DEBUG")`
+  after `setup_logging()` logs at DEBUG, where it kept INFO;
+  `PersistenceMiddleware` still takes the new instance's bot.
+- **`has_middleware()`'s parameter is `middleware`**, since it takes a
+  function as well as a class. A call passing `middleware_cls=` by keyword
+  raises `TypeError`; a call passing it by position works as before.
+- **A persistent panel's `send()` raises when a button its
+  `seed_initial_state()` builds has no `custom_id`.** The check ran before the
+  hook, so the button went out with an id generated anew in each process and
+  stopped answering after a restart. Give it a `custom_id`, as one built in
+  `__init__` or `on_load()` already needs.
+- **A schema migrator that would never run is refused where it is
+  registered.** The migration walks only `cascadeui_persistent_views` and
+  `cascadeui_application_slots`, one step at a time up to each table's version
+  in the release, and the library registers every step it takes. A migrator for
+  another table, or from a version outside that range, was accepted and never
+  ran, as were both examples in the Migrations guide. `@register_migrator` now
+  raises `ValueError` naming why, and so does
+  `PersistenceMiddleware(migrators=...)` for such a step, a step the library
+  already takes (which it kept and logged a WARNING for), and a key that is
+  not a `(table, from_version)` pair or a non-empty `"schema"` or `"kwargs"`
+  value that is not a dict (`TypeError`). A change to what a panel
+  stores goes through `register_kwargs_migrator()`, which, with
+  `migrators={"kwargs": ...}`, now refuses a key no saved row looks up: a
+  `from_version` that is not an `int` of 1 or more, or a class name that is
+  not a non-empty `str`. Such a migrator was accepted and never ran, and the
+  next start logged that no migrator was registered.
+- **`register_slot_policy()` refuses a saved slot with `ttl_days` when the
+  backend cannot expire rows.** `ApplicationPersistence(slots=...)` already
+  raised `PersistenceConfigError` for such a policy on a backend without
+  `Capability.TTL_INDEX`; registered later, it was accepted, every start loaded
+  the row back after it expired, and the daily sweep called
+  `row_delete_where_lt()`, which such a backend need not define. It now raises
+  the same error before recording anything.
+- **A `DynamicPersistentButton` that discord.py would route wrong is refused
+  in your own code.** discord.py checks a button's id against its template
+  only at the start, then sends a click to every class whose template matches
+  the whole id. A button built with an id its template matches only at the
+  start never answered a click; the build now raises `ValueError`, as does
+  assigning such an id to `custom_id`. A button whose id another
+  `DynamicPersistentButton` class's template also matches ran both classes'
+  handlers on every click; the build raises `ValueError` naming both, and so
+  does a roles panel built while a class matching `roles:` ids is defined.
+  Neither check runs on a button `from_custom_id()` builds for a click, so
+  buttons already posted keep working. A class using the default
+  `from_custom_id()` whose template has a group `__init__` does not take, or
+  whose `__init__` needs a keyword no group supplies, raises `TypeError` when
+  it is defined: every click on it failed, with the error logged.
+- **A select no pick can satisfy is refused before the send or edit.**
+  discord.py stores `min_values` and `max_values` unchecked, so a select
+  whose minimum is above its maximum, or above the options it offers, reached
+  Discord. Every send, refresh, and navigation edit now raises `ValueError`
+  naming the select, for V1 and V2 views and with
+  `validate_placement = False`, and so does a user, role, channel, or
+  mentionable select whose
+  `default_values` number fewer than its `min_values`. `StatefulSelect`,
+  `Dropdown`, `RoleSelect`, `ChannelSelect`, `UserSelect`, and
+  `MentionableSelect` check their bounds when they are built: `TypeError`
+  for one that is not an int (a bool included), `ValueError` for one out of
+  range or a minimum above the maximum. The modal inputs do the same when
+  built: a `TextInput` whose `min_length` is above its `max_length`, and a
+  `CheckboxGroup` or `FileUpload` whose `min_values` is above its
+  `max_values`, or above a `CheckboxGroup`'s options, raise `ValueError`.
+- **Arguments that were accepted and then misread are refused where they are
+  passed.** A str given as a paginated view's `pages=`, a `PaginatedRegion`'s
+  `items`, `cycle_button(values=)` or `labels=`, or `ToggleGroup(options=)`
+  made one page, item, value, label, or toggle per character; each now raises
+  `TypeError` (a str given to `from_data()` or `refresh_data()` is still paged
+  in slices). An `emoji_grid` axis label given as a str other than `"alpha"`
+  or `"numeric"` labelled one row or column per character, so a mistyped
+  `"Alpha"` drew `A`, `l`, `p`; it raises `ValueError`, and custom labels go
+  in a list. `emoji_grid` raises `TypeError` for `rows` or `cols` given as a
+  bool, as `button_grid` does (`True` drew one row), and names the axis and
+  the label when a custom label is not a str, where the error came from
+  `str.join` and named neither. `ToggleGroup` raises `ValueError` for no options or a `default`
+  that is not one of them (no toggle showed as chosen) and `TypeError` for an
+  option that is not a str (`AttributeError` before). `PaginationControls`
+  refuses a page count or page that is not an int (a float showed "Page
+  1/2.5"), V1 `ProgressBar` a total, width, or glyph its render cannot use (it
+  failed at render, or drew "50" for the fill, and a NaN or a width of zero or
+  less drew an empty bar), `with_cooldown()` a `seconds` that is not a
+  non-negative number (a str raised at every click, and a negative or NaN one
+  held nothing back), and every builder taking `custom_id`, and `Modal`, one
+  that is not a str (`confirm_section` shipped "5_confirm", and a modal opened
+  while its submission was discarded as unknown); `Modal` also refuses one
+  over 100 characters, as the builders did.
+- **A single-select `choice_row` refuses a callable `selected` that is no
+  option's value** (`TypeError`). It selected nothing and said nothing; a
+  callable selection is read with `multi=True` (see Added). A class is still
+  taken as a value.
+- **A wizard, tab view, or menu given nothing to show raises when it is
+  built**, naming `steps=`, `tabs=`, or `categories=` (`TypeError` when none
+  is passed or the value is the wrong type, `""` and `0` included;
+  `ValueError` for an empty one). A wizard with no steps sent a lone Finish
+  button, a menu with no categories sent its Exit button alone, and a tab
+  view with no tabs raised `IndexError` from inside its first send. A
+  `steps`, `schema`, `tabs`, or `categories` set in the class body, which
+  none of them reads, gets a message saying to pass it when the view is
+  built.
+- **A tab view refuses a `build_tab_rows()` that leaves a tab without a
+  button or lays out a button that is not a tab** (`ValueError` naming the
+  hook and the tab or button, when the view is built). A tab left out of
+  every row was sent with no button to open it, and another button placed
+  in a tab row was sent beside the tabs. A button of the view's own belongs
+  in `build_extra_items()`.
+- **A V1 `PaginatedView` page that cannot be shown raises `TypeError` when
+  the view is built**, naming the page, and `refresh_data()` refuses one and
+  keeps the pages it had. A page is an `Embed`, a str, or a dict giving
+  `embed`, `embeds`, or `content`. Any other page, a `None` page (a formatter
+  that returns nothing makes one), a dict giving none of the three, and a
+  dict giving both `embed` and `embeds` showed nothing or part of the page,
+  and the previous page's content stayed on screen under the new page
+  number. An `embed` that is not an `Embed`, `embeds` that is not a list or
+  tuple of them, more than ten embeds, and text past Discord's 2000-character
+  cap (both `ValueError`) are refused too; discord.py read them only when the
+  page was shown, and its errors (Discord's 400, for the text) named no page.
+  A dict's other keys are left alone. A subclass with a page type of
+  its own overrides `page_kwargs()`, and its pages are not checked. A
+  `from_cursor()` formatter that returns `None` raises `TypeError` when its
+  page loads, on both versions: the page was taken as not loaded yet, so it
+  showed nothing (V2: "Loading...") and was fetched again on every render.
+- **A `PaginatedLayoutView` page that cannot be drawn raises `TypeError`
+  naming its place in `pages`.** A dict (a V1 page), a number, a generator
+  (read once, where a page is drawn each time it is shown), or a list holding
+  something that is neither a component nor text is refused when the view is
+  built; each constructed and then raised discord.py's `expected Item not
+  tuple`, naming no page, on the page turn that reached it. Text past the
+  4000 characters one text display holds, as a page or as an entry in a
+  page's list, raises `ValueError` naming that place; Discord refused it on
+  the page turn. A page callable
+  that returns `None` raises when its page is drawn. A `from_data()` or
+  `refresh_data()` formatter that returns `None` raises naming the page, as a
+  `from_cursor()` formatter's does: on V2 the page showed "Loading..." with
+  nothing to replace it. A page that does not fit Discord's 40 components
+  beside its buttons and the `build_extra_items()` items raises `ValueError`
+  naming the page and both counts when the view is built and in
+  `refresh_data()`; it raised on the page turn that reached it.
+- **A form field given as a dict takes the checks a `FormField` does.** A
+  dict with no `id` was accepted, and two such fields both stored their
+  values under `None`, one overwriting the other. A missing `id`, or an `id`,
+  `label`, or `type` that is not text, now raises `TypeError` naming the
+  field's place in `fields`, and an empty `id` or an unknown `type` raises
+  `ValueError`. A dict with no `label` takes its `id`. A select field's
+  `options` that are not a list of dicts, in either form, raised
+  `AttributeError` naming nothing; they raise `TypeError` naming the field
+  and the option.
+- **A key a letter or two off one the library reads raises `TypeError`** in
+  a wizard step or form field dict, a form select option, a `Dropdown`,
+  `CheckboxGroup`, or `RadioGroup` option, a menu category, a theme's styles,
+  or a V1 page dict, naming the
+  key it was probably meant to
+  be (`"validate"` for `"validator"`, `"requried"` for `"required"`,
+  `"descripton"` for `"description"`, `"accent_color"` for `"accent_colour"`,
+  `"contnet"` for `"content"`). The key was ignored: the step ran no check,
+  the field was optional, an option stored its label as its value, the
+  category showed no description, cards took the default accent, and the
+  page showed without its text. `WizardStep`
+  and `FormField` already refused the same mistake. A key of your own,
+  further from the read keys, is kept, and so is a theme key that extends a
+  read one (`"primary_color_dark"`).
+- **A form refuses a field it would store or show wrong.** Two fields
+  sharing an `id` kept one value between them, the second overwriting the
+  first; they now raise `ValueError` naming both places in `fields`. A
+  select option with no text `label`, or a `value` that is not text, raises
+  `TypeError` (`ValueError` when empty): Discord refused the first when the
+  form was sent, and returns a pick as text, so a number never matched. A
+  `default` the field could never hold showed as set, passed `required`, and
+  reached `on_submit`: a select default naming no option, a boolean default
+  other than `True` or `False`, and a typed default the field refuses as
+  input (`"abc"` on an integer field) now raise, naming the field. A typed
+  default is stored as typed input is (`"7"` becomes `7`, a
+  `datetime.date` its ISO text), and a multi-select default of one value
+  becomes a one-item list.
+- **A form's `set_field_error()` refuses an id the form does not have.** The
+  error showed nowhere and still kept the form open after Submit; it now
+  raises `ValueError` naming the form's field ids. A message that is not a
+  str raises `TypeError` before anything is stored: it was stored, and that
+  render and every later one raised Python's own error until the field's
+  errors were cleared.
+- **`regex()` matches the whole value.** It matched from the start only, so
+  `regex(r"\d+")` passed `"12abc"`. A pattern written to check how a value
+  begins now refuses every value that goes on: end it with `.*`, as in
+  `regex(r"https?://.*")`, and give a pattern of lookaheads alone something to
+  match (`r"(?=.*\d).+"`). A bytes pattern raises `TypeError` when the
+  validator is built.
+- **The validator factories check their arguments when they are built.**
+  `min_length` and `max_length` take an int of 0 or more, and `min_value` and
+  `max_value` a finite number, each raising `TypeError` or `ValueError`
+  naming the factory. `min_length("3")` raised from inside the submission,
+  and `min_value("13")` refused every value as "Must be a number >= 13".
+  `choices()` refuses a str (`choices("abc")` accepted `"ab"`) and reads its
+  values once, so a generator no longer runs out after the first check.
+- **`validate_fields()` refuses a field with no `"id"`**, raising
+  `ValueError` naming its position and label. It skipped the field, so a
+  required field whose key was mistyped went unchecked.
+- **Pairs that repeat a key are refused where the key must name one entry.**
+  Given as `(key, value)` pairs, the second replaced the first, so a tab or a
+  theme style went missing with nothing raised. The `tabs=` of `TabView` and
+  `TabLayoutView` and `Theme(styles=)` now raise `ValueError` naming the key,
+  and so does a `tab_nav` `active` naming a label two tabs share. `button_row`,
+  `tab_nav`, and `key_value` keep every pair (see Fixed), as `choice_row`
+  always has.
+- **`Theme` checks its name, its styles, and its separator spacing.** The
+  name must be a non-empty str: `Theme({...})` with the name left out built a
+  theme of default colours named by the mapping, and `register_theme()` then
+  failed with "cannot use 'dict' as a dict key". Styles that are not a mapping
+  or pairs raise even when falsy (`0` and `""` were read as no styles), and
+  `separator_spacing` must be `"small"` or `"large"`: `"Large"` rendered
+  small. The colour errors name the theme.
+- **`set_default_theme()` raises for a name no theme has**, naming the
+  registered ones, and takes a `Theme` too, registering it. It returned `False`
+  and kept the old default, for a typo and for a `Theme` passed by mistake
+  alike; it still returns `True`. Its parameter is `theme`, so a call passing
+  `name=` by keyword raises `TypeError`. `register_theme()` refuses anything
+  but a `Theme` with `TypeError`, where a name raised `AttributeError`.
+- **Two role categories of one panel whose names give the same slug are
+  refused** (`"Colors"` and `"colors"`), with `ValueError` when the class is
+  defined. A role button finds its category by slug, so every click on the
+  first category's buttons reached the second and was refused. A `key` on one
+  keeps both names (see Added).
+- **A roles panel with no categories raises `ValueError` when built.** It
+  posted its title alone, with nothing to click.
+- **A roles panel's `on_role_*` hooks written as plain methods are refused
+  when the class is defined** (`TypeError`, naming the hook). A role button
+  has no panel instance, so the library calls these hooks on the class, and
+  such a hook changed the member's role and then raised. The five `format_*`
+  hooks are refused the same way while the class keeps the library's
+  `build_category_card()`; written as plain methods, they already failed when
+  the panel was built.
+- **A role button with neither a label nor an emoji is refused when its card
+  is built** (`ValueError`, naming the role and category), and a
+  `RoleCategory` description that is not text raises `TypeError`. The button
+  showed the category's slug instead, and the description was sent as given.
+- **A misspelled `setup_logging()` preset raises `ValueError`**, naming the
+  presets, as a misspelled `level=` already did. `colors="oceann"` or
+  `template="minimall"` drew every line with the default colours or layout.
+  Both are checked before the earlier logging setup is taken down, so a
+  refused call leaves it in place. A value that is neither a preset name nor
+  a `ColorScheme` or `FormatTemplate` raises `TypeError`, and
+  `ColoredStreamFormatter` and `FileFormatter` check theirs the same way. A
+  `max_files` that is not an int raises `TypeError` before anything is taken
+  down too: `True` kept one file, and a string or `None` raised Python's own
+  `TypeError` once the earlier setup was gone, leaving no logging at all.
+- **`RetryConfig(max_retries=N)` retries N times, so `with_retry` makes up to
+  N + 1 calls.** It made N calls, one retry fewer than the name says, and
+  with `max_retries=0` it never called the function at all, raising
+  `RuntimeError("Unexpected error in retry logic")`. To keep the old count,
+  lower `max_retries` by one.
+- **`RetryConfig` checks its arguments when it is built.** It raises
+  `TypeError` for a count that is not an int, a wait that is not a number (a
+  bool is neither), or anything in `exceptions_to_retry` that is not an
+  `Exception` subclass (retrying `CancelledError` would swallow a cancel). It
+  raises `ValueError` for a negative count, a negative, infinite, or NaN wait,
+  or an empty `exceptions_to_retry`.
+  A NaN or infinite wait reached `asyncio.sleep()`, a string in
+  `exceptions_to_retry` raised only once the function failed, and an empty
+  tuple retried nothing. One class or a list of them is kept as a tuple.
+- **`with_error_boundary()` and `with_retry()` refuse an argument of the wrong
+  type** with `TypeError`: a name that is not a str, a config that is not a
+  `RetryConfig`. `with_error_boundary(5)` used `5` as its log label, and
+  `with_retry(5)` raised `AttributeError` at the first call. Either decorator
+  written without its parentheses is refused where it is applied, with the
+  fix; the decorated function used to fail when called, with
+  `decorator() missing 1 required positional argument`. Either one applied to
+  something that cannot be called (a function called too soon,
+  `with_retry()(fetch())`) is refused there too: `with_retry()` retried the
+  call that could never work, about seven seconds of WARNINGs under the
+  default config, before raising.
+- **`safe_execute()` raises `TypeError` for something it cannot await**, such
+  as a coroutine function passed without calling it (`safe_execute(fetch)`),
+  naming the fix. It logged an error and returned the fallback, so the call
+  never ran and the caller could not tell it from a call that failed.
+- **`slugify()` and `is_emoji()` raise `TypeError` for a value that is not
+  text**, naming the function. A number raised `AttributeError` from inside
+  the helper. `is_emoji(None)` still reads as empty and returns `False`.
 
 ### Added
 
-- **Image Renderer for leaderboards.** Optional `[images]` extra shipping
-  `ImageLeaderboardLayoutView` with a `render: Callable[[entries, page],
-  PIL.Image]` hook. Attachment-based rendering for ranked displays that
-  outgrow pure-text pagination: avatars, gradients, custom fonts.
-  Pillow-backed; core install stays lean because the extra is opt-in.
-- **Redis persistence backend.** Capability-flag conformant `RedisBackend`
-  with multi-process coordination and pub/sub for scoped invalidation.
+- **A stability policy for 4.x.** The new Stability Policy page defines which
+  names are public, what minor and patch releases may change, and how a
+  public name is deprecated before it is removed.
+- **`PrivateNameWarning`**, issued when a class defines a name that starts
+  with an underscore and replaces one its CascadeUI or discord.py base uses
+  privately, in a shape the library could still call. Any 4.x release can
+  change such a name, so the clash shows at import rather than on a click. A
+  suite that replaces one on purpose filters the category. A discord.py name
+  always warns, and one replaced in a shape discord.py cannot call (an
+  `async def` where it does not await) is named as not working with the
+  discord.py installed.
+- **`get_files()` supplies the files a view's `attachment://` references
+  name.** The library calls it on every send and on every edit that ships
+  the view:
+  `refresh()`, `reload()`, a render `refresh_cooldown_ms` held back, a push
+  or pop, the final edit of a timeout or `exit()`. An edit uploads only when
+  a reference is new to the message or a file's contents changed. In a V2
+  panel the files it returns that the panel does not show go up too, while
+  the request has room under Discord's ten, so a paged panel's turns upload
+  nothing. Only the
+  code calling `send()` or `refresh()` could pass files before, so an image
+  drawn in `on_load()` could not reach the edit a `reload()` made. An edit now warns, as a send does,
+  when it leaves a reference without a file: on any view when a
+  `refresh(attachments=[...])` list leaves it out, and on a view with
+  `get_files()` when the message was never given that file.
+  `v2_attachments.py`'s `/attach_swap` uses it.
+- **`respond()` and `respond_safe()` return the message the reply posted**,
+  or `None` when Discord returned none, so a reply can be edited or deleted
+  later. So do `Modal.respond()` and `DynamicPersistentButton.respond()`.
+  `interaction.original_response()` reads whatever answered the interaction
+  first, which after a deferral is the panel itself.
+- **Every view has a `bot` property**, the `discord.Client` it was given:
+  one assigned before or after `super().__init__()`, a leaderboard's `bot=`,
+  or, on a persistent view, the client the library binds at every send and
+  restore before `on_bind()` runs, so an `on_bind()` override no longer needs
+  to store the bot itself. It was the leaderboard's alone. It is `None` until
+  the view is given a client, on every class.
+- **A listened-for action type that looks misspelled logs a WARNING** naming
+  the type it is close to, or the one it matches but for case. It applies to
+  a view's `subscribed_actions`, a `subscribe()` filter, and `store.on()`, for
+  a type no reducer or hook handles, that is not the library's own, and that
+  nothing has dispatched. A listener whose type is never dispatched hears
+  nothing, and nothing said so: `subscribed_actions = {"COUNT_ADED"}` left a
+  panel that never redrew, and `store.on("vote_cast", ...)` never fired for a
+  custom `VOTE_CAST` (only the library's own actions have lower-case names).
+- **`store.computed` is a read-only mapping**: `get()`, `keys()`, `items()`,
+  `len()`, and iteration over the names, beside `[]` and `in`. `get()` and
+  `in` look the name up without computing, so a `KeyError` raised inside a
+  compute function reaches the caller instead of reading as a missing name.
+- **`dispatch_scoped()` takes a function of the slice's current value.**
+  `dispatch_scoped(lambda current: {"count": current.get("count", 0) + 1})`
+  runs the function inside the reducer, so a value computed from the current
+  one counts every write before it. Read first and written after an await,
+  two panels clicked at once counted one click. `dispatch_scoped_as()` and
+  `merge_scoped()` take the same; the function gets a copy of the value, and
+  an `async` function or one that cannot take the value raises `TypeError` at
+  the call. The hello world, Battleship, and Tic-Tac-Toe examples use it.
+- **`PersistenceManager.reattach_removed_messages` names the message each
+  removed registration was on.** It maps each key in
+  `total_reattach_summary["removed"]` to the `message_id` and `channel_id` of
+  the row the reattach pass verified and deleted, the same map
+  `REGISTRY_PRUNED` carries in `messages`. Code that clears its own records
+  after startup can check a key reused across posts against the message its
+  record stores, so a newer post under the key is not cleared for an older
+  one.
+  `prune_unreachable()` returns the same map for the rows it prunes, under a
+  new `messages` key; code comparing its whole result for equality needs the
+  key.
+- **`PostgresBackend(listener_dsn=...)` gives the listening connection a
+  connection string of its own.** Behind PgBouncer in transaction mode the
+  writes work and the notifications behind the invalidation callback and the
+  read-back of other processes' saved slots never arrive, since `LISTEN` needs
+  a session of its own; `listener_dsn` points that one connection straight at
+  PostgreSQL. A backend persistence saves slots to, or one with a callback
+  set, sends itself one test notification when it opens and logs a WARNING
+  naming `listener_dsn=` when it does not come back within two seconds.
+- **The pattern hooks are public:** `build_extra_items()`,
+  `build_category_item()`, `build_category_button()`, `build_tab_rows()`,
+  `build_progress_header()`, `freeze_components()`, the V1 paginator's
+  `page_kwargs(page)`, and the menu's `build_menu_card(items)`, which wraps
+  the category rows in one card. The guides have taught most of them under
+  private names.
+- **`WizardView`, `FormView`, and `FormLayoutView` take `build_extra_items()`**
+  like the other patterns, for a control beside the pattern's own (a Help
+  button, a link). A form had no such hook, and `FormLayoutView` rebuilds its
+  tree on every field change, so a control a subclass added in `__init__`
+  was gone after the first one. `v2_form.py` adds a Cancel button with it.
+- **`nav_inside_container` and `nav_divider` on `WizardLayoutView`**, as on
+  `PaginatedLayoutView`: Back, the step counter, and Next go inside the
+  step's card, with a divider above them under `nav_divider`. Items from
+  `build_extra_items()` and the Exit button stay below the card.
+- **`fields_in_modal` on `FormView` and `FormLayoutView` answers every field in
+  the Edit modal:** a text box for typed fields, a radio group for a `select`
+  of 2 to 10 options, a checkbox group for a `multi_select` of up to 10 (a
+  dropdown past either), and a Yes/No choice for a `boolean`, which an optional
+  field may leave blank, so a question left alone stays unanswered as it does
+  on the panel. The panel lists the answers with one Edit
+  and one Submit button. A form with more than five fields, all a modal holds,
+  two fields sharing a label, or a dropdown past 25 options raises
+  `ValueError` when built.
+- **A wizard has `answers`, a dict for what its steps collect, carried with
+  the current step across `pop()`** as a form's `values` are. `pop()` rebuilds the wizard, so answers kept on the instance
+  were gone after Back from a help screen while the step came back. A dict
+  the subclass assigns to `answers` before `super().__init__()` is kept.
+- **A menu's `on_category_selected()` can keep the menu on screen by
+  returning `False`.** The category does not open, and the click is
+  acknowledged unless the hook replied through `respond()` to say why.
+  Raising was the only way to refuse a category, and the person then got
+  `on_error()`'s reply instead of the hook's own. Any other return, `None`
+  included, opens the category as before.
+- **A paginator's `jump_threshold = None` never shows the first, last, and
+  go-to buttons**, on `PaginatedView`, `PaginatedLayoutView`, and
+  `PaginatedRegion`. A large number only moved the point where they appeared,
+  and `None` on a paginated view passed the class check and then raised
+  `TypeError` at its first render.
+- **`LeaderboardLayoutView.build_subtitle(page)` sets the line above the
+  ranked rows, per page.** `None` (the default) keeps the H3 heading built
+  from `subtitle`, or a gap when it is unset. A string renders as given
+  (`"-# Updated hourly"`), and `""` renders no line and no gap. Any other
+  return raises `TypeError` naming the hook. `v2_leaderboard.py` uses `""`.
+- **`LeaderboardLayoutView.banner_description` gives the banner alt text**, as
+  a class attribute or the `banner_description=` keyword. `None` (the default)
+  uses a `discord.File` banner's own `description`, which a persistent board
+  saves with its row. Text over 1024 characters, or a value that is not text,
+  raises when the class is defined or the board is built.
+- **`button_row` and `tab_nav` take `RowButton` entries, and a `choice_row`
+  `Choice` takes a `key`.** A `RowButton` sets its own emoji, `disabled`,
+  `owner_only`, and `key`, and in `button_row` its style (a tab's style still follows `active`,
+  and `tab_nav` refuses one). The key builds the `custom_id`
+  (`{custom_id}_{key}`), and a `Choice.key` is also its dropdown option's
+  value. In a persistent view, which keeps a row's ids across restarts, a
+  keyed entry keeps its id when another is removed or the row is reordered;
+  numbered by position, the next entry took the removed one's id, and a click
+  or pick on a copy of the message drawn before the change reached the wrong
+  one. The mapping forms still number by position. A `RowButton` with no
+  label shows its emoji alone, and `tab_nav`'s `active` names a tab by its key
+  or its label.
+- **`RoleSelect`, `ChannelSelect`, `UserSelect`, `MentionableSelect`, and
+  `action_section()` take `owner_only`**, as `StatefulButton` and
+  `StatefulSelect` do, so one of them on a panel open to everyone can be kept
+  for its owner. The four selects refused the keyword, and `action_section()`
+  had no way to pass it on.
+- **A multi-select `choice_row` takes `selected` as a callable**
+  (`selected=lambda: self.picked`), read at build and again at every toggle,
+  so a toggle merges into the selection the host holds. A class is not read
+  this way, so an `Enum` class still stands for its members. Before, a host
+  that renders through state handed `on_select` a selection missing the
+  toggle whenever a background `reload()` held its render back.
+- **A multi-select `choice_row` takes `min_values`**, the fewest picks it
+  accepts. The dropdown passes it to Discord, and the buttons disable an
+  active option the selection cannot lose. A pick or toggle that would leave
+  fewer values anyway (from a copy of the message drawn before the minimum
+  changed, behind another toggle, or a dropdown pick of options sharing a
+  value) runs nothing and is answered with the view's current render. A
+  minimum above the number of distinct option values raises `ValueError`.
+- **`cycle_button` takes `selected`**, the value the button shows when it is
+  built, as `choice_row` takes `selected` and `toggle_button` takes `active`.
+  A view that rebuilds the button passes the value it holds, where it had to
+  pass that value's position through `start=`, and a rebuild that passed
+  neither went back to the first value. A `selected` that is not one of the
+  values raises `ValueError`.
+- **`EmojiGrid.fill_rect()` takes a flat cell index for either corner**, as
+  `grid[key] = value` does. It took only `(row, col)` tuples, and an index
+  failed with "cannot unpack non-iterable int object".
+- **`PaginationControls` and `ConfirmationButtons` take `custom_id`**, the
+  base of their buttons' ids, so a `PersistentView` can carry them. It refused
+  both, since their buttons had only generated ids and neither class took one.
+- **`MAX_MEDIA_DESCRIPTION_CHARACTERS`**, exported from the package root, is
+  Discord's cap on the alt text of a thumbnail or gallery item (1024), the
+  number the placement check refuses past. discord.py's docstrings give 256.
+- **A `RoleCategory` takes `key`**, the part of its buttons' ids that names
+  the category. Made from the name, it changed with the name, so renaming a
+  category left every button on a panel already posted answering that the
+  panel was out of date until it was posted again. A key keeps the ids
+  whatever the name says, and lets two names that make the same id
+  (`"Games!"` and `"games"`) share a panel. It holds lowercase letters,
+  digits, `_`, and `-`. A category whose button ids would run past Discord's
+  100 characters is refused when it is built, naming how long a key may be;
+  it was refused only when the panel was sent.
+- **A `RoleCategory` takes its roles as `(label, role_id)` pairs or any
+  mapping**, as `Theme(styles=)` and the tab views take theirs, and draws its
+  buttons in the order given. It took only a `dict`: a list of pairs or a
+  `UserDict` raised `TypeError`. Pairs that repeat a label raise `ValueError`
+  naming it, and the category keeps its own copy, so a later change to the
+  caller's dict no longer reaches a panel already defined.
+- **`cascadeui.testing.stub_interaction()` keeps each send's keywords** in
+  `sends`, beside `replies`, so a test can read the files, view, or
+  `ephemeral` a reply carried, and each acknowledgement's in `defers`.
+- **`cascadeui.testing.StubMessage` and `stub_message()`.** Each reply
+  through the stub posts a `StubMessage`, a `discord.Message` that records
+  every edit reaching it, so a view sent through the stub is sent as in
+  production and its later renders are recorded on its message.
+  `stub_message()` gives one to a view built without a send.
+- **`cascadeui.testing.flush_notifications()`** waits for the state
+  notifications other views are running in the background, so a test that
+  dispatches from one view can check what another view did.
+- **`cascadeui.testing.build_as_restored()`** builds a persistent panel the
+  way a restart's restore builds it, with no Discord connection: the restore's
+  own draw from `build_ui()` and custom_id check, then `on_bind()`, in its
+  order, so a test reads the tree a restarted panel routes clicks to.
+- **`cascadeui.testing.stub_interaction()` can answer a hybrid command's
+  `Context`.** It has a real interaction's `expires_at` and `is_expired()`,
+  and reads discord.py's `MISSING` as a keyword left out. A `commands.Context`
+  given one as `interaction=` then sends through it, as a hybrid command does
+  when run as a slash command.
+- **The documentation is rewritten and reorganized.** It has Learn pages
+  (installation to a first panel, and a page for readers coming from
+  discord.py), a Guide with diagrams and animations of each part, How-to
+  recipes, the Reference, and a Contribute section. New reference pages cover
+  the utilities and the library's errors, and the site carries this changelog.
+  The grids example adds `/daily_chest`, a pick board whose cells open on click.
+  A new example, `v2_player.py`, is a music player card its own timer redraws.
+
+### Changed
+
+- **A `StatefulView` sent or navigated to with no content shows what its
+  `build_ui()` returns.** `await view.send()` posted a V1 view's controls over
+  an empty body while every redraw took its embed from `build_ui()`; it now
+  sends that dict's `content`, `embed`, and `embeds`, or `nav_rebuild`'s when
+  `build_ui()` gives none, as the V1 patterns already send their own render.
+  The dict's `allowed_mentions` go with its content, as on every redraw, unless
+  `send()` is given its own. A key `refresh()` would refuse in the
+  `build_ui()` dict raises at the send, where it was dropped until the first
+  redraw raised on it.
+  A push or pop onto a V1 view with no `nav_rebuild` edits with its
+  `build_ui()` dict, where the message kept the previous screen's embed. Text
+  passed to `send()` shows above the `build_ui()` embed, and an `embed=` or
+  `embeds=` passed to it takes the place of that dict's embeds; only a send
+  given none of them asks `nav_rebuild`, and one given both asks neither hook.
+- **A V1 pattern sent with `content=` shows its own render under the text.**
+  `PaginatedView`, `TabView`, `WizardView`, `FormView`, and `MenuView` sent
+  their page, tab, step, form, or hub card only when `send()` was given none of
+  `content`, `embed`, and `embeds`, so `send(content="Results:")` posted the
+  text alone until a click redrew the panel. The text now goes out with the
+  view's embed; an `embed=` or `embeds=` passed to `send()` still takes the
+  place of the view's, and `embeds=[]` sends the text alone. A paginator's
+  later pages show that text again whenever a page sets none of its own.
+- **A `StatefulLayoutView` that nothing has drawn yet is drawn from its
+  `build_ui()`.** A view whose `__init__` and `on_load()` never called
+  `build_ui()` was refused at `send()` as having no top-level components, with
+  a Fix line telling the developer to make `build_ui()` add one. The send now
+  runs it after `on_load()` and `seed_initial_state()`, so it draws from what
+  the seed wrote, and so do a push or pop onto such a view and the
+  restore of such a persistent panel, which otherwise came back with nothing for
+  its clicks to reach. A view that draws itself first is not drawn again, and
+  one with no `build_ui()` is still refused.
+- **The Continue button brings the panel back in place.** A click on it puts
+  back the panel the button replaced, runs `on_load()` and the state render,
+  and answers the click with the redraw: the same view on the same message,
+  keeping its navigation, session, participants, attached views, and every
+  attribute, with fifteen more minutes from the click. It built a new view
+  from the constructor's arguments, posted it as a new message, and deleted
+  the old one, so anything set on the view after it was built was lost.
+  `get_nav_state()` and `restore_nav_state()` now serve `pop()` alone: the
+  Continue read them to carry a selection to the new view, and a view that
+  wrote them for the Continue keeps its place as attributes, which the
+  Continue keeps. A resume that fails keeps the Continue button, so another
+  click tries again, and `on_reopen_failure()` replies privately with
+  `reopen_failure_message`, whose default now reads "Could not refresh this
+  view. Try again, or reopen it from the original command." It no longer
+  closes the panel or sends `session_ended_message`.
+- **The Continue button appears 13.5 minutes after the panel was last used,
+  not after its send.** A click answered by updating the panel, or a modal
+  submitted from it, gives the panel fifteen more minutes, so a panel in use
+  is never replaced. A reply does not count, since it does not touch the
+  panel. A panel that declines the button and has a timeout is timed out 90
+  seconds before its newest interaction runs out, when its own timeout would
+  come later, so the close still disables its controls on screen.
+- **An `instance_limit` under `instance_scope = "user_guild"`, the default,
+  applies in DMs.** A person's DMs count as one place, so a second panel there
+  is refused or replaces the first, as in a server. It counted nothing outside
+  a server before, and `check_instance_available()` agrees with the send. A
+  `"guild"` limit still has nothing to count in a DM, and the send logs a
+  warning once per class naming `@commands.guild_only()`.
+- **A deleted message no longer costs a check of every live view.** The
+  cleanup that closes the views on a deleted message walked every live view
+  for each delete Discord sent, and most deletes are chat messages no panel is
+  on: 2 to 3 ms per delete at 10,000 live views. Views are now found by the
+  message they are on, so a single or bulk delete costs the same at any number
+  of views. A deleted channel or thread still checks every view.
+- **Log records from the view classes name the module that writes them.**
+  The `cascadeui.views.base` logger is split into one per module
+  (`cascadeui.views._refresh`, `cascadeui.views._closing`, and so on). A level
+  or filter set on `cascadeui.views.base` now reaches only the construction
+  code; set it on `cascadeui.views` to cover them all.
+- **The auto-defer log lines for a click name the control as well as the
+  view.** A line reads `Auto-defer backstop acked for FleetPanel
+  (FleetPanel.place_ship) after ...`, so on a view with several controls it
+  points at the slow one. The name is the handler the click ran, else the
+  control's label, placeholder, or `custom_id`. The same name appears when
+  the acknowledgement the library sends after a callback fails, including
+  the one a `ToggleButton` with no callback sends itself, and when the answer
+  to a click on a control the view no longer holds fails. A
+  `with_confirmation` prompt's line names the button it wraps.
+- **The error a state render logs names the view's class.** A render that
+  raised on a task of its own logged `Error notifying subscriber
+  163828c1-...`, the view's id alone; the line now reads `Error notifying
+  subscriber 163828c1-... (Scoreboard): ...`.
+- **The inspector's Performance tab shows the bot's own clicks.** It and
+  Export Report left out every `COMPONENT_INTERACTION` dispatch, which every
+  `StatefulButton` click makes, to hide the inspector's own; they now leave
+  out only the inspector's, read from a `source` field each dispatch and
+  subscriber sample carries. A subscriber reads as its view's class and the
+  start of its id (`FleetPanel f3f5d7f0`) rather than the id alone, both in
+  the tab and in the export, and the Dispatch card has a Hooks row, as the
+  export did.
+- **`/cascadeui persistent` lists the bot's own persistent classes** and
+  counts the library's after them, where it listed the library's four on
+  every bot. With none of the bot's own, it says so.
+- **`dispatch()` raises its exceptions without logging them first.** It
+  logged each at ERROR with a traceback before raising, so a caller that
+  caught one and handled it (a refused action type, a dispatch refused inside
+  a reducer, a middleware's own error) still left an error in the log. One
+  nobody catches is reported where it ends up, as any exception is: a
+  click's `on_error()`, for one.
+- **A `subscribe()` selector's first value is taken when subscribing.** The
+  callback runs only once the selected value changes from it; the first
+  matching action used to call it even with nothing changed. A selector
+  that raises while subscribing is reported at the next dispatch, as
+  before. A view still redraws on its first notification after its send.
+- **Subscribers a selector skips are counted on one DEBUG line per
+  action.** The store logged a line for each one, so with 1,000 listening
+  panels every write cost 1,000 log calls, and at DEBUG it wrote 1,000
+  records (a write took 15.9 ms at DEBUG against 2.3 ms). The line naming
+  how many subscribers were notified now ends with how many were skipped,
+  and counts the view that dispatched.
+- **An undo or redo is heard by the view whose history it is and by the
+  subscribers that hear an action it takes back.** Every subscriber heard
+  every UNDO and REDO, whatever its filter, so a view with no
+  `state_selector` rebuilt on each undo anywhere in the bot: 1,000 panels
+  in other servers cost 1,000 rebuilds for one undo. A view that never heard
+  an action does not hear it undone; one that lists the action does, in a
+  batch too.
+- **The action a middleware passes on is the action.** Its type picks the
+  reducer, and subscribers, hooks, undo, persistence, and `store.history` all
+  get it. The reducer was chosen from the dispatched type and everything after
+  it got the dispatched action, so a clamped payload reached the reducer alone
+  and a renamed type ran no reducer. An action a middleware builds with only a
+  `type` keeps the dispatch's `source` and `timestamp`, and its `payload` is
+  `{}`; something that is not a dict with a str `type`, or `next_fn(state,
+  action)` with the arguments swapped, raises `TypeError` naming the
+  middleware. A stopped action stays in history as it was dispatched.
+- **`has_middleware()` takes a function or a method**, found by its code, so
+  a closure a factory builds again is found too. A `functools.partial` counts
+  as the function it wraps, on either side. It raised `isinstance()`'s own
+  `TypeError`.
+- **A V1 view with no room for a component names the view and its rows.**
+  discord.py's `could not find open space for item`, `item would not fit
+  at row N`, and, for a 26th component, `maximum number of children
+  exceeded` are re-raised from `add_item()` as a `ValueError` naming the
+  view, the component, and how many of five slots each row uses, the way a
+  V2 view already reports the 40-component cap. Code matching discord.py's
+  wording needs the new message.
+- **The 40-component refusal suggests only the trims the tree offers:**
+  folding adjacent text, dropping a divider, flattening a Section, using
+  fewer rows of buttons or selects, or compacting a `PaginatedRegion` pager,
+  each only where the tree has one. Fewer rows comes first when the item that
+  did not fit is itself a row, as in a grid. A tab view is told to pass fewer
+  `tabs=`, which is how its tab rows are trimmed. It suggested the same list every
+  time, so a tab view with too many tabs was told to compact a pager it did
+  not have. When the items from `build_extra_items()` do not fit, on the
+  hook's own run or when a page, tab, or step change puts them back, the
+  refusal names the hook, what it sits beside, and how many components each
+  takes; it named neither the hook nor the page.
+- **Both progress bars round halves up and fill only when done.**
+  `progress_bar()` and `render_progress()` rounded half to even and the V1
+  `ProgressBar` rounded down, so 5 of 8 read 62% on both, 13 of 16 drew the
+  V2 bar of 11 of 16, and 199 of 200 drew a full V2 bar at 100%. Both round
+  the cells and the percentage halves up, on the numbers as written, so
+  5 of 8 reads 63% and 0.285 of 1 reads 29%, and show a full bar and 100%
+  only at the maximum.
+- **`gallery()`, `image_section()`, and `file_attachment()` take a
+  `discord.File`'s own description and spoiler.** They read only the file's
+  `attachment://` reference, so its description never became the image's
+  alt text and a file sent with `spoiler=True` showed unblurred. A
+  description or spoiler given to the builder still wins, and the `spoiler`
+  default of `image_section()` and `file_attachment()` is now `None` (the
+  file's own, else unblurred).
+- **`divider()` and `gap()` follow the view's theme wherever they were
+  built**, as a `card()` follows it for its accent: one built with
+  `large=None` takes the view's `separator_spacing` at every send, refresh,
+  and navigation edit. One built outside a view, in a page list made ahead,
+  was small under a theme asking for large spacing, and a theme changed at
+  runtime left them as built. `large=True` or `False` stays as given.
+- **Registering a theme under the default theme's name makes it the
+  default**, so re-registering `"default"` with new colours restyles every
+  view that sets no theme. The default stayed on the old object.
+- **`prune_unreachable()` reports a deletion that failed part way instead of
+  raising.** It logs a warning and lists the rows deleted before the failure
+  under `pruned` and `messages` (and `gone` for a 404), the rows still stored
+  under `kept`, and a failure deleting the gone rows no longer skips the aged
+  ones. It used to raise after restoring the recovered panels, so the rows it
+  had deleted were reported only by `REGISTRY_PRUNED`, and nowhere when that
+  dispatch was what failed.
+- **`prune_unreachable(older_than_days=)` takes a fraction of a day,** as
+  `prune_application()` does, where a float raised `ValueError`. NaN and
+  infinity still raise `ValueError`.
+- **`PersistenceMiddleware(prune_unreachable_after_days=)` takes a fraction of
+  a day too,** such as `1.5`, where a float raised `TypeError`. It stays at one
+  day or more, since the daily sweep deletes unattended: a value under one day
+  raises `ValueError`, and so do NaN and infinity, which raised `TypeError`.
+- **`REGISTRY_PRUNED` is dispatched only when a row was deleted.** A prune of
+  keys none of which were stored, or of an empty list, dispatched it with
+  `deleted=0` and no keys, so a hook that pruned related keys for each pruned
+  key received empty actions in a loop until Python's recursion limit.
+  `prune_registry()` still returns 0. `prune_application()` follows the same
+  rule for `APPLICATION_SLOTS_PRUNED`, as the daily TTL sweep already did.
+- **A click a `DynamicPersistentButton`'s `interaction_check()` refuses is
+  answered.** discord.py leaves it unanswered, and the person saw "This
+  interaction failed". The button now calls its `on_unauthorized(interaction)`,
+  whose default replies with the class's `unauthorized_message`, named and
+  worded as on views ("You cannot interact with this."; `None` acknowledges
+  with no reply), unless the check answered the click itself. An override
+  that sends nothing, or raises (logged with its traceback), leaves the click
+  acknowledged. A check that raises is logged at ERROR with its traceback
+  and the click acknowledged; discord.py dropped the exception. The click's
+  acknowledgement timer now starts before the check, so a slow check no longer
+  spends the 3 seconds before the timer begins. `interaction_check()` and an
+  override of `from_custom_id()` may be plain `def`s, as `on_click()` already
+  could: discord.py awaits both, so a plain `def` refused every click or failed
+  it.
+- **An empty leaderboard lays out like one with entries.** Its masthead
+  (`banner`, `title`, and the divider) and any raw `build_footer` component
+  sit inside the empty-state card instead of above and below it, and the
+  default empty-state card takes `card_color` as the rankings card does. An
+  `on_leaderboard_empty` override that returns one card keeps that card's
+  accent and `id`, raw components or a string are wrapped in a `card_color`
+  card, and any other return keeps the old layout, a `Container` subclass
+  included, so its own `interaction_check` still applies. A board showing no
+  entries looks different after the upgrade.
+- **A section-mode leaderboard takes more than five rows a page.** The class
+  definition refused a `leaderboard_per_page` above 5, though eight rows fit
+  beside the default frame, and `set_class_attribute()` and
+  `leaderboard_per_page = None` reached the same rows unchecked. A page that
+  does not fit Discord's 40 components raises when it builds, naming the
+  rows and their share, whether a bot is bound, the rest of the page
+  (`build_header`, `build_footer`, the masthead), and the fix. It suggests
+  lowering `leaderboard_top_n` only when one page holds every entry, where it
+  suggested it on every board.
+- **A `PersistentLeaderboardLayoutView` given no client has a `bot` of
+  `None`**, as every other view does. Its `bot` answered the bot
+  `PersistenceMiddleware` holds, so `self.bot is None` meant "not bound yet"
+  on every view but this one. The board still draws avatars through the bot
+  persistence holds.
+- **`FormLayoutView` draws the form as one card.** The title comes first, with
+  a form-level message under it, then each group under its heading: the
+  group's text, number, and date answers beside an Edit button that opens
+  only that group's fields, a `select` of up to five short options as a row of
+  buttons with the pick highlighted, a `boolean` as an On/Off toggle, and
+  Submit at the bottom. It drew a card of answer lines, with each select as a
+  dropdown, each boolean as a Yes and a No button, and the Edit and Submit
+  buttons on rows of their own below it. A group's Edit modal holds five
+  fields, so a grouped form takes more than five typed fields in all, where
+  it raised. A form whose card would pass Discord's 40 components draws its
+  selects as dropdowns, and past that a denser card: each dropdown under its
+  label (named in its group's answers when the labels do not fit), each
+  `boolean` as one button showing its answer, three to a row, and each group's
+  Edit button beside Submit, so every form the
+  old layout drew is still drawn; one too big for any card raises naming the
+  form. `values`, the hooks, and validation are unchanged. An option button's
+  `custom_id` carries its option's `value`, so a persistent form's posted
+  button keeps its answer when the options are reordered, and the first
+  group's Edit button keeps the `form_edit_text` id the one Edit button had.
+  What a card takes depends on the fields, never on answers or errors, so a
+  form that builds keeps its card. A test that clicked a V2 form's
+  select or its Yes and No buttons clicks the option button with that label,
+  or the toggle (`form:toggle:<id>`), instead.
+- **`WizardLayoutView` draws each step as one card.** The progress header
+  (the step's name over its bar) comes first, then a divider and the step:
+  a step that returns one card keeps that card's color, and components with
+  no card join the header's card. It drew the header and the step as two
+  cards. A step that returns a card beside other items, two cards, or a
+  `Container` subclass keeps the old layout, as does a
+  `build_progress_header()` that returns anything but one card, a header card
+  built with `discord.ui.Container` or given a color, spoiler, or `id` above a
+  step card, a step card
+  marked as a spoiler, and a step that fits 40 components only apart. A test
+  that read the bar as the header card's last child reads its second.
+- **An optional `CheckboxGroup` or `FileUpload` left empty skips its
+  validators**, as a blank optional text input does, and so does an empty
+  `multi_select` form field; a required one still runs them. An empty pick
+  was not blank, so a validator ran on no answer, and `choices()` refused it,
+  making the optional input required.
+- **A tab view and a wizard redraw on a state change they receive**, as the
+  paginator and the form do: the open tab's or step's builder runs again.
+  They sent the tree as it stood, so a change the view subscribed to showed
+  only after the next click. Neither `on_tab_switched` nor `on_step_entered`
+  runs, since nothing moved, and a subclass's own `on_state_changed` still
+  replaces the redraw.
+- **A click on the tab already open draws it again without calling
+  `on_tab_switched`**, and so does `switch_tab()` naming it: the hook runs
+  when the open tab moves to another. The tab's builder still runs.
+- **A jump to the page already shown redraws without calling
+  `on_page_changed`**, on the paginators and on `PaginatedRegion`:
+  `set_page()` or `show_page()` with the current index, or a go-to number past
+  the end while on the last page. An override that counted turns or
+  prefetched did the work again for a turn that did not happen.
+- **A V2 wizard's default progress header names the step.** The current
+  step's `name` shows as a heading above the bar; a step dict whose name is
+  not text keeps the bar alone. A step whose content opens with its own title
+  now shows the name twice: remove that title, or override
+  `build_progress_header()`.
+- **A pager arrow given an emoji shows the emoji alone**, on `PaginatedView`,
+  `PaginatedLayoutView`, and `PaginatedRegion`. With `prev_button_emoji` (or
+  the first, next, or last one) set and the label left at its default, the
+  default arrow showed beside the emoji, and a label of `None` or `""` fell
+  back to the arrow, so no arrow could show an emoji alone (a server's custom
+  emoji cannot be a label). Any other label stays beside the emoji. A
+  wizard's Back, Next, or Finish label set to `""` beside its emoji shows the
+  emoji alone; `""` drew the default word. `None` keeps the word beside the
+  emoji.
+- **A `PaginatedLayoutView` page given as text is drawn as a `card()`, in the
+  theme's accent color,** as are its "Loading..." and "No pages." placeholders.
+  They were drawn in a plain container with no accent bar. For the plain look,
+  give the page as `Container(TextDisplay(text))`. A `TabLayoutView` tab or a
+  `WizardLayoutView` step whose builder returns text is drawn the same way; it
+  showed the text alone with no box. Text inside a returned list stays plain.
+- **With `nav_inside_container`, a page of components with no card of its own
+  is wrapped in a card in the theme's accent**, as a text page is. It was
+  wrapped in a plain container with no accent bar, so one paginator's pages
+  looked different by what they held. For the plain look, give the page as a
+  `Container` of its own.
+
+### Deprecated
+
+- **The roles pattern: `RolesLayoutView`, `PersistentRolesLayoutView`, and
+  `RoleCategory`.** Every other pattern is a way of showing or moving through
+  things, and a role panel changes the server: it grants and removes roles,
+  needs the Manage Roles permission, and depends on Discord's role order, which
+  belongs to the bot rather than to the interface. It keeps working through
+  4.x, and a panel class defined on it warns with a `DeprecationWarning`. It is
+  removed in 5.0.0. To keep a role panel, build it from a `PersistentLayoutView`
+  whose buttons add or remove the role in their callback; a
+  `DynamicPersistentButton` keeps such a button working after a restart. The
+  persistence example shows that shape: its role panel is now a help desk
+  (`/v2desk`, `/v2desk_move`) whose topic buttons are one dynamic button class.
+- **`_build_extra_items()`, `_build_category_item()`,
+  `_build_category_button()`, `_build_tab_rows()`, `_build_progress_header()`,
+  and `_freeze_components()` are now their public names, the menu's
+  `_build_category_card()` is `build_menu_card()`, and a V1 paginator's
+  `_extract_page()` is `page_kwargs()`.** An override of an
+  old name keeps working, called through the new name, and warns with a
+  `DeprecationWarning` when its class is defined; `super()` under the old name
+  still reaches the library's version, and a call to an old name warns and
+  runs it. The old names are removed in 5.0.0.
+
+### Removed
+
+- **`_build_refresh_button()` and `_safe_defer()`, deprecated since 3.14.0
+  and 3.14.1.** Use `build_refresh_button()` and `safe_defer()`. A view class,
+  or a mixin it lists, that still defines an old name without the new one
+  raises `TypeError` when it is defined: the library calls only the new
+  names, so the override would never run.
+- **`build_reopen_view()`.** The Continue button no longer builds a new view;
+  it resumes the same one on its own message. A view class, or a mixin it
+  lists, that still defines `build_reopen_view()` raises `TypeError` when it
+  is defined, naming the fix: the work moves into `on_load()`, which runs at
+  every Continue, where the view can load fresh data for the redraw or call
+  `exit()` to end the panel.
+- **Methods only the library calls are private.** `create_discord_component()`
+  on the five modal inputs, `create_discord_components()` on
+  `CompositeComponent`, `PersistenceManager.reattach_persistent_views()` and
+  `reseed_registry_mirror()`, `PersistenceMiddleware.flush_all()` and
+  `close()`, and `UndoMiddleware.finalize_batch()` are private. A class that
+  still defines one raises `TypeError` when it is defined; pass inputs to
+  `Modal(inputs=[...])`, add a composite's components with `add_component()`,
+  call `reattach()` to run the restore again, call
+  `store.persistence_manager.flush_all()` or `close()`, which keep their
+  names, and drop a `finalize_batch()` override, since a batch's exit writes
+  its own undo entry. `add_entry()` and `add_undo_record()` on the object
+  `store.batch()` returns are private too: only the store and
+  `UndoMiddleware` called them.
+
+### Fixed
+
+- **A click queued behind a callback that rebuilt the view is judged against
+  the control the view now holds.** When the rebuild disabled that control, or
+  sent a render without it, the click is dropped and answered with the current
+  render, as a click on a disabled control already was. The check read
+  `disabled` off the object discord.py routed the click to, which a rebuild
+  leaves enabled and routable until its edit lands. A one-shot action ran
+  twice, and a button whose callback reads what the panel shows acted on the
+  screen that replaced the one clicked (a Lock on one page locked the next
+  page's pick).
+- **A control the view disabled stays disabled when Discord reports an older
+  edit late.** discord.py copies each edit of a message it tracks back onto
+  the view's items, so an older edit reported after a newer one re-enabled a
+  control the view had since disabled, and a queued click on it ran. Library
+  views keep their items as the view set them, and a view's own method named
+  `_refresh` is no longer called with each report (a synchronous one ended the
+  bot's gateway connection). The inspector no longer logs a
+  `coroutine ... was never awaited` warning on each such report.
+- **A message left on an older render by a late edit is redrawn on the next
+  click.** A wizard's step buttons, and any button whose label counts
+  something, change id when the view renders, so every control on such a
+  screen named an id the view no longer had: each click was only
+  acknowledged, and a wizard stayed on a step it had left. When Discord's copy
+  of the message still shows the clicked control, the view's current render
+  now follows the acknowledgement: once for a burst of such clicks, and after
+  a `refresh_cooldown_ms` window like any render of the view's own. It needs
+  `serialize_interactions`.
+- **A click's render and the view's other renders land in the order they
+  were made.** A click is answered with a render through its own request (the
+  callback's render, or the view's current render for a click on a disabled
+  control or one whose render was skipped as unchanged), while the view's
+  other renders go through the channel, and whichever came back last stayed
+  on screen until the view rendered again: a render made while the click's
+  request was on its way could land before it, and one already on its way
+  when the click came could land after it. Other renders of the view
+  now wait for the click's request to come back (past 30 seconds they go on,
+  with a warning), and the click's render first
+  waits for the view's edits already on their way, within the time its own
+  request was given, so the click is acknowledged no later than before.
+- **A wizard nav button whose meaning changed since it was drawn is redrawn,
+  not run.** Next and Finish shared one id, so a Next drawn while a later step
+  showed ran `on_finish()` once that step's condition hid it, and a Back with
+  no earlier step left returned silently and stayed enabled. Such a click is
+  now dropped and answered with the step drawn again; Finish has an id of its
+  own (`wizard_finish:N`).
+- **A click the library drops records no `COMPONENT_INTERACTION`.** A click
+  dropped inside its control's callback was recorded as a click that never
+  ran: the second of two clicks on a toggle or a confirm prompt sent while the
+  first ran (another user's toggle, or a Cancel), a second Submit, Finish, or
+  Continue, a single-select dropdown's re-pick of its active option, and a
+  wizard Back or Next drawn for a step the wizard had left. Those last two now
+  log their drop at DEBUG, as every other drop does.
+- **`COMPONENT_INTERACTION` names the id the clicked control carries.** It
+  named the id discord.py drew when the control was built, which a view
+  replaces before the send, so the record matched no id a hook or selector
+  could read, and a control rebuilt on each render added a store entry per
+  click for the life of the view.
+- **Renders the library sends again wait for a render another task is
+  building.** The answer to a click on a disabled control, a stalled click's
+  render sent again, and the redraw after a push whose edit timed out all
+  sent the tree as it stood, so while an async `build_ui()` or `on_load()`
+  had cleared it and was still filling it, the message showed a panel with no
+  controls. They now ship once that build ends, with the content
+  `nav_rebuild` names at that point, including when the view's
+  `on_state_changed()` renders nothing. The redraw after a failed push still
+  skips a `refresh_cooldown_ms` window. A V1 view without `nav_rebuild`
+  sends these through its own `on_state_changed()`, so its embed changes with
+  its buttons, and when that renders nothing the dict its `build_ui()`
+  returns goes with them, as a close coming first already sent.
+- **A view closed right after a dispatch shows the change before it closes.**
+  A dispatch reaches every view but the one that made it on a task of its
+  own, so an `exit()`, `exit_children()`, timeout, or `replace()` made right
+  after it reached the view first, declined its render, and left the screen
+  from before the change, although the views guide advised dispatching a
+  final action before `exit_children()`. A close now waits, for up to 30
+  seconds, for the state changes dispatched before it to render, including
+  the re-run of a render already in progress. A child whose message the
+  close deletes is edited once first; a view whose message is already gone
+  (deleted, or never sent) closes without that render. A change dispatched
+  inside a `batch()` still open at the close is announced when the batch
+  closes, after it.
+- **A file passed to a render the library sends later uploads what was
+  passed.** A click's render whose one-request answer stalled, a render
+  held while the view was being sent or navigated, and a closed view's
+  last render held by `refresh_cooldown_ms` or a rate limit kept the
+  caller's own `discord.File` and read it when they went out. A callback
+  that had sent the same File elsewhere by then (aiohttp 3.11 closes a
+  stream once it has written it) made that edit fail, and one that had
+  written the next image into the same buffer uploaded that image. These
+  renders now keep a copy of the bytes as they were when `refresh()` was
+  called.
+- **A push or pop whose first edit stalled and whose later edits failed
+  redraws the panel.** Discord may still apply a stalled edit, but the
+  navigation counted as never landed, so the message could keep the
+  discarded screen while the panel skipped its next unchanged render. It
+  now redraws itself as it does after a timed-out navigation edit.
+- **`restore_on_dropped_render()` puts its attributes back after an edit
+  that stalled past `edit_timeout`.** `refresh()` returns `DROPPED` for one,
+  since Discord may not have applied it, but the manager kept the write: a
+  two-click confirmation whose arming edit never landed showed unarmed with
+  its flag armed, and the next click ran the action. An edit that did land
+  now asks once more. A click's one-request edit that stalls is sent again
+  once the click is acknowledged, so it is not undone, and
+  `refresh_degraded` still reports only a failure that never reached
+  Discord.
+- **An edit Discord refuses for its contents (code 50035) is not sent again
+  another way.** A click's one-request edit and a push or pop retried a
+  refused edit through the channel, which Discord refused the same way,
+  uploading any files again; the error now raises from the first refusal,
+  and a push or pop rolls back before raising it.
+- **A `build_ui()`, `on_load()`, or pattern rebuild that raises part way
+  leaves the panel as it was.** The tree kept the items added before the
+  raise, a valid one, so the next close froze, or the next render sent, a
+  panel cut short at the failing item: a style refused while building, or a
+  fetch that failed during a `reload()` or a send. The build undoes only its
+  own changes: one that raised before changing the tree leaves it alone, and
+  so does one whose tree another task changed meanwhile (a page turn during a
+  `reload()`, a click's own rebuild). The paginated recompose, the form
+  rebuilds, and the tab and step trees keep it the same way.
+- **A `push()` or `pop()` from a callback that replied first, or beside a
+  reply still on its way (`asyncio.gather()`), moves the panel, not the
+  reply.** The click's original response was the reply, so the destination
+  was drawn on the reply while the panel kept the old screen's controls,
+  which no longer answered. A reply whose connection dropped before Discord
+  answered, or one a cancel cut off, may be showing all the same, so it
+  counts as a reply until the interaction's token expires.
+- **A `push()` or `pop()` made outside a click on an ephemeral panel past its
+  15-minute token leaves the panel working.** Discord refused the edit, the
+  navigation counted it as landed, and the panel kept showing the old screen
+  while none of its controls answered. It now stays on that screen, live.
+- **A view pushed with `auto_back_button = True` keeps its Back button.**
+  Only the patterns put it back after rebuilding their tree, so a plain view
+  whose `build_ui()` clears and rebuilds lost it on its first redraw and left
+  the person with no way back, and a `pop()` to a view that was itself pushed
+  rebuilt it with no Back at all. Every render of a view with somewhere to go
+  back to now carries it, until `auto_back_button` is turned off on the
+  instance. A view with no room left for it renders without it and logs one
+  warning naming the fix, where a push onto it raised, and a V1 Back whose
+  row 4 is full takes the first row with room.
+- **A send whose `on_bind()` or `on_pre_send()` is slow is acknowledged in
+  time.** The send's backstop counted `auto_defer_delay` from after those
+  hooks, so a slow `on_pre_send()` and `on_load()` together posted past
+  Discord's 3 seconds with nothing acknowledged, and the command failed. It
+  now counts from the `send()` call; a fast send still posts directly.
+- **A hybrid command's send survives the backstop's acknowledgement.** A
+  view sent with `context=ctx` from a hybrid command answers through
+  `Context.send`. When the send's own backstop acknowledged the command
+  between that check and the post, Discord refused the post (40060), the
+  send rolled back, and the person saw "thinking..." until the command
+  expired. It now posts as a followup, as a send made with `interaction=`
+  already did.
+- **A panel whose message could not be read back after its send keeps
+  working past 15 minutes.** When reading the posted message back through the
+  channel failed (a dropped connection, a Discord error), the view kept the
+  interaction's copy, which edits only while that interaction's 15-minute
+  token lasts, and logged nothing; from then on every edit made outside a
+  click failed. The read is now tried again in the background over the next
+  eight minutes, following the message into a `push()` or `pop()`, and one
+  WARNING says what stops working if it never succeeds. A read Discord refuses
+  for missing access is not tried again, and warns once per view class. A
+  read that stalls goes to that retry after 30 seconds, where the send waited
+  up to five minutes for it.
+- **With `auto_defer = False`, the library's own waits are acknowledged.**
+  An older panel's exit under `instance_policy = "replace"`, or another
+  task's `load()` the send waited for, ran on the interaction's 3 seconds
+  unanswered, and a slow edit failed the command; the send's interaction is
+  now deferred once `auto_defer_delay` has passed since `send()` was called,
+  as with `auto_defer` on, and the post goes out as a followup. A click that
+  waits for another click, or for a push or pop, to finish is now
+  acknowledged once `auto_defer_delay` passes, on your own controls too;
+  before, it got nothing until its callback ran, which could be past
+  Discord's 3 seconds. A callback on your own control that starts after that
+  acknowledgement finds the interaction deferred: `respond()` replies as a
+  followup, and `open_modal()` shows its fallback message instead of the
+  modal.
+- **A modal callback that answers by sending a panel gets no "session ended"
+  notice beside it.** When the view that opened the modal had closed, a
+  panel the callback sent after the submission was acknowledged went out as
+  a followup, which the check for an existing reply did not see, so the
+  notice followed it. A panel sent that way now counts as the reply, as one
+  sent through `respond()` already did.
+- **A modal's `on_error()` that answers too late is reported.** An override
+  answering through `interaction.response` after the submission's timer had
+  acknowledged it raised out of the dispatch, and the log named no cause. It
+  now logs a warning naming `respond()`, which works at any point.
+- **A modal opened again after it took a submission raises.** discord.py
+  stops a modal once a submission returns, a rejected one included, and
+  does not store it again, so the dialog opened and what the person sent
+  was dropped with nothing logged. `open_modal()` now raises `RuntimeError`
+  naming the fix: build a new `Modal` for each open.
+- **One person's modal submission no longer runs another person's modal.**
+  discord.py files a modal by its `custom_id` alone, so two modals opened
+  with the same `custom_id=` shared one entry, and the first person's
+  submission ran the second modal's callback with the first person's
+  values. A modal opened through `open_modal()` now refuses a submission
+  from anyone it was not opened for, with a short reply
+  (`Modal.stale_submission_message`; `None` sends none) and a warning
+  naming the `custom_id`. When one of those modals is submitted, times out,
+  or stops, the other person's modal still takes their submission, where
+  discord.py had dropped it.
+- **A choice left out of `Modal.submit()` keeps the options marked as its
+  defaults.** A radio group, checkbox group, or select left out of `values`
+  read as no answer, though the dialog opens on its defaults and a text box
+  left out kept its own, so a form's dialog lost a pre-filled answer the test
+  did not name.
+- **A modal someone closes without submitting no longer stays in memory
+  for the life of the bot.** Discord sends nothing when a dialog is closed,
+  so discord.py kept every dismissed modal, with its callback and the view
+  that opened it. When the same person opens another modal through
+  `open_modal()`, the one they closed is let go, unless someone else still
+  has it open; it can still be opened again.
+- **A modal takes inputs labeled in any language.** An input's id keeps only
+  its label's ASCII letters and digits, so two labels in Japanese, Russian,
+  or emoji, or two that differ only in punctuation or case ("Name" and
+  "Name!"), gave one id and the modal refused them as duplicates; a form
+  refused such modal fields too. The later input now takes a code made
+  from its label after the id, the same on every build, and the first keeps
+  its id. Two inputs with the same label are still refused, and the message
+  now names the label.
+- **Modal inputs refuse text past Discord's caps when built.** A
+  placeholder or description over 100 characters, a `TextInput` default
+  over 4,000, and a checkbox or radio option whose label, value, or
+  description is over 100 built cleanly and failed when the modal opened.
+  Each now raises `ValueError` naming the input, and a placeholder,
+  description, or default that is not a str raises `TypeError`.
+- **`TextInput` refuses a `style` that is not a `discord.TextStyle`.** A
+  string such as `"long"` built cleanly and raised `AttributeError` when
+  the modal opened, naming nothing.
+- **`open_modal()` checks a modal's raw discord.py items before it opens.**
+  A title or `Label` text over 45 characters or empty, a description or
+  text input placeholder over 100, a text input value over 4,000, a select
+  placeholder over 150, a select with no options or more than 25 (or option
+  text over 100), a select disabled inside a `Label`, an empty
+  `TextDisplay`, and a `custom_id` over 100 reached Discord, which refused
+  the modal with a 400 in front of the person who clicked. Each now raises
+  `ValueError` naming the item, before anything is sent. A raw modal whose
+  `custom_id` is not a str raises `TypeError`: the modal opened, and its
+  submission never arrived.
+- **A text input's default must fit its length bounds.** Discord refused a
+  modal whose input was prefilled with text longer than its `max_length`, or
+  shorter than its `min_length`, when it opened. `TextInput` raises
+  `ValueError` when built, `open_modal()` refuses a raw discord.py text
+  input the same way, and a form field whose default does not fit, measured
+  as its edit dialog shows it (`"007"` in an integer field shows as `7`),
+  raises when the form is built. An empty default is not sent, so it passes.
+- **A dismissed modal no longer freezes the view that opened it.** A
+  callback that opened a `Modal` and awaited its `wait()` held the view's
+  click turn, and Discord sends nothing when a person closes the dialog, so
+  every later click on the view, by anyone, Exit included, waited behind it
+  for good. `Modal.wait()` now gives up the turn while it waits and takes it
+  back before returning, so the code after it still runs in order. A plain
+  `discord.ui.Modal`'s `wait()` keeps the turn.
+- **A `with_confirmation` prompt that times out disables its own buttons,
+  not the panel's.** When the click had been acknowledged before the prompt
+  went out (it waited behind another click past `auto_defer_delay`, or a
+  `with_loading_state` around it answered first), the prompt posted as a
+  followup, the wrapper took the clicked panel for the prompt, and the
+  timeout replaced the panel's controls with the prompt's two disabled
+  buttons. On a plain discord.py view it does too.
+- **A wrapped control refuses a click before its wrapper acts.**
+  `with_cooldown`, `with_confirmation`, and `with_loading_state` ran ahead
+  of the control's own checks (a button's `owner_only`, a `choice_row`
+  dropdown's pick check), so a click the control refused started a cooldown
+  (a global one then turned the owner away for its whole length), showed the
+  confirmation prompt, or flashed the panel into its loading state for
+  everyone. The refused click now gets only the refusal.
+- **A question asks the cooldown inside it before it asks the person.** With
+  `with_cooldown` applied before `with_confirmation`, a click inside the
+  cooldown still got the prompt, and its Yes showed "Confirmed." before the
+  cooldown turned the action away. The click now gets the cooldown's notice
+  and no prompt; a Yes the cooldown turns away (a second prompt left open)
+  changes the prompt to the notice; and a No still leaves the button free.
+  `with_loading_state` wrapped around a cooldown no longer shows its loading
+  state for a click the cooldown turns away.
+- **A Yes takes its turn on the panel and does nothing once the panel has
+  closed.** The prompt stays open while the panel goes on, and its Yes ran
+  the action beside a click still running on the panel, or after the panel
+  had closed, timed out, or moved to another screen. A Yes now waits for a
+  click in progress (acknowledged at once, answered when that click ends),
+  and on a closed panel it runs nothing and the prompt shows the panel's
+  `session_ended_message`, or its `on_session_ended()` override answers. A
+  No's `on_cancel` waits for that click the same way, and still runs once
+  the panel has closed.
+- **A cooldown notice never shows a wait shorter than the real one.**
+  `{remaining}` was rounded to the nearest tenth, so 2.41 seconds read "2.4"
+  and a wait under 0.05 seconds read "Try again in 0.0 seconds", and a click
+  at the time shown was turned away again. It now rounds up: 2.41 reads
+  "2.5".
+- **Assigning `timeout` after the send restarts the count from the
+  assignment, for every view.** A `timeout` set in the class body hid the
+  property, so a later assignment reached no timer at all; it is now the
+  constructor's default (see Breaking). A shorter timeout waited out the
+  longer one, since discord.py's timer sleeps to the deadline it last read,
+  and `0` ended the view at that deadline instead of stopping the count. For
+  a card discord.py does not track, the library's own timer counted from the
+  last edit, so a card idle for a minute whose timeout was raised from 60 to
+  90 seconds closed 30 seconds later instead of 90, and one set to `None` and
+  then to a number never timed out. `set_class_attribute("timeout", ...)`
+  now sets it the same way, and `self.timeout` assigned in `__init__` before
+  `super().__init__()` is the constructor's default instead of raising
+  `AttributeError`.
+- **A timeout no timer can read raises where it is set.** `timeout=nan` in a
+  view's constructor or class body stopped the event loop on Python 3.14 once
+  a card with nothing to click was sent (earlier versions timed the card out
+  at once), and a string such as `"300"` made `send()` raise after the
+  message was posted. A value that is not a number, a bool included, now
+  raises `TypeError`, and NaN or a negative number `ValueError`, from the
+  constructor, the class body when the class is defined, an assignment, and
+  `set_class_attribute()`. A `Modal`'s `timeout=` and `with_confirmation()`'s
+  are checked the same way where they are passed: discord.py times both, so
+  a string failed only once the modal opened, NaN left it open for good, and
+  a negative number ended it before the user could submit.
+- **`edit_timeout` and `auto_defer_delay` refuse NaN.** NaN compares false to
+  everything, so it passed their positive-number checks: a NaN
+  `auto_defer_delay` left a slow click unacknowledged (the backstop's sleep
+  raised on Python 3.14 and never returned on 3.11), and a NaN `edit_timeout`
+  made the library's bounded edits time out. Both raise `ValueError` when the
+  class is defined, `auto_defer_delay` on a `Modal` and a
+  `DynamicPersistentButton` too.
+- **A private re-send that fails leaves a panel's `timeout=None` in place.**
+  discord.py gives an ephemeral view 900 seconds before the request is made,
+  so a panel declared `timeout=None` and sent again with
+  `send(ephemeral=True)` kept them when Discord refused the send or the caller
+  cancelled it, and froze for every user 15 minutes later.
+- **An ephemeral view that declines the Continue handoff times out on every
+  send path.** discord.py gives it a 900-second timeout on an interaction
+  response, but on a followup only when it has something to click, so a card
+  sent after a defer with `timeout=None` and `auto_refresh_ephemeral = False`
+  held its instance slot until a restart once the user dismissed it. It now
+  times out on every path, 90 seconds before its newest interaction's fifteen
+  minutes end.
+- **A Continue that cannot bring the panel back says so.** When the
+  replacement's send failed (Discord refused it, as for a V2 panel naming a
+  file the send did not carry), each click on Continue flashed and did
+  nothing: the failure was logged and `on_reopen_failure()` never ran, so
+  `reopen_failure_message` was not sent. Every failure now runs it, and the
+  Continue button stays. The resumed panel keeps its message, uploads
+  included, and a V1 panel keeps its embed, where it came back as its
+  controls alone.
+- **A Continue button clicked after its view is gone is answered.** The
+  button outlasts its view when the bot restarts, or when the view times out
+  after its last interaction ran out, since the close cannot reach the
+  message. discord.py found no item for the click, so the person saw "This
+  interaction failed" on a button that still looked live. The button now
+  turns grey and the person gets the view class's `session_ended_message`
+  privately (`None` sends nothing). For a class that overrides
+  `on_session_ended()` the button only turns grey, since no view is left to
+  run the override. A Continue given its own `custom_id` in
+  `build_refresh_button()` is left to the bot, and so is one a 3.14.2 panel
+  drew, whose generated id names no class.
+- **An ephemeral panel used past its first fifteen minutes can still be
+  closed and edited.** Edits went through the send's interaction token, which
+  Discord refuses after fifteen minutes, so on a panel kept open by clicks an
+  `exit()` left it on screen, a timeout left its controls live, and a Continue
+  clicked after fifteen minutes posted a new panel while the old one kept a
+  Continue button whose view was gone. The view now edits and deletes its
+  message through the newest click that updated it, whose token lasts fifteen
+  minutes from that click, and a close made inside a click past every other
+  token goes through that click. Sending the view again past its command's
+  fifteen minutes posts through the click being handled, or else that newest
+  click. A private send takes only a token of the person who ran the command,
+  since Discord shows it to no one else, and one that none of theirs reaches
+  raises `RuntimeError` instead of going out publicly, as discord.py's
+  `Context.send` posts it.
+- **`send(ephemeral=True)` from a command invoked by prefix sends a public
+  panel, and the view treats it as one.** discord.py posts it publicly, since
+  a prefix command has no interaction to reply through, but the view counted
+  it as ephemeral: with no timeout, a Continue button replaced the public
+  panel after 13.5 minutes, and a click on it moved the panel into a reply
+  only the clicker could see.
+- **A panel sent after a defer of your own is treated as Discord posted it.**
+  Discord gives a reply after a slash command's defer the defer's
+  visibility, so a command that deferred publicly and sent
+  `ephemeral=True` got a public panel the view treated as private, and its
+  Continue button replaced the public panel after 13.5 minutes; deferred
+  privately and sent public, the panel was private and stopped updating
+  after 15 minutes. The view now reads the posted message's flag, behaves
+  as what is on screen, and logs a WARNING naming the defer, once per class.
+- **A private reply after a slow public send stays private.** A send from
+  a slash command that outlasted `auto_defer_delay` was deferred publicly by
+  the library, so a refusal sent with `ephemeral=True` (an instance limit, a
+  full panel, a reply from `on_pre_send()`), or a panel the command then sent
+  privately, appeared in place of the "thinking" message for the whole
+  channel. The library now deletes its own "thinking" message first, and the
+  reply goes out privately.
+- **A view sent again after its Continue button appeared posts its own
+  panel.** The send posted the Continue button alone, the panel's controls
+  gone, unless the view's `on_load()` rebuilt them. A send that fails leaves
+  the old message's panel armed as it was.
+- **A click on a dynamic button puts off the timeout of the view that drew
+  it.** Role buttons and every `DynamicPersistentButton` route by template,
+  so their clicks never reached the view, and a session `RolesLayoutView`
+  froze its role buttons `timeout` seconds after it was posted (180 by
+  default) while members were still using it.
+- **`wait()` returns `True` after a direct `on_timeout()` call**, as it does
+  after the timer's timeout; it returned `False`.
+- **A view built with no event loop running takes clicks, times out, and
+  reads as finished once closed.** discord.py gives a view the future it
+  reads all three from only when it is built on a running loop, so a view
+  built at import time or in a synchronous test fixture and sent later got
+  none of its clicks, never timed out, and read `is_finished()` as `False`
+  after `exit()`. The view now takes that future from the loop it is sent or
+  pushed on.
+- **A view class that declares `allowed_users` in its body still turns
+  members into ids.** The declaration hid the property that does it, so
+  `self.allowed_users = {member}` in `__init__` kept the member objects and
+  refused every one of them. The declared value is now the default, and an
+  assignment goes through the property as usual.
+- **A `Member` given for a user or guild id stands for that id everywhere.**
+  `unregister_participant(member)` removed nothing, so the person kept their
+  place and the instance limit kept counting them. The scoped-state reads and
+  writes (`get_scoped()`, `set_scoped()`, `dispatch_scoped()`,
+  `user_scoped_state()`) and `check_instance_available()` built their key from
+  the member's text, so they used a slice nothing else reached, and a full
+  limit read as free. `StateStore.iter_scoped()` takes a member or a digit
+  string as a filter, as `get_scoped()` does, where either matched nothing,
+  and a `dispatch_scoped()` payload carries the id. A member assigned to
+  `view.user_id`, or a guild to `view.guild_id`, after the view is built
+  stands for its id as well; it was kept as given, and the member's own clicks
+  were refused. Data written from a member before this release stays under
+  the key made from its text, which reads by id do not reach.
+  `register_participant()` already took a member. A string passed to
+  `unregister_participant()` now raises `TypeError`, as it does for
+  `register_participant()`.
+- **A view sent to a channel that its instance limit refuses raises
+  `InstanceLimitError` from `send()`.** Built with `context=channel`, it raised
+  `TypeError` naming `ephemeral` instead: the refusal went through the
+  channel's `send()`, which takes no such argument, and there is no one to
+  tell privately. A command's `ctx` still gets the refusal as before.
+- **A player the instance limit refuses during someone else's send is named,
+  not addressed.** With `auto_register_participants = True`, `send()` checks
+  each listed player on the sender's interaction, and the default
+  `on_instance_limit()` told the sender "You're already taking part in one
+  of these." about another player. The reply now names that player, with
+  mentions off. A player refused on their own click is still addressed as
+  before, and `instance_limit_message` is sent as written.
+  `InstanceLimitError`'s own message reads "Instance limit" where it read
+  "Session limit".
+- **A sent view given another owner counts against the new owner's instance
+  limit.** Assigning `view.user_id` after the send left the view counted for
+  the owner it was sent for, who was then refused a panel they no longer had,
+  while the new owner could open one more. `view.guild_id` moves it the same
+  way, and the view's row in the store, which the inspector and `/cascadeui`
+  read, records the new ids too. A participant made owner leaves the
+  participants, where `participant_limit` counted them twice. On a view not
+  yet sent, participants follow a new owner, guild, or `instance_scope`: they
+  stayed filed under the old one, holding a seat there even after the view
+  closed. An owner, guild, or participant set while a push, pop, or
+  `replace()` loads the next screen reaches that screen, which
+  had copied them when it was built: the panel landed under the old owner. An
+  owner passed to `push()`, or one the new screen sets itself, is kept. The
+  view keeps the session it was opened with, and a persistent panel restored
+  after a restart keeps the owner it was registered with.
+- **Session data written before a view's send is kept.** `update_session()`
+  before `send()`, or in a view's first `on_load()`, wrote nothing and said
+  nothing, since a view's session opens when its send registers it. The
+  session now opens with those values, and `shared_data` shows them before
+  the send.
+- **A view with no owner has a session.** A panel posted to a channel had a
+  `session_id` of `None`, so `shared_data` read `{}`, `update_session()` wrote
+  nothing, and `pop()` returned without moving: Back did nothing on a screen
+  it pushed from code or with `push(instance)`, which is how `from_data()`
+  and `from_cursor()` screens open. Such a view now gets a session of its own,
+  and an owner set on a view before its send gives it a session for that
+  owner. With `session_continuity = True`, such a panel's opens share one
+  session per server. A restored panel whose row recorded no session gets one
+  of its own too, rather than the bare per-user key every such panel shared.
+- **`push(instance)` keeps an owner or guild given to the instance** when it
+  was built, as `push(Cls, user_id=...)` keeps one passed there. The
+  source's were copied over them.
+- **`update_session()` takes a key named `session_id`.** It raised a
+  `TypeError` naming `ActionCreators.session_updated()`.
+- **An undo puts back only the session data its step changed.** It restored
+  the session's whole `shared_data` as the step found it, so a key written
+  after the step by another view in the session, a screen the panel pushed, or
+  code with no view behind it was lost. Session data is now undone key by key,
+  as application slots already were.
+- **`undo_limit = None` keeps every step.** It passed the class check, and
+  then every change logged "Undo could not record" at ERROR and none was kept.
+- **A view or bot class that defines `__eq__` sends, attaches, and closes
+  normally.** The library kept those objects in sets that hash their members,
+  and defining `__eq__` without `__hash__` makes a class unhashable: such a bot
+  class made every send raise `TypeError`, and such a view class made the
+  bot's `close()` raise it, leaving that bot's views registered instead of
+  released. Attached views were compared with `==`, so when a view class's
+  `__eq__` called two children equal, the second was taken for the first: it
+  was never attached and outlived its parent.
+- **A component class whose `__eq__` calls every item equal no longer loses
+  the Continue button.** An ephemeral view showing its Continue button
+  compared its children with `==`, so a `refresh()` from the caller's own
+  code took the rebuilt panel for the button and shipped it over the button.
+- **An item from `build_extra_items()` whose class defines `__eq__` stays on
+  a V2 tab view, wizard, or paginator.** The pattern told its own items from
+  the extra ones with `==`: an `__eq__` reading the other side's attribute
+  raised from the library when the view was built, and one calling every
+  item equal was taken for the pattern's own and dropped at the first
+  re-render.
+- **A component callback that is an object with its own `__eq__` is accepted
+  on Python 3.10 to 3.12**, as is a `functools.partial` or a
+  `functools.wraps` adapter around one. Reading its signature there compared
+  it with `type`, so an `__eq__` that reads an attribute of the other side
+  raised `AttributeError` when the button or select was built. Such an object
+  is now read through its `__call__`.
+- **A component callback annotated with a name imported only for type checking
+  is accepted on Python 3.14.** From 3.14 an annotation is evaluated when it
+  is read, so reading the callback's signature raised `NameError` when the
+  button or select was built, where plain discord.py builds it. Signatures are
+  now read without evaluating annotations.
+- **Collecting a copy of a registered view leaves the original registered.**
+  A view's finalizer unsubscribed and unregistered by the view's id, which a
+  `copy.copy()` of the view shares, so when the copy was garbage-collected the
+  live original stopped receiving state changes and no longer counted toward
+  its instance limit. It now removes only the entries that belong to the
+  object being collected.
+- **A `nav_rebuild` declared as a `classmethod` is accepted.** It reads back
+  bound to the class, so the view it renders is its one argument, and every
+  read of it works; it was refused with a message saying it would be handed
+  `self`. Another object's bound method is accepted on every supported
+  Python; 3.10 and 3.14 refused it with the same message.
+- **`set_class_attribute("nav_rebuild", ...)` takes what the view will
+  call.** A plain function or lambda and a `classmethod` were refused as
+  callables that bind as a method, which an instance attribute never does,
+  and an override on a pattern that declares its own `nav_rebuild`
+  (`PaginatedView`, `TabView`, `WizardView`, `FormView`, `MenuView`, and
+  `MenuLayoutView`) was refused as a method or property. Each is now stored
+  as the view reads it.
+- **`set_class_attribute("theme", ...)` works on a view whose class sets no
+  theme.** It raised `ValueError` naming a missing attribute, while the same
+  call worked on a class that set one.
+- **A plain mixin's `persistent_slots`, `build_ui()`, and `on_load()` work as
+  they do in the class body.** The slots were never registered, so nothing
+  written to them was saved, and the two hooks ran outside the view's theme
+  and without the guard that puts back a tree a build left half done.
+- **A `build_ui()` or `on_load()` declared as a `staticmethod` or
+  `classmethod` runs.** The wrapper that sets the view's theme passed the view
+  to it, so every call raised `TypeError`.
+- **A view class whose definition raises is left in no registry.** An async
+  `state_selector`, a `tab_overflow_policy` the tabs refuse,
+  and a roles `categories` entry or hook the panel refuses raised after the
+  class was registered, so a lookup by name still found it. The role
+  categories listed before the bad entry stayed registered to it, and a
+  corrected class under another name was refused as a collision.
+- **A view class listing a Protocol before the view base is set up**, from
+  `typing` or `typing_extensions`. `class Panel(Renders, StatefulLayoutView)`
+  with `Renders` a Protocol ran no `__init__` at all, so the view had no id
+  and failed at its first use with an `AttributeError` naming neither cause.
+  A view whose own `__init__` calls `super().__init__()` through such a
+  Protocol, which Python ends at the Protocol, raises `TypeError` when it is
+  built, naming the Protocol and the order of bases that fixes it.
+- **One subscriber whose `action_filter` is a list no longer stops every
+  batch.** The store checks a filter against a batch's action types with a
+  set operation a list does not support, so a single `subscribe(...,
+  action_filter=[...])` made every batch raise `TypeError`, and every view's
+  `send()` runs one. A list or tuple is now read as a set (a str is refused,
+  see Breaking).
+- **A payload of `0`, `False`, `""`, or `[]` reaches reducers as given.**
+  `dispatch()` replaced every falsy payload with `{}`, so a reducer reading a
+  count of 0 or a cleared list got an empty dict. Only a missing payload
+  (`None`) becomes `{}`.
+- **`LoggingMiddleware` logs an action whose payload is not a dict.** It read
+  the payload's keys, so `dispatch("SET_COUNT", 5)` raised `AttributeError`
+  inside the middleware chain and the action never reached its reducer. Such
+  a payload is now logged by its type.
+- **A later `setup_logging()` call changes the action log an earlier one
+  installed.** It kept the first call's: `setup_logging(actions="DEBUG")`
+  after `setup_logging()` still logged actions at INFO, and `actions=False`
+  left the action log running. A `LoggingMiddleware` the bot installed with
+  `setup_middleware()` is the bot's and is left as it is.
+- **A middleware written as a plain `def` can stop an action by returning the
+  state.** Its result was awaited, so every action it stopped raised a
+  `TypeError` saying a dict cannot be awaited. One that passes an action on
+  by returning `next_fn(action, state)` already worked.
+- **`access_slot(state, name, key)` on a slot that is not a dict names the
+  slot.** It raised Python's own `TypeError` from inside the helper; it now
+  raises one naming the slot and how to read it whole.
+- **`set_scoped()` is saved, and keeps a copy of what it is given.** A
+  persistent slot written by `set_scoped()` reached the database only when a
+  later dispatch wrote the same slot, so a value seeded at startup was lost at
+  a restart. The store kept the caller's dict, so a later change to it showed
+  in the store with no write.
+- **`dispatch_scoped()` refuses data it cannot merge, at the call.** A list, a
+  string, or `None` returned normally while the reducer logged an error naming
+  neither the call nor the argument, and nothing was written.
+- **`merge_scoped(subkey=)` over a value that is not a dict** raises
+  `TypeError` naming the key and the subkey; it raised Python's
+  `AttributeError: 'str' object has no attribute 'update'`.
+- **`iter_scoped()` skips a key that is not text**, as it skips any key that
+  does not parse. A slot keyed by guild id ints raised `AttributeError` from
+  inside the loop.
+- **A `@computed` value whose function raised is computed again on the next
+  read.** The selection was stored before the function ran, so after a raise
+  the next read with the same state returned the value from before the change,
+  with nothing raised.
+- **A `@computed` value whose selection cannot be compared is computed on
+  every read**, with one WARNING naming it. A selection whose `==` cannot
+  become a bool (an array-like value) raised its own error from the second
+  read on.
+- **A store hook gets the state its action's subscribers got.** Hooks ran
+  after the dispatching view's redraw and read the store's state then, so a
+  change another click committed during that redraw reached the first click's
+  hook. Inside a batch every hook gets the state the batch left, as the
+  batch's subscribers do.
+- **`store.persistence_manager` reads `None` until `PersistenceMiddleware`
+  sets it up.** The store had no such attribute before then, so reading it on a
+  bot without persistence raised `AttributeError`.
+- **`state["modals"]` stays an empty dict when its last entry goes**, as
+  `state["components"]` does. Closing the last view with a modal submission on
+  record, or the inspector's purge, removed the key, so code reading
+  `state["modals"]` raised `KeyError`.
+- **Library work an event loop leaves unfinished raises nothing when its
+  coroutine is destroyed.** A send, close, navigation, click, or backend call
+  still running when its loop closed without cancelling it (a test runner's
+  per-test loop, an application closing its own loop) ran its cleanup on a loop
+  that was gone, and `close()` raised `RuntimeError: no running event loop`,
+  `Event loop is closed`, or a context variable's "created in a different
+  Context", printed at a program end or reported by pytest as an unraisable
+  exception. That cleanup is skipped now. Cleanup an async generator runs when
+  its caller leaves it early still runs.
+- **Tasks run as written under an eager task factory.** With
+  `asyncio.eager_task_factory` set on the loop (Python 3.12+), a task ran its
+  first step inside `create_task()`, before the library recorded it. A task
+  started with `view.create_task()` that called `exit()` went on past the call
+  against the closed view, since the teardown, which cancels the view's tasks,
+  did not know of it; and a persistent slot changed faster than the backend
+  wrote could keep an older value stored, because each change cancelled the
+  write in progress as if it were still waiting. A task the library or
+  `view.create_task()` starts now begins once the code that started it has
+  run, as without a factory.
+- **Profiling credits each edit to the dispatch that made it when two
+  overlap.** A dispatch that ended first could take the other one's edit
+  count, so an edit landed in the sample of a dispatch that had already ended.
+- **A registry prune deletes only the row it checked, so a panel posted again
+  under the key keeps working.** A reattach pass or the unreachable sweep could
+  delete the registration of a panel posted again while it ran, and the panel
+  came back dead after the next restart. A prune of a key whose new panel had
+  not reached disk yet also dropped that panel's entry from
+  `state["persistent_views"]`, so its `exit()` removed nothing and the closed
+  panel returned at the next restart. A reattach pass could likewise drop it
+  from the rows an in-process restart restores. Every prune, a direct
+  `prune_registry()` call included, now deletes only the row it read and drops
+  only that row's entries. A custom backend owes one more property for this,
+  listed with the guide's backend contracts: `row_delete` must match a `where`
+  built from the values its `row_select` returned, or a registration is never
+  pruned.
+- **A delete that fails after reaching the database still reports the rows it
+  removed.** A delete that reached the database and then raised, or was
+  cancelled while it waited for the reply, removed rows with no
+  `REGISTRY_PRUNED`. It now dispatches them, except a row whose key was posted
+  again meanwhile, since it cannot tell whether its own delete took effect. A
+  row can be reported more than once: when two prunes race on one row, both
+  can report it, so a handler should act on a key only while the message it
+  recorded matches the one in `messages` (any record, where that id is `None`),
+  which also skips the deletion of an older post under a key posted again. `prune_registry()` returns the number
+  of rows its own deletes removed; before, a hook that edited the action's
+  `messages` could change that count.
+- **A prune cancelled while `REGISTRY_PRUNED` runs still announces what it
+  deleted.** A cancel landing while a hook or a middleware awaited (the bot's
+  close cutting the daily sweep, or a caller's timeout) cut the dispatch, so
+  later hooks never heard of the deleted rows, and when the reducer had not run
+  yet `state["persistent_views"]` kept the key: a panel later sent under it
+  closed the message the prune had left up. The prune now waits up to five
+  seconds for the dispatch before the cancel goes on, the dispatch runs to its
+  end either way, and `close()` waits for one still running, or a prune still
+  in flight in another task, before the backends close. The dispatch runs
+  outside any `store.batch()` the pruning code opened, so a prune inside a
+  batch is announced at once rather than as the batch closes, where a cancel
+  could still cut its hooks short.
+- **A `prune_registry()` override is reported by what it deleted.** An
+  override calling `super().prune_registry()` more than once (per key, or a
+  retry) had every call after the first dispatched with
+  `source="prune_registry"`, so a hook skipping reattach deletions handled them
+  twice. Each such call now carries the pass's `source`, and its `reason`
+  (`"gone"` or `"unreachable"`) when it passes none. A reattach pass listed
+  every key it handed the override as removed, even rows left stored, and an
+  override that emptied the list it was given made the pass and the sweep list
+  none. Both now hand the override a copy and report the rows they find
+  deleted. A row the override deleted some other way is dispatched under the
+  pass's own `source`, even when the pass is cancelled before the override
+  returns. A row another prune deleted while a pass or the sweep ran, which
+  appeared in no list, is listed removed (`pruned` by the sweep) and
+  dispatched under the pass's `source` too.
+- **`prune_registry()` refuses bad keys.** A `str` `persistence_keys` (read
+  one letter at a time) or a key that is not a `str` (an `int` matched the
+  stored text on SQLite while the store kept the row) raises `TypeError`, and
+  a key named twice is pruned once.
+- **`prune_application(older_than_days=)` checks its cutoff.** A negative
+  number moved the cutoff into the future, so slots that had not expired were
+  deleted with nothing raised, and `True` was read as one day. Anything but an
+  int or a float, a bool included, now raises `TypeError`, and a negative or
+  non-finite number `ValueError`, before anything is deleted. These checks and
+  the refusal of `slot=` with `older_than_days=` run with no backend
+  configured too, where the call returned 0. A cutoff so large it falls
+  before 1970 deletes nothing; SQLite raised `OverflowError` for it.
+- **A persistence hook that calls back into the manager raises instead of
+  stopping persistence.** `on_flush` and `on_error` run while their
+  namespace's write waits on them, so a hook awaiting `flush_all()`,
+  `close()`, `rehydrate()`, or `prune_application(slot=)` waited on itself:
+  no later write was saved, and the bot's close timed out, with nothing
+  logged. Each now raises `RuntimeError` naming the call and the fix (start
+  it with `asyncio.create_task()` and do not await the task); a call a hook
+  awaits through such a task is named in a WARNING after 30 seconds. A hook
+  may now call `bot.close()`: persistence closes once the hook returns, where
+  it stayed open.
+- **A `PersistenceManager` built directly checks `restore_concurrency=`,** as
+  `PersistenceMiddleware` already did. A `0` left the restore waiting forever
+  for a slot no row could take, and a str raised from inside the restore
+  naming neither the argument nor the class.
+- **A kwargs or schema migrator written as a plain `def` runs.** The
+  restore awaited a kwargs migrator's result, so a
+  plain `def` put every row it should migrate under `failed` with
+  `'dict' object can't be awaited`, and a schema migrator failed the start.
+- **A kwargs migrator registered with the decorator and passed to
+  `migrators=` as well no longer logs a warning.** The warning said the one
+  passed was ignored, though it was the same function. A different migrator
+  for the same key still warns.
+- **A persistent panel whose class body sets `persistence_key` is saved.** The
+  declared value hid the property, so a class with one alone was refused as
+  having no key, and one also given a key at construction registered under the
+  class value with no row saved, so it did not come back after a restart. The
+  declared key is now the default, the constructor's wins, and a declared key
+  that is not a non-empty `str` raises when the class is defined.
+- **A persistent panel takes a `custom_id` of 32 hex characters.** An id
+  such as `uuid4().hex` or an md5 digest was read as one discord.py
+  generated, and the send raised "missing a custom_id". The check now asks
+  discord.py whether the id was given, as discord.py itself does.
+- **A restored panel takes clicks only once its `on_bind()` has returned.**
+  The restore handed the panel to discord.py first, so during a `reattach()`
+  or the unreachable sweep's restore, with the bot connected, a click could
+  run before `on_bind()` set what the callback reads.
+- **A raw-SQL transaction is kept to the backend and the block that opened
+  it.** Raw SQL on a second `PostgresBackend` inside the first one's
+  `transaction()` ran on the first one's connection and rolled back with it.
+  With transactions open on two backends at once, raw SQL on the first one
+  inside the second one's block left the first one's transaction: on
+  PostgreSQL it committed past that transaction's rollback, and on SQLite it
+  waited forever on the lock the transaction held. A task started inside the
+  block and still running after it ran its raw SQL on the connection the
+  block had given back, and asyncpg refused it; it now takes a connection of
+  its own, as on SQLite. Such a task opening a `transaction()` of its own while
+  the block is open raises `RuntimeError`, as on SQLite: it opened a savepoint
+  on the block's connection, which committed with the block and failed to
+  close once the block had given the connection back. A `PostgresBackend`
+  transaction that `close()` cuts off raises `RuntimeError` saying nothing it
+  wrote was committed, as on SQLite, instead of asyncpg's `InterfaceError`.
+- **`InMemoryBackend` matches a `None` in a `where` clause to no row,** as
+  SQL's `col = NULL` never matches. It matched a stored `None`, so code tested
+  against it behaved differently on SQLite or PostgreSQL.
+- **`InMemoryBackend` refuses an empty `where` or key list, as the SQL
+  backends do.** `row_delete(namespace, {})` deleted every row, and
+  `row_upsert()` or `row_upsert_many()` with no key columns overwrote the
+  first stored row, where SQLite and PostgreSQL raise `ValueError`.
+- **`SQLiteBackend.fetch()` and `fetch_one()` commit a statement that
+  writes.** `fetch_one("INSERT ... RETURNING id")` returned the new id with
+  the row uncommitted: the next `transaction()` failed at BEGIN and rolled the
+  row back, or a close lost it.
+- **A SQLite `transaction()` whose COMMIT fails is rolled back.** A COMMIT
+  refused by a deferred foreign key or a full disk left the transaction open,
+  so the next unrelated write failed on it, or a later commit wrote the rows
+  of the block that raised.
+- **A task started inside a nested SQLite `transaction()` joins the block
+  around it once the nested block ends,** as on PostgreSQL. Its next statement
+  waited for good on the lock the outer block held.
+- **A change saved from inside the caller's SQLite `transaction()` is written
+  once the block ends.** The flush inherited the block's marker and the
+  backend refused its write as the caller's own: an ERROR, an `on_error`
+  call, and the write left to the retry backoff.
+- **A PostgreSQL role holding only `SELECT`, `INSERT`, `UPDATE`, and `DELETE`
+  on the tables can run the bot once the owner has made them,** as the
+  Backends page describes. Every start ran `CREATE TABLE IF NOT EXISTS` and
+  `CREATE INDEX IF NOT EXISTS`, which PostgreSQL checks against `CREATE` on the
+  schema and ownership of the table before it looks for the object, so the
+  start failed with `permission denied for schema public` for any role but the
+  owner. `PostgresBackend` now creates only what is missing, and a missing
+  table or index the role cannot create raises `PersistenceInitError` naming it
+  and the fix. A failed `initialize()` closes the pool it opened, so a later
+  call starts over instead of returning at once with no tables.
+- **A start that fails closes the backends it opened.** When
+  `setup_middleware()` raised partway (a database a later release migrated, a
+  failed read, a backend that could not open after another had, a cancel), the
+  connections already open stayed open, and the store never got the manager
+  that could close them. Without `bot=`, SQLite's worker thread then kept the
+  process running after the program ended. The start now closes them before
+  the error goes on, and calling `setup_middleware()` again opens them again.
+- **A `setup_middleware()` retried after a failed start uses what the retry
+  passes.** The failed `PersistenceMiddleware` stayed installed, and a new
+  one took its place only for the bot, so the retry ran the first call's
+  backend and migrators again: a fallback to SQLite after PostgreSQL refused
+  failed with an error naming PostgreSQL.
+- **The rename of the old table names finds a table the role holds no grant
+  on.** It looked for `persistent_views` and `application_slots` through
+  `information_schema`, which lists only tables the role has a grant on, so a
+  role with none started on new, empty tables and left every saved panel and
+  slot in the old one, logging nothing. The rename now reads PostgreSQL's
+  catalog, and a role that cannot rename the old table gets
+  `PersistenceSchemaError` naming both tables.
+- **PgBouncer in statement mode is refused when the backend opens.** Every
+  write runs in a transaction, which statement mode ends by closing the
+  connection, so the bot started and every save failed after it.
+  `initialize()` now runs one transaction first and raises
+  `PersistenceInitError` naming the pool modes that work.
+- **A custom raw-SQL backend in a dialect other than SQLite's or PostgreSQL's
+  starts.** The library's own SQL took any `placeholder_style` but `"qmark"` to
+  mean PostgreSQL, so such a backend (a MySQL driver's `"format"`) was sent
+  PostgreSQL's queries: every start raised `PersistenceSchemaError` from the
+  rename of the old table names, and the unreachable sweep's stamp never
+  landed. The rename now leaves such a backend alone, the stamp goes through
+  `row_upsert()`, and a schema migration adds its column without PostgreSQL's
+  `IF NOT EXISTS`.
+- **An `async def` invalidation callback runs, and an error a callback raises
+  is reported as its own.** The callback's return value was dropped, so an
+  `async def` callback never ran and Python warned it was never awaited. A
+  `TypeError` or `AttributeError` it raised was logged as a malformed
+  notification, and asyncio logged any other error as one in the library's
+  own `_on_notify`. Either kind of callback now runs,
+  and its error is logged at ERROR naming it and the `(namespace, key)` it was
+  handling.
+- **A listening connection whose network path goes quiet is reconnected.**
+  `PostgresBackend` checked it every 10 seconds with asyncpg's `is_closed()`,
+  which reads a flag on this side, so a connection a NAT, firewall, or load
+  balancer dropped without telling either end still read as open, and no
+  notification arrived again until a restart, with nothing logged. Each check
+  now runs one small query and reconnects when no answer comes within 10
+  seconds; the query also keeps an idle path from being dropped.
+- **`PostgresBackend.close()` lets go of everything when the listening
+  connection does not answer.** It waited with no limit for that connection to
+  close, so on a quiet path persistence's 10-second close limit cut it off
+  before the pool closed, and the next `initialize()` found the pool, returned
+  at once, and never listened again. The listening connection's close is now
+  limited, a reconnect cut off before it listens drops its new connection
+  instead of waiting on it, and a close cut off part way still closes the pool
+  and the connection.
+- **A PostgreSQL `table_prefix` longer than 41 characters is refused when the
+  backend is built.** The prefix also names the notification channel, which
+  PostgreSQL refuses past 63 bytes, so such a backend started cleanly and
+  then every write failed with `channel name too long`, saving nothing.
+  `PostgresBackend()` now raises `ValueError` naming the limit.
+- **A deployment whose `table_prefix` ends in `cascadeui_` leaves another
+  deployment's tables alone.** The rename of the pre-3.11 table names looked
+  for the old names under the prefix, and with a prefix that is another
+  deployment's plus `cascadeui_` those are its current tables: the first start
+  renamed them, rows included, and the other deployment came back empty. A
+  prefixed database never held the old names, so the rename runs only
+  without a prefix.
+- **A `table_prefix` starting with `idx_` works.** The index names were
+  prefixed after the table names and prefixed those a second time, so the
+  tables were created as `idx_idx_cascadeui_*` while every call addressed
+  `idx_cascadeui_*`, and the first read or write failed.
+- **A start without `bot=` warns only about panels and buttons that will not
+  come back.** Importing CascadeUI registers its own persistent classes and
+  the roles panel's button, so every such start logged two WARNINGs naming
+  `PersistentView`, `PersistentLayoutView`, and other library classes, even
+  for a bot with nothing persistent of its own. The WARNINGs now name the
+  persistent panel and dynamic button classes the bot defines, and the class
+  of every panel the registry holds.
+- **A bot run as several processes, each on its own shards, restores and
+  checks only the panels on those shards.** Every process restored every
+  panel: it fetched each panel's message at start and held a view no click
+  reaches, a view with `on_restore()` redrew its panel once per process, and
+  every process's unreachable sweep fetched every row. A process now leaves a
+  panel in a guild on another shard to the process running it; a bot running
+  every shard, or one whose shard count is not known yet, keeps them all.
+- **A saved slot whose expiry has passed is dropped at the next start, however
+  its `ttl_days` was set.** The start dropped expired rows only while some slot
+  had a `ttl_days` policy, so a slot whose policy is registered with
+  `register_slot_policy()` after `setup_middleware()` came back expired and
+  was served until the daily sweep a day later, and a row whose policy had
+  been removed was dropped or kept depending on another slot's policy. The
+  expiry stored with the row now decides, on every backend declaring
+  `Capability.TTL_INDEX` (all three the library ships).
+- **A saved slot another process changes is read back instead of written
+  over.** On `PostgresBackend`, each process kept the copy of every saved slot
+  it read at its start, so a second process showed the old value, and its next
+  save of that slot wrote the old copy back over the first process's change
+  (for the scoped slot, every person's entry at once). When PostgreSQL's
+  notification of another process's write arrives, persistence now reads the
+  slot, puts it in the store, and dispatches `APPLICATION_SLOTS_RELOADED`
+  naming it; a slot another process removed leaves the store. Every slot is
+  read again after the listening connection reconnects and after a reopen. A
+  slot with a write of this process's own still waiting keeps this process's
+  value, which is written after the other process's.
+- **A saved slot that `seed_initial_state()` changes in place is saved.** The
+  hook is handed the store's state, so `access_slot(state, ...,
+  persistent=True)` there changes it in place and no action announces the
+  change. It was written only if a later action happened to copy the slot,
+  and lost at a restart otherwise. Once the hook returns, the send now
+  compares every saved slot with what is stored, for views that override it.
+- **The install command in the missing-`aiosqlite` error works in every
+  shell.** It read `pip install 'pycascadeui[sqlite]'`, and Windows `cmd`
+  hands the single quotes to pip as part of the name. It now reads
+  `pip install "pycascadeui[sqlite]"`, as the README and the docs do; their
+  unquoted form failed in zsh, which reads the brackets as a file pattern.
+- **The `on_restore()` docstring no longer says a raise unregisters the
+  panel.** It never did: the exception is logged at ERROR, and the panel stays
+  registered and clickable, showing what its message showed before the
+  restart. To take a panel down there, call `exit()`.
+- **The `DynamicPersistentButton` example no longer shares its ids with the
+  roles panel's buttons.** The guide, the API reference, and the class
+  docstring built ids of the form `roles:<category>:<role id>`, which the
+  roles panel's own button also matches, and discord.py runs every class whose
+  template matches a clicked id. Each click on a button copied from the
+  example also ran the roles panel's handler, which replied that the panel was
+  out of date or, for a category a roles panel uses, changed the role a second
+  time. The example is now a ticket's Close button, and the docs name `roles:`
+  as taken. A button already posted from the old example gets its own class's
+  answer alone: the roles panel's button leaves a click on a category no roles
+  panel uses to the other class.
+- **The wizard example's Background step can be edited after a short
+  backstory.** It stored the backstory trimmed and prefilled the Edit modal
+  with it under `min_length=20`, so a backstory with trailing blank lines
+  opened a modal Discord refused, and the step could not be passed. It now
+  keeps the text as typed and trims it only where it shows or checks it.
+- **The lobby example answers a prefix `!lobby` sent in a DM.** It refused
+  the open in silence; it now replies through the command's context, as the
+  slash form already did.
+- **A leaderboard hook that returns the wrong type raises a `TypeError`
+  naming the hook.** An `on_leaderboard_empty()` override missing its
+  `return` showed a "Loading..." line that never went away. A value other
+  than components or strings from it, `build_title`, `build_header`, or
+  `build_footer` failed inside discord.py with `expected Item not int`,
+  naming neither the hook nor the fix.
+- **A leaderboard subclass that assigns `self.bot` before calling
+  `super().__init__()` keeps it.** The leaderboard's `__init__` reset it to
+  `None`, so no avatar resolved. An explicit `bot=` still wins.
+- **A leaderboard whose `banner` is a `discord.File` uploads it wherever the
+  board goes out.** The file was turned into its `attachment://` reference
+  and dropped, so a `pop()` back to the board named a file it did not
+  carry, and every send needed the file passed to
+  `send(files=)` as well. The board keeps a copy of the file and its own
+  `get_files()` supplies it; a subclass that overrides `get_files()` adds its
+  files to `super().get_files()`. A persistent board saves the file as its
+  reference, and once restored, a send to a new message reads the upload
+  back from the board's message.
+- **A leaderboard's `discord.File` banner keeps its description and spoiler.**
+  The banner was drawn from the file's reference alone, so its alt text was
+  lost and a file sent with `spoiler=True` showed unblurred.
+- **A leaderboard built from `entries=` rebuilds with the same entries.**
+  Given a generator, `pop()` back to the board showed it empty; given a mapping, a persistent board came back
+  with its ids as strings. A `Member` given as an entry's id now stands for
+  that id, where it rendered a broken mention and kept a persistent board
+  from saving.
+- **A leaderboard attribute set with `set_class_attribute()` shows at the
+  next `reload()`.** A new `title`, page size, or other board attribute
+  waited for the entries to change, since the board skipped its rebuild on
+  an unchanged entry list.
+- **A section-mode leaderboard renders ids that are digit strings.** JSON
+  hands ids back as strings, so a board fed scoped data after a restart
+  raised `TypeError` from its avatar lookup on every render once a bot was
+  bound, and missed the cached avatar of a member it could have shown. The
+  avatar lookup and the backfill read such an id as the Discord id it names;
+  an id that names no Discord user shows its two lines as text.
+- **A card returned from `build_title` raises naming the hook.** The masthead
+  sits inside the rankings card, and the card failed inside `card()`, whose
+  message said to place it beside the card, which `build_title` cannot do. It
+  is still a `ValueError`; the message points at `build_header()` instead.
+- **A leaderboard with `leaderboard_top_n = None` and
+  `leaderboard_per_page = None` shows every entry on one page.** It raised
+  `TypeError` from inside the page build, naming neither attribute.
+- **A leaderboard `card_color` of the wrong type is refused when the class is
+  defined**, naming the class, as its other attributes are. It was refused at
+  the board's first send, naming `card`. `set_class_attribute()` refuses it
+  too.
+- **`nav_inside_container` keeps a `Container` subclass's `interaction_check`.**
+  The wrapper copied the page's card into a plain `Container`, so a check the
+  subclass ran on clicks inside it stopped running; such a page now keeps the
+  sibling layout. The wrapper also keeps a plain card's `id`.
+- **`nav_inside_container` keeps the buttons outside a page card marked as a
+  spoiler.** The wrapper copied the spoiler onto the card that held the
+  buttons, so the page's controls stayed blurred until the reader revealed the
+  page.
+- **`nav_inside_container` keeps the buttons beside a page that fits only that
+  way.** The card holding page and buttons is one more component, so a page
+  that fit Discord's 40 components beside its buttons raised once wrapped.
+- **`set_page()` refuses a page that is not an int before anything moves.** A
+  float fired `on_page_changed` with it and then raised from the page lookup,
+  and a str raised a comparison error naming no parameter. `PaginatedRegion`'s
+  `set_page()` and `show_page()` stored a float as the page.
+- **`refresh_data()` takes what `from_data()` takes.** A generator raised
+  from `len()`; any iterable is now read into a list first. A mapping given to
+  either raised `KeyError` naming a slice; it raises `TypeError` naming the
+  method.
+- **A paginator's formatter runs inside the view's theme.** The formatters of
+  `from_data()` and `refresh_data()`, and a `from_cursor()` page fetched on a
+  page turn, ran with no theme: `get_current_theme()` returned `None`, which a
+  V1 formatter reading it failed on, and a `divider()` there stayed small.
+  `from_data()` formats inside the theme the view will take (its `theme=`,
+  the class's, or the global default), and inside none for a class that
+  overrides `get_theme()`, since the view does not exist yet; its cards still
+  take the theme when the view renders.
+- **A V1 `PaginatedView` page given as a dict of `embeds` shows them.** Only
+  `embed` and `content` were read, so the page showed nothing and the
+  previous page's content stayed on screen.
+- **A V1 `PaginatedView` page shows only itself.** A page edit names only its
+  own fields and Discord keeps the rest, so a text page after an embed page
+  showed above that embed, and an embed page kept the previous page's text
+  above it. A page turn now clears what the view's own previous page set and
+  the new one does not, putting back what was passed to `send()` for it.
+- **Emptying a paginator's list shows that it is empty.**
+  `refresh_data([])` and `refresh_pages(new_total=0)` sent no edit, so the
+  message kept showing the last page's items. A `PaginatedLayoutView` shows
+  its "No pages." card; a `PaginatedView` shows "No pages." with its
+  indicator at "Page 0/0", and an empty one is sent that way too, where it
+  sent three disabled buttons reading "Page 1/1" and nothing else.
+- **`refresh_data()` and `refresh_pages(new_total=)` refuse page buttons with
+  no room before the pages change.** Crossing `jump_threshold` adds three
+  buttons to row 0 of a `PaginatedView`, where `build_extra_items()` puts an
+  item given no row. The refusal named the library's own button, the new pages
+  were kept, and the buttons were left half built for the next render to send.
+  It now names the row and the fix, and the pages and buttons stay as they
+  were.
+- **`set_class_attribute()` refuses a paginator setting the view has no room
+  for.** `jump_threshold` and `auto_exit_button` were accepted on a
+  `PaginatedLayoutView` whose pages could not hold the extra buttons, or a
+  `PaginatedView` whose row 0 or row 4 could not, and the next page turn
+  raised from the person's click. The call now raises, naming the setting and
+  the page or row, and the view keeps its value. A `TabView`'s and a
+  `WizardView`'s `auto_exit_button` are checked the same way. A leaderboard,
+  a menu, and a V2 tab view or wizard draw their content when they render,
+  and the render refuses what does not fit.
+- **A `PaginatedView` keeps its page buttons in place on row 0 when they are
+  rebuilt.** A label, emoji, or style changed with `set_class_attribute()`
+  rebuilt them behind an item `build_extra_items()` had put on row 0, so the
+  row read Help, Previous, Page 2/3, Next.
+- **A page turn, tab switch, or wizard step that raises names the page, tab,
+  or step turned to.** When the one shown could not be drawn either (a
+  `PaginatedLayoutView`, `TabLayoutView`, or `WizardLayoutView` whose every
+  page, tab, or step raises), the error of redrawing it replaced the first and
+  named that one instead.
+- **A `PaginatedLayoutView` page may take the shapes a builder returns.** A
+  tuple of components, text inside a page's list, and a page callable that
+  returns a tuple, text, or another iterable now draw (text in a list as a
+  `TextDisplay`, text from a callable as a card, as a text page is), where
+  each raised discord.py's `expected Item not tuple` naming no page. A
+  leaderboard's `on_leaderboard_empty()` takes a tuple too.
+- **`button_grid` and a `TabLayoutView`'s `tab_overflow_policy` take more
+  than five rows.** Five rows is a V1 message's limit; a V2 message has only
+  its 40-component cap, which each row's ActionRow and buttons count toward.
+  `button_grid` takes up to `40 // (cols + 1)` rows (6 of 5, 20 of 1), and a
+  `rows` or `cols` given as a bool raises `TypeError` where it built a grid
+  of one. `TabView` keeps the five-row limit.
+- **What `build_tab_rows()` returns is checked when the tab view is built**,
+  naming the hook and the row: a row of more than five buttons, a tab placed
+  twice, an empty row on a V2 view, and a return that is not rows of buttons
+  (a flat list, or `None`). Each failed inside discord.py or at the send,
+  naming neither the hook nor the tabs. An empty V1 row leaves that row free,
+  as discord.py does.
+- **A tab name that cannot be a button label is refused when the view is
+  built** (`ValueError` naming the tab). An empty or `None` name made a
+  button with no label, and one over 80 characters a label past Discord's
+  cap; both reached Discord, or on V2 the send, naming the button.
+- **A tab view keeps its own copy of `tabs=`.** A change the caller made to
+  the mapping afterwards reached the view, and a tab removed from it raised
+  `KeyError` at the next render.
+- **A V1 `TabView` whose tabs need more than five rows raises naming the
+  count**, the layout, and the fix: more than 25 tabs under `"fill"` or
+  `"balance"`, more than 21 under `"pin_first"` or `"pin_last"`, or a
+  `build_tab_rows()` returning more rows. It raised discord.py's `row cannot
+  be negative or greater than or equal to 5`. A layout set later with
+  `set_class_attribute()` gets the same message, where it blamed the view's
+  other components.
+- **A V1 `TabView` keeps its tabs ahead of the other buttons on their row when
+  `tab_overflow_policy` changes.** The tabs were laid out again behind an
+  item `build_extra_items()` had put on the same row, so the row read Help,
+  A, B.
+- **A `tab_overflow_policy` the tab view refuses is not set again by
+  `pop()`.** `set_class_attribute()` raised and kept the previous layout, but
+  the refused value stayed in what `pop()` sets on the view it rebuilds, so
+  returning to the view raised the same error.
+- **A wizard step's or tab's builder may return what a frame hook returns.** A
+  V2 builder's tuple, generator, text, or `None` shows as its items, a
+  `TextDisplay`, or nothing, where each raised inside discord.py naming
+  neither the step nor the tab. A V1 builder may return a list of embeds,
+  sent as `embeds`. Any other return raises `TypeError` naming the step or
+  tab, where text or a dict reached the request and failed there. A wizard's
+  `build_progress_header()` takes text and tuples too.
+- **A V1 `MenuView` with more than 25 categories raises naming the count.**
+  Each category is one button and a V1 message holds 25, so a longer list
+  raised discord.py's `row cannot be negative or greater than or equal to 5`,
+  naming neither the menu nor its categories. The Exit button counts toward
+  the 25: with it, 25 categories raised the Exit's own error, which blamed
+  `build_extra_items()`. A `MenuLayoutView` past Discord's 40 components
+  names its categories and `auto_exit_button`, where the message advised
+  showing a Section without its accessory, which would drop a category's
+  button.
+- **A V1 `MenuView`'s `build_embed()` may return a list of embeds or `None`**,
+  and any other value raises `TypeError` naming the hook. Text or a dict
+  reached discord.py at the send, which raised naming neither.
+- **A `MenuLayoutView`'s `build_header()` and `build_footer()` take text, as
+  the leaderboard's do.** Text they return shows as a `TextDisplay`, where it
+  raised discord.py's `expected Item not str`, and any other value that is not
+  a component raises `TypeError` naming the hook. A tuple or generator from
+  either pattern's frame hooks, or from the leaderboard's `build_title()`, is
+  unpacked like a list, where it raised `expected Item not tuple`.
+- **`add_item()` names what it was given when it is not a component**, and a
+  coroutine by the function that made it (`TypeError`). On a V1 view
+  discord.py raised `AttributeError: 'coroutine' object has no attribute
+  '_is_v2'`, naming neither. A V1 paginator's `page_kwargs()` that returns
+  anything but a dict raises naming the hook; it failed inside the render.
+- **A pattern subclass whose `on_load()` does not call `super().on_load()`
+  still shows the pattern's content.** The pattern's own load runs after the
+  override returns: a tab view's open tab, a wizard's step, a paginator's
+  page from `from_cursor()`, a leaderboard's entries, and an instance
+  override (`set_class_attribute`) on a form, menu, or roles panel. A V2
+  tab view, wizard, or paginator sent a bare nav row, and a leaderboard
+  an empty board. An override that calls `super().on_load()` runs the
+  load once, where it calls it.
+- **A menu's or form's first message shows what an `on_load()` override
+  loaded.** Both draw when they are built, and their load drew again only when
+  an attribute they are built from changed, so a `build_header()` reading data
+  the override loaded sent the panel without it, and a value the override
+  filled in showed "Not set", until the next draw. Their load now draws again
+  after the override and keeps the new draw when it shows something
+  different. When it shows the same, an item the override added stays.
+- **A wizard opens on its first visible step, and its counter counts the step
+  on screen.** A first step whose `condition` hid it was shown anyway. A step
+  hidden by a control on it read "Step 1/3" with Back still enabled; it keeps
+  its place in the count until the person moves on.
+- **A `WizardView` step with no builder no longer shows the previous step's
+  embed.** An edit keeps the embed it does not name, so reaching such a step
+  by Next, Back, or a redraw left the last step's embed above its buttons. The
+  step now shows the embed `send()` was given, else none, as a paginator page
+  that sets no embed does.
+- **A wizard's `step_indicator_label` is checked when the class is defined.**
+  A string, a function written for `(current, total)` without `self`, a
+  `functools.partial`, and a `staticmethod` taking the wrong arguments each
+  failed at the first render naming neither the attribute nor the fix. An
+  `async` method now gets the message saying the label must be synchronous.
+  A label the render reaches through the instance as `(current, total)` (a
+  `classmethod`, another object's bound method, a `partialmethod`) defines as
+  before. `set_class_attribute("step_indicator_label", ...)` checks the value
+  as the view will call it; it took a string or an `async` label and failed
+  at the next render.
+- **A wizard step refused with a bare `False` tells the person why.** The
+  default `on_validation_failed()` sent the validator's error as it was, and
+  a bare `False`, `(False, None)`, or `(False, "")` has none: Discord refused
+  the empty message, and Next did nothing with no reply. It now sends
+  `validation_failed_message` ("Finish this step first.", a class attribute;
+  `None` sends nothing). A validator's own message still wins.
+- **A wizard step dict with `"validator": None` moves on.** It passed when the
+  wizard was built and raised `TypeError` on the Next click, so the person
+  could not leave the step. `None` reads as no validator, as it does for the
+  other step keys.
+- **A wizard step `condition` declared as a `staticmethod` in the class body
+  is checked when the class is defined.** Its signature could not be read
+  from the descriptor, so one that cannot take the view passed, raised on
+  every render, and was treated as visible: the step it meant to hide showed.
+- **A wizard step `condition` that reads an attribute the subclass sets after
+  `super().__init__()` no longer logs a WARNING per step when the wizard is
+  built.** The navigation row is built inside `__init__`, before the
+  attribute exists; the first render runs every condition again and still
+  warns for one that keeps raising.
+- **A wizard's `steps=`, a form's `fields=`, a tab view's `tabs=`, and a
+  menu's `categories=` given as a generator are kept for `pop()`**, which
+  rebuilt the view from the spent generator: the wizard and
+  form with no steps or fields, the tab view and menu raising for having none.
+- **A form's edit-modal inputs are checked when the form is built.** The
+  modal is built when Edit is clicked, so a field its inputs refuse (a
+  placeholder past 100 characters, `min_length` above `max_length`, a
+  default past 4,000) and a `text_edit_button_label` longer than 45
+  characters, which is also the modal's title, raised there and the person
+  got the error reply. The form now raises when it is built, and the label
+  when the class is defined or `set_class_attribute()` sets it, as it does
+  for an empty label, which Discord refuses as a title.
+- **A form's edit dialog reopens on what the person typed.** It reopened on
+  the stored value's text, which a parse can change: `0042` typed into an
+  integer field with `min_length=4` stored 42, Discord refused the dialog
+  prefilled with "42", and the field could not be edited again. The dialog
+  now opens on the text typed, while it still parses to the stored value. A
+  value whose text does not fit the field's length bounds, such as one set
+  from code, opens the box empty.
+- **A form's default submit reply lists the answers as the form shows them.**
+  It printed the values mapping by field id, a `secret` field's answer
+  included, and a long answer made a reply past Discord's 2,000-character
+  limit, which Discord refused. It now replies "Submitted." with one line per
+  field (a secret field's as dots), cut to the limit.
+- **An empty `set_form_error("")` in `on_submit()` keeps the form open.** The
+  form showed the error and then closed behind it, since the error drew for
+  anything but `None` and kept the form open only when it was not empty.
+- **A form shows a picked option by its label.** A select or multi-select
+  field's line showed the option's `value`, often an id the person never saw.
+  `values` still holds the value.
+- **A form shows a long answer cut.** A text answer near Discord's
+  4,000-character input limit made a `FormLayoutView`'s redraw after the Edit
+  dialog raise at Discord's text cap, so the person got "Something went
+  wrong" and the panel kept the old answers, and a `FormView` group of long
+  answers passed an embed field's 1,024 characters, which Discord refused.
+  An answer past 100 characters now shows cut to 100 with an ellipsis wherever
+  the form shows it, an error that quotes an answer quotes it the same way, and
+  a `FormView` group too long for one embed field goes on in the next. `values`
+  and the Edit dialog keep the whole answer.
+- **A form field whose control would take another control's `custom_id`
+  raises when the form is built**, naming both: a `select` named `submit`
+  beside the Submit button, or a `FormView` select `x_yes` beside a yes/no
+  field `x`. Discord refused the message at send, naming neither. So does a
+  field id too long for its control's id, and `set_class_attribute()` turning
+  on `auto_exit_button` beside a select named `exit` raises before the setting
+  lands.
+- **A select whose options repeat a value is refused before it reaches
+  Discord.** Discord rejects it with HTTP 400 (code 50035, "the specified
+  option value is already used"), a rule its component reference does not
+  state, and the refusal came only after the click that rebuilt the screen
+  had done its work. `StatefulSelect` and `Dropdown` raise `ValueError` at
+  construction naming the select, the value, and the two options that share
+  it (a form's select by its field), and every send, refresh, and navigation
+  edit checks each select in the tree, a raw `discord.ui.Select` and options
+  added after construction included.
+- **A select given more than 25 options is refused before it reaches
+  Discord.** discord.py refuses a 26th option only through `add_option()`, so
+  a raw `discord.ui.Select` built with a longer `options=` list reached
+  Discord, which takes 25. Every send, refresh, and navigation edit raises
+  `ValueError` naming the select; `StatefulSelect`, `Dropdown`, and
+  `choice_row()` already refused it when built.
+- **A button or select given `custom_id=""` is refused before it reaches
+  Discord.** discord.py keeps the empty id (only `None` gets one generated),
+  leaves it out of a button's payload, and sends it on a select; Discord
+  takes 1 to 100 characters and refused both. The check that refuses an id
+  over 100 characters now refuses an empty one too, naming the component,
+  and `Modal(custom_id="")` raises `ValueError` when it is built.
+- **A form's select option without a `value` takes its label as the value,
+  as a `Dropdown` option does.** It was sent with no value.
+- **A `StatefulSelect` given no options sends whatever its bounds.** The
+  disabled placeholder it shows is one option, and a `min_values` above 1
+  kept from the filtered list it stood in for made Discord refuse the send.
+  The bounds now fit the placeholder.
+- **An `emoji_grid` with `cell_sep=""` keeps its letter labels apart.** Two
+  regional indicator letters that touch render as one flag, so `"alpha"`
+  column labels read C and D as the Congo's flag. A zero-width space now goes
+  between any two that would touch.
+- **A link or premium button style is refused where it is given.** Discord
+  takes those buttons only with a url or a sku_id and never with a
+  `custom_id`, and they send the bot no click, so one given a callback was
+  sent with a generated id and refused with HTTP 400 naming no builder. Every
+  builder's style, a pattern's `*_button_style` attribute (and
+  `set_class_attribute()`), `StatefulButton`, `with_confirmation()`,
+  `RoleCategory.button_style`, and a roles panel's `format_button_style()`
+  raise `ValueError` naming the style and where it was given; a link is
+  `LinkButton`. `StatefulButton`, `with_confirmation()`, `RoleCategory`,
+  and `format_button_style()` also refuse a style that is not a
+  `ButtonStyle`, which failed at send.
+- **A button with neither a label nor an emoji is refused before it reaches
+  Discord.** Discord rejects it with HTTP 400 ("label: This field is
+  required"), naming a position in the request rather than the button.
+  Every send, refresh, and navigation edit raises `ValueError` naming the
+  button, for V1 and V2 views and with `validate_placement = False`; an empty
+  label, or one of whitespace alone, counts as none. `button_row` and `tab_nav`
+  refuse such an entry when they build the row. Premium and link buttons are
+  left alone.
+- **Text of spaces alone counts as empty.** Discord refuses a text display, a
+  button label, and a select option label made only of spaces, as it refuses
+  empty ones. The placement check, `card()` and the other text builders, a
+  tab's name, a form option's label, and a roles panel's label now treat
+  text of spaces, tabs, or line breaks alone as empty and raise `ValueError`
+  naming the component. Wider spaces, such as a no-break space, are left for
+  Discord to judge.
+- **An emoji Discord refuses is refused where it is written.** Discord
+  answers HTTP 400 ("Invalid emoji") for a button or select option whose
+  emoji is empty, a plain word such as `"fire"`, or a custom emoji whose id
+  discord.py cannot read: `"<:fire:12345>"`, with an id under 13 digits, is
+  sent whole as a name. Every button the library builds, `StatefulSelect`
+  options (`Dropdown` included), `button_row`, `tab_nav`, `link_section`,
+  `LinkButton`, `Collapsible`, `with_loading_state()`, a roles panel's
+  `format_button_emoji()`, and the emoji class attributes raise `ValueError`
+  naming the component; the placement check refuses a raw discord.py button
+  or option, and `open_modal()` a raw select's option. A well-formed custom
+  emoji id is left for Discord to judge. `is_emoji()`, and with it the
+  `emoji()` validator, now answers `False` for a custom emoji token whose id
+  is under 13 digits.
+- **A select Discord refuses is refused before the send or edit.** Discord
+  answers HTTP 400 for a bound outside its ranges (`min_values` 0-25,
+  `max_values` 1-25), a string select with no options, and a select starting
+  with more defaults than its `max_values`: `default_values` on a user,
+  role, channel, or mentionable select, and options marked `default` on a
+  string select. Every send, refresh, and navigation edit now raises
+  `ValueError` naming the select, for V1 and V2 views and with
+  `validate_placement = False`, and a form's `multi_select` field with more
+  default values than its `max_values` raises when the form is built. A
+  `CheckboxGroup` or `FileUpload` with a `min_values` of 0 while `required`
+  is `True`, and a raw discord.py checkbox group, file upload, or string
+  select added to a `Modal` the same way, raise `ValueError`: Discord
+  refused the modal when it opened.
+- **A File component naming a web address is refused.** Discord refuses it
+  with HTTP 400 ("does not support arbitrary external urls"); the File
+  component shows only a file uploaded with the message. `file_attachment()`
+  raises `ValueError` naming any other URL, and a raw `discord.ui.File`
+  naming one is refused by the placement check before the send or edit.
+  Pass the `discord.File` itself, or show an image from a link with
+  `gallery()` or `image_section()`.
+- **Button and select text over Discord's caps is refused on a V1 view too**,
+  and on a V2 view with `validate_placement = False`: a button label over 80
+  characters, a select placeholder over 150, and option text over 100. Only
+  the V2 placement check knew these caps, so on every other view the text
+  reached Discord and was refused with HTTP 400 naming no component. A
+  button label set ahead of the send is checked where it is set: a
+  `*_button_label` class attribute past 80 characters (the paginator's, the
+  wizard's, `PaginatedRegion`'s, `refresh_button_label`) when the class is
+  defined or `set_class_attribute()` sets it, and a roles panel's
+  `format_button_label()` when its card is built, naming the role. A label a
+  control shows only after a click is checked when the control is built: a
+  toggle's other label, every `cycle_button()` label, a `Collapsible`'s
+  `expanded_label`, a `ToggleButton`'s toggled label (the default one too,
+  its label with a check mark), and `with_loading_state()`'s `loading_label`
+  and `with_confirmation()`'s `confirm_label` and `cancel_label`, checked when
+  the wrapper is applied. The send saw only the label on screen, so the click
+  that showed the long one was refused and the control stopped
+  answering.
+- **`PaginatedRegion`, `Collapsible`, and `ToggleGroup` refuse a `key` too
+  long for their ids** at construction, naming the id and how short the key
+  must be (a `ToggleGroup` id also carries the option's label). A V1 view sent
+  the long id and Discord refused it with HTTP 400 naming no component; a V2
+  view was refused at send, naming the id rather than the key.
+- **A `Collapsible` whose `reveal` returns a tuple, a generator, or `None`
+  renders it.** Only a list was unpacked, so a tuple reached the host as one
+  entry and `add_item()` or `card()` raised "expected Item not tuple", naming
+  neither `reveal` nor `Collapsible`. Any iterable of components is unpacked
+  now, `None` reveals nothing, text shows as a `TextDisplay`, and anything
+  else, a dict included, raises `TypeError` naming `Collapsible.reveal()`.
+- **A `Collapsible` or `PaginatedRegion` built inside `build_ui()` opens and
+  pages.** Built anew on every redraw (in `build_ui()`, `on_load()`, or a tab or
+  step builder), it came back closed or on page one each time, so a click
+  changed only the one it replaced and the panel never moved, with nothing
+  logged above DEBUG. One made during a render now takes the open state or page
+  of the one the view last showed under the same `key` in the same tab or step,
+  and a click hands its change to the one the redraw makes. A collapsible given
+  `expanded=` takes the view's value, as before. So does each one a build makes
+  after setting the state itself with `expand()`, `collapse()`, or
+  `set_page()`: it starts as built, so a picker the build opens only while its
+  own flag is set still closes. When the build sets the state back over a
+  click (a given `expanded=`, `collapse()`, or `set_page()`), one WARNING per
+  view class and key names the fix.
+- **A `Collapsible` or `PaginatedRegion` in a pattern's own hook opens and
+  pages.** Placed through `build_extra_items()` (paginator, tabs, wizard), a
+  leaderboard's `build_header()` or `build_footer()`, or a V2
+  paginator page, it answered its click and the panel never changed, even
+  built once: the patterns kept what those hooks drew. Its click now runs
+  `build_extra_items()` again, rebuilds a leaderboard's pages (fetching the
+  entries, as `reload(force=True)` does), or composes the page again. A view
+  whose render leaves the clicked controls on screen logs one WARNING per view
+  class and key naming the fix.
+- **`progress_bar()` and `render_progress()` refuse what they cannot draw.**
+  A NaN value or maximum drew a full bar at 100%; it raises `ValueError`. A
+  `width` that is not an int, or a `filled` or `empty` glyph that is not a
+  str, failed with Python's own message naming neither parameter, and two int
+  glyphs drew the bar as a number; each raises `TypeError`.
+- **`button_row`, `tab_nav`, and `key_value` keep every pair.** The pairs
+  were folded into a dict, so two sharing a label made one button, tab, or
+  line, and the first was dropped unseen.
+- **A `choice_row` dropdown takes `custom_id=None`**, as its button form
+  does. It raised discord.py's `TypeError` (`expected custom_id to be str`).
+  It refuses a `custom_id` over 100 characters where it is given, as the
+  button form does; a persistent view refused one only at send, naming the id
+  and not the builder.
+- **A `choice_row` dropdown whose options share a value gives that value
+  once.** `on_select` received it once per option picked, and a single-select
+  marked every option carrying the selected value as chosen, sending a select
+  that holds one pick with several defaults; it now marks the first.
+- **A `choice_row` dropdown pick naming an option the control no longer has
+  runs nothing and is answered with the view's current render.** A persistent
+  view keeps a dropdown's id when its options change, and the option values
+  were positions, so a pick on a copy of the message drawn before the change
+  reported whichever option now sat there, or raised `IndexError` from the
+  builder's callback once the list had shrunk past it. A multi-select pick
+  that names one such option is dropped whole, and the store records no
+  `COMPONENT_INTERACTION` for it. Options with a `key` (see Added) are found
+  by it wherever they moved.
+- **A `choice_row(multi=True)` toggle sent while another is being handled
+  keeps the other's result.** The toggle ran on the button of the render the
+  other replaced, so the selection it handed `on_select` lacked the other
+  toggle and took it back off the screen.
+- **`choice_row(multi=True)` buttons, a `choice_row` dropdown, and V1
+  `PaginationControls` rebuilt on each render keep their ids across renders.**
+  Each id was derived from an object rebuilt with every render, or from the
+  selection its render showed, so outside a persistent view a render gave
+  those controls new ids, and a toggle, pick, or page step made from the
+  screen that render replaced was dropped as a click on a control the view no
+  longer had.
+- **`ToggleButton`, `toggle_button()`, and `cycle_button()` show their new
+  label without a `refresh()`.** Each changes its own label and style on a
+  click, but the click was acknowledged bare unless the callback redrew, so
+  the person kept seeing the old label, and a `ToggleButton` with no callback
+  never showed its flip. A click the callback leaves unanswered is now
+  answered with the view's current render, as a select pick is, at the same
+  one request, and a reply through `respond()` goes out after it. A click the
+  library acknowledged first, with `ack_first` or a callback slower than
+  `auto_defer_delay`, is redrawn with an edit of the message, inside a
+  `refresh_cooldown_ms` window as well, and after a callback that raises
+  unless the raise cut a rebuild short.
+- **`choices()` checks each pick of a list.** A `CheckboxGroup` or
+  `multi_select` value is a list, never one of the allowed values, so
+  `choices()` refused every pick.
+- **`min_length` and `max_length` count a list's picks**, with "Pick at least
+  2" and "Pick at most 1" as their messages. They counted the characters of
+  the list's text, so one pick passed `min_length(2)` and two failed
+  `max_length(1)` as "Must be at most 1 characters".
+- **`validate_field()` checks its validators** as an input does when it is
+  declared, naming the field. A validator passed bare raised "'function'
+  object is not iterable", and one taking the wrong arguments raised from
+  inside the call.
+- **A view's `theme=` that is not a `Theme` is refused when the view is
+  built**, naming the fix. `theme="dark"` built and then failed the first send
+  with an `AttributeError` on `get_style`.
+- **A view switching between two themes of one name repaints.** Its selector
+  carried the theme's name alone, so a `get_theme()` building
+  `Theme("custom", ...)` from a person's colours never repainted a view with a
+  `state_selector`. It carries the styles too.
+- **`apply_to_embed()` prefixes the header emoji once.** An embed themed on
+  every render gained another emoji each time.
+- **A `get_theme()` override may read what the subclass sets after
+  `super().__init__()`.** A `PaginatedLayoutView` with pages, a
+  `FormLayoutView`, and a `MenuLayoutView` draw in their constructor, and
+  called `get_theme()` there, so such an override raised `AttributeError` from
+  the constructor. That draw now runs in the class's theme, or in none for a
+  class that overrides `get_theme()`, and its cards take the theme at the send.
+  `get_current_theme()` called during that draw returns `None` for such a
+  class.
+- **A `RoleCategory` `color` of the wrong type is refused when the category
+  is built**, naming the category. It was refused at the panel's first
+  render, naming `card`. An int becomes a `discord.Colour`, as it does on
+  `card()`.
+- **A role category named with no ASCII letter or digit works.** Its slug
+  was empty (Cyrillic, CJK, or an emoji alone), so its buttons' ids never
+  matched a click, so no click on them did anything, and two such categories were
+  refused as sharing one slug. Such a name now takes a slug made from a
+  digest of itself, the same in every process; every other name keeps its
+  slug, so posted panels keep their buttons.
+- **A member's quick clicks on two roles of one category leave the roles the
+  category allows.** Each click applied the category's rules to the roles the
+  member had when it was sent, so Red then Blue in an exclusive category left
+  both, each reply claiming a clean switch, and removing two roles of a
+  required category at once left none. A member's clicks in one category now
+  take turns, and a click that waited reads the member's roles from Discord
+  first.
+- **An exclusive swap adds the new role before removing the old one.** When
+  Discord refused the new role (one above the bot's), the member was left
+  with no role in the category, required or not.
+- **A click on a roles panel subclass runs the subclass's replies and
+  hooks.** Categories are filed under the class that declares them, so a
+  subclass that changed `assigned_message` or an `on_role_*` hook had its
+  panel's clicks answered by the parent. A click now uses the class of the
+  live panel on the clicked message, and the declaring class when no panel is
+  live there.
+- **A role button whose label is empty or `None` shows its emoji alone.** It
+  showed the category's slug.
+- **A `RoleCategory` that lists one role under two labels is refused when it
+  is built**, naming both labels. It was refused when the panel was sent, as
+  a duplicate custom_id, with advice about `key=` that means something else
+  on a category.
+- **A roles panel too big for one message names the category that does not
+  fit**, with the counts and the fixes that apply to a role panel. The
+  message came from discord.py's 40-component check and named a Container
+  the panel's code never built.
+- **The inspector's view and session selects act on the one picked.** Their
+  option values were positions in the list, which re-renders as views open
+  and close, so a pick made as the list changed selected whichever view or
+  session had moved into that place, and Exit Selected closed it.
+- **`/cascadeui scoped` counts `user_guild` buckets as `user_guild`.** It
+  looked for a key shape the library never builds, so every one was counted
+  under `other`. `InspectorView(scope_guild_id=)` also takes a guild for its
+  id, where it showed empty Views and Sessions tabs. A slot keyed by
+  something other than text, such as guild id ints, is counted under
+  `other`, where the command raised.
+- **The inspector opens, and `/cascadeui flush` reports its size, when a slot
+  is keyed by a tuple.** Both measured the state with `json.dumps`, which
+  refuses a tuple key, so the inspector's Overview tab raised and the flush
+  command answered with an error after its write had landed.
+- **The inspector's Exit All closes only the views its Views tab lists.** On
+  an inspector scoped to one server it closed every live view the bot had,
+  in every server and other people's inspectors with them, while its label
+  counted only that server's views. `/cascadeui exitall` was already scoped.
+- **`/cascadeui subscribers` says what each filter hears.** A view whose
+  `subscribed_actions` is empty, the default, hears only its own undo, and
+  the command listed it as hearing all actions; it now says "its own undo
+  only", and "all actions" for `None`. A filter that lists actions is shown
+  by their names, sorted and cut to a line, where it printed only how many,
+  which could not say whether a view hears a given action.
+- **Smaller `/cascadeui` output fixes.** `/cascadeui middleware` names a
+  function middleware, where it printed `function`. The inspector's History
+  tab and `/cascadeui history` print `-` for an action with no source, not
+  `None`. A guild-scoped inspector titles its View Registry card "(all
+  guilds)", since its counts were never scoped. The Config tab's Persistence
+  card names the Registry and Application namespaces, where it printed the
+  table each one saves to. The inspector shows session ids, class names,
+  action types, and slot and key names as written: a session id from a view
+  defined in the bot's run script (`__main__.Panel:user_1:...`) showed as an
+  underlined "main". The History tab leaves out the two actions that opened
+  the inspector, which topped its list every time it opened. The History,
+  Sessions, and Performance tabs show times as Discord timestamps, which
+  each person reads in their own time zone; they showed the UTC clock time
+  with no zone named. The Export Report keeps UTC and its tables say so.
+- **`with_retry` raises as soon as the last attempt fails.** It waited out a
+  full backoff after the last failure before raising. The wait stays capped
+  at `max_backoff` however many retries there are, where the wait before
+  retry 1024 raised `OverflowError`.
+- **`with_retry` and `with_error_boundary` take a `functools.partial` or a
+  callable object.** `with_retry` read the function's `__name__` for its log
+  line, so when such a function failed the caller got `AttributeError`
+  instead of the function's own error, and `with_error_boundary` raised
+  `AttributeError` when applied.
+- **`with_error_boundary` logs a failure's traceback once.** It logged it at
+  ERROR and again at DEBUG.
+- **A background task that raises is logged with its traceback.** The task
+  manager logged the error's message alone, and because it retrieves the
+  error, asyncio's own "Task exception was never retrieved" line, which
+  carries the traceback, never appeared. That includes every task a view
+  starts with `create_task()`.
+- **`cascadeui.testing.stub_interaction()` carries every attribute the
+  library reads off an interaction.** A view could not be built with it (`no
+  attribute 'guild'`), and a modal callback that refreshed its view failed on
+  `type`. It now carries `guild` (`None` offline, with `guild_id` holding the
+  id), `type`, `message`, `data`, and the response and original-response
+  edits, recorded in `edits`. Its `response.defer()` records the type discord.py records: a message update
+  for a component or modal interaction (a channel message when called with
+  `thinking=True`), where it recorded a channel message for every defer. Its
+  `response.edit_message()` sends nothing for any other interaction type, as
+  discord.py's does. A reply with no text (an embed alone) is recorded in
+  `replies` as `""`, where it was `None` and broke `"text" in reply` over the
+  list.
+- **The test stub refuses a call discord.py refuses before sending.** Its
+  response and followup took any keyword or positional, so a test passed over
+  a misspelled keyword, `delete_after` on a followup, `embed` beside `embeds`,
+  or more than ten embeds, each of which raises in production and leaves the
+  reply unsent. Each call is now checked against the discord.py method it
+  stands for, so a test that passed over one fails, as the call does. Its
+  `send_modal()` recorded anything it was given; it builds the modal's
+  payload as discord.py does, after the answered check, so a value that is
+  not a modal raises `AttributeError`.
+- **`cascadeui.testing.stub_client()` logs nothing when built.** It was built
+  without the guilds intent, and discord.py warns "Guilds intent seems to be
+  disabled" for every such client, so a suite counting WARNING records
+  counted each test client. It connects to nothing, so the intent changes
+  nothing else.
+- **The components reference has an entry for `file_attachment()`**, and
+  gives `divider()` and `gap()` their `large=None` default, which follows the
+  theme's spacing (it gave both `large=False` and small spacing).
 
 ---
 

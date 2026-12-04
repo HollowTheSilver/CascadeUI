@@ -373,8 +373,8 @@ class TestUndoMiddleware:
         assert "UNDO" in notified
 
     async def test_cross_view_undo_notification_from_a_batch(self):
-        """An UNDO dispatched inside a batch skipped view B's filter bypass,
-        so B kept showing the undone value."""
+        """An UNDO dispatched inside a batch did not reach view B, which hears
+        the action it took back, so B kept showing the undone value."""
         store = get_store()
         undo_mw = UndoMiddleware()
         store._add_middleware(undo_mw)
@@ -803,12 +803,91 @@ class TestUndoDepthProperties:
         assert view.redo_depth == 0
 
 
+class TestUndoSetupMistakes:
+    """Setups that could never undo anything, refused at the call."""
+
+    @pytest.mark.parametrize("method", ["undo", "redo"])
+    async def test_undo_or_redo_without_the_middleware_raises(self, method):
+        """Nothing was recorded and the call did nothing, with no log line."""
+        from helpers import RenderableLayoutView
+
+        class Panel(RenderableLayoutView):
+            enable_undo = True
+
+        view = Panel(interaction=_make_interaction())
+        await view.send()
+        with pytest.raises(RuntimeError, match=rf"Panel\.{method}\(\) needs UndoMiddleware"):
+            await getattr(view, method)()
+
+    async def test_an_undo_limit_of_none_keeps_every_step(self, caplog):
+        """Each change logged "Undo could not record" and the history stayed
+        empty, since the stack was trimmed against None."""
+        from helpers import RenderableLayoutView
+
+        from cascadeui.setup import setup_middleware
+
+        await setup_middleware(UndoMiddleware())
+        store = get_store()
+
+        async def count(action, state):
+            return {**state, "application": {**state["application"], "n": action["payload"]}}
+
+        store._register_reducer("COUNT", count)
+
+        class Panel(RenderableLayoutView):
+            enable_undo = True
+            undo_limit = None
+
+        view = Panel(interaction=_make_interaction())
+        await view.send()
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            for n in range(25):
+                await view.dispatch("COUNT", n)
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+        assert view.undo_depth == 25
+        while view.undo_depth:
+            await view.undo()
+        assert "n" not in store.state["application"]
+
+
+class TestTheBatchMergeIsPrivate:
+    """finalize_batch() was public, and only a batch's exit called it."""
+
+    def test_the_old_name_is_gone(self):
+        assert not hasattr(UndoMiddleware, "finalize_batch")
+
+    def test_a_subclass_defining_the_old_name_is_refused(self):
+        with pytest.raises(
+            TypeError, match=r"(?s)_Legacy defines finalize_batch\(\).*Fix: remove the override"
+        ):
+
+            class _Legacy(UndoMiddleware):
+                def finalize_batch(self, records):
+                    pass
+
+    def test_a_mixin_defining_the_old_name_is_named(self):
+        class _Merge:
+            def finalize_batch(self, records):
+                pass
+
+        with pytest.raises(TypeError, match=r"_Merge defines finalize_batch\(\)"):
+
+            class _Undo(_Merge, UndoMiddleware):
+                pass
+
+    def test_a_subclass_without_the_old_name_builds(self):
+        class _Fine(UndoMiddleware):
+            pass
+
+        assert _Fine()._store is None
+
+
 class TestBatchUndoIntegration:
     """Batched dispatches produce a single undo entry per participating view.
 
     ``UndoMiddleware.__call__`` captures a diff per action while a batch is
     open but pushes nothing; ``BatchContext.__aexit__`` delegates to
-    ``UndoMiddleware.finalize_batch``, which merges those records
+    ``UndoMiddleware._finalize_batch``, which merges those records
     first-write-wins so exactly one snapshot lands on each participating
     view's stack when the outermost batch commits.
     """
@@ -827,10 +906,12 @@ class TestBatchUndoIntegration:
             },
         )
 
-    async def test_a_batch_whose_undo_merge_raises_is_still_announced(self, caplog):
+    async def test_a_session_value_the_batch_left_alone_is_never_compared(self, caplog):
         """A value whose == refuses bool() (a numpy array) in shared_data made
         the batch's undo merge raise: the batch was never announced, and the
-        error escaped `async with batch` into the caller."""
+        error escaped `async with batch` into the caller. Then the whole
+        shared_data was compared, so the step failed to record although the
+        batch never touched that value."""
 
         class _Ambiguous:
             def __bool__(self):
@@ -871,7 +952,12 @@ class TestBatchUndoIntegration:
 
         assert store.state["sessions"]["arr_s"]["shared_data"]["turn"] == 2
         assert told[-1] == "BATCH_COMPLETE"
-        assert "Undo could not record a batch for view arr_v" in caplog.text
+        assert "Undo could not record" not in caplog.text
+        grid = store.state["sessions"]["arr_s"]["shared_data"]["grid"]
+        await store.dispatch("UNDO", {"view_id": "arr_v", "session_id": "arr_s"})
+        shared = store.state["sessions"]["arr_s"]["shared_data"]
+        assert shared["turn"] == 1
+        assert shared["grid"] is grid
 
     async def test_a_batch_whose_merge_cannot_compare_a_slot_is_still_announced(self, caplog):
         """The merge compares a slot's value from before the batch with its
@@ -1211,8 +1297,9 @@ class TestBatchUndoIntegration:
         assert len(store.state["views"]["bv_6a"]["undo_stack"]) == 1
         assert len(store.state["views"]["bv_6b"]["undo_stack"]) == 1
 
-    async def test_cross_session_shared_data_deepcopy(self):
-        """Views in different sessions get independent shared_data snapshots."""
+    async def test_each_view_in_a_batch_restores_only_its_own_session(self):
+        """One batch wrote two sessions; each view's step puts back its own
+        session's keys, from a copy the live data cannot change."""
         store = get_store()
         _undo_mw = UndoMiddleware()
         store._add_middleware(_undo_mw)
@@ -1220,32 +1307,29 @@ class TestBatchUndoIntegration:
 
         await self._register_view(store, "bv_7a", "sess_A", user_id=71)
         await self._register_view(store, "bv_7b", "sess_B", user_id=72)
-
-        # Seed distinct shared_data per session.
-        store.state["sessions"]["sess_A"]["shared_data"] = {"name": "alpha"}
-        store.state["sessions"]["sess_B"]["shared_data"] = {"name": "beta"}
-
-        async def touch(action, state):
-            new = copy.deepcopy(state)
-            new["application"]["touched"] = state["application"].get("touched", 0) + 1
-            return new
-
-        store._register_reducer("TOUCH", touch)
+        store.state["sessions"]["sess_A"]["shared_data"] = {"name": {"first": "alpha"}}
+        store.state["sessions"]["sess_B"]["shared_data"] = {"name": {"first": "beta"}}
 
         async with store.batch():
-            await store.dispatch("TOUCH", {}, source_id="bv_7a")
-            await store.dispatch("TOUCH", {}, source_id="bv_7b")
+            await store.dispatch(
+                "SESSION_UPDATED",
+                {"session_id": "sess_A", "shared_data": {"name": {"first": "alpha2"}}},
+                source_id="bv_7a",
+            )
+            await store.dispatch(
+                "SESSION_UPDATED",
+                {"session_id": "sess_B", "shared_data": {"name": {"first": "beta2"}}},
+                source_id="bv_7b",
+            )
 
-        snap_a = store.state["views"]["bv_7a"]["undo_stack"][0]
-        snap_b = store.state["views"]["bv_7b"]["undo_stack"][0]
-
-        assert snap_a["shared_data"] == {"name": "alpha"}
-        assert snap_b["shared_data"] == {"name": "beta"}
-
-        # Deepcopy guarantee: mutating the live session's shared_data after
-        # the batch must not alter the captured snapshot.
-        store.state["sessions"]["sess_A"]["shared_data"]["name"] = "MUTATED"
-        assert snap_a["shared_data"]["name"] == "alpha"
+        # The live data changes in place; the step holds a copy of its own.
+        store.state["sessions"]["sess_A"]["shared_data"]["name"]["first"] = "MUTATED"
+        await store.dispatch("UNDO", {"view_id": "bv_7a", "session_id": "sess_A"})
+        assert store.state["sessions"]["sess_A"]["shared_data"] == {"name": {"first": "alpha"}}
+        assert store.state["sessions"]["sess_B"]["shared_data"] == {"name": {"first": "beta2"}}
+        await store.dispatch("UNDO", {"view_id": "bv_7b", "session_id": "sess_B"})
+        assert store.state["sessions"]["sess_B"]["shared_data"] == {"name": {"first": "beta"}}
+        assert store.state["sessions"]["sess_A"]["shared_data"] == {"name": {"first": "alpha"}}
 
 
 class TestUndoSlotIsolation:
@@ -1990,6 +2074,196 @@ class TestUndoIsPerKeyInsideDictSlots:
         assert store.state["application"]["board"] == {"a": 7, "b": 1}
 
 
+class TestUndoPutsBackOnlyTheSessionKeysItChanged:
+    """An undo put the session's whole shared data back as its step found it,
+    so a key another view, a pushed screen, or code with no view behind it
+    wrote after the step was erased."""
+
+    @staticmethod
+    async def _set_up():
+        from cascadeui.setup import setup_middleware
+
+        await setup_middleware(UndoMiddleware())
+        store = get_store()
+
+        async def set_color(action, state):
+            app = state.get("application", {})
+            prefs = {**app.get("prefs", {}), "color": action["payload"]}
+            return {**state, "application": {**app, "prefs": prefs}}
+
+        async def unchanged(action, state):
+            # A decorated reducer hands back a copy even when it changes
+            # nothing, so the action commits with nothing to record.
+            return copy.deepcopy(state)
+
+        store._register_reducer("SET_COLOR", set_color)
+        store._register_reducer("UNCHANGED", unchanged)
+        return store
+
+    @staticmethod
+    def _color(store):
+        return store.state.get("application", {}).get("prefs", {}).get("color")
+
+    @staticmethod
+    async def _sent(cls, user_id=100):
+        view = cls(interaction=_make_interaction(user_id=user_id, guild_id=200))
+        await view.send()
+        return view
+
+    @staticmethod
+    def _kept():
+        from helpers import RenderableLayoutView
+
+        class Kept(RenderableLayoutView):
+            enable_undo = True
+            session_continuity = True
+
+        return Kept
+
+    async def test_a_key_another_view_in_the_session_wrote_survives_the_undo(self):
+        store = await self._set_up()
+        kept = self._kept()
+        a, b = await self._sent(kept), await self._sent(kept)
+        assert a.session_id == b.session_id
+
+        await a.dispatch("SET_COLOR", "red")
+        await b.update_session(theme="dark")
+        await a.undo()
+        assert self._color(store) is None
+        assert dict(a.shared_data) == {"theme": "dark"}
+        await a.redo()
+        assert self._color(store) == "red"
+        assert dict(a.shared_data) == {"theme": "dark"}
+
+    async def test_an_undo_sent_without_its_session_leaves_a_redo_that_works(self, caplog):
+        """The store's UNDO with no session_id skips the step's session part,
+        and the redo entry still held that part, inverted from a state without
+        the session's data, so every Redo raised KeyError in the reducer."""
+        store = await self._set_up()
+        view = await self._sent(self._kept())
+        await view.update_session(theme="dark")
+
+        await store.dispatch("UNDO", {"view_id": view.id})
+        assert dict(view.shared_data) == {"theme": "dark"}
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await view.redo()
+
+        assert dict(view.shared_data) == {"theme": "dark"}
+        entry = store.state["views"][view.id]
+        assert (len(entry["undo_stack"]), len(entry["redo_stack"])) == (1, 0)
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+
+    async def test_undoing_a_session_key_leaves_the_others(self):
+        await self._set_up()
+        kept = self._kept()
+        a, b = await self._sent(kept), await self._sent(kept)
+
+        await a.update_session(lang="fr")
+        await b.update_session(theme="dark")
+        await a.undo()
+        assert dict(a.shared_data) == {"theme": "dark"}
+        await a.redo()
+        assert dict(a.shared_data) == {"lang": "fr", "theme": "dark"}
+
+    async def test_a_key_a_pushed_screen_wrote_survives_the_undo_after_the_pop(self):
+        from helpers import RenderableLayoutView
+
+        store = await self._set_up()
+
+        class Hub(RenderableLayoutView):
+            enable_undo = True
+
+        class Child(RenderableLayoutView):
+            enable_undo = False
+
+        hub = await self._sent(Hub)
+        await hub.dispatch("SET_COLOR", "red")
+        child = await hub.push(Child, interaction=_make_interaction(user_id=100, guild_id=200))
+        await child.update_session(theme="dark")
+        back = await child.pop(_make_interaction(user_id=100, guild_id=200))
+        assert back.undo_depth == 1
+
+        await back.undo()
+        assert self._color(store) is None
+        assert dict(back.shared_data) == {"theme": "dark"}
+
+    async def test_a_key_written_with_no_view_behind_it_survives_the_undo(self):
+        from helpers import RenderableLayoutView
+
+        store = await self._set_up()
+
+        class Panel(RenderableLayoutView):
+            enable_undo = True
+
+        view = await self._sent(Panel)
+        await view.dispatch("SET_COLOR", "red")
+        await store.dispatch(
+            "SESSION_UPDATED", {"session_id": view.session_id, "shared_data": {"seen": True}}
+        )
+        await view.undo()
+        assert self._color(store) is None
+        assert dict(view.shared_data) == {"seen": True}
+
+    async def test_a_batch_that_added_a_session_key_takes_only_that_key_back(self):
+        from helpers import RenderableLayoutView
+
+        store = await self._set_up()
+
+        class Panel(RenderableLayoutView):
+            enable_undo = True
+
+        view = await self._sent(Panel)
+        await view.update_session(kept=1)
+        async with view.batch():
+            await view.update_session(added=2)
+            await view.dispatch("SET_COLOR", "red")
+        assert dict(view.shared_data) == {"kept": 1, "added": 2}
+
+        await view.undo()
+        assert self._color(store) is None
+        assert dict(view.shared_data) == {"kept": 1}
+
+    async def test_a_view_that_changed_nothing_in_a_batch_gets_no_step_from_another_session(self):
+        from helpers import RenderableLayoutView
+
+        store = await self._set_up()
+
+        class Panel(RenderableLayoutView):
+            enable_undo = True
+
+        a, b = await self._sent(Panel, user_id=100), await self._sent(Panel, user_id=101)
+        assert a.session_id != b.session_id
+        async with store.batch():
+            await a.dispatch("UNCHANGED")
+            await b.update_session(theme="dark")
+        assert (a.undo_depth, b.undo_depth) == (0, 1)
+
+    async def test_an_action_that_created_its_session_still_undoes_its_slots(self):
+        """A step that recorded the new session's data could not be undone at
+        all: the reducer raised, so the slot change stayed as well."""
+        store = get_store()
+        undo = UndoMiddleware()
+        store._add_middleware(undo)
+        await undo.initialize(store)
+        store._undo_enabled_views["v"] = 20
+        await store.dispatch("VIEW_CREATED", {"view_id": "v", "session_id": "s"})
+
+        async def opens_its_session(action, state):
+            session = {"id": "s", "members": ["v"], "shared_data": {"x": 1}}
+            application = {**state["application"], "n": 1}
+            return {
+                **state,
+                "sessions": {**state["sessions"], "s": session},
+                "application": application,
+            }
+
+        store._register_reducer("OPEN", opens_its_session)
+        await store.dispatch("OPEN", {}, source_id="v")
+        await store.dispatch("UNDO", {"view_id": "v", "session_id": "s"})
+        assert "n" not in store.state["application"]
+        assert store.state["sessions"]["s"]["shared_data"] == {"x": 1}
+
+
 class TestMissingSentinelDeepCopy:
     """``_MISSING`` must survive the reducer copy without losing identity.
 
@@ -2025,10 +2299,7 @@ class TestMissingSentinelDeepCopy:
     def test_deepcopy_inside_nested_dict_preserves_identity(self):
         from cascadeui.state.middleware.undo import _MISSING
 
-        snapshot = {
-            "application_slots": {"scoped": _MISSING, "settings": {"k": 1}},
-            "shared_data": {"x": "y"},
-        }
+        snapshot = {"application_slots": {"scoped": _MISSING, "settings": {"k": 1}}}
         copied = copy.deepcopy(snapshot)
         assert copied["application_slots"]["scoped"] is _MISSING
         assert copied["application_slots"]["settings"] == {"k": 1}
@@ -2209,9 +2480,9 @@ class TestUndoSkipsSnapshotsThatRestoreNothing:
     no application slot (a selection change, a view-local toggle, a
     re-render) cleared its own history without ever touching it.
 
-    The guard reads whether ``shared_data`` *changed*, not whether it holds
-    anything. Those come apart on the case that matters: an action creating a
-    session's first shared_data records a pre-value of ``{}``, which is falsy
+    The rule reads whether the step changed anything, not whether the values
+    it holds are truthy. Those come apart on the case that matters: an action
+    giving a session its first shared data starts from ``{}``, which is falsy
     and is exactly what an UNDO has to put back.
     """
 
@@ -2262,9 +2533,9 @@ class TestUndoSkipsSnapshotsThatRestoreNothing:
             "SESSION_UPDATED", {"session_id": "s", "shared_data": {"x": 1}}, source_id="v1"
         )
 
-        stack = self._stack(store)
-        assert len(stack) == 1, "an empty pre-value is the restore target, not an absent one"
-        assert stack[0]["shared_data"] == {}
+        assert len(self._stack(store)) == 1, "an empty pre-value is the restore target"
+        await store.dispatch("UNDO", {"view_id": "v1", "session_id": "s"})
+        assert store.state["sessions"]["s"]["shared_data"] == {}
 
     async def test_a_normal_slot_write_is_unaffected(self):
         from cascadeui.utils import cascade_reducer
@@ -2696,8 +2967,9 @@ class TestUndoRecordsAtTheCommit:
         # its step.
         store = get_store()
         await self._setup(store)
-        session = store.state["sessions"]["s"]
-        store.state["sessions"]["s"] = {**session, "shared_data": {"lock": threading.Lock()}}
+        # The step copies the old value of the key it changes, and a lock
+        # cannot be copied.
+        store.state["application"]["slot"] = {"k": {"lock": threading.Lock()}}
         with caplog.at_level(logging.ERROR, logger="cascadeui"):
             await store.dispatch("SET", {"v": 1}, source_id="a")
         assert self._k(store) == 1
@@ -2858,7 +3130,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await view.dispatch("SET_PREF", {"k": "b", "v": 3})
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         undoing = asyncio.create_task(view.undo())
         for _ in range(10):
             await asyncio.sleep(0)
@@ -2945,7 +3217,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await finish.wait()
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         pushing = asyncio.create_task(hub.push(Detail, interaction=_make_interaction()))
         for _ in range(50):
             if hub._successor is not None:
@@ -3028,7 +3300,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await view.dispatch("SET_PREF", {"k": "b", "v": 90})
 
         batch_task = asyncio.create_task(batched())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         await view.dispatch("SET_PREF", {"k": "c", "v": 29})
         finish.set()
         await asyncio.wait_for(batch_task, 5)
@@ -3067,7 +3339,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await finish.wait()
 
         batch_task = asyncio.create_task(batched())
-        await pushed.wait()
+        await asyncio.wait_for(pushed.wait(), 5)
         undoing = asyncio.create_task(held["detail"].undo())
         for _ in range(10):
             await asyncio.sleep(0)
@@ -3103,7 +3375,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
         await view.send()
         await view.dispatch("SET_PREF", {"k": "a", "v": 73})
         undoing = asyncio.create_task(view.undo())
-        await held.wait()
+        await asyncio.wait_for(held.wait(), 5)
         wrote, finish = asyncio.Event(), asyncio.Event()
 
         async def batched():
@@ -3113,7 +3385,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await finish.wait()
 
         batch_task = asyncio.create_task(batched())
-        await wrote.wait()
+        await asyncio.wait_for(wrote.wait(), 5)
         release.set()
         for _ in range(10):
             await asyncio.sleep(0)
@@ -3165,7 +3437,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await view.dispatch("SET_PREF", {"k": "c", "v": 3})
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         caplog.set_level(logging.WARNING, logger="cascadeui")
         payload = {"view_id": view.id, "session_id": view.session_id}
         await asyncio.wait_for(store.dispatch("UNDO", payload, source_id=view.id), 5)
@@ -3212,6 +3484,45 @@ class TestUndoAcrossAPushOrABatchInFlight:
 
         assert detail.shared_data == {"theme": "dark"}
 
+    async def test_a_held_session_change_that_follows_the_panel_is_undone(self):
+        """The source's row was gone when its session change was recorded, so
+        the step named no session and the undo left the change in place."""
+        from helpers import RenderableLayoutView
+
+        from cascadeui.setup import setup_middleware
+
+        release = asyncio.Event()
+
+        async def slow(action, state, next_fn):
+            if action["type"] == "SESSION_UPDATED" and action["payload"]["shared_data"] == {
+                "theme": "light"
+            }:
+                await release.wait()
+            return await next_fn(action, state)
+
+        await setup_middleware(slow)
+        await self._set_up()
+
+        class Hub(RenderableLayoutView):
+            enable_undo = True
+
+        class Detail(RenderableLayoutView):
+            enable_undo = True
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        await hub.update_session(theme="dark")
+        changing = asyncio.create_task(hub.update_session(theme="light"))
+        await asyncio.sleep(0)
+        detail = await hub.push(Detail, interaction=_make_interaction())
+        release.set()
+        await asyncio.wait_for(changing, 5)
+        assert detail.shared_data == {"theme": "light"}
+
+        await detail.undo()
+
+        assert detail.shared_data == {"theme": "dark"}
+
     async def test_two_interleaved_batches_undo_to_the_start(self):
         """A batch's step counted as if all its changes happened at its first
         stamp, so undoing everything ended on one of its own writes."""
@@ -3242,9 +3553,9 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await view.dispatch("SET_PREF", {"k": "z", "v": 1})
 
         one = asyncio.create_task(first())
-        await a_in.wait()
+        await asyncio.wait_for(a_in.wait(), 5)
         two = asyncio.create_task(second())
-        await b_in.wait()
+        await asyncio.wait_for(b_in.wait(), 5)
         a_go.set()
         await asyncio.wait_for(one, 5)
         b_go.set()
@@ -3292,7 +3603,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                     await view.dispatch("SET_PREF", {"k": "x", "v": 5})
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         await view.dispatch("SET_PREF", {"k": "x", "v": 2 if by_task else 9})
         finish.set()
         await asyncio.wait_for(batch_task, 5)
@@ -3326,7 +3637,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await finish.wait()
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         caplog.set_level(logging.WARNING, logger="cascadeui")
         await asyncio.wait_for(view.undo(), 5)
         finish.set()
@@ -3334,93 +3645,6 @@ class TestUndoAcrossAPushOrABatchInFlight:
 
         waits = [r for r in caplog.records if "for a batch holding its steps" in r.getMessage()]
         assert len(waits) == 1
-
-    async def test_a_change_during_a_continue_reaches_the_new_panel(self):
-        """The Continue carried the stacks and never brought them up to date,
-        so a change made while it ran had no undo step, and the new view kept
-        the old one alive."""
-        from unittest.mock import AsyncMock
-
-        from helpers import RenderableLayoutView
-
-        store = await self._set_up()
-
-        class Eph(RenderableLayoutView):
-            enable_undo = True
-            auto_refresh_ephemeral = True
-
-        old = Eph(interaction=_make_interaction())
-        await old.send(ephemeral=True)
-        await old.dispatch("SET_PREF", {"k": "a", "v": 1})
-        gate, deleting = asyncio.Event(), asyncio.Event()
-
-        async def slow_delete(*args, **kwargs):
-            deleting.set()
-            await gate.wait()
-
-        old._message.delete = AsyncMock(side_effect=slow_delete)
-        reopening = asyncio.create_task(old._reopen_ephemeral(_make_interaction()))
-        await asyncio.wait_for(deleting.wait(), 5)
-        await old.dispatch("SET_PREF", {"k": "b", "v": 2})
-        gate.set()
-        await asyncio.wait_for(reopening, 5)
-        new = old.current_view
-
-        assert new._undo_carried is None
-        steps = []
-        while new.undo_depth:
-            await new.undo()
-            steps.append(self._prefs(store))
-        assert steps == [{"a": 1}, None]
-
-    async def test_a_batch_ending_during_the_continue_keeps_its_step(self):
-        """The Continue linked the new panel only after the old view's exit, so
-        a batch that ended while that exit ran put its step on the old view,
-        and the exit removed it: the new panel had one step fewer."""
-        from helpers import RenderableLayoutView
-
-        store = await self._set_up()
-
-        class Eph(RenderableLayoutView):
-            enable_undo = True
-            auto_refresh_ephemeral = True
-
-        old = Eph(interaction=_make_interaction())
-        await old.send(ephemeral=True)
-        await old.dispatch("SET_PREF", {"k": "a", "v": 1})
-        gate = asyncio.Event()
-
-        async def release_in_the_exit(action, state, next_fn):
-            result = await next_fn(action, state)
-            payload = action.get("payload") or {}
-            if action["type"] == "VIEW_DESTROYED" and payload.get("view_id") == old.id:
-                gate.set()
-                for _ in range(30):
-                    await asyncio.sleep(0)
-            return result
-
-        async def batch_body():
-            async with old.batch():
-                await old.dispatch("SET_PREF", {"k": "b", "v": 2})
-                await gate.wait()
-
-        store._add_middleware(release_in_the_exit)
-        try:
-            batching = asyncio.create_task(batch_body())
-            for _ in range(5):
-                await asyncio.sleep(0)
-            await asyncio.wait_for(old._reopen_ephemeral(_make_interaction()), 5)
-            await asyncio.wait_for(batching, 5)
-            await store._flush_notifications()
-        finally:
-            store._middleware.remove(release_in_the_exit)
-
-        new = old.current_view
-        steps = []
-        while new.undo_depth:
-            await new.undo()
-            steps.append(self._prefs(store))
-        assert steps == [{"a": 1}, None], f"a step was lost: {steps}"
 
     async def test_a_change_from_the_view_just_pushed_from_keeps_its_step(self):
         """The view a push tore down was gone from the registry, so its
@@ -3483,7 +3707,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await view.dispatch("PUT_KEY", {"k": "y", "v": 2})
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         await view.dispatch("PUT", {"slot": "cfg", "value": {"x": 1}})
         finish.set()
         await asyncio.wait_for(batch_task, 5)
@@ -3521,7 +3745,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await finish.wait()
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         if via == "view":
             undoing = asyncio.create_task(hub.undo())
         else:
@@ -3536,6 +3760,51 @@ class TestUndoAcrossAPushOrABatchInFlight:
 
         assert self._prefs(store) == {"a": 1}
         assert (detail.undo_depth, detail.redo_depth) == (1, 1)
+
+    @pytest.mark.parametrize("via", ["view", "store"])
+    async def test_an_undo_that_follows_a_push_is_heard_by_the_new_screen(self, via):
+        """Heard by the view its payload named, which the push had closed, the
+        undo left the screen whose history it took back drawn as before."""
+        from helpers import RenderableLayoutView
+
+        store = await self._set_up()
+        renders = []
+
+        class Hub(RenderableLayoutView):
+            enable_undo = True
+
+        class Detail(RenderableLayoutView):
+            enable_undo = True
+
+            async def on_state_changed(self, state):
+                renders.append(self.undo_depth)
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        await hub.dispatch("SET_PREF", {"k": "a", "v": 1})
+        inside, finish = asyncio.Event(), asyncio.Event()
+
+        async def batched():
+            async with hub.batch():
+                await hub.dispatch("SET_PREF", {"k": "b", "v": 2})
+                inside.set()
+                await finish.wait()
+
+        batch_task = asyncio.create_task(batched())
+        await asyncio.wait_for(inside.wait(), 5)
+        if via == "view":
+            undoing = asyncio.create_task(hub.undo())
+        else:
+            payload = {"view_id": hub.id, "session_id": hub.session_id}
+            undoing = asyncio.create_task(store.dispatch("UNDO", payload, source_id=hub.id))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        await hub.push(Detail, interaction=_make_interaction())
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(batch_task, undoing), 5)
+        await store._flush_notifications()
+
+        assert renders == [1]
 
     async def test_a_redo_waiting_on_a_batch_follows_a_push_that_lands_meanwhile(self):
         """A batch that ends with its keys as it found them leaves the redo
@@ -3573,7 +3842,7 @@ class TestUndoAcrossAPushOrABatchInFlight:
                 await hub.dispatch("DEL_PREF", {"k": "b"})
 
         batch_task = asyncio.create_task(batched())
-        await inside.wait()
+        await asyncio.wait_for(inside.wait(), 5)
         redoing = asyncio.create_task(hub.redo())
         for _ in range(10):
             await asyncio.sleep(0)
@@ -3763,7 +4032,7 @@ class TestUndoToTheBottom:
                 exits.append("a")
 
         tasks = [asyncio.create_task(batch_b()), asyncio.create_task(batch_a())]
-        await b_last.wait()
+        await asyncio.wait_for(b_last.wait(), 5)
         holding = asyncio.create_task(store.dispatch("SLOW", {}))
         for _ in range(5):
             await asyncio.sleep(0)
@@ -3777,3 +4046,119 @@ class TestUndoToTheBottom:
         while view.undo_depth:
             await view.undo()
         assert (store.state.get("application", {}).get("prefs") or None) is None
+
+
+class TestWhoHearsAnUndo:
+    """Every subscriber heard every UNDO and REDO whatever its filter, so a view
+    with no state_selector rebuilt on each undo anywhere in the bot: 1,000
+    panels in other servers cost 1,000 builds for one undo."""
+
+    @staticmethod
+    async def _set_up():
+        store = get_store()
+        undo = UndoMiddleware()
+        store._add_middleware(undo)
+        await undo.initialize(store)
+
+        def writes(slot):
+            async def reducer(action, state):
+                application = {**state["application"], slot: {"n": action["payload"]["n"]}}
+                return {**state, "application": application}
+
+            return reducer
+
+        store._register_reducer("SET_COLOR", writes("color"))
+        store._register_reducer("SET_SIZE", writes("size"))
+        await store.dispatch("SESSION_CREATED", {"session_id": "s"})
+        await store.dispatch("VIEW_CREATED", {"view_id": "panel", "session_id": "s"})
+        store._undo_enabled_views["panel"] = 20
+        heard = {name: [] for name in ("panel", "colors", "sizes", "elsewhere")}
+
+        def recorder(name):
+            async def callback(state, action):
+                heard[name].append(action["type"])
+
+            return callback
+
+        # The panel and a view elsewhere name no action, as a view with no
+        # subscribed_actions does.
+        store._subscribe_view("panel", recorder("panel"), set(), None)
+        store._subscribe_view("elsewhere", recorder("elsewhere"), set(), None)
+        store.subscribe("colors", recorder("colors"), action_filter={"SET_COLOR"})
+        store.subscribe("sizes", recorder("sizes"), action_filter={"SET_SIZE"})
+        return store, heard
+
+    @staticmethod
+    async def _heard(store, heard, dispatching):
+        # Background subscribers of the actions before this one hear them late.
+        await store._flush_notifications()
+        for types in heard.values():
+            types.clear()
+        await dispatching
+        await store._flush_notifications()
+        return {name: list(types) for name, types in heard.items()}
+
+    _UNDO = {"view_id": "panel", "session_id": "s"}
+
+    async def test_an_undo_is_heard_by_its_view_and_by_those_who_heard_the_step(self):
+        store, heard = await self._set_up()
+        await store.dispatch("SET_COLOR", {"n": 1}, source_id="panel")
+
+        undone = await self._heard(store, heard, store.dispatch("UNDO", self._UNDO))
+        assert undone == {"panel": ["UNDO"], "colors": ["UNDO"], "sizes": [], "elsewhere": []}
+        redone = await self._heard(store, heard, store.dispatch("REDO", self._UNDO))
+        assert redone == {"panel": ["REDO"], "colors": ["REDO"], "sizes": [], "elsewhere": []}
+
+    async def test_an_undo_of_a_batch_is_heard_by_those_who_heard_any_of_its_actions(self):
+        store, heard = await self._set_up()
+        async with store.batch():
+            await store.dispatch("SET_COLOR", {"n": 1}, source_id="panel")
+            await store.dispatch("SET_SIZE", {"n": 2}, source_id="panel")
+
+        undone = await self._heard(store, heard, store.dispatch("UNDO", self._UNDO))
+        assert undone == {
+            "panel": ["UNDO"],
+            "colors": ["UNDO"],
+            "sizes": ["UNDO"],
+            "elsewhere": [],
+        }
+
+    async def test_an_undo_inside_a_batch_is_heard_the_same_way(self):
+        store, heard = await self._set_up()
+        await store.dispatch("SET_SIZE", {"n": 2}, source_id="panel")
+
+        async def batched():
+            async with store.batch():
+                await store.dispatch("UNDO", self._UNDO)
+
+        undone = await self._heard(store, heard, batched())
+        assert undone == {
+            "panel": ["BATCH_COMPLETE"],
+            "colors": [],
+            "sizes": ["BATCH_COMPLETE"],
+            "elsewhere": [],
+        }
+        assert "size" not in store.state["application"]
+
+    async def test_an_undo_with_nothing_to_take_back_is_heard_by_its_view_alone(self):
+        store, heard = await self._set_up()
+
+        undone = await self._heard(store, heard, store.dispatch("UNDO", self._UNDO))
+        assert undone == {"panel": ["UNDO"], "colors": [], "sizes": [], "elsewhere": []}
+
+    async def test_a_step_a_middleware_renamed_is_heard_under_its_new_type(self):
+        # The step recorded the dispatched type, so the undo of an action a
+        # middleware after UndoMiddleware renamed reached the old type's
+        # listeners and missed the new one's.
+        store, heard = await self._set_up()
+
+        async def rename(action, state, next_fn):
+            if action["type"] == "PAINT":
+                action = {**action, "type": "SET_COLOR"}
+            return await next_fn(action, state)
+
+        store._add_middleware(rename)
+        await store.dispatch("PAINT", {"n": 1}, source_id="panel")
+
+        undone = await self._heard(store, heard, store.dispatch("UNDO", self._UNDO))
+        assert undone == {"panel": ["UNDO"], "colors": ["UNDO"], "sizes": [], "elsewhere": []}

@@ -1,12 +1,15 @@
 # // ========================================( Modules )======================================== // #
 
 
+import functools
+import hashlib
+import inspect
 import io
 import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import discord
 from discord import app_commands
@@ -16,11 +19,14 @@ from discord.ui import ActionRow, TextDisplay
 
 from .components.base import StatefulButton, StatefulSelect
 from .components.patterns import action_section, alert, card, divider, gap, key_value
-from .exceptions import InstanceLimitError
+from .persistence.config import NAMESPACE_APPLICATION, NAMESPACE_REGISTRY
 from .state.computed import _SENTINEL as _SENTINEL_COMPUTED
 from .state.computed import ComputedValue, computed
 from .state.singleton import get_store
 from .state.store import StateStore
+from .utils.coercion import coerce_snowflake_id
+from .utils.guards import _OPTION_TEXT_MAX_CHARS
+from .utils.overrides import check_private_names
 from .views.patterns import TabLayoutView
 
 logger = logging.getLogger(__name__)
@@ -28,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 # Display cap shared by the list commands (``views``, ``sessions``).
 _LIST_DISPLAY_CAP = 15
+
+# The Config tab's name for each persistence namespace, which the manager keys by table.
+_NAMESPACE_LABELS = {NAMESPACE_REGISTRY: "Registry", NAMESPACE_APPLICATION: "Application"}
 
 
 # // ========================================( Store Internals )======================================== // #
@@ -64,6 +73,48 @@ async def _cleanup_ghost_view(store, view_id: str) -> None:
     await store._destroy_view(view_id)
 
 
+def _pick_value(target_id: str) -> str:
+    """A select option value naming ``target_id`` within Discord's 100-character cap.
+
+    A digest of the id, never a position: the inspector re-renders as views
+    come and go under fixed select ids, so a pick made on an earlier render
+    reaches the current one and must still name what it named there.
+    """
+    return hashlib.blake2b(target_id.encode(), digest_size=8).hexdigest()
+
+
+def _scope_kind(key: Any) -> str:
+    """The scope a scoped-bucket key was built for.
+
+    Returns ``other`` for a shape ``StateStore.scope_key()`` never builds,
+    a key that is not text included.
+    """
+    if not isinstance(key, str):
+        return "other"
+    if key == "global":
+        return "global"
+    kind, _, rest = key.partition(":")
+    parts = rest.split(":")
+    if (kind in ("user", "guild") and len(parts) == 1) or (
+        kind == "user_guild" and len(parts) == 2
+    ):
+        return kind
+    return "other"
+
+
+def _middleware_name(middleware) -> str:
+    """A middleware's name: its function's for a function, method, or partial, else its class's."""
+    target = middleware.func if isinstance(middleware, functools.partial) else middleware
+    if inspect.isroutine(target):
+        return getattr(target, "__name__", None) or "anonymous"
+    return type(target).__name__
+
+
+def _literal(name) -> str:
+    """A name the bot chose, escaped so Discord shows it as written (unescaped, ``__main__`` is an underlined "main")."""
+    return discord.utils.escape_markdown(str(name))
+
+
 # // ========================================( Computed Aggregations )======================================== // #
 #
 # Aggregates of the state tree, as @computed registrations. Store runtime
@@ -72,27 +123,56 @@ async def _cleanup_ghost_view(store, view_id: str) -> None:
 
 
 @computed(selector=lambda s: len(s.get("views", {})))
-def total_views(count: int) -> int:
+def cascadeui_total_views(count: int) -> int:
     """Total registered views in the state tree (including the inspector itself)."""
     return count
 
 
 @computed(selector=lambda s: len(s.get("sessions", {})))
-def total_sessions(count: int) -> int:
+def cascadeui_total_sessions(count: int) -> int:
     """Total sessions in the state tree (including the inspector's own session)."""
     return count
 
 
 @computed(selector=lambda s: tuple(sorted(s.get("application", {}).keys())))
-def application_keys(keys: tuple) -> list:
+def cascadeui_application_keys(keys: tuple) -> list:
     """Sorted list of top-level keys inside ``state["application"]``."""
     return list(keys)
 
 
+def _state_size_bytes(state: Any) -> int:
+    """UTF-8 byte length of ``state`` written as JSON.
+
+    ``default=str`` reaches values only, and the state can hold keys JSON
+    refuses (an undo step files session data under a ``_SessionData``, a
+    slot can be keyed by a tuple), so a refused write is retried with every
+    such key as its text.
+    """
+    try:
+        text = json.dumps(state, default=str)
+    except TypeError:
+        text = json.dumps(_with_text_keys(state), default=str)
+    return len(text.encode())
+
+
+def _with_text_keys(value: Any) -> Any:
+    """A copy of ``value`` whose dict keys JSON cannot write are their text."""
+    if isinstance(value, dict):
+        return {
+            (key if key is None or isinstance(key, (str, int, float)) else str(key)): (
+                _with_text_keys(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_with_text_keys(item) for item in value]
+    return value
+
+
 @computed(selector=lambda s: s)
-def state_size_bytes(state: dict) -> int:
+def cascadeui_state_size_bytes(state: dict) -> int:
     """UTF-8 byte length of the JSON-serialized state tree."""
-    return len(json.dumps(state, default=str).encode())
+    return _state_size_bytes(state)
 
 
 # // ========================================( Inspector )======================================== // #
@@ -106,11 +186,15 @@ class InspectorView(TabLayoutView):
     displayed data to avoid observer-effect noise in the inspection output.
 
     Tabs:
-        Overview  -- State tree summary with key counts and size
-        Views     -- Active view instances with exit controls
-        Sessions  -- Active sessions with clear controls
-        History   -- Recent action dispatch log
-        Config    -- Reducers, middleware, hooks, persistence status
+        Overview     -- State tree summary with key counts and size
+        Views        -- Active view instances with exit controls
+        Sessions     -- Active sessions with clear controls
+        History      -- Recent action dispatch log
+        Performance  -- Profiling samples, percentiles, and an export
+        Config       -- Reducers, middleware, hooks, persistence status
+
+    ``scope_guild_id`` (a guild id or a ``Guild``) shows only that guild's
+    views and sessions; left out, every guild's.
     """
 
     instance_limit = 1
@@ -175,10 +259,10 @@ class InspectorView(TabLayoutView):
         return (views, sessions)
 
     def __init__(self, *args, scope_guild_id=None, **kwargs):
-        # scope_guild_id: an int restricts the Views / Sessions tabs to that
-        # guild; None shows every guild. The /cascadeui inspect command
-        # defaults this to the executing guild.
-        self._scope_guild_id = scope_guild_id
+        # scope_guild_id: a guild id or a Guild restricts the Views / Sessions
+        # tabs to that guild; None shows every guild. The /cascadeui inspect
+        # command defaults this to the executing guild.
+        self._scope_guild_id = coerce_snowflake_id(scope_guild_id)
         tabs = {
             "\U0001f4ca Overview": self.build_overview,
             "\U0001f441\ufe0f Views": self.build_views,
@@ -233,8 +317,21 @@ class InspectorView(TabLayoutView):
         }
 
     def _filtered_history(self):
-        """Return action history excluding the inspector's own dispatches."""
-        return [a for a in self.state_store.history if a.get("source") != self.id]
+        """Action history less this inspector's own: what it sent, and the records that opened it.
+
+        A view's registration dispatches its SESSION_CREATED and VIEW_CREATED with no source, so
+        those are matched by the view or session their payload names.
+        """
+
+        def own(action):
+            if action.get("source") == self.id:
+                return True
+            payload = action.get("payload")
+            if not isinstance(payload, dict):
+                return False
+            return payload.get("view_id") == self.id or payload.get("session_id") == self.session_id
+
+        return [a for a in self.state_store.history if not own(a)]
 
     def _filtered_active_views(self):
         """Return active view instances excluding the inspector itself."""
@@ -256,23 +353,25 @@ class InspectorView(TabLayoutView):
         """Build an exit button ActionRow for the bottom of each tab."""
         return ActionRow(self.make_exit_button(label="Close", emoji="\u274c"))
 
-    async def _refresh(self, interaction):
+    async def _on_refresh_click(self, interaction):
         # No pre-defer, which would cost the one-request fast path; the action
         # buttons and select handlers below ack first with safe_defer.
         await self._refresh_tabs()
 
-    def _truncate(self, items, max_len=200):
+    @staticmethod
+    def _truncate(items, max_len=200):
         """Join items as comma-separated string, truncating if too long."""
         if not items:
             return "None"
+        # Measured unescaped: the length is what the card shows.
         text = ", ".join(str(i) for i in items)
         if len(text) <= max_len:
-            return text
+            return _literal(text)
         # Find the last complete item that fits
         truncated = text[:max_len].rsplit(", ", 1)[0]
         shown = truncated.count(",") + 1
         remaining = len(items) - shown
-        return f"{truncated}, ... +{remaining} more"
+        return f"{_literal(truncated)}, ... +{remaining} more"
 
     def _format_timestamp(self, timestamp):
         """Extract HH:MM:SS from an ISO timestamp string."""
@@ -283,6 +382,20 @@ class InspectorView(TabLayoutView):
         if len(timestamp) > 11:
             return timestamp[11:]
         return timestamp
+
+    def _shown_time(self, timestamp):
+        """An ISO time as Discord's timestamp markup, which each viewer sees in their own zone.
+
+        The store writes UTC, so a time with no zone is read as UTC; one that does not parse is
+        shown as written.
+        """
+        try:
+            moment = datetime.fromisoformat(timestamp)
+        except (TypeError, ValueError):
+            return self._format_timestamp(timestamp)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return discord.utils.format_dt(moment, "T")
 
     # // ==================( Overview Tab )================== // #
 
@@ -320,15 +433,19 @@ class InspectorView(TabLayoutView):
             sessions_state = store.state.get("sessions", {})
             self_view = 1 if self.id in views_state else 0
             self_session = 1 if self.session_id in sessions_state else 0
-            stats["Views (all guilds)"] = max(0, store.computed["total_views"] - self_view)
-            stats["Sessions (all guilds)"] = max(0, store.computed["total_sessions"] - self_session)
+            stats["Views (all guilds)"] = max(
+                0, store.computed["cascadeui_total_views"] - self_view
+            )
+            stats["Sessions (all guilds)"] = max(
+                0, store.computed["cascadeui_total_sessions"] - self_session
+            )
 
         overview = card(
             "## State Inspector",
             action_section(
                 "Snapshot of the CascadeUI state store",
                 label="Refresh",
-                callback=self._refresh,
+                callback=self._on_refresh_click,
                 emoji="\U0001f504",
             ),
             divider(),
@@ -337,9 +454,9 @@ class InspectorView(TabLayoutView):
         )
 
         # Application state summary
-        app_keys = store.computed["application_keys"]
+        app_keys = store.computed["cascadeui_application_keys"]
         history = self._filtered_history()
-        size_kb = store.computed["state_size_bytes"] / 1024
+        size_kb = store.computed["cascadeui_state_size_bytes"] / 1024
 
         app_info = {
             "App Keys": self._truncate(app_keys) if app_keys else "(empty)",
@@ -416,7 +533,7 @@ class InspectorView(TabLayoutView):
 
     async def _clear_history(self, interaction):
         """Clear the action history buffer."""
-        # No pre-defer (light callback; see _refresh).
+        # No pre-defer (light callback; see _on_refresh_click).
         self.state_store.history.clear()
         logger.info("Inspector: cleared action history")
         await self._refresh_tabs()
@@ -442,7 +559,7 @@ class InspectorView(TabLayoutView):
             channel_id = view_data.get("channel_id", "N/A")
             msg_id = view_data.get("message_id", "N/A")
             is_live = "\U0001f7e2" if view_id in active else "\U0001f534"
-            lines.append(f"{is_live} **{view_type}** (`{short_id}`)")
+            lines.append(f"{is_live} **{_literal(view_type)}** (`{short_id}`)")
             lines.append(f"-# User: {user_id} | Channel: {channel_id} | Msg: {msg_id}")
 
         if len(views) > 8:
@@ -456,11 +573,11 @@ class InspectorView(TabLayoutView):
             color=discord.Color.green(),
         )
 
-        # Registry stats
+        # Registry stats: the store's own counts, which no guild scope narrows.
         sub_count = len(self.state_store.subscribers) - 1  # Exclude self
         instance_index = self.state_store._instance_index
         registry = card(
-            "## View Registry",
+            "## View Registry" if self._scope_guild_id is None else "## View Registry (all guilds)",
             key_value(
                 {
                     "Active Instances": len(active),
@@ -471,12 +588,12 @@ class InspectorView(TabLayoutView):
             color=discord.Color.dark_grey(),
         )
 
-        # View select menu for targeted exit. Use positional indices as
-        # SelectOption.value so the wire payload stays inside Discord's
-        # 100-char cap regardless of how long the internal view_id is.
-        self._view_index_map: dict[str, str] = {}
+        # View select menu for targeted exit. Every view in scope is
+        # resolvable, not only the ones listed, since one listed on the render
+        # the pick came from may have moved out of the list.
+        self._view_picks: dict[str, str] = {_pick_value(v): v for v in views if v}
         options = []
-        for idx, (view_id, view_data) in enumerate(shown):
+        for view_id, view_data in shown:
             if not view_id:
                 continue
             view_type = view_data.get("type", "Unknown")
@@ -484,9 +601,9 @@ class InspectorView(TabLayoutView):
             is_live = view_id in active
             label = f"{view_type} ({short_id}...)"
             desc = "Live instance" if is_live else "Ghost (state only)"
-            idx_str = str(idx)
-            self._view_index_map[idx_str] = view_id
-            options.append(discord.SelectOption(label=label, value=idx_str, description=desc))
+            options.append(
+                discord.SelectOption(label=label, value=_pick_value(view_id), description=desc)
+            )
 
         select = StatefulSelect(
             placeholder="Select a view to exit...",
@@ -523,8 +640,8 @@ class InspectorView(TabLayoutView):
     async def _on_view_selected(self, interaction):
         """Store the selected view ID for the Exit Selected button."""
         raw = interaction.data.get("values", [None])[0]
-        index_map = getattr(self, "_view_index_map", {})
-        self._selected_view_id = index_map.get(raw) if raw is not None else None
+        picks = getattr(self, "_view_picks", {})
+        self._selected_view_id = picks.get(raw) if raw is not None else None
         await self.safe_defer(interaction)
 
     async def _exit_selected_view(self, interaction):
@@ -549,7 +666,7 @@ class InspectorView(TabLayoutView):
         await self._refresh_tabs()
 
     async def _exit_all_views(self, interaction):
-        """Exit all views except the inspector."""
+        """Exit the views the tab lists: those in scope, no inspector among them."""
         await self.safe_defer(interaction)
         active = self._filtered_active_views()
         views = self._filtered_views()
@@ -557,6 +674,8 @@ class InspectorView(TabLayoutView):
 
         # Exit live instances first
         for view_id, view in list(active.items()):
+            if view_id not in views:
+                continue
             # One view's exit cascades to the children attached to it, so a
             # snapshot taken before the first exit can name a view that is
             # already gone by the time the loop reaches it, or one whose
@@ -590,14 +709,14 @@ class InspectorView(TabLayoutView):
         shown = list(sessions.items())[:6]
         for session_id, session_data in shown:
             member_count = len(session_data.get("members", []))
-            created = self._format_timestamp(session_data.get("created_at", "N/A"))
+            created = self._shown_time(session_data.get("created_at", "N/A"))
             shared_keys = list(session_data.get("shared_data", {}).keys())
 
-            lines.append(f"**{session_id}**")
+            lines.append(f"**{_literal(session_id)}**")
             detail = f"-# Members: {member_count} | Created: {created}"
             lines.append(detail)
             if shared_keys:
-                lines.append(f"-# Shared Keys: {', '.join(shared_keys[:5])}")
+                lines.append(f"-# Shared Keys: {', '.join(_literal(k) for k in shared_keys[:5])}")
             lines.append("")  # Blank line between entries
 
         if len(sessions) > 6:
@@ -612,20 +731,19 @@ class InspectorView(TabLayoutView):
         )
 
         # Session ids routinely pass Discord's 100-character option value cap,
-        # so the options carry indices that _session_index_map resolves.
-        self._session_index_map: dict[str, str] = {}
+        # so the options carry a digest of each id; every session in scope
+        # resolves, as for the views.
+        self._session_picks: dict[str, str] = {_pick_value(s): s for s in sessions if s}
         options = []
-        for idx, (session_id, session_data) in enumerate(shown):
+        for session_id, session_data in shown:
             if not session_id:
                 continue
             member_count = len(session_data.get("members", []))
-            label = session_id[:100]  # SelectOption label max
-            idx_str = str(idx)
-            self._session_index_map[idx_str] = session_id
+            label = session_id[:_OPTION_TEXT_MAX_CHARS]
             options.append(
                 discord.SelectOption(
                     label=label,
-                    value=idx_str,
+                    value=_pick_value(session_id),
                     description=f"{member_count} member(s)",
                 )
             )
@@ -652,8 +770,8 @@ class InspectorView(TabLayoutView):
     async def _on_session_selected(self, interaction):
         """Store the selected session ID for the Clear Selected button."""
         raw = interaction.data.get("values", [None])[0]
-        index_map = getattr(self, "_session_index_map", {})
-        self._selected_session_id = index_map.get(raw) if raw is not None else None
+        picks = getattr(self, "_session_picks", {})
+        self._selected_session_id = picks.get(raw) if raw is not None else None
         await self.safe_defer(interaction)
 
     async def _clear_selected_session(self, interaction):
@@ -699,12 +817,13 @@ class InspectorView(TabLayoutView):
         recent = list(reversed(history[-20:]))
         lines = []
         for action in recent:
-            timestamp = self._format_timestamp(action.get("timestamp", ""))
+            timestamp = self._shown_time(action.get("timestamp", ""))
             action_type = action["type"]
-            source = action.get("source", "N/A")
-            if source and len(source) > 8:
+            # An action the library dispatches for no view carries no source.
+            source = action.get("source") or "-"
+            if len(source) > 8:
                 source = source[:8] + "..."
-            lines.append(f"`{timestamp}` **{action_type}** from `{source}`")
+            lines.append(f"{timestamp} **{_literal(action_type)}** from `{source}`")
 
         if len(history) > 20:
             lines.append(f"\n-# ...showing last 20 of {len(history)}")
@@ -714,7 +833,7 @@ class InspectorView(TabLayoutView):
             action_section(
                 f"{len(history)} action(s) in buffer (limit: {self.state_store.history_limit})",
                 label="Refresh",
-                callback=self._refresh,
+                callback=self._on_refresh_click,
                 emoji="\U0001f504",
             ),
             divider(),
@@ -746,14 +865,7 @@ class InspectorView(TabLayoutView):
         )
 
         # Middleware and hooks
-        mw_names = []
-        for mw in store._middleware:
-            if hasattr(mw, "__class__") and mw.__class__.__name__ != "function":
-                mw_names.append(mw.__class__.__name__)
-            elif hasattr(mw, "__name__"):
-                mw_names.append(mw.__name__)
-            else:
-                mw_names.append("anonymous")
+        mw_names = [_middleware_name(mw) for mw in store._middleware]
 
         hook_count = sum(len(cbs) for cbs in store._hooks.values())
         computed_count = len(store._computed)
@@ -770,15 +882,15 @@ class InspectorView(TabLayoutView):
             color=discord.Color.dark_grey(),
         )
 
-        # Persistence -- v3 runs three independent namespaces (registry /
-        # application / scoped), each with its own backend or opted out.
+        # Persistence: the registry and application namespaces, each with its
+        # own backend or opted out.
         manager = getattr(store, "persistence_manager", None)
         if manager is not None:
             persistent_views = store.state.get("persistent_views", {})
             persist_info = {"Persistent Views": f"{len(persistent_views)} registered"}
             for ns_name, ns_cfg in manager.namespaces.items():
                 backend = getattr(ns_cfg, "backend", None)
-                persist_info[ns_name.capitalize()] = (
+                persist_info[_NAMESPACE_LABELS.get(ns_name, ns_name)] = (
                     backend.__class__.__name__ if backend is not None else "Opted out"
                 )
             persist_color = discord.Color.green()
@@ -796,6 +908,31 @@ class InspectorView(TabLayoutView):
 
     # // ==================( Performance Tab )================== // #
 
+    def _own_samples(self):
+        """The profile samples, less the ones this inspector caused or ran.
+
+        A record is left out when the inspector dispatched it (its own clicks,
+        sends, and tab switches) or is the view it timed, so the tab and the
+        export show the bot's workload, the bot's own clicks included.
+        """
+        store = self.state_store
+        dispatches = [s for s in store.perf_samples if s["source"] != self.id]
+        notifies = [
+            s
+            for s in store._notify_samples
+            if s["subscriber_id"] != self.id and s["source"] != self.id
+        ]
+        refreshes = [s for s in store._refresh_samples if s["view_id"] != self.id]
+        return dispatches, notifies, refreshes
+
+    @staticmethod
+    def _subscriber_label(sample):
+        """A subscriber named so a person can find it: its view class and short id."""
+        sub_id = sample["subscriber_id"]
+        if sample["view_class"]:
+            return f"{sample['view_class']} {sub_id[:8]}"
+        return sub_id if len(sub_id) <= 40 else sub_id[:37] + "..."
+
     async def _perf_toggle(self, interaction):
         """Flip the store's perf flag on/off."""
         store = self.state_store
@@ -803,12 +940,12 @@ class InspectorView(TabLayoutView):
             store.disable_perf()
         else:
             store.enable_perf()
-        # No pre-defer (light callback; see _refresh).
+        # No pre-defer (light callback; see _on_refresh_click).
         await self._refresh_tabs()
 
     async def _perf_clear(self, interaction):
         """Drop every recorded sample (dispatch + refresh)."""
-        # No pre-defer (light callback; see _refresh).
+        # No pre-defer (light callback; see _on_refresh_click).
         self.state_store.clear_perf()
         await self._refresh_tabs()
 
@@ -823,16 +960,8 @@ class InspectorView(TabLayoutView):
         """
         store = self.state_store
         # Snapshot first; the deques may mutate during formatting as
-        # background dispatches land. Same self-filter rules as
-        # ``build_performance`` so the report matches the tab's view,
-        # minus the aggregation cut.
-        dispatches = [s for s in store.perf_samples if s["action"] != "COMPONENT_INTERACTION"]
-        refreshes = [s for s in store._refresh_samples if s["view_id"] != self.id]
-        notifies = [
-            s
-            for s in store._notify_samples
-            if s["subscriber_id"] != self.id and s["action"] != "COMPONENT_INTERACTION"
-        ]
+        # background dispatches land.
+        dispatches, notifies, refreshes = self._own_samples()
 
         if not dispatches and not refreshes and not notifies:
             await self.respond(
@@ -886,21 +1015,11 @@ class InspectorView(TabLayoutView):
         if dispatches:
             lines.append("## Dispatch Timings")
             lines.append("")
-            # Same back-fill as build_performance -- older samples lack
-            # ``middleware_ms`` and ``edits``; default to zero/"?".
-            filled = [
-                {
-                    **s,
-                    "middleware_ms": s.get("middleware_ms", 0.0),
-                    "hooks_ms": s.get("hooks_ms", 0.0),
-                }
-                for s in dispatches
-            ]
-            reducer = self._summarize(filled, "reducer_ms")
-            middleware = self._summarize(filled, "middleware_ms")
-            notify = self._summarize(filled, "notify_ms")
-            hooks = self._summarize(filled, "hooks_ms")
-            total = self._summarize(filled, "total_ms")
+            reducer = self._summarize(dispatches, "reducer_ms")
+            middleware = self._summarize(dispatches, "middleware_ms")
+            notify = self._summarize(dispatches, "notify_ms")
+            hooks = self._summarize(dispatches, "hooks_ms")
+            total = self._summarize(dispatches, "total_ms")
 
             lines.append("### Aggregates (ms)")
             lines.append("")
@@ -921,20 +1040,19 @@ class InspectorView(TabLayoutView):
             lines.append("### Raw samples (oldest first)")
             lines.append("")
             lines.append(
-                "| # | time | action | total | reducer | middleware | notify | hooks | subs | edits |"
+                "| # | time (UTC) | action | total | reducer | middleware | notify | hooks "
+                "| subs | edits |"
             )
             lines.append(
-                "|---|------|--------|-------|---------|------------|--------|-------|------|-------|"
+                "|---|------------|--------|-------|---------|------------|--------|-------"
+                "|------|-------|"
             )
             for i, s in enumerate(dispatches):
                 t = self._format_timestamp(s["timestamp"])
-                mw = s.get("middleware_ms", 0.0)
-                hk = s.get("hooks_ms", 0.0)
-                edits = s.get("edits", "?")
                 lines.append(
                     f"| {i} | {t} | {s['action']} | {s['total_ms']:.2f} | "
-                    f"{s['reducer_ms']:.2f} | {mw:.2f} | {s['notify_ms']:.2f} | "
-                    f"{hk:.2f} | {s['subscribers']} | {edits} |"
+                    f"{s['reducer_ms']:.2f} | {s['middleware_ms']:.2f} | {s['notify_ms']:.2f} | "
+                    f"{s['hooks_ms']:.2f} | {s['subscribers']} | {s['edits']} |"
                 )
             lines.append("")
 
@@ -951,27 +1069,29 @@ class InspectorView(TabLayoutView):
             lines.append("### By subscriber (full list, ranked by p95)")
             lines.append("")
             by_sub = {}
+            labels = {}
             for s in notifies:
                 by_sub.setdefault(s["subscriber_id"], []).append(s["ms"])
+                labels.setdefault(s["subscriber_id"], self._subscriber_label(s))
             ranked = []
             for sub_id, vals in by_sub.items():
                 vals_sorted = sorted(vals)
                 p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
                 ranked.append((p95, sub_id, vals))
             ranked.sort(key=lambda r: -r[0])
-            lines.append("| subscriber_id | n | p95 | max |")
-            lines.append("|---------------|---|-----|-----|")
+            lines.append("| subscriber | n | p95 | max |")
+            lines.append("|------------|---|-----|-----|")
             for p95, sub_id, vals in ranked:
-                lines.append(f"| `{sub_id}` | {len(vals)} | {p95:.2f} | {max(vals):.2f} |")
+                lines.append(f"| `{labels[sub_id]}` | {len(vals)} | {p95:.2f} | {max(vals):.2f} |")
             lines.append("")
             lines.append("### Raw samples (oldest first)")
             lines.append("")
-            lines.append("| # | time | subscriber_id | action | ms |")
-            lines.append("|---|------|---------------|--------|-----|")
+            lines.append("| # | time (UTC) | subscriber | action | ms |")
+            lines.append("|---|------------|------------|--------|-----|")
             for i, s in enumerate(notifies):
                 t = self._format_timestamp(s["timestamp"])
                 lines.append(
-                    f"| {i} | {t} | `{s['subscriber_id']}` | {s['action']} | {s['ms']:.2f} |"
+                    f"| {i} | {t} | `{self._subscriber_label(s)}` | {s['action']} | {s['ms']:.2f} |"
                 )
             lines.append("")
 
@@ -999,8 +1119,8 @@ class InspectorView(TabLayoutView):
             lines.append("")
             lines.append("### Raw samples (oldest first)")
             lines.append("")
-            lines.append("| # | time | view_class | view_id | ms |")
-            lines.append("|---|------|------------|---------|-----|")
+            lines.append("| # | time (UTC) | view_class | view_id | ms |")
+            lines.append("|---|------------|------------|---------|-----|")
             for i, s in enumerate(refreshes):
                 t = self._format_timestamp(s["timestamp"])
                 vid = s["view_id"][:8] if s.get("view_id") else "?"
@@ -1052,16 +1172,7 @@ class InspectorView(TabLayoutView):
         """
         store = self.state_store
         enabled = store._perf_enabled
-        dispatches = [s for s in store.perf_samples if s["action"] != "COMPONENT_INTERACTION"]
-        refreshes = [s for s in store._refresh_samples if s["view_id"] != self.id]
-        # Subscriber timing is self-filtered the same way refreshes are --
-        # the inspector's own ``on_state_changed`` callback would otherwise
-        # dominate the list since it fires for every unrelated action.
-        notifies = [
-            s
-            for s in store._notify_samples
-            if s["subscriber_id"] != self.id and s["action"] != "COMPONENT_INTERACTION"
-        ]
+        dispatches, notifies, refreshes = self._own_samples()
 
         status_color = discord.Color.green() if enabled else discord.Color.dark_grey()
         status_text = "Recording" if enabled else "Paused"
@@ -1105,7 +1216,7 @@ class InspectorView(TabLayoutView):
                     label="Refresh",
                     style=discord.ButtonStyle.secondary,
                     emoji="\U0001f504",
-                    callback=self._refresh,
+                    callback=self._on_refresh_click,
                 ),
             ),
             color=status_color,
@@ -1124,14 +1235,9 @@ class InspectorView(TabLayoutView):
         dispatch_card = None
         if dispatches:
             reducer = self._summarize(dispatches, "reducer_ms")
-            # ``middleware_ms`` arrived with the measurement split -- older
-            # samples captured before the upgrade default to 0 so pre-split
-            # dispatches still render without crashing the summary math.
-            middleware = self._summarize(
-                [{**s, "middleware_ms": s.get("middleware_ms", 0.0)} for s in dispatches],
-                "middleware_ms",
-            )
+            middleware = self._summarize(dispatches, "middleware_ms")
             notify = self._summarize(dispatches, "notify_ms")
+            hooks = self._summarize(dispatches, "hooks_ms")
             total = self._summarize(dispatches, "total_ms")
 
             def _fmt(stats):
@@ -1145,17 +1251,13 @@ class InspectorView(TabLayoutView):
             recent = list(reversed(dispatches[-10:]))
             recent_lines = []
             for s in recent:
-                t = self._format_timestamp(s["timestamp"])
-                # "edits" and "middleware_ms" were added in later perf tasks,
-                # so samples captured mid-upgrade may lack the keys -- fall
-                # back to neutral placeholders rather than crash the tab.
-                edits = s.get("edits", "?")
-                mw = s.get("middleware_ms", 0.0)
+                t = self._shown_time(s["timestamp"])
                 recent_lines.append(
-                    f"`{t}` **{s['action']}** "
+                    f"{t} **{_literal(s['action'])}** "
                     f"`{s['total_ms']:.2f}ms` "
-                    f"(r:{s['reducer_ms']:.2f} / m:{mw:.2f} / n:{s['notify_ms']:.2f}) "
-                    f"subs:{s['subscribers']} edits:{edits}"
+                    f"(r:{s['reducer_ms']:.2f} / m:{s['middleware_ms']:.2f} / "
+                    f"n:{s['notify_ms']:.2f} / h:{s['hooks_ms']:.2f}) "
+                    f"subs:{s['subscribers']} edits:{s['edits']}"
                 )
 
             dispatch_card = card(
@@ -1165,6 +1267,7 @@ class InspectorView(TabLayoutView):
                         f"Reducer  ({total['count']}x)": _fmt(reducer),
                         "Middleware": _fmt(middleware),
                         "Notify": _fmt(notify),
+                        "Hooks": _fmt(hooks),
                         "Total": _fmt(total),
                     }
                 ),
@@ -1179,23 +1282,21 @@ class InspectorView(TabLayoutView):
         if notifies:
             notify_stats = self._summarize(notifies, "ms")
             by_sub = {}
+            labels = {}
             for s in notifies:
                 by_sub.setdefault(s["subscriber_id"], []).append(s["ms"])
+                labels.setdefault(s["subscriber_id"], self._subscriber_label(s))
             sub_lines = []
             # Rank by p95 descending so the slowest few are visible first.
             ranked = []
             for sub_id, vals in by_sub.items():
                 vals_sorted = sorted(vals)
                 p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
-                ranked.append((p95, sub_id, vals, vals_sorted))
+                ranked.append((p95, sub_id, vals))
             ranked.sort(key=lambda r: -r[0])
-            # Display class name component of the subscriber_id if present
-            # (format is typically "ClassName:scope_key"); falls back to
-            # raw id otherwise. Truncated to keep each line scannable.
-            for p95, sub_id, vals, vals_sorted in ranked[:10]:
-                label = sub_id if len(sub_id) <= 40 else sub_id[:37] + "..."
+            for p95, sub_id, vals in ranked[:10]:
                 sub_lines.append(
-                    f"`{label}` n={len(vals)} " f"p95={p95:.2f}ms max={max(vals):.2f}ms"
+                    f"`{labels[sub_id]}` n={len(vals)} p95={p95:.2f}ms max={max(vals):.2f}ms"
                 )
             subscriber_card = card(
                 "## Subscriber Timings (ms)",
@@ -1257,11 +1358,6 @@ class InspectorView(TabLayoutView):
         children.append(self._exit_row())
         return children
 
-    async def on_state_changed(self, state):
-        """Auto-refresh the active tab when external state changes."""
-        if self.message:
-            await self._refresh_tabs()
-
 
 # // ========================================( DevTools Cog )======================================== // #
 
@@ -1283,28 +1379,33 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         await bot.add_cog(DevToolsCog(bot))
 
     Commands:
-        /cascadeui inspect        Open the visual state inspector
-        /cascadeui views          List active views
-        /cascadeui exit <id>      Exit a view by ID (partial match)
-        /cascadeui exitall        Exit all views + clean ghosts
-        /cascadeui sessions       List active sessions
-        /cascadeui clear <id>     Clear a session by ID
-        /cascadeui flush          Force persistence write
-        /cascadeui purge          Remove stale component/modal entries
-        /cascadeui reset          Reset entire state store (requires confirm)
-        /cascadeui persistent     List registered PersistentView classes
-        /cascadeui scoped [slot]  Inspect a scoped bucket under state.application
-        /cascadeui computed [name] List @computed registrations
-        /cascadeui middleware     List installed middleware in dispatch order
-        /cascadeui history [n]    Show recent action history
-        /cascadeui perf [action]  Toggle perf sampling (on/off/clear/status)
-        /cascadeui trace [action] Toggle ViewStore tracing (on/off/status)
-        /cascadeui subscribers    List active state subscribers
+        /cascadeui inspect [scope]          Open the visual state inspector
+        /cascadeui views                    List active views
+        /cascadeui exit <view_id>           Exit a view by ID (any unique prefix)
+        /cascadeui exitall                  Exit all views + clean ghosts
+        /cascadeui sessions                 List active sessions
+        /cascadeui clear <session_id>       Clear a session by ID
+        /cascadeui flush                    Force persistence write
+        /cascadeui purge                    Remove stale component/modal entries
+        /cascadeui reset [confirm]          Reset entire state store (requires confirm)
+        /cascadeui persistent               List the bot's PersistentView classes
+        /cascadeui unreachable [days]       List unreachable registry rows, or prune them
+        /cascadeui scoped [slot_name]       Inspect a scoped bucket under state.application
+        /cascadeui computed [name]          List @computed registrations
+        /cascadeui middleware               List installed middleware in dispatch order
+        /cascadeui history [limit]          Show recent action history
+        /cascadeui perf [action]            Toggle perf sampling (on/off/clear/status)
+        /cascadeui trace [action]           Toggle ViewStore tracing (on/off/status)
+        /cascadeui subscribers              List active state subscribers
     """
 
     # Marks the cog as owner-gated for a bot that routes such cogs elsewhere
     # (getattr(cog, "is_owner_tool", False)); any owner-gated cog can carry it.
     is_owner_tool = True
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        check_private_names(cls)
 
     def __init__(self, bot):
         self.bot = bot
@@ -1355,7 +1456,9 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
             view_type = view_data.get("type", "Unknown")
             user_id = view_data.get("user_id", "N/A")
             is_live = "\U0001f7e2" if view_id in active else "\U0001f534"
-            lines.append(f"{is_live} **{view_type}** `{view_id[:12]}...` (user: {user_id})")
+            lines.append(
+                f"{is_live} **{_literal(view_type)}** `{view_id[:12]}...` (user: {user_id})"
+            )
 
         if len(views) > _LIST_DISPLAY_CAP:
             lines.append(f"*...and {len(views) - _LIST_DISPLAY_CAP} more*")
@@ -1393,14 +1496,16 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
             try:
                 await active[match]._exit_or_successor()
                 await ctx.send(
-                    f"\U0001f7e2 Exited live **{view_type}** (`{match[:12]}...`).", ephemeral=True
+                    f"\U0001f7e2 Exited live **{_literal(view_type)}** (`{match[:12]}...`).",
+                    ephemeral=True,
                 )
             except Exception as e:
                 await ctx.send(f"Exit failed: {e}", ephemeral=True)
         else:
             await _cleanup_ghost_view(store, match)
             await ctx.send(
-                f"\U0001f534 Cleaned ghost **{view_type}** (`{match[:12]}...`).", ephemeral=True
+                f"\U0001f534 Cleaned ghost **{_literal(view_type)}** (`{match[:12]}...`).",
+                ephemeral=True,
             )
 
     @cascadeui_group.command(name="exitall", description="Exit all active CascadeUI views.")
@@ -1453,8 +1558,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         # Defer before the disk/DB write, which can outlast the 3s wall.
         await ctx.defer(ephemeral=True)
         await manager.flush_all()
-        state_json = json.dumps(store.state, default=str)
-        size_kb = len(state_json.encode()) / 1024
+        size_kb = _state_size_bytes(store.state) / 1024
         await ctx.send(f"\U0001f4be State flushed to disk ({size_kb:.1f} KB).", ephemeral=True)
 
     @cascadeui_group.command(
@@ -1536,7 +1640,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
             # forgotten them retires nothing when their key is exited later.
             manager = getattr(store, "persistence_manager", None)
             if manager is not None:
-                manager.reseed_registry_mirror()
+                manager._reseed_registry_mirror()
 
             # Observability: invalidate every @computed so cached aggregates
             # recompute against the empty state on next access, and clear the
@@ -1626,14 +1730,12 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         controls for managing views, sessions, and state.
 
         Scope defaults to the current guild. Pass ``global`` (or ``all``) to
-        inspect every guild, or a guild id to target a specific guild.
+        inspect every guild, or a guild id to target a specific guild. A
+        second inspector a person opens in the same guild replaces the first.
         """
         scope_guild_id = self._resolve_inspect_scope(ctx, scope)
-        try:
-            view = InspectorView(context=ctx, scope_guild_id=scope_guild_id)
-            await view.send()
-        except InstanceLimitError:
-            await ctx.send("Inspector already open.", ephemeral=True)
+        view = InspectorView(context=ctx, scope_guild_id=scope_guild_id)
+        await view.send()
 
     @staticmethod
     def _resolve_inspect_scope(ctx: Context, scope: str = None):
@@ -1698,14 +1800,19 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         await ctx.defer(ephemeral=True)
         try:
             result = await manager.prune_unreachable(older_than_days=prune_older_than_days)
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, TypeError, RuntimeError) as exc:
+            return await ctx.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            # Anything else the sweep raises, such as a backend failing to read
+            # the registry, is answered so the deferred interaction does not hang.
+            logger.warning(f"/cascadeui unreachable failed: {exc}", exc_info=exc)
             return await ctx.send(f"⚠️ {exc}", ephemeral=True)
 
         await ctx.send(
             f"\U0001f9f9 Pruned {len(result['pruned'])}, "
             f"recovered {len(result['recovered'])}, "
             f"kept {len(result['kept'])} (inside the {prune_older_than_days}d cutoff, "
-            f"or not confirmed unreachable).",
+            f"not confirmed unreachable, or not deleted).",
             ephemeral=True,
         )
 
@@ -1718,18 +1825,29 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         The registry maps fully-qualified ``module.QualName`` keys to the
         class object, populated by ``__init_subclass__`` when a module
         defining a persistent view is first imported. Useful for verifying
-        that cogs loaded their classes before ``setup_middleware`` ran.
+        that cogs loaded their classes before ``setup_middleware`` ran. The
+        library's own persistent bases, registered on import, are counted
+        rather than listed.
         """
+        from .utils.deprecation import _in_library
         from .views.persistent import _persistent_view_classes
 
-        if not _persistent_view_classes:
-            return await ctx.send("No persistent view classes registered.", ephemeral=True)
-
-        lines = [f"**{len(_persistent_view_classes)} persistent class(es)**"]
-        for qualname, cls in list(_persistent_view_classes.items())[:_LIST_DISPLAY_CAP]:
-            lines.append(f"`{cls.__name__}` -- {qualname}")
-        if len(_persistent_view_classes) > _LIST_DISPLAY_CAP:
-            lines.append(f"*...and {len(_persistent_view_classes) - _LIST_DISPLAY_CAP} more*")
+        own = {
+            key: cls
+            for key, cls in _persistent_view_classes.items()
+            if not _in_library(cls.__module__)
+        }
+        library = len(_persistent_view_classes) - len(own)
+        if own:
+            lines = [f"**{len(own)} persistent class(es)**"]
+            for qualname, cls in list(own.items())[:_LIST_DISPLAY_CAP]:
+                lines.append(f"`{cls.__name__}` -- {qualname}")
+            if len(own) > _LIST_DISPLAY_CAP:
+                lines.append(f"*...and {len(own) - _LIST_DISPLAY_CAP} more*")
+        else:
+            lines = ["No persistent view classes registered by this bot."]
+        if library:
+            lines.append(f"*and {library} library class(es)*")
         await ctx.send("\n".join(lines), ephemeral=True)
 
     @cascadeui_group.command(
@@ -1739,10 +1857,9 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         """Display the keys and sizes of a scoped bucket.
 
         Walks ``state["application"][slot_name]`` and groups keys by scope
-        kind (user / guild / user_guild / global) based on the key shape.
-        Unknown shapes are bucketed under ``other`` -- useful for spotting
-        keys written by custom reducers that diverged from the library's
-        ``_build_scope_key`` convention.
+        kind (user / guild / user_guild / global) by the shapes
+        ``StateStore.scope_key()`` builds. Any other shape, such as a key a
+        custom reducer built its own way, is counted under ``other``.
         """
         store = get_store()
         bucket = store.state.get("application", {}).get(slot_name, {})
@@ -1753,16 +1870,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
         kinds = {"user": 0, "guild": 0, "user_guild": 0, "global": 0, "other": 0}
         for key in bucket:
-            if key == "global":
-                kinds["global"] += 1
-            elif key.startswith("user:") and ":guild:" in key:
-                kinds["user_guild"] += 1
-            elif key.startswith("user:"):
-                kinds["user"] += 1
-            elif key.startswith("guild:"):
-                kinds["guild"] += 1
-            else:
-                kinds["other"] += 1
+            kinds[_scope_kind(key)] += 1
 
         lines = [f"**Slot `{slot_name}`: {len(bucket)} entry(ies)**"]
         for kind, count in kinds.items():
@@ -1827,7 +1935,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
         lines = [f"**{len(store._middleware)} middleware**"]
         for idx, mw in enumerate(store._middleware):
-            lines.append(f"{idx + 1}. `{type(mw).__name__}`")
+            lines.append(f"{idx + 1}. `{_middleware_name(mw)}`")
         await ctx.send("\n".join(lines), ephemeral=True)
 
     # // ==================( Diagnostic Commands )================== // #
@@ -1849,7 +1957,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         lines = [f"**Last {len(recent)} action(s)** (of {len(store.history)})"]
         for action in recent:
             action_type = action.get("type", "?")
-            source = action.get("source", "-")
+            source = action.get("source") or "-"
             lines.append(f"`{action_type}` src=`{source}`")
         await ctx.send("\n".join(lines)[:1900], ephemeral=True)
 
@@ -1925,10 +2033,12 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
     async def list_subscribers(self, ctx: Context) -> None:
         """Display ``store.subscribers`` with action-filter breakdown.
 
-        Each entry shows the subscriber id (truncated) and how many
-        action types it filters on -- ``None`` means the subscriber
-        sees every action. Useful for diagnosing "my view stopped
-        reacting" bugs: a missing subscriber id explains the silence.
+        Each entry shows the subscriber id (truncated) and the action types
+        it hears, sorted and cut to a line: every action for a filter of
+        ``None``, only an undo of its own history for an empty one (a view's
+        default). Useful for diagnosing "my view stopped reacting" bugs: a
+        missing subscriber id, or a filter without the action, explains the
+        silence.
         """
         store = get_store()
         if not store.subscribers:
@@ -1936,8 +2046,17 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
         lines = [f"**{len(store.subscribers)} subscriber(s)**"]
         for sid, (_, action_filter, _) in list(store.subscribers.items())[:_LIST_DISPLAY_CAP]:
-            filter_desc = f"{len(action_filter)} action(s)" if action_filter else "all actions"
-            lines.append(f"`{sid[:20]}...` -- {filter_desc}")
+            # None hears every action; an empty filter (a view's default) hears
+            # only an undo of its own history.
+            if action_filter is None:
+                filter_desc = "all actions"
+            elif action_filter:
+                # Cut so fifteen lines stay inside a message's 2000 characters.
+                filter_desc = InspectorView._truncate(sorted(action_filter), max_len=60)
+            else:
+                filter_desc = "its own undo only"
+            label = sid if len(sid) <= 20 else f"{sid[:20]}..."
+            lines.append(f"`{label}` -- {filter_desc}")
         if len(store.subscribers) > _LIST_DISPLAY_CAP:
             lines.append(f"*...and {len(store.subscribers) - _LIST_DISPLAY_CAP} more*")
         await ctx.send("\n".join(lines), ephemeral=True)

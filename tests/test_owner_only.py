@@ -255,6 +255,51 @@ class TestAllowedUsers:
         assert view.allowed_users == frozenset({10, 20, 30})
         assert isinstance(view.allowed_users, frozenset)
 
+    async def test_a_class_body_declaration_keeps_members_turned_into_ids(self):
+        """A class body that declared allowed_users hid the property, so members
+        assigned in __init__ were kept as objects and every one was refused."""
+        member = MagicMock()
+        member.id = 200
+
+        class _Duel(StatefulView):
+            allowed_users = None
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.allowed_users = {self.user_id, member}
+
+        view = _Duel(interaction=_make_interaction(user_id=100))
+
+        assert view.allowed_users == frozenset({100, 200})
+        assert await view.interaction_check(_make_interaction(user_id=200)) is True
+
+    @pytest.mark.parametrize("declared_on", ["the class body", "a mixin"])
+    async def test_a_declared_allowlist_is_the_default(self, declared_on):
+        """A declared allowlist hid the property, so a member in it was kept as
+        an object and the member was refused."""
+        member = MagicMock()
+        member.id = 200
+
+        class _Pair:
+            allowed_users = {100, member}
+
+        if declared_on == "the class body":
+
+            class _Fixed(StatefulView):
+                allowed_users = {100, member}
+
+        else:
+
+            class _Fixed(_Pair, StatefulView):
+                pass
+
+        view = _Fixed(interaction=_make_interaction(user_id=100))
+
+        assert isinstance(view.allowed_users, frozenset)
+        assert view.allowed_users == frozenset({100, 200})
+        assert await view.interaction_check(_make_interaction(user_id=200)) is True
+        assert await view.interaction_check(_make_interaction(user_id=300)) is False
+
     async def test_allowed_users_none_reassignable(self):
         """Reassigning allowed_users back to None should clear it."""
         view = StatefulView(interaction=_make_interaction(user_id=100))

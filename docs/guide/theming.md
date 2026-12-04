@@ -1,251 +1,231 @@
 # Theming
 
-CascadeUI includes a theming system for consistent visual styling across views.
-Themes define colors and embed formatting that can be applied globally or
-per-view.
+A theme is a named set of colors and a few text styles. Every view renders with one: the theme it was given,
+else the bot's default. [`card()`](../api/components.md#card), [`stats_card()`](../api/components.md#stats_card), [`divider()`](../api/components.md#divider), and [`gap()`](../api/components.md#gap) take their color and spacing from
+that theme wherever they are built, so a panel changes color with its theme and no card has to name one.
 
-## Defining a Theme
+![Animation: Kael's /appearance panel opens on the default theme, a blue card with Default picked. Kael picks Dark. dispatch_scoped() writes theme dark into Kael's scoped state, the panel's get_theme() now returns dark_theme, and the panel redraws in one request: the card is purple and Dark is picked.](../assets/guide/theming/switch.svg)
 
-A `Theme` is a named collection of style properties:
+## Defining a Theme { #defining-a-theme }
+
+[`Theme(name, styles)`](../api/theming.md#theme) takes a name and a mapping of styles. Any style left out takes its default:
 
 ```python
 from cascadeui import Theme
 
-my_theme = Theme("corporate", {
-    "primary_color": discord.Color.blue(),
-    "secondary_color": discord.Color.light_grey(),
-    "success_color": discord.Color.green(),
-    "danger_color": discord.Color.red(),
-    "accent_colour": discord.Color.dark_blue(),
-    "header_emoji": ">>",
-})
+ember = Theme("ember", {"primary_color": 0xE67E22, "header_emoji": "\N{FIRE}"})
 ```
 
-### Style Properties
+The name is how [`set_default_theme()`](../api/theming.md#set_default_theme) and [`get_theme()`](../api/views.md#get_theme) find the theme, and must be a non-empty str. A color
+is a `discord.Colour`, an int from `0x000000` to `0xFFFFFF` (stored as a `Colour`), or `None` for no color: a
+card then has no accent bar, and [`apply_to_embed()`](../api/theming.md#apply_to_embed) clears the embed's color. Any other value raises, naming
+the theme and the style.
 
-Themes support the following built-in style keys:
+### Style Properties { #style-properties }
 
-| Property | Type | Default | Description |
-|----------|------|---------|-------------|
-| `primary_color` | `discord.Color` or `int` | `Color.blue()` | Main embed color |
-| `secondary_color` | `discord.Color` or `int` | `Color.light_grey()` | Secondary/muted color |
-| `success_color` | `discord.Color` or `int` | `Color.green()` | Success state color |
-| `danger_color` | `discord.Color` or `int` | `Color.red()` | Error/danger state color |
-| `accent_colour` | `discord.Color` or `int` | same as `primary_color` | V2 container accent color |
-| `separator_spacing` | `str` | `"small"` | Default V2 separator spacing |
-| `header_emoji` | `str` | *(none)* | Prepended to embed titles |
-| `footer_text` | `str` | *(none)* | Default embed footer text |
+| Style | Default | Read by |
+|---|---|---|
+| `primary_color` | `Colour.blue()` | `apply_to_embed()`, as the embed's color |
+| `accent_colour` | the theme's `primary_color` | `card()`, `stats_card()`, and [`apply_to_container()`](../api/theming.md#apply_to_container) |
+| `separator_spacing` | `"small"` | `divider()` and `gap()`. `"small"` or `"large"`, and anything else raises |
+| `secondary_color` | `Colour.light_grey()` | your code, through [`get_style()`](../api/theming.md#get_style) |
+| `success_color` | `Colour.green()` | your code |
+| `danger_color` | `Colour.red()` | your code |
+| `header_emoji` | none | `apply_to_embed()`, before the embed's title |
+| `footer_text` | none | `apply_to_embed()`, when the embed has no footer |
 
-Themes also accept custom keys. Access any property with
-`theme.get_style(key, default)`.
+`ember` above sets no accent, so its cards take its orange primary color. A theme takes keys of your own too,
+and `theme.get_style(key, default)` reads any of them. A key a letter or two off one in the table raises,
+naming the one it means: `accent_color` is `accent_colour`, the one style spelled that way. A key that extends
+one in the table, such as `primary_color_dark`, is your own.
 
-## Registering Themes
+## Registering Themes { #registering-themes }
 
-Register themes globally so they can be referenced by name:
+The registry holds themes by name. The default theme is the one a view without a theme of its own renders
+with:
 
 ```python
 from cascadeui import register_theme, set_default_theme
 
-register_theme(my_theme)
-set_default_theme("corporate")  # All views use this unless overridden
+register_theme(ember)
+set_default_theme("ember")  # (1)!
 ```
 
-### Built-in Themes
+1. `set_default_theme(ember)` does both at once. A name no theme has raises `ValueError` naming the ones
+   registered.
 
-CascadeUI ships with three built-in themes, all auto-registered on import:
+`get_theme(name)` returns the theme registered under a name, or `None`. A theme registered under the default's
+name becomes the default too, so a `Theme("default", ...)` with your colors restyles every view that sets no
+theme.
 
-| Name | Primary Color | Accent | Header |
-|------|--------------|--------|--------|
-| `default` | Blue | Blue | *(none)* |
-| `dark` | Purple | Purple | Moon emoji |
-| `light` | Gold | Gold | Sun emoji |
+### Built-in Themes { #built-in-themes }
 
-The `default` theme is active unless you call `set_default_theme()`.
+Three themes are registered on import, and `default` is the default:
 
-## Per-View Theming
+![Still: the page's Dashboard card drawn three times, once in each built-in theme. Under default its accent is blue, under dark purple, and under light gold.](../assets/guide/theming/builtins.svg)
 
-### Constructor Argument
+| Name | Import | Primary and accent | Secondary | Success | Danger | Header emoji |
+|---|---|---|---|---|---|---|
+| `default` | `default_theme` | blue `0x3498DB` | light grey `0x979C9F` | green `0x2ECC71` | red `0xE74C3C` | none |
+| `dark` | `dark_theme` | purple `0x9B59B6` | dark grey `0x607D8B` | blue `0x3498DB` | orange `0xE67E22` | moon |
+| `light` | `light_theme` | gold `0xF1C40F` | light grey `0x979C9F` | green `0x2ECC71` | orange `0xE67E22` | sun |
 
-Pass a theme when creating a view:
+All three space their separators small. A name is what `set_default_theme()` and `get_theme()` take, and the
+import is what a view's `theme` takes.
 
-```python
-view = MyView(user_id=ctx.author.id, theme=my_theme)
-```
+## Choosing a View's Theme { #per-view-theming }
 
-### Class-Level Attribute
+A view renders with the first of these it has:
 
-Set the theme on the class body for all instances:
+1. The `theme=` it was built with.
+2. The `theme` its class sets.
+3. The default theme.
+4. A bare `Theme("fallback")`, when no default is set.
 
-```python
-from cascadeui import StatefulLayoutView, dark_theme
-
-class DarkDashboard(StatefulLayoutView):
-    theme = dark_theme
-
-    def build_ui(self):
-        # card() automatically picks up dark_theme's purple accent
-        self.add_item(card("## Dashboard", "Welcome back!"))
-```
-
-The class attribute is validated at definition time -- `theme = "dark"` raises
-`TypeError` immediately, catching the mistake before any user clicks a button.
-
-A `theme=` constructor argument overrides the class attribute.
-
-### Accessing the Theme
+<a id="constructor-argument"></a><a id="class-level-attribute"></a>
 
 ```python
-theme = self.get_theme()  # Per-view > global default > bare fallback
-```
+from cascadeui import StatefulLayoutView, card, dark_theme, light_theme
 
-## Automatic Theme Propagation
 
-The view's theme reaches builder functions two ways, and together they
-apply it no matter where a component tree is built.
-
-**At build time (ambient context).** Every library render seam runs
-inside a theme context holding `view.get_theme()`: `build_ui()`,
-`on_load()`, wizard step builders, tab builders, paginated page
-formatters, and the leaderboard's page build. Builder functions like
-`card()` and `stats_card()` read the context as a fallback when no
-explicit `color=` is passed, and `divider()` / `gap()` read the theme's
-`separator_spacing` style (`"small"` / `"large"`) the same way:
-
-```python
-class ThemedView(StatefulLayoutView):
-    theme = dark_theme  # Purple accent
+class Dashboard(StatefulLayoutView):
+    theme = dark_theme  # (1)!
 
     def build_ui(self):
         self.clear_items()
-        # Both cards get purple accent automatically -- no color= needed
-        self.add_item(card("## Section One", "Content here"))
-        self.add_item(card("## Section Two", "More content"))
+        self.add_item(card("## Dashboard", "Welcome back."))  # (2)!
+
+
+panel = Dashboard(interaction=interaction, theme=light_theme)  # (3)!
 ```
 
-**At render time (resolution backstop).** A `card()` built without an
-explicit color stays theme-managed: whenever a view ships its tree
-(initial send, refresh, navigation edit), managed cards re-resolve
-against the view's current theme. A card built outside any view context
-(a module-level helper, a pre-built page list) still renders themed
-once a view sends it, and a runtime theme change restyles managed cards
-on the next refresh.
+1. Checked when the class is defined: `theme = "dark"`, a name, raises `TypeError`.
+2. No `color=`, so the card takes the theme's `accent_colour`.
+3. `theme=` wins over the class, and a name raises `TypeError` here too. This panel's card is gold.
 
-Explicit `color=` always wins and is never touched by either mechanism:
+<a id="accessing-the-theme"></a>
+
+`self.get_theme()` returns the theme the view renders with now, and never `None`.
+
+## How Cards Follow the Theme { #automatic-theme-propagation }
+
+The theme reaches the builders at two points:
+
+- **While the view builds.** [`build_ui()`](../api/views.md#build_ui), [`on_load()`](../api/views.md#on_load), a wizard step's or a tab's builder, a paginator's
+  formatter, and the leaderboard's page build run inside the view's theme.
+- **Each time the view is drawn.** At every send, refresh, and navigation edit, the view gives every card its
+  theme's accent and every separator its theme's spacing, as long as the builder was left to choose them. That
+  holds wherever they were built: in a helper at module level, in pages made ahead, or under another theme.
+
+![Diagram: where a view's theme comes from and where it reaches. get_theme() returns the theme= the view was built with, else its class's theme, else the default theme, else a bare fallback. While build_ui() runs, card() takes that theme's accent and divider() its spacing. When the panel is sent, refreshed, or navigated, the view sets the accent on every card and the spacing on every divider left to the theme, a card made at module level included. A card given color= green stays green.](../assets/guide/theming/reaches.svg)
+
+| Builder | Takes | Left to the theme unless |
+|---|---|---|
+| `card()`, `stats_card()` | `accent_colour` | `color=` is given |
+| `divider()`, `gap()` | `separator_spacing` | `large=` is given |
+
+A color or spacing given to the builder stays as given:
 
 ```python
-# This card is green regardless of the view's theme
-self.add_item(card("## Override", color=discord.Color.green()))
+import discord
+
+self.add_item(card("## Online", color=discord.Colour.green()))  # green under every theme
 ```
 
-### Dynamic Themes
+<a id="theme-aware-patterns"></a>
 
-`get_theme()` resolves the view's theme: the `theme=` kwarg or class
-attribute, falling back to the global default. Override it to drive the
-theme from state -- every card follows the override on each rebuild,
-including the render-time backstop:
+### Reading the Theme Context { #reading-the-theme-context }
+
+[`get_current_theme()`](../api/theming.md#get_current_theme) returns the theme while a view builds, at the places above, and `None` anywhere else. A
+builder of your own reads the other styles through it:
 
 ```python
-from cascadeui import get_theme as lookup_theme
+from cascadeui import card, get_current_theme
 
-class SettingsView(StatefulLayoutView):
+
+def status(ok):
+    theme = get_current_theme()
+    colour = theme.get_style("success_color" if ok else "danger_color") if theme else None
+    return card("Online" if ok else "Down", color=colour)  # (1)!
+```
+
+1. A color passed to `card()` is the card's from then on, so this card keeps the color of the theme it was
+   built under.
+
+## Changing the Theme While a Panel Is Up { #dynamic-themes }
+
+`get_theme()` is a hook. A view that overrides it to read state renders with whatever state says, and every
+card and separator left to the theme follows on the next draw:
+
+```python
+from cascadeui import StatefulLayoutView, card, choice_row, divider
+from cascadeui import get_theme as find_theme
+
+THEMES = {"Default": "default", "Dark": "dark", "Light": "light"}
+
+
+class Appearance(StatefulLayoutView):
     state_scope = "user"
+    subscribed_actions = {"SCOPED_UPDATE"}  # (1)!
 
     def get_theme(self):
-        name = self.scoped_state.get("theme", "default")
-        return lookup_theme(name) or super().get_theme()
-```
-
-`examples/v2_settings.py` runs this idiom end to end: picking a theme on
-the appearance page restyles the hub's summary card, category card, and
-footer note on the same state change, with no per-card color plumbing.
-
-Overriding the hook is also what gets the view repainted at all. A theme is
-a render input that lives in no view's data, so a `state_selector` written
-to track a page's own fields would filter the switch out and leave the page
-on its old color. The library reads `get_theme()` and carries the result on
-the selector for you, which is why the settings sub-pages above repaint
-without naming the theme in their selectors. Two things sit outside that:
-a view that looks the theme up privately rather than returning it from
-`get_theme()` hands the library nothing to carry, and `subscribed_actions`
-filters before the selector runs, so a view must be subscribed to the
-action that carries the change.
-
-### Reading the Theme Context
-
-For custom builder functions or helpers that need to read the active theme:
-
-```python
-from cascadeui import get_current_theme
-
-def my_custom_card(title, content):
-    theme = get_current_theme()
-    color = theme.get_style("accent_colour") if theme else None
-    return Container(TextDisplay(f"## {title}"), TextDisplay(content), accent_colour=color)
-```
-
-## Applying a Theme to Embeds
-
-Use `theme.apply_to_embed()` to style a V1 embed:
-
-```python
-class MyView(StatefulView):
-    def build_embed(self):
-        embed = discord.Embed(title="Dashboard")
-        theme = self.get_theme()
-        theme.apply_to_embed(embed)
-        return embed
-```
-
-`apply_to_embed()` sets the embed color to `primary_color` and optionally
-prepends `header_emoji` to the title and sets `footer_text` as the footer.
-
-## V2 Container Theming
-
-For V2 views, the `card()` helper is the primary way to create themed
-containers. With automatic theme propagation, most views need no manual color
-handling at all:
-
-```python
-class MyView(StatefulLayoutView):
-    theme = my_theme
+        return find_theme(self.scoped_state.get("theme", "default")) or super().get_theme()  # (2)!
 
     def build_ui(self):
+        picked = self.scoped_state.get("theme", "default")
         self.clear_items()
-        # card() reads the theme's accent_colour automatically
-        self.add_item(card("## Server Info", key_value({"Members": 42})))
+        self.add_item(card(
+            "## Appearance",
+            divider(),
+            choice_row(THEMES, selected=picked, on_select=self.pick),
+        ))
+
+    async def pick(self, interaction, value):
+        await self.dispatch_scoped({"theme": value})  # (3)!
 ```
 
-For cases where you need to apply a theme to a container directly:
+1. [`dispatch_scoped()`](../api/views.md#dispatch_scoped) sends [`SCOPED_UPDATE`](../api/actions.md#scoped_update). Listing it is what redraws the panel.
+2. Read at every draw, from [`scoped_state`](../api/views.md#shared-properties): this person's entry, which comes
+   with every view. A name no theme is registered under falls back to the class's theme or the default.
+3. The redraw this write causes answers the click.
+
+Kael picks Dark, and the panel redraws in one request with a purple card and Dark picked. Kael's next
+`/appearance` opens dark as well, since the theme is kept in Kael's scoped state.
+
+A view with a [`state_selector`](../api/views.md#state_selector) repaints on a theme change too: the library adds what `get_theme()` returns, its
+name and its styles, to what the selector compares. A view that looks its theme up anywhere else gives the
+library nothing to compare. [`subscribed_actions`](../api/views.md#shared-class-attributes) filters before the selector runs, so the view still has to
+list the action that carries the change. `examples/v2_settings.py` switches the theme of a settings hub and
+its screens this way.
+
+The override is not called while the view is being constructed, so it may read what the subclass sets after
+`super().__init__()`. A paginator, form, or menu that draws in its constructor draws under the class's theme
+instead, or under none when the class overrides `get_theme()`, and its cards take the theme when the view is
+sent. Code that calls `get_current_theme()` during that draw (a page callable, a menu hook) gets `None` for such
+a class.
+
+## V1 Embeds { #applying-a-theme-to-embeds }
+
+`theme.apply_to_embed(embed)` sets an embed's color to `primary_color`, puts `header_emoji` before its title,
+and sets `footer_text` as its footer when it has none:
 
 ```python
-theme = self.get_theme()
-container = Container(...)
-theme.apply_to_container(container)  # Sets accent_colour from theme
+def build_embed(self):
+    return self.get_theme().apply_to_embed(discord.Embed(title="Dashboard"))
 ```
 
-## Theme-Aware Patterns
+A title that already starts with the emoji keeps the one, so an embed themed on every render carries it once.
+Nothing re-colors an embed after it is built, so a V1 view themes its embed where it builds it.
 
-Use `get_style()` to read semantic colors for state-driven styling:
+## A Container of Your Own { #v2-container-theming }
 
-```python
-class StatusView(StatefulView):
-    def build_embed(self, status):
-        theme = self.get_theme()
-        embed = discord.Embed(title="Server Status")
+`theme.apply_to_container(container)` sets a `discord.ui.Container`'s accent to the theme's `accent_colour`.
+That color is the container's from then on, as `color=` is a card's. A container meant to follow the theme is
+built with `card()`.
 
-        # apply_to_embed sets primary_color, header_emoji, footer_text.
-        # Call it first, then override the color with the semantic value.
-        theme.apply_to_embed(embed)
+## Related
 
-        if status == "online":
-            embed.color = theme.get_style("success_color")
-            embed.description = "All systems operational."
-        else:
-            embed.color = theme.get_style("danger_color")
-            embed.description = "Outage detected."
-
-        return embed
-```
-
-Using `get_style()` instead of hardcoded colors means the same view renders
-correctly under any theme.
+- [Layout Builders](components/layout-builders.md): `card()`, `stats_card()`, `divider()`, and `gap()`
+- [Scoped State](state/scoped.md): where the example keeps a person's theme
+- [Subscribers and Slots](state/subscribers-slots.md): `state_selector` and `subscribed_actions`
+- [API: Theming](../api/theming.md): every name on this page

@@ -34,6 +34,7 @@ from .components.patterns import (
     PaginatedRegion,
     PaginationControls,
     ProgressBar,
+    RowButton,
     ToggleGroup,
     action_section,
     alert,
@@ -67,6 +68,7 @@ from .components.selects import (
 )
 from .components.types import (
     MAX_COMPONENT_ID,
+    MAX_MEDIA_DESCRIPTION_CHARACTERS,
     MAX_MESSAGE_CHARACTERS,
     MAX_MESSAGE_COMPONENTS,
     MAX_SELECT_OPTIONS,
@@ -85,6 +87,7 @@ from .exceptions import (
     PersistenceInitError,
     PersistenceRehydrateError,
     PersistenceSchemaError,
+    PrivateNameWarning,
 )
 from .persistence import (
     ApplicationPersistence,
@@ -185,7 +188,7 @@ if "PostgresBackend" in _persistence_all:
 # // ========================================( Script )======================================== // #
 
 
-__version__ = "3.14.2"
+__version__ = "4.0.0"
 
 # Export public API
 __all__ = [
@@ -198,6 +201,8 @@ __all__ = [
     "PersistenceInitError",
     "PersistenceSchemaError",
     "PersistenceRehydrateError",
+    # Class definition warnings
+    "PrivateNameWarning",
     # V1 Views (continued)
     "FormView",
     "MenuView",
@@ -273,6 +278,7 @@ __all__ = [
     "MediaInput",
     "EntryList",
     "MAX_COMPONENT_ID",
+    "MAX_MEDIA_DESCRIPTION_CHARACTERS",
     "MAX_MESSAGE_CHARACTERS",
     "MAX_MESSAGE_COMPONENTS",
     "MAX_SELECT_OPTIONS",
@@ -284,6 +290,7 @@ __all__ = [
     "link_section",
     "confirm_section",
     # V2 Buttons & Rows
+    "RowButton",
     "button_row",
     "cycle_button",
     "toggle_button",

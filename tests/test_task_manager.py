@@ -1,22 +1,27 @@
 """Tests for TaskManager: tracking, cleanup, cancellation, and error handling.
 
-The manager schedules each coroutine directly and cleans up through a
-done-callback, so completion/cancellation cleanup lands one event-loop tick
-after the task finishes. Tests await ``asyncio.sleep(0)`` to let that callback
-run before asserting on the tracking state.
+The manager schedules each coroutine directly (wrapped only on a loop with a
+task factory) and cleans up through a done-callback, so completion/cancellation
+cleanup lands one event-loop tick after the task finishes. Tests await
+``asyncio.sleep(0)`` to let that callback run before asserting on the tracking
+state.
 """
 
 import asyncio
 import gc
+import inspect
 import logging
+import os
 import sys
+import types
 import warnings
 import weakref
 
 import pytest
+from helpers import eager_tasks, lazy_tasks, needs_eager_tasks
 
 import cascadeui.utils.tasks as tasks_module
-from cascadeui.utils.tasks import TaskManager, _bounded_wait, get_task_manager
+from cascadeui.utils.tasks import TaskManager, _bounded_wait, _destroyed, get_task_manager
 
 
 class TestTaskTracking:
@@ -31,7 +36,7 @@ class TestTaskTracking:
             await asyncio.sleep(60)
 
         task = tm.create_task("owner", work())
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 5)
         assert tm.get_task_count("owner") == 1
 
         task.cancel()
@@ -137,6 +142,83 @@ class TestCancellation:
         assert never_awaited == []
         assert tm.get_task_count("owner") == 0
 
+    async def test_under_a_task_factory_a_cancel_before_first_step_closes_the_coroutine(self):
+        """With a task factory installed the task first waits for its record,
+        so a cancel before its first step never reaches the coroutine it was
+        given; that coroutine is closed, not left to warn it was never awaited."""
+        loop = asyncio.get_running_loop()
+        factory = loop.get_task_factory()
+        loop.set_task_factory(lambda loop, coro, **kwargs: asyncio.Task(coro, loop=loop, **kwargs))
+        tm = TaskManager()
+        ran = False
+
+        async def work():
+            nonlocal ran
+            ran = True
+
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                coro = work()
+                task = tm.create_task("owner", coro)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0)
+                del task
+                gc.collect()
+        finally:
+            loop.set_task_factory(factory)
+
+        assert ran is False
+        assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+        assert [w for w in caught if "never awaited" in str(w.message)] == []
+
+
+class TestATaskStartedEagerly:
+    """A task factory may run a task inside ``create_task`` (asyncio's
+    ``eager_task_factory``), before ``TaskManager`` has recorded it."""
+
+    @pytest.mark.skipif(not os.environ.get("CASCADEUI_EAGER_TASKS"), reason="the eager CI job only")
+    async def test_the_eager_job_runs_every_task_eagerly(self):
+        """A switch that stopped reaching the loop would pass the eager job
+        with nothing run eagerly."""
+        ran = []
+
+        async def body():
+            ran.append("body")
+
+        task = asyncio.create_task(body())
+        assert ran == ["body"]
+        await task
+
+    async def test_without_a_task_factory_the_coroutine_is_scheduled_as_given(self):
+        tm = TaskManager()
+
+        async def work():
+            pass
+
+        coro = work()
+        with lazy_tasks():
+            task = tm.create_task("owner", coro)
+        assert task.get_coro() is coro
+        await task
+
+    @needs_eager_tasks
+    async def test_the_task_is_recorded_before_its_body_runs(self):
+        """Its body ran before the task was recorded, so a teardown or a
+        navigation that moves it, run from the body, could not find it."""
+        tm = TaskManager()
+        seen = []
+
+        async def work():
+            seen.append(tm._owners.get(asyncio.current_task()))
+
+        with eager_tasks():
+            task = tm.create_task("owner", work())
+        await task
+
+        assert seen == ["owner"]
+
 
 class TestErrorHandling:
     """A failing task is logged once and does not break tracking cleanup."""
@@ -152,7 +234,10 @@ class TestErrorHandling:
             await asyncio.gather(task, return_exceptions=True)
             await asyncio.sleep(0)
 
-        assert any("kaboom" in record.message for record in caplog.records)
+        records = [r for r in caplog.records if r.name == "cascadeui.tasks"]
+        assert [r.message for r in records] == ["Task error for owner owner: kaboom"]
+        # Retrieving the error stops asyncio's own log, which carries the traceback.
+        assert records[0].exc_info[1] is task.exception()
         assert tm.get_task_count("owner") == 0
 
     async def test_cancelled_task_is_not_logged_as_error(self, caplog):
@@ -289,6 +374,32 @@ class TestTeardownScope:
 
         await asyncio.create_task(teardown())
         assert log == []
+
+    def test_a_scope_destroyed_with_its_loop_cancels_nothing(self):
+        """A teardown held back its own task's cancel, then its loop closed
+        without cancelling it. Closing the coroutine ran the held cancel on the
+        closed loop, which raised "Event loop is closed" in place of the
+        GeneratorExit the coroutine is closed with."""
+        from cascadeui.utils.tasks import _teardown_scope
+
+        tm = TaskManager()
+        loop = asyncio.new_event_loop()
+
+        async def teardown():
+            with _teardown_scope():
+                tm._cancel_for_teardown("owner")
+                await asyncio.Event().wait()
+
+        async def start():
+            tm.create_task("owner", teardown())
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        loop.run_until_complete(start())
+        loop.close()
+        for task in asyncio.all_tasks(loop):
+            task._log_destroy_pending = False  # destroyed with its loop, by design here
+            task.get_coro().close()
 
 
 class TestTimers:
@@ -515,6 +626,179 @@ class TestBoundedWait:
         await asyncio.wait({task}, timeout=2)
 
         assert outcome == ["timeout"]
+
+
+class TestDestroyedCheck:
+    """``_destroyed()`` is True only in a frame a ``GeneratorExit`` unwinds
+    through, which in a coroutine means it is being destroyed unfinished. Code
+    a live loop runs while one is handled further up, as when a caller leaves
+    an async generator early, reads False and cleans up as usual."""
+
+    def test_true_in_each_frame_a_destroyed_coroutine_unwinds(self):
+        seen = {}
+
+        @types.coroutine
+        def suspend():
+            yield
+
+        async def inner():
+            try:
+                await suspend()
+            finally:
+                seen["inner finally"] = _destroyed()
+
+        async def outer():
+            try:
+                await inner()
+            except GeneratorExit:
+                seen["outer handler"] = _destroyed()
+                raise
+            finally:
+                seen["outer finally"] = _destroyed()
+
+        coro = outer()
+        coro.send(None)
+        coro.close()
+
+        assert seen == {"inner finally": True, "outer handler": True, "outer finally": True}
+
+    async def test_false_when_a_coroutine_ends_or_is_cancelled(self):
+        seen = []
+
+        async def ends():
+            try:
+                pass
+            finally:
+                seen.append(_destroyed())
+
+        async def cancelled():
+            try:
+                raise asyncio.CancelledError()
+            finally:
+                seen.append(_destroyed())
+
+        await ends()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled()
+
+        assert seen == [False, False]
+
+    async def test_false_in_the_cleanup_of_an_async_generator_left_early(self):
+        # The loop closes it with GeneratorExit, handled in the generator's own
+        # frame: a close it awaits, and an async with exit, run on a live loop.
+        seen = {}
+
+        async def close():
+            try:
+                await asyncio.sleep(0)
+            finally:
+                seen["awaited close"] = _destroyed()
+
+        class Block:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                try:
+                    await asyncio.sleep(0)
+                finally:
+                    seen["exit"] = _destroyed()
+
+        async def rows():
+            async with Block():
+                try:
+                    yield 1
+                finally:
+                    await close()
+
+        gen = rows()
+        await gen.__anext__()
+        await gen.aclose()
+
+        assert seen == {"awaited close": False, "exit": False}
+
+
+class TestAcquiresAtOnce:
+    """``_acquires_at_once`` reads asyncio's own test for whether ``acquire()``
+    waits. A count the library kept beside the lock stayed raised when a
+    coroutine waiting for it was destroyed, since a destroyed coroutine runs
+    no cleanup, and every answer that takes the lock then skipped for the
+    view's life."""
+
+    @staticmethod
+    def _acquire_returns_at_once(lock):
+        """Run ``lock.acquire()`` one step: True when it took the lock without waiting."""
+        coro = lock.acquire()
+        try:
+            coro.send(None)
+        except StopIteration:
+            lock.release()
+            return True
+        coro.close()
+        return False
+
+    async def test_it_agrees_with_acquire_in_every_state(self):
+        from cascadeui.utils.tasks import _acquires_at_once
+
+        lock = asyncio.Lock()
+        seen = []
+
+        def check(state):
+            expected = self._acquire_returns_at_once(lock)
+            seen.append((state, _acquires_at_once(lock), expected))
+
+        check("fresh")
+        await lock.acquire()
+        check("held")
+        ran = asyncio.Event()
+
+        async def waiter():
+            async with lock:
+                ran.set()
+
+        task = asyncio.create_task(waiter())
+        await asyncio.sleep(0)
+        check("held, a click in line")
+        lock.release()
+        assert not lock.locked()
+        check("handed to the click in line")
+        await task
+        check("after the click in line ran")
+
+        await lock.acquire()
+        cancelled = asyncio.create_task(waiter())
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        lock.release()
+        check("after a cancelled waiter")
+
+        assert seen == [
+            ("fresh", True, True),
+            ("held", False, False),
+            ("held, a click in line", False, False),
+            ("handed to the click in line", False, False),
+            ("after the click in line ran", True, True),
+            ("after a cancelled waiter", True, True),
+        ]
+
+    async def test_a_waiter_destroyed_while_queued_leaves_nothing_behind(self):
+        from cascadeui.utils.tasks import _acquires_at_once
+
+        lock = asyncio.Lock()
+        await lock.acquire()
+
+        async def waiter():
+            await lock.acquire()
+
+        coro = waiter()
+        coro.send(None)
+        assert not _acquires_at_once(lock)
+        coro.close()
+        lock.release()
+
+        assert _acquires_at_once(lock)
 
 
 class TestSingleton:

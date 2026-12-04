@@ -16,6 +16,7 @@ from discord.ui import (
     MediaGallery,
     RadioGroup,
     Section,
+    Select,
     Separator,
     TextDisplay,
     TextInput,
@@ -23,7 +24,24 @@ from discord.ui import (
 )
 from discord.ui.select import BaseSelect
 
-from ..components.types import MAX_COMPONENT_ID
+from ..components.types import (
+    MAX_COMPONENT_ID,
+    MAX_MEDIA_DESCRIPTION_CHARACTERS,
+    MAX_SELECT_OPTIONS,
+)
+from ..utils.guards import (
+    _ACTION_ROW_MAX_ITEMS,
+    _ATTACHMENT_SCHEME,
+    _BUTTON_LABEL_MAX_CHARS,
+    _CUSTOM_ID_MAX_CHARS,
+    _MEDIA_GALLERY_MAX_ITEMS,
+    _OPTION_TEXT_MAX_CHARS,
+    _SELECT_PLACEHOLDER_MAX,
+    _SELECT_VALUES_MAX,
+    _TEXTDISPLAY_MAX_CHARS,
+    _check_emoji,
+    _is_blank,
+)
 
 # Modal-only item types. discord.py accepts them anywhere in a LayoutView
 # tree and Discord rejects them at send, so every tree position checks them.
@@ -36,46 +54,14 @@ _MODAL_ONLY_TYPES: Tuple[Type, ...] = (
     FileUpload,
 )
 
-# Discord's component reference: 1 to 10 media gallery items. discord.py
-# enforces neither bound.
+# Discord's component reference: at least one media gallery item (the most
+# is utils.guards' _MEDIA_GALLERY_MAX_ITEMS). discord.py checks neither.
 _MEDIA_GALLERY_MIN_ITEMS = 1
-_MEDIA_GALLERY_MAX_ITEMS = 10
-
-# Discord caps a text display's content at 4000 characters, unchecked by
-# discord.py. The grid builder enforces the same cap at construction.
-_TEXTDISPLAY_MAX_CHARS = 4000
-
-# Button label-length cap. Discord's component reference limits a button's
-# ``label`` to 80 characters. discord.py stores it as a plain string with no
-# length check, so an oversized label constructs cleanly and only fails at
-# HTTP send.
-_BUTTON_LABEL_MAX = 80
 
 # Link-button URL cap. Discord's component reference limits a button's
 # ``url`` to 512 characters, and discord.py stores it unchecked, same as
 # the label.
 _BUTTON_URL_MAX = 512
-
-# Media alt-text cap. Discord's component reference describes
-# ``description`` on both Thumbnail and MediaGalleryItem as alt text
-# capped at 1024 characters. discord.py stores it unchecked.
-_MEDIA_DESCRIPTION_MAX = 1024
-
-# Discord caps a select's placeholder at 150 characters, unchecked by
-# discord.py.
-_SELECT_PLACEHOLDER_MAX = 150
-
-# SelectOption text cap. Discord's component reference limits each select
-# option's ``label``, ``value``, and ``description`` to 100 characters.
-# discord.py stores all three as plain strings with no length check, so
-# oversized option text constructs cleanly and only fails at HTTP send.
-_SELECT_OPTION_TEXT_MAX = 100
-
-# custom_id cap. Discord limits every interactive component's ``custom_id``
-# to 100 characters and discord.py stores it unchecked. The builders that
-# compose ids raise at construction, but a hand-built id, a long composite
-# ``key=``, or a caller's own string only meets a check here.
-_CUSTOM_ID_MAX = 100
 
 # Discord: a Section holds one to three child components; the accessory is a
 # separate field. discord.py's add_item already refuses a fourth child, so
@@ -140,6 +126,12 @@ def validate_placement(view) -> None:
         _validate_top_level(child, child_path)
 
 
+# The prefix the V2 walk's messages carry, and the one the cap walk that
+# runs for every other tree uses.
+_V2_PLACEMENT = "Invalid V2 placement"
+_ANY_TREE = "Invalid component"
+
+
 # // ========================================( Layer Walkers )======================================== // #
 
 
@@ -175,10 +167,11 @@ def _validate_top_level(item, path: List[str]) -> None:
     if isinstance(item, TextDisplay):
         _check_textdisplay_size(item, path)
         return
-    # File carries a media reference and Separator does not, so the two no
-    # longer share an early return.
+    # File carries a media reference to check and Separator does not, so each
+    # has its own branch.
     if isinstance(item, File):
         _check_media(getattr(item, "media", None), path, "File")
+        _check_file_media(item, path)
         return
     if isinstance(item, Separator):
         return
@@ -254,6 +247,7 @@ def _validate_container(container: Container, path: List[str]) -> None:
             continue
         if isinstance(child, File):
             _check_media(getattr(child, "media", None), child_path, "File")
+            _check_file_media(child, child_path)
             continue
         if isinstance(child, Separator):
             continue
@@ -417,9 +411,9 @@ def _check_textdisplay_size(item: TextDisplay, path: List[str]) -> None:
     if not isinstance(content, str):
         return
     length = len(content)
-    if length == 0:
+    if _is_blank(content):
         raise ValueError(
-            f"Invalid V2 placement: TextDisplay content is empty.\n"
+            f"Invalid V2 placement: TextDisplay content is empty or only whitespace.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord requires a non-empty content on a text display and "
             f"rejects the whole message with HTTP 400, so one blank line takes "
@@ -437,7 +431,7 @@ def _check_textdisplay_size(item: TextDisplay, path: List[str]) -> None:
         )
 
 
-def _check_custom_id(item: Any, path: List[str]) -> None:
+def _check_custom_id(item: Any, path: List[str], prefix: str = _V2_PLACEMENT) -> None:
     """Reject an interactive component whose ``custom_id`` is over the cap.
 
     The last line of defense for the id that actually ships. The builders
@@ -447,19 +441,19 @@ def _check_custom_id(item: Any, path: List[str]) -> None:
     names no component.
     """
     custom_id = getattr(item, "custom_id", None)
-    if custom_id is None or len(custom_id) <= _CUSTOM_ID_MAX:
+    if custom_id is None or len(custom_id) <= _CUSTOM_ID_MAX_CHARS:
         return
     raise ValueError(
-        f"Invalid V2 placement: {type(item).__name__} custom_id is "
+        f"{prefix}: {type(item).__name__} custom_id is "
         f"{len(custom_id)} characters, over Discord's "
-        f"{_CUSTOM_ID_MAX}-character cap.\n"
+        f"{_CUSTOM_ID_MAX_CHARS}-character cap.\n"
         f"  Path: {' -> '.join(path)}\n"
         f"  Discord rejects this composition with HTTP 400.\n"
-        f"  Fix: Shorten the custom_id to {_CUSTOM_ID_MAX} characters or fewer."
+        f"  Fix: Shorten the custom_id to {_CUSTOM_ID_MAX_CHARS} characters or fewer."
     )
 
 
-def _check_button_label(button: Button, path: List[str]) -> None:
+def _check_button_label(button: Button, path: List[str], prefix: str = _V2_PLACEMENT) -> None:
     """Reject a ``Button`` whose label exceeds Discord's 80-char cap.
 
     discord.py stores ``label`` as a plain string with no length check, so an
@@ -467,7 +461,7 @@ def _check_button_label(button: Button, path: List[str]) -> None:
     where it was built. The validator catches it here at every seam a Button is
     visited: ActionRow children and Section accessories.
     """
-    _check_custom_id(button, path)
+    _check_custom_id(button, path, prefix)
     url = getattr(button, "url", None)
     if isinstance(url, str):
         # Same reasoning as the media check: a URL is machine-consumed, so a
@@ -475,7 +469,7 @@ def _check_button_label(button: Button, path: List[str]) -> None:
         # naming no component.
         if not url.strip():
             raise ValueError(
-                f"Invalid V2 placement: Button url is empty.\n"
+                f"{prefix}: Button url is empty.\n"
                 f"  Path: {' -> '.join(path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
                 f"  Fix: Supply a non-empty URL, or drop the url to make it "
@@ -483,7 +477,7 @@ def _check_button_label(button: Button, path: List[str]) -> None:
             )
         if len(url) > _BUTTON_URL_MAX:
             raise ValueError(
-                f"Invalid V2 placement: Button url is {len(url)} characters, "
+                f"{prefix}: Button url is {len(url)} characters, "
                 f"over Discord's {_BUTTON_URL_MAX}-character cap.\n"
                 f"  Path: {' -> '.join(path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
@@ -494,17 +488,17 @@ def _check_button_label(button: Button, path: List[str]) -> None:
     if not isinstance(label, str):
         return
     length = len(label)
-    if length > _BUTTON_LABEL_MAX:
+    if length > _BUTTON_LABEL_MAX_CHARS:
         raise ValueError(
-            f"Invalid V2 placement: Button label is {length} characters, "
-            f"over Discord's {_BUTTON_LABEL_MAX}-character cap.\n"
+            f"{prefix}: Button label is {length} characters, "
+            f"over Discord's {_BUTTON_LABEL_MAX_CHARS}-character cap.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Shorten the Button label to {_BUTTON_LABEL_MAX} characters or fewer."
+            f"  Fix: Shorten the Button label to {_BUTTON_LABEL_MAX_CHARS} characters or fewer."
         )
 
 
-def _check_select_text(select: BaseSelect, path: List[str]) -> None:
+def _check_select_text(select: BaseSelect, path: List[str], prefix: str = _V2_PLACEMENT) -> None:
     """Reject a select whose placeholder or option text exceeds Discord's caps.
 
     Discord limits a select's ``placeholder`` to 150 characters and each
@@ -514,11 +508,11 @@ def _check_select_text(select: BaseSelect, path: List[str]) -> None:
     Auto-populated selects (User / Role / Channel / Mentionable) and unknown
     select types expose no ``options``, so that read defaults to an empty list.
     """
-    _check_custom_id(select, path)
+    _check_custom_id(select, path, prefix)
     placeholder = getattr(select, "placeholder", None)
     if isinstance(placeholder, str) and len(placeholder) > _SELECT_PLACEHOLDER_MAX:
         raise ValueError(
-            f"Invalid V2 placement: Select placeholder is {len(placeholder)} characters, "
+            f"{prefix}: Select placeholder is {len(placeholder)} characters, "
             f"over Discord's {_SELECT_PLACEHOLDER_MAX}-character cap.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
@@ -531,41 +525,50 @@ def _check_select_text(select: BaseSelect, path: List[str]) -> None:
         # TextDisplay.content has, and the same data-triggered failure: an
         # option built from a record whose name field happens to be blank
         # fails the whole select, not just its own row.
-        for field, text in (("label", label), ("value", getattr(option, "value", None))):
-            if isinstance(text, str) and len(text) == 0:
+        # Discord refuses a label of whitespace alone too; a blank value is left to Discord.
+        for field, text, blank in (
+            ("label", label, _is_blank(label)),
+            ("value", getattr(option, "value", None), None),
+        ):
+            if blank or (isinstance(text, str) and len(text) == 0):
                 raise ValueError(
-                    f"Invalid V2 placement: SelectOption {field} is empty.\n"
+                    f"{prefix}: SelectOption {field} is "
+                    f"{'empty or only whitespace' if blank else 'empty'}.\n"
                     f"  Path: {' -> '.join(option_path)}\n"
                     f"  Discord requires a non-empty {field} on every select "
                     f"option and rejects the whole message with HTTP 400.\n"
                     f"  Fix: Skip the option when its {field} is empty, or "
                     f"supply a placeholder string."
                 )
-        if isinstance(label, str) and len(label) > _SELECT_OPTION_TEXT_MAX:
+        _check_emoji(
+            f"{prefix}: SelectOption {label!r} ({' -> '.join(option_path)})",
+            getattr(option, "emoji", None),
+        )
+        if isinstance(label, str) and len(label) > _OPTION_TEXT_MAX_CHARS:
             raise ValueError(
-                f"Invalid V2 placement: SelectOption label is {len(label)} characters, "
-                f"over Discord's {_SELECT_OPTION_TEXT_MAX}-character cap.\n"
+                f"{prefix}: SelectOption label is {len(label)} characters, "
+                f"over Discord's {_OPTION_TEXT_MAX_CHARS}-character cap.\n"
                 f"  Path: {' -> '.join(option_path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the SelectOption label to {_SELECT_OPTION_TEXT_MAX} characters or fewer."
+                f"  Fix: Shorten the SelectOption label to {_OPTION_TEXT_MAX_CHARS} characters or fewer."
             )
         value = getattr(option, "value", None)
-        if isinstance(value, str) and len(value) > _SELECT_OPTION_TEXT_MAX:
+        if isinstance(value, str) and len(value) > _OPTION_TEXT_MAX_CHARS:
             raise ValueError(
-                f"Invalid V2 placement: SelectOption value is {len(value)} characters, "
-                f"over Discord's {_SELECT_OPTION_TEXT_MAX}-character cap.\n"
+                f"{prefix}: SelectOption value is {len(value)} characters, "
+                f"over Discord's {_OPTION_TEXT_MAX_CHARS}-character cap.\n"
                 f"  Path: {' -> '.join(option_path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the SelectOption value to {_SELECT_OPTION_TEXT_MAX} characters or fewer."
+                f"  Fix: Shorten the SelectOption value to {_OPTION_TEXT_MAX_CHARS} characters or fewer."
             )
         description = getattr(option, "description", None)
-        if isinstance(description, str) and len(description) > _SELECT_OPTION_TEXT_MAX:
+        if isinstance(description, str) and len(description) > _OPTION_TEXT_MAX_CHARS:
             raise ValueError(
-                f"Invalid V2 placement: SelectOption description is {len(description)} "
-                f"characters, over Discord's {_SELECT_OPTION_TEXT_MAX}-character cap.\n"
+                f"{prefix}: SelectOption description is {len(description)} "
+                f"characters, over Discord's {_OPTION_TEXT_MAX_CHARS}-character cap.\n"
                 f"  Path: {' -> '.join(option_path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the SelectOption description to {_SELECT_OPTION_TEXT_MAX} "
+                f"  Fix: Shorten the SelectOption description to {_OPTION_TEXT_MAX_CHARS} "
                 f"characters or fewer."
             )
 
@@ -580,10 +583,9 @@ def _check_media(media, path: List[str], component: str) -> None:
     rejects the whole message with a form error naming a serialized index
     rather than a component.
 
-    Whitespace-only is rejected alongside empty, which is one notch
-    stricter than the text checks: a text node renders whitespace, and a
-    URL is machine-consumed, so a blank one cannot resolve under any
-    reading of Discord's contract.
+    Whitespace-only is rejected alongside empty, as it is for a text
+    display, a button label, and an option label: a URL is machine-consumed,
+    so a blank one cannot resolve under any reading of Discord's contract.
 
     The type is established before the value: ``media`` is only a string
     once discord.py has normalized it, and a ``_raw_construct`` path can
@@ -601,19 +603,41 @@ def _check_media(media, path: List[str], component: str) -> None:
     )
 
 
+def _check_file_media(item, path: List[str]) -> None:
+    """Reject a File component naming anything but a file uploaded with the message.
+
+    Discord's File component supports only ``attachment://`` references, and
+    discord.py stores any URL unchecked. An empty URL is ``_check_media``'s.
+    """
+    url = getattr(getattr(item, "media", None), "url", None)
+    if not isinstance(url, str) or not url.strip() or url.startswith(_ATTACHMENT_SCHEME):
+        return
+    raise ValueError(
+        f"Invalid V2 placement: File media URL is {url!r}.\n"
+        f"  Path: {' -> '.join(path)}\n"
+        f"  Discord's File component shows only a file uploaded with the message.\n"
+        f"  Fix: Reference the file as '{_ATTACHMENT_SCHEME}<filename>' and send it "
+        f"with the view, or show an image from a link with a MediaGallery or Thumbnail."
+    )
+
+
 def _check_media_description(obj, path: List[str], component: str) -> None:
-    """Reject media alt text over Discord's documented cap."""
+    """Reject media alt text over Discord's documented cap.
+
+    discord.py stores the description unchecked, and its docstrings give a
+    smaller cap (256) than Discord's component reference (1024).
+    """
     description = getattr(obj, "description", None)
-    if not isinstance(description, str) or len(description) <= _MEDIA_DESCRIPTION_MAX:
+    if not isinstance(description, str) or len(description) <= MAX_MEDIA_DESCRIPTION_CHARACTERS:
         return
     raise ValueError(
         f"Invalid V2 placement: {component} description is "
         f"{len(description)} characters, over Discord's "
-        f"{_MEDIA_DESCRIPTION_MAX}-character cap.\n"
+        f"{MAX_MEDIA_DESCRIPTION_CHARACTERS}-character cap.\n"
         f"  Path: {' -> '.join(path)}\n"
         f"  Discord rejects this composition with HTTP 400.\n"
-        f"  Fix: Shorten the description to {_MEDIA_DESCRIPTION_MAX} "
-        f"characters or fewer."
+        f"  Fix: Shorten the description to {MAX_MEDIA_DESCRIPTION_CHARACTERS} "
+        f"characters or fewer (MAX_MEDIA_DESCRIPTION_CHARACTERS)."
     )
 
 
@@ -735,7 +759,8 @@ def _check_action_row_size(row: ActionRow, path: List[str]) -> None:
     if count > 1 and any(isinstance(_unwrap(child), BaseSelect) for child in row.children):
         raise ValueError(
             f"Invalid V2 placement: ActionRow holds a Select beside {count - 1} other "
-            f"component(s) (Discord allows up to 5 Buttons or a single Select per row).\n"
+            f"component(s) (Discord allows up to {_ACTION_ROW_MAX_ITEMS} Buttons or a single "
+            f"Select per row).\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
             f"  Fix: Put the Select in an ActionRow of its own."
@@ -764,7 +789,7 @@ def _raise_placement_error(path: List[str], child_type: str, parent_type: str, f
 
 
 def validate_unique_custom_ids(view) -> None:
-    """Raise ``ValueError`` when two components share a custom_id.
+    """Raise ``ValueError`` when two components share a custom_id, or one is empty or too long.
 
     Discord rejects a message whose component tree carries a duplicate
     custom_id with HTTP 400 (code 50035, "component custom id cannot be
@@ -773,10 +798,10 @@ def validate_unique_custom_ids(view) -> None:
     views: ``walk_children`` yields every descendant in either tree, and
     interactive leaves are discriminated by type (``Button``, ``Select``,
     or ``DynamicItem``), not by a ``custom_id`` attribute, which discord.py
-    injects onto display items once they are attached. Auto-generated ids
-    are effectively unique (random hex, or position-anchored by
-    ``_stabilize_custom_ids``); the collisions this catches are
-    caller-supplied ids sharing a string value.
+    injects onto display items once they are attached. Generated ids do not
+    repeat on one tree (``_stabilize_custom_ids`` skips an id already
+    taken); the collisions this catches are caller-supplied ids sharing a
+    string value.
 
     Args:
         view: Any ``View`` / ``LayoutView`` about to ship its tree.
@@ -791,13 +816,22 @@ def validate_unique_custom_ids(view) -> None:
         custom_id = getattr(item, "custom_id", None)
         if custom_id is None:
             continue
+        # discord.py leaves an empty id out of a button's payload and sends it
+        # as given on a select; Discord refuses both.
+        if not custom_id:
+            raise ValueError(
+                f"custom_id is empty on a {type(item).__name__} in {type(view).__name__}; "
+                f"Discord takes 1 to {_CUSTOM_ID_MAX_CHARS} characters.\n"
+                f"  Discord rejects this message with HTTP 400.\n"
+                f"  Fix: Pass a non-empty id, or leave custom_id out to have one generated."
+            )
         # Here as well as in the V2 walk: only this walk runs for V1 views and
         # visits DynamicItem, which the per-node checks miss. An id built from
         # user data (a role name) overflows here or nowhere.
-        if len(custom_id) > _CUSTOM_ID_MAX:
+        if len(custom_id) > _CUSTOM_ID_MAX_CHARS:
             raise ValueError(
                 f"custom_id is {len(custom_id)} characters, over Discord's "
-                f"{_CUSTOM_ID_MAX}-character cap: {custom_id!r}\n"
+                f"{_CUSTOM_ID_MAX_CHARS}-character cap: {custom_id!r}\n"
                 f"  Component: {type(item).__name__} in {type(view).__name__}\n"
                 f"  Discord rejects this message with HTTP 400.\n"
                 f"  Fix: Shorten the id, or the data it is composed from."
@@ -870,3 +904,186 @@ def validate_unique_ids(view) -> None:
                 f"ones that do not need a stable identity."
             )
         seen.add(component_id)
+
+
+def validate_select_bounds(view) -> None:
+    """Raise ``ValueError`` for select bounds Discord refuses or no pick can satisfy.
+
+    Discord takes ``min_values`` from 0 to 25 and ``max_values`` from 1 to 25,
+    and a minimum above the maximum, or above the number of options a string
+    select offers, leaves a control no pick can satisfy. A string select needs
+    at least one option, and the ``default_values`` a user, role, channel, or
+    mentionable select starts with must number from ``min_values`` to
+    ``max_values``. A string select marks its defaults on its options, and
+    Discord refuses more of them than ``max_values`` (fewer than
+    ``min_values`` it takes). A string select holds at most 25 options: discord.py
+    refuses a 26th passed to ``add_option()``, and stores the rest unchecked,
+    a longer ``options=`` list included. A library
+    select checks its bounds when it is built; this runs at the send and
+    every edit as well, since options and defaults can change after
+    construction and a raw discord.py select is checked nowhere earlier. A
+    bound that is not an int is left for Discord to judge. It runs for V1 and V2 views, as the
+    option value walk does.
+
+    Args:
+        view: Any ``View`` / ``LayoutView`` about to ship its tree.
+
+    Raises:
+        ValueError: The first select out of bounds, naming it and the fix.
+    """
+    for item in view.walk_children():
+        select = item.item if isinstance(item, DynamicItem) else item
+        if not isinstance(select, BaseSelect):
+            continue
+        where = f"the select {select.custom_id!r} of {type(view).__name__}"
+        if isinstance(select, Select) and not select.options:
+            raise ValueError(
+                f"Invalid select: {where} has no options, so it offers nothing to "
+                f"pick.\n"
+                f"  Fix: give it at least one option, or build it with StatefulSelect "
+                f"or Dropdown, which show a disabled placeholder for an empty list."
+            )
+        if isinstance(select, Select) and len(select.options) > MAX_SELECT_OPTIONS:
+            raise ValueError(
+                f"Invalid select: {where} has {len(select.options)} options, and Discord "
+                f"takes at most {MAX_SELECT_OPTIONS}.\n"
+                f"  Fix: trim the list, or split the choices across selects."
+            )
+        low, high = select.min_values, select.max_values
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (low, high)):
+            continue
+        for name, value, floor in (("min_values", low, 0), ("max_values", high, 1)):
+            if not floor <= value <= _SELECT_VALUES_MAX:
+                raise ValueError(
+                    f"Invalid select bounds: {where} has {name}={value}; Discord takes "
+                    f"{floor} to {_SELECT_VALUES_MAX}.\n"
+                    f"  Fix: set {name} within {floor}-{_SELECT_VALUES_MAX}."
+                )
+        if low > high:
+            raise ValueError(
+                f"Invalid select bounds: {where} has min_values={low} above "
+                f"max_values={high}, so no pick can satisfy it.\n"
+                f"  Fix: set min_values at or below max_values."
+            )
+        if isinstance(select, Select) and low > len(select.options):
+            raise ValueError(
+                f"Invalid select bounds: {where} has min_values={low} and only "
+                f"{len(select.options)} option(s), so no pick can reach the minimum.\n"
+                f"  Fix: lower min_values, or give the select more options."
+            )
+        defaults = len(getattr(select, "default_values", ()))
+        if defaults and not low <= defaults <= high:
+            raise ValueError(
+                f"Invalid select defaults: {where} starts with {defaults} default "
+                f"value(s), and Discord takes from min_values={low} to "
+                f"max_values={high}.\n"
+                f"  Fix: pass {low} to {high} default values, or widen the bounds."
+            )
+        # A string select marks its defaults on its options. Discord refuses more
+        # than max_values of them, and takes fewer than min_values.
+        marked = sum(1 for o in getattr(select, "options", ()) if o.default is True)
+        if isinstance(select, Select) and marked > high:
+            raise ValueError(
+                f"Invalid select defaults: {where} has {marked} options marked default "
+                f"and max_values={high}, and Discord refuses more defaults than that.\n"
+                f"  Fix: mark at most {high} option(s) default, or raise max_values."
+            )
+
+
+def validate_button_faces(view) -> None:
+    """Raise ``ValueError`` for a button that shows neither a label nor an emoji.
+
+    Discord refuses such a button with HTTP 400 ("label: This field is
+    required"), naming a position in the payload rather than the view;
+    discord.py builds it without complaint, and leaves out an empty label as
+    it does a missing one. A label of spaces alone counts as none, as Discord
+    reads it. A premium button carries neither by design, and a link button is
+    left alone. Then any button, a link button included, is refused for an
+    emoji Discord refuses: empty, a word, or a custom emoji written wrong
+    (``utils.guards._emoji_refusal``). Runs for V1 and V2 views, as the select
+    walks do.
+
+    Args:
+        view: Any ``View`` / ``LayoutView`` about to ship its tree.
+
+    Raises:
+        ValueError: The first such button, naming it and the fix.
+    """
+    for item in view.walk_children():
+        button = _unwrap(item)
+        if not isinstance(button, Button):
+            continue
+        # A link button has no custom_id; its label names it.
+        named = button.custom_id if button.custom_id is not None else button.label
+        where = f"Invalid button: the button {named!r} of {type(view).__name__}"
+        # discord.py turns emoji="" into a PartialEmoji with no name, which is
+        # truthy and draws nothing; button_row refuses the same input.
+        emoji = button.emoji
+        shown = emoji and (emoji.id or not _is_blank(emoji.name or ""))
+        if (
+            not (button.sku_id or button.url)
+            and (not button.label or _is_blank(button.label))
+            and not shown
+        ):
+            raise ValueError(
+                f"{where} has neither a label nor an emoji, and Discord "
+                f"refuses a button without one.\n"
+                f"  Fix: give it a label, an emoji, or both."
+            )
+        _check_emoji(where, emoji)
+
+
+def validate_text_caps(view) -> None:
+    """Raise ``ValueError`` for button or select text over one of Discord's caps.
+
+    The V2 placement walk checks these caps; this walk applies them to every
+    tree it does not reach (a V1 view, or a V2 view with ``validate_placement
+    = False``). discord.py stores the text unchecked, and Discord refuses it
+    in either tree with an HTTP 400 that names no component.
+
+    Raises:
+        ValueError: The first button or select over a cap, naming it and the fix.
+    """
+    for item in view.walk_children():
+        component = _unwrap(item)
+        if not isinstance(component, (Button, BaseSelect)):
+            continue
+        path = [type(view).__name__, f"{type(component).__name__}({component.custom_id!r})"]
+        if isinstance(component, Button):
+            _check_button_label(component, path, _ANY_TREE)
+        else:
+            _check_select_text(component, path, _ANY_TREE)
+
+
+def validate_unique_option_values(view) -> None:
+    """Raise ``ValueError`` when two options of one select share a value.
+
+    Discord rejects such a message with HTTP 400 (code 50035, "the specified
+    option value is already used"), a rule its component reference does not
+    state and discord.py does not check. ``StatefulSelect`` refuses a repeated
+    value at construction; this walk covers a raw ``discord.ui.Select``, a
+    select wrapped in a ``DynamicItem``, and options changed after
+    construction. It runs for V1 and V2 views, as the custom_id walk does.
+
+    Args:
+        view: Any ``View`` / ``LayoutView`` about to ship its tree.
+
+    Raises:
+        ValueError: The first repeated value, naming it, the select, and the fix.
+    """
+    for item in view.walk_children():
+        select = item.item if isinstance(item, DynamicItem) else item
+        if not isinstance(select, Select):
+            continue
+        labels = {}
+        for option in select.options:
+            if option.value in labels:
+                raise ValueError(
+                    f"Duplicate select option value: {option.value!r} is shared by the options "
+                    f"{labels[option.value]!r} and {option.label!r} in the select "
+                    f"{select.custom_id!r} of {type(view).__name__}.\n"
+                    f"  Discord rejects this message with HTTP 400 "
+                    f"(code 50035: the specified option value is already used).\n"
+                    f"  Fix: Give each option of the select its own value."
+                )
+            labels[option.value] = option.label

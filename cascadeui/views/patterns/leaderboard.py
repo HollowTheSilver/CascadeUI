@@ -2,6 +2,8 @@
 
 
 import asyncio
+import io
+import logging
 from collections.abc import Mapping
 from typing import ClassVar, Dict, List, Optional, Tuple, Union
 
@@ -9,6 +11,7 @@ import discord
 from discord.ui import Container, Item, Section, TextDisplay
 
 from ...components.patterns.v2 import (
+    _card_from,
     _media_ref_url,
     _resolve_media_ref,
     card,
@@ -17,35 +20,27 @@ from ...components.patterns.v2 import (
     gap,
     image_section,
 )
-from ...components.types import MAX_MESSAGE_COMPONENTS, MediaInput
-from ...utils.hooks import await_maybe, is_async_callable
-from ..base import RenderOutcome, _StatefulMixin
-from ..layout import _OVER_CAPACITY_MARKER
+from ...components.types import (
+    MAX_MEDIA_DESCRIPTION_CHARACTERS,
+    MAX_MESSAGE_COMPONENTS,
+    MediaInput,
+)
+from ...utils.coercion import _id_of
+from ...utils.guards import _ATTACHMENT_SCHEME, _UNSET, _any_of, _as_frame_items, coerce_colour
+from ...utils.hooks import _read_signature, await_maybe, is_async_callable
+from ...utils.responses import DISCORD_CALL_ERRORS
+from .._common import _no_room_item
+from .._tree import _copy_of, _file_bytes, _upload_name
+from ..base import RenderOutcome, _library_load, _StatefulMixin
 from ..persistent import _PersistentMixin
 from .paginated import PaginatedLayoutView, _BasePaginatedMixin
+
+logger = logging.getLogger(__name__)
 
 # What ``get_entries()`` resolves to. Public so a subclass can annotate its own
 # override, and the same annotation whether that override is sync or async: an
 # async function's return annotation names the value it resolves to.
 EntryList = List[Tuple[int, dict]]
-
-# Sentinel distinguishing an explicitly passed ``None`` (suppress that
-# masthead piece) from an omitted kwarg (fall back to the class default).
-# Shared by the ``title`` / ``subtitle`` / ``banner`` constructor kwargs.
-_UNSET: object = object()
-
-
-def _as_frame_items(value) -> list:
-    """Normalize a frame-hook return into a component list.
-
-    The frame hooks accept ``None`` (no frame), a single V2 component,
-    or a list of components; page assembly always splices lists. Bare
-    strings wrap in ``TextDisplay``, matching ``card()``'s forgiveness.
-    """
-    if value is None:
-        return []
-    items = value if isinstance(value, list) else [value]
-    return [TextDisplay(item) if isinstance(item, str) else item for item in items]
 
 
 def _normalize_entries(entries, owner: str, source: str):
@@ -57,8 +52,10 @@ def _normalize_entries(entries, owner: str, source: str):
     Neither says what the board wanted.
 
     A mapping of id to stats and a one-shot iterable are the same data in a
-    different container, so both are converted. Anything else raises here,
-    where the parameter and the source are still known.
+    different container, so both are converted, and an id given as an object
+    with an integer ``.id`` (a ``Member``) is read as that id, which the
+    mention, the avatar lookup, and a saved row all need. Anything else raises
+    here, where the parameter and the source are still known.
 
     Args:
         entries: The caller's value.
@@ -106,6 +103,12 @@ def _normalize_entries(entries, owner: str, source: str):
                 f"{type(entry[1]).__name__}: {entry[1]!r}\n"
                 f"  Fix: pair each id with a dict, e.g. (user_id, {{'score': 50}})."
             )
+    ids = [_id_of(entry[0]) for entry in entries]
+    if any(user_id is not entry[0] for user_id, entry in zip(ids, entries)):
+        entries = [
+            entry if user_id is entry[0] else (user_id, entry[1])
+            for user_id, entry in zip(ids, entries)
+        ]
     return entries
 
 
@@ -127,6 +130,49 @@ def _coerce_banner(value, owner: str):
     if url is not None and not url.strip():
         return None
     return resolved
+
+
+def _banner_value(value, owner: str):
+    """The value a board keeps for ``banner=``: the resolved reference, or its own file.
+
+    A :class:`discord.File` is copied rather than kept, so a caller who also
+    passes it to ``send(files=)``, which can close it once sent, leaves the
+    board a file it can still upload: after a ``pop()`` and on every send.
+    """
+    resolved = _coerce_banner(value, owner)
+    if isinstance(value, discord.File) and resolved is not None:
+        return _copy_of(value, _file_bytes(value))
+    return resolved
+
+
+def _takes_keyword(cls, name: str) -> bool:
+    """Whether constructing *cls* accepts the keyword *name* (or any keyword).
+
+    An unreadable signature counts as accepting, as the library's other
+    signature checks treat one.
+    """
+    try:
+        parameters = _read_signature(cls).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind is p.VAR_KEYWORD or (p.name == name and p.kind is not p.POSITIONAL_ONLY)
+        for p in parameters
+    )
+
+
+def _uploads_on(components):
+    """Yield every uploaded media item in a fetched message's ``components``, depth first."""
+    stack = list(reversed(components or ()))
+    while stack:
+        node = stack.pop()
+        media = getattr(node, "media", None)
+        if _upload_name(media) is not None:
+            yield media
+        inner = [*(getattr(node, "children", None) or ()), *(getattr(node, "items", None) or ())]
+        if getattr(node, "accessory", None) is not None:
+            inner.append(node.accessory)
+        stack.extend(reversed(inner))
 
 
 # A Section row costs four components (the Section, two text nodes, and
@@ -152,6 +198,25 @@ def _default_avatar_url(user_id: int) -> str:
     TextDisplay fallback.
     """
     return _DEFAULT_AVATAR_CDN.format(index=(user_id >> 22) % 6)
+
+
+def _snowflake_of(user_id) -> Optional[int]:
+    """The Discord id an entry's id names, or ``None`` when it names none.
+
+    A digit string is the same id after a JSON round trip, the shape scoped
+    data and saved rows come back in. Any other id (a team key shown through
+    ``display_name``) names no Discord user and has no avatar to look up.
+    """
+    if isinstance(user_id, int) and not isinstance(user_id, bool):
+        return user_id
+    if (
+        isinstance(user_id, str)
+        and user_id.isascii()
+        and user_id.isdigit()
+        and str(int(user_id)) == user_id
+    ):
+        return int(user_id)
+    return None
 
 
 def _per_page_advice(per_page: Optional[int]) -> str:
@@ -186,10 +251,10 @@ class _BaseLeaderboardMixin:
     # links. Applied to every render. Override to let one notify.
     allowed_mentions = discord.AllowedMentions.none()
 
-    # Total entries to consider from the data source
-    leaderboard_top_n: int = 10
+    # Total entries to rank from the data source; ``None`` ranks every entry
+    leaderboard_top_n: Optional[int] = 10
 
-    # Entries per page; ``None`` puts every entry on one page
+    # Entries per page; ``None`` puts every ranked entry on one page
     leaderboard_per_page: Optional[int] = 5
 
     # Rankings card H2 heading; the title= kwarg overrides it. Falsy renders
@@ -200,15 +265,17 @@ class _BaseLeaderboardMixin:
     # anything with a string .url (guild.icon works). build_title overrides it.
     banner: Optional[MediaInput] = None
 
-    # H3 above the ranked rows; falsy skips it. Per board, pass subtitle=.
+    # Alt text on the banner; None uses a discord.File banner's own description.
+    banner_description: Optional[str] = None
+
+    # H3 above the ranked rows; falsy leaves a gap there. Per board, pass subtitle=.
     subtitle: Optional[str] = "Rankings"
 
     # Static message when no entries exist
     leaderboard_empty_message: str = "No entries recorded yet."
 
     # "lines" packs a page into one TextDisplay; "sections" renders a Section
-    # per entry with its avatar (stacked text when none resolves), capping
-    # leaderboard_per_page at 5.
+    # per entry with its avatar (stacked text when none resolves).
     entry_layout: str = "lines"
 
     # The rank 1-3 glyphs format_rank reads; later ranks render "**{rank}.**".
@@ -247,7 +314,23 @@ class _BaseLeaderboardMixin:
         "show_title_divider",
         "avatar_backfill",
     )
-    _STR_OR_NONE_ATTRS: ClassVar[tuple] = ("title", "subtitle")
+    _STR_OR_NONE_ATTRS: ClassVar[tuple] = ("title", "subtitle", "banner_description")
+
+    @classmethod
+    def _validate_str_or_none(cls, name: str, value) -> None:
+        super()._validate_str_or_none(name, value)
+        # Past the cap the placement check refuses the send, naming the
+        # gallery item rather than this attribute.
+        if (
+            name == "banner_description"
+            and isinstance(value, str)
+            and len(value) > MAX_MEDIA_DESCRIPTION_CHARACTERS
+        ):
+            raise ValueError(
+                f"{cls.__name__}.banner_description is {len(value)} characters; Discord caps "
+                f"a media description at {MAX_MEDIA_DESCRIPTION_CHARACTERS} "
+                f"(MAX_MEDIA_DESCRIPTION_CHARACTERS)."
+            )
 
     @classmethod
     def _validate_attribute_value(cls, name: str, value) -> None:
@@ -280,30 +363,29 @@ class _BaseLeaderboardMixin:
             if not isinstance(value, str):
                 raise TypeError(f"{cls.__name__}.{name} must be a str, got {type(value).__name__}")
             return
+        if name == "card_color":
+            # card() refuses it otherwise, at the first send, naming card.
+            coerce_colour(value, owner=cls.__name__, param="card_color")
+            return
         super()._validate_attribute_value(name, value)
 
     @classmethod
     def _validate_class_attributes(cls) -> None:
-        """Extend base validation with the entry_layout / per_page coupling.
+        """Extend base validation with the leaderboard's own attributes and hooks.
 
-        ``entry_layout = "sections"`` renders one Discord Section per
-        entry plus a wrapping card, which pushes the V2 40-component
-        budget when combined with a high ``leaderboard_per_page``. The
-        library caps sections-mode pages at 5 entries and enforces the
-        constraint at class-definition time so the typo / misuse fails
-        at module import, not at first render.
+        How many section rows fit a page depends on whether a client is bound,
+        which only the render knows, so a page over Discord's 40-component
+        budget is refused when it builds (see ``_over_budget_message``).
         """
         super()._validate_class_attributes()
-        own = cls.__dict__
-        layout = own.get("entry_layout", getattr(cls, "entry_layout", "lines"))
-        per_page = own.get("leaderboard_per_page", getattr(cls, "leaderboard_per_page", None))
-        if layout == "sections" and per_page is not None and per_page > 5:
-            raise ValueError(
-                f"{cls.__name__}.entry_layout='sections' requires "
-                f"leaderboard_per_page <= 5 (Discord component budget); "
-                f"got leaderboard_per_page={per_page}."
-            )
-        for name in ("banner", "podium_emojis", "entry_separator", "leaderboard_empty_message"):
+        own = cls._declarations()
+        for name in (
+            "banner",
+            "podium_emojis",
+            "entry_separator",
+            "leaderboard_empty_message",
+            "card_color",
+        ):
             if name in own:
                 cls._validate_attribute_value(name, own[name])
 
@@ -339,6 +421,95 @@ class _BaseLeaderboardMixin:
         """
         return self._entries
 
+    def get_files(self) -> Optional[List[discord.File]]:
+        """Return the banner's file when ``banner`` is a :class:`discord.File`.
+
+        The board then uploads its banner wherever it goes out: every send
+        and a ``pop()`` back to the board, with no
+        ``send(files=...)`` of the caller's. An override that supplies files of
+        its own adds them to ``super().get_files()``, which returns a list or
+        ``None``.
+        """
+        banner = self.banner
+        return [banner] if isinstance(banner, discord.File) else None
+
+    @classmethod
+    def _registry_kwargs(cls, kwargs: dict) -> dict:
+        # A row holds JSON. The message keeps the upload, so the reference a
+        # restored board renders still resolves, and a send to a new message
+        # reads the upload back (_preload_send_content).
+        banner = kwargs.get("banner")
+        if isinstance(banner, discord.File):
+            kwargs = {**kwargs, "banner": banner.uri}
+            # The reference keeps a spoiler file's SPOILER_ name, not its
+            # description, so the description travels as the keyword the
+            # board would draw it from, where the constructor takes one.
+            if (
+                banner.description is not None
+                and "banner_description" not in kwargs
+                and cls.banner_description is None
+                and _takes_keyword(cls, "banner_description")
+            ):
+                kwargs["banner_description"] = banner.description
+        return super()._registry_kwargs(kwargs)
+
+    async def _preload_send_content(self, send_kwargs: dict) -> None:
+        """Carry the banner's upload over when the board goes out to a new message.
+
+        A board restored after a restart holds a :class:`discord.File` banner
+        as the ``attachment://`` reference its registry row saved, which its
+        own message resolves. A send to a new message needs the file itself,
+        so a banner reference nothing else supplies is read back from the
+        message the board is on and carried by this send alone. The board
+        keeps its reference, so a send that fails leaves it as it was.
+        """
+        await super()._preload_send_content(send_kwargs)
+        banner = self.banner
+        message = self._message
+        if (
+            message is None
+            or not isinstance(banner, str)
+            or not banner.startswith(_ATTACHMENT_SCHEME)
+        ):
+            return
+        supplied = [send_kwargs.get("file"), *(send_kwargs.get("files") or ())]
+        if any(isinstance(f, discord.File) and f.uri == banner for f in supplied):
+            return
+        if banner in self._files_from_hook():
+            return
+        name = banner[len("attachment://") :]
+        try:
+            # Fetched again: the CDN links a message carries are signed and expire.
+            fetched = await self._bounded(message.fetch())
+            media = next(
+                (m for m in _uploads_on(fetched.components) if _upload_name(m) == name), None
+            )
+            if media is None:
+                logger.warning(
+                    f"{type(self).__name__} could not read its banner back from message "
+                    f"{message.id}, which has no upload named {name!r}, so the send carries "
+                    f"no file for {banner}. Fix: pass the banner's file to send(files=[...])."
+                )
+                return
+            # Through the fetched message's connection: discord.py builds a
+            # message's components without one, so media.read() always raises.
+            data = await self._bounded(fetched._state.http.get_from_cdn(media.url))
+        except DISCORD_CALL_ERRORS as e:
+            logger.warning(
+                f"{type(self).__name__} could not read its banner back from message "
+                f"{message.id} ({type(e).__name__}: {e}), so the send carries no file "
+                f"for {banner}. Fix: pass the banner's file to send(files=[...])."
+            )
+            return
+        file = discord.File(io.BytesIO(data), filename=name)
+        single = send_kwargs.get("file")
+        if single is not None and "files" not in send_kwargs:
+            del send_kwargs["file"]
+            send_kwargs["files"] = [single, file]
+        else:
+            # Both keywords at once is the caller's mistake, which discord.py names.
+            send_kwargs["files"] = [*(send_kwargs.get("files") or ()), file]
+
     def format_rank(self, rank: int) -> str:
         """Render the rank column for one entry.
 
@@ -369,7 +540,7 @@ class _BaseLeaderboardMixin:
         """Render the inline stat column for one entry.
 
         Default returns ``{wins}W / {games}G``. Override to surface
-        game-specific stats -- win rate, MMR, forfeits, streak, etc.
+        game-specific stats: win rate, MMR, forfeits, streak, etc.
         """
         return f"{stats.get('wins', 0)}W / {stats.get('games', 0)}G"
 
@@ -377,7 +548,7 @@ class _BaseLeaderboardMixin:
         """Render an optional right-side accessory for one entry.
 
         Default returns ``None`` (no accessory). Override to add a
-        trailing tag -- streak emoji, "new" badge, country flag,
+        trailing tag: streak emoji, "new" badge, country flag,
         etc. The return value is appended to the composed entry
         line with a leading space.
         """
@@ -421,6 +592,10 @@ class _BaseLeaderboardMixin:
         """
         return self.format_stats(user_id, stats)
 
+    def _avatar_client(self) -> Optional[discord.Client]:
+        """The client the board resolves avatars through: the one it was given."""
+        return self.bot
+
     async def get_avatar_url(self, user_id: int, stats: dict) -> Optional[str]:
         """Return a URL for the per-entry thumbnail in section mode.
 
@@ -437,6 +612,9 @@ class _BaseLeaderboardMixin:
           two-line ``TextDisplay`` (Discord's ``Section`` requires a non-None
           accessory).
 
+        An id given as a digit string, as JSON hands ids back, is looked up as
+        the id it names; an id that names no Discord user returns ``None``.
+
         Async so an override that genuinely must await a non-cache source
         still can, but prefer the cache: a per-entry ``fetch_user`` issues
         one HTTP request per ranked row before the first render, and every
@@ -448,13 +626,14 @@ class _BaseLeaderboardMixin:
         cached = getattr(self, "_avatar_cache", {}).get(user_id)
         if cached:
             return cached
-        bot = self.bot
-        if bot is None:
+        bot = self._avatar_client()
+        snowflake = _snowflake_of(user_id)
+        if bot is None or snowflake is None:
             return None
-        user = bot.get_user(user_id)
+        user = bot.get_user(snowflake)
         if user is not None:
             return user.display_avatar.with_size(128).url
-        return _default_avatar_url(user_id)
+        return _default_avatar_url(snowflake)
 
     def _maybe_schedule_avatar_backfill(self, top, avatar_urls) -> None:
         """Schedule an off-path avatar resolve when section-mode entries missed
@@ -467,7 +646,7 @@ class _BaseLeaderboardMixin:
         ``get_avatar_url`` returns on a cache miss, so this pairs with the
         default resolver, not a custom ``get_avatar_url`` override.
         """
-        if not self.avatar_backfill or self.bot is None:
+        if not self.avatar_backfill or self._avatar_client() is None:
             return
         signature = self._entries_signature_for(top)
         if getattr(self, "_avatar_backfilled_signature", None) == signature:
@@ -475,7 +654,8 @@ class _BaseLeaderboardMixin:
         unresolved = [
             uid
             for idx, (uid, _stats) in enumerate(top)
-            if avatar_urls[idx] == _default_avatar_url(uid)
+            if (snowflake := _snowflake_of(uid)) is not None
+            and avatar_urls[idx] == _default_avatar_url(snowflake)
         ]
         if not unresolved:
             return
@@ -507,39 +687,20 @@ class _BaseLeaderboardMixin:
         from another source. Return a ``{user_id: url}`` mapping; omit ids that
         cannot be resolved.
         """
-        bot = self.bot
+        bot = self._avatar_client()
         if bot is None:
             return {}
         resolved: dict = {}
         for uid in user_ids:
+            snowflake = _snowflake_of(uid)
+            if snowflake is None:
+                continue
             try:
-                user = await bot.fetch_user(uid)
+                user = await bot.fetch_user(snowflake)
             except Exception:
                 continue
             resolved[uid] = user.display_avatar.with_size(128).url
         return resolved
-
-    @property
-    def bot(self) -> Optional[discord.Client]:
-        """The ``discord.Client`` from the ``bot=`` kwarg (or ``on_bind``), or ``None``.
-
-        ``get_avatar_url`` and ``resolve_avatar_urls`` overrides read this to
-        resolve avatars instead of reaching into ``_bot``. Assigning it takes
-        the same check as the ``bot=`` kwarg.
-        """
-        return getattr(self, "_bot", None)
-
-    @bot.setter
-    def bot(self, bot: Optional[discord.Client]) -> None:
-        self._bot = self._checked_bot(bot)
-
-    @staticmethod
-    def _checked_bot(bot: Optional[discord.Client]) -> Optional[discord.Client]:
-        # Checked at the bot= argument and the bot setter, so a wrong bot fails
-        # there rather than as an AttributeError inside the avatar gather.
-        if bot is not None and not isinstance(bot, discord.Client):
-            raise TypeError(f"bot must be a discord.Client (or subclass), got {type(bot).__name__}")
-        return bot
 
     @property
     def ranked_entries(self) -> List[Tuple[int, dict]]:
@@ -569,10 +730,10 @@ class _BaseLeaderboardMixin:
 
         The returned components render inside the rankings card, so
         they must be Container-legal children (``gallery(...)``,
-        ``TextDisplay``, ``Section``; a nested ``card(...)`` is rejected
-        by ``card()`` itself during the page build). The empty-state
-        page has no rankings card, so the masthead renders at the page's
-        top level there; the same components stay legal. Pages rebuild
+        ``TextDisplay``, ``Section``); a ``card(...)`` raises
+        ``ValueError`` naming this hook. On the empty-state
+        page the masthead renders inside the empty-state card instead
+        (see :meth:`on_leaderboard_empty`). Pages rebuild
         only when the entry signature changes, so a masthead that depends
         on data outside the entries needs ``reload(force=True)``, the same
         contract as the other frame hooks.
@@ -590,21 +751,76 @@ class _BaseLeaderboardMixin:
         """
         hook_value = await await_maybe(self.build_title(page))
         if hook_value is not None:
-            return _as_frame_items(hook_value)
+            owner = type(self).__name__
+            items = _as_frame_items(hook_value, owner, "build_title")
+            if any(isinstance(item, Container) for item in items):
+                raise ValueError(
+                    f"{owner}.build_title() returned a Container, and the masthead renders "
+                    f"inside the rankings card, where Discord does not take a card.\n"
+                    f"  Fix: return the card's contents (gallery(...), TextDisplay(...)), "
+                    f"or return the card from build_header() to show it above the rankings."
+                )
+            return items
         items: list = []
         media = _coerce_banner(self.banner, type(self).__name__)
         if media:
-            items.append(gallery(media))
+            items.append(self._banner_gallery(media))
         if self.title:
             items.append(TextDisplay(f"## {self.title}"))
         return items
+
+    def _banner_gallery(self, media) -> discord.ui.MediaGallery:
+        """The banner as a one-item gallery, carrying its description and spoiler.
+
+        The description is ``banner_description``, else a ``discord.File``
+        banner's own. discord.py names a spoiler upload ``SPOILER_<name>``, so
+        the reference alone says whether to blur, on a restored board too.
+        """
+        description = self.banner_description
+        if description is None and isinstance(self.banner, discord.File):
+            description = self.banner.description
+        spoiler = (_media_ref_url(media) or "").startswith(f"{_ATTACHMENT_SCHEME}SPOILER_")
+        return gallery(media, descriptions=[description], spoilers=[spoiler])
+
+    def build_subtitle(self, page: int) -> Optional[str]:
+        """Render the line above the ranked rows, as markdown.
+
+        Called once per page with the zero-based page index. Return a
+        string to render it above the rows (``"## Season 3"``,
+        ``"-# Updated hourly"``); return an empty string to render no
+        line and leave no gap, so the rows sit directly under the
+        masthead; return ``None`` (default) to compose it from
+        ``subtitle``: an H3 when set, otherwise a gap where it would sit.
+        In ``"lines"`` layout the line shares the rows' ``TextDisplay``,
+        so it costs no component. The empty-state page has no rows, so it
+        renders no line. Pages rebuild only when the entry
+        signature changes, so a line that depends on data outside the
+        entries needs ``reload(force=True)``, the same contract as the
+        other frame hooks.
+        """
+        return None
+
+    async def _subtitle_line(self, page: int) -> Optional[str]:
+        """The line above one page's rows: text, ``""`` for none, or ``None`` for a gap."""
+        line = await await_maybe(self.build_subtitle(page))
+        if line is None:
+            return f"### {self.subtitle}" if self.subtitle else None
+        if not isinstance(line, str):
+            raise TypeError(
+                f"{type(self).__name__}.build_subtitle() must return a str or None, "
+                f"got {type(line).__name__}\n"
+                f"  Fix: return markdown such as '### Rankings', or '' for no line."
+            )
+        return line
 
     def build_header(self, page: int) -> Union[Item, List[Item], None]:
         """Render optional content above the rankings card.
 
         Called once per page on every page rebuild, with the zero-based
         ``page`` index (gate on it to frame only some pages, e.g.
-        ``if page != 0: return None``). The returned component(s) are
+        ``if page != 0: return None``). A click on a ``Collapsible`` or
+        ``PaginatedRegion`` drawn here rebuilds the pages, fetching the
+        entries again as ``reload(force=True)`` does. The returned component(s) are
         prepended to the page's top-level components as-is: a ``Container``
         renders as its own card, anything else floats as a bare top-level
         item. Unlike ``build_footer``, there is no return-type branching
@@ -613,24 +829,25 @@ class _BaseLeaderboardMixin:
         :meth:`get_entries` returns for totals across every entry; an
         Overview ``stats_card(...)`` is the typical use. Return a single V2
         component, a list of components, or ``None`` (default) for no
-        header. On the empty-state page the
-        return renders above the masthead, at the page's top level;
-        ``ranked_entries`` is empty there, so a hook computing aggregates
-        must tolerate an empty slice.
+        header; any other value raises ``TypeError`` naming the hook, as it
+        does from ``build_title`` and ``build_footer``. On the empty-state page the return renders above the
+        empty-state card the same way; ``ranked_entries`` is empty there,
+        so a hook computing aggregates must tolerate an empty slice.
 
         Pages rebuild only when the entry signature changes, so a header
         that depends on data outside the entries needs ``reload(force=True)``.
-        A ``Container`` header also opts the page out of the
-        ``nav_inside_container`` wrap: the rankings card is a Container and
-        Discord forbids Container nesting, so those pages keep the sibling
-        layout with the nav row as a separate row.
+        A header, of any kind, keeps the page out of the
+        ``nav_inside_container`` wrap: the page is then a card beside other
+        items, so the nav row stays below it as a row of its own.
         """
         return None
 
     def build_footer(self, page: int) -> Union[Item, List[Item], None]:
         """Render optional footer components, placed by return type.
 
-        Called once per page with the zero-based page index. A raw
+        Called once per page with the zero-based page index; a click on a
+        ``Collapsible`` or ``PaginatedRegion`` drawn here rebuilds the pages,
+        fetching the entries again as ``reload(force=True)`` does. A raw
         component (a caption ``TextDisplay``, a link row, a closing image)
         folds INSIDE the rankings card as a trailing child, so it stays
         attached to the ranking rows rather than floating; a ``Container``
@@ -638,39 +855,54 @@ class _BaseLeaderboardMixin:
         rankings. Return a single component, a list (each item placed by
         its own type), or ``None`` (default) for no footer.
 
-        The rebuild caveat on :meth:`build_header` applies identically. On
-        the empty-state page there is no rankings card to fold into, so
-        every footer component (raw or ``Container``) renders at the
-        page's top level below the empty-state content, in returned order.
+        The rebuild caveat on :meth:`build_header` applies identically. The
+        empty-state page places a footer the same way, with the empty-state
+        card in place of the rankings card (see :meth:`on_leaderboard_empty`).
         """
         return None
 
-    def _resolve_per_page(self) -> int:
+    def _resolve_per_page(self, ranked: int) -> int:
+        """Entries per page for a board ranking *ranked* entries."""
         if self.leaderboard_per_page is not None:
             return self.leaderboard_per_page
-        return self.leaderboard_top_n
+        if self.leaderboard_top_n is not None:
+            return self.leaderboard_top_n
+        return max(ranked, 1)
 
     def on_leaderboard_empty(self) -> Union[Item, List[Item]]:
         """Return the V2 components shown when no entries exist.
 
-        Default wraps ``leaderboard_empty_message`` in a single card.
-        Override to provide a richer empty state: an intro card with a
-        call-to-action, a stats legend, or a "play your first game"
-        button. Returns the V2 component list that should render as the
-        sole page while the leaderboard is empty; a single component is
-        accepted and wrapped, same as a page value.
+        Default wraps ``leaderboard_empty_message`` in a single card
+        colored by ``card_color``, as the rankings card is. Override to
+        provide a richer empty state: an intro card with a call-to-action,
+        a stats legend, or a "play your first game" button. Returns the V2
+        component list that should render as the sole page while the
+        leaderboard is empty; a single component or a string is accepted,
+        same as a page value.
 
-        The masthead (``banner`` / ``title``, or whatever ``build_title``
-        returns) is composed above this return rather than inside it, so
-        the board keeps its identity while empty and an override inherits
-        it without composing it. ``build_title`` returning ``[]`` renders
-        no masthead on this page, same as on any other. The
-        ``build_header`` / ``build_footer`` frames compose around this
-        return the same way: header components render above the masthead,
-        footer components below this return. There is no rankings card
-        here, so every frame component sits at the page's top level in
-        returned order -- a raw footer floats below the empty-state
-        content instead of folding into a card.
+        The page composes the way a page with entries does, so the board
+        looks the same either side of its first entry. The masthead
+        (``banner`` / ``title``, or whatever ``build_title`` returns) is
+        added by the page rather than by this hook, so an override inherits
+        it without composing it; ``build_title`` returning ``[]`` renders
+        no masthead here, as on any other page. Where it goes depends on
+        what this hook returns:
+
+        - One ``Container`` (the default, or an override's ``card(...)``):
+          the masthead and any raw ``build_footer`` component render inside
+          a copy of it, which keeps its accent and spoiler. The returned
+          Container itself is never changed.
+        - Raw components or a string: they render in one card colored by
+          ``card_color``, with the masthead above them and raw footer
+          components below.
+        - Anything else (two cards, or a card beside raw components): the
+          masthead renders at the page's top level above the return, and
+          every footer component below it.
+
+        In the first two cases ``build_header`` renders above the card and a
+        ``Container`` footer as its own card below it, as on a page with
+        entries. There are no rows here, so ``build_subtitle`` renders no
+        line.
 
         ``ranked_entries`` is empty here, so a hook that reads it for
         aggregate stats sees an empty board rather than the last
@@ -678,9 +910,10 @@ class _BaseLeaderboardMixin:
 
         Returns:
             A list of V2 components that become the single empty-state
-            page in the paginated view.
+            page in the paginated view. ``None`` (an override missing its
+            ``return``) raises ``TypeError``.
         """
-        return [card(TextDisplay(self.leaderboard_empty_message))]
+        return [card(TextDisplay(self.leaderboard_empty_message), color=self.card_color)]
 
     async def on_state_changed(self, state):
         """Re-fetch entries and rebuild pages before the paginated refresh.
@@ -716,12 +949,12 @@ class _BaseLeaderboardMixin:
 
         The whole build runs inside the view's theme context so the
         rankings card and every user hook invoked here (``build_title``,
-        ``build_header``, ``build_footer``) inherit the
+        ``build_subtitle``, ``build_header``, ``build_footer``) inherit the
         view's accent colour, whichever caller triggered the rebuild.
         """
         from ...theming.context import theme_context
 
-        with theme_context(self.get_theme()):
+        with theme_context(self.get_theme(), view=self):
             return await self._build_leaderboard_pages_inner(entries)
 
     async def _build_leaderboard_pages_inner(self, entries=None) -> list:
@@ -736,36 +969,36 @@ class _BaseLeaderboardMixin:
             # reading ranked_entries sees an empty board rather than the
             # slice from the last populated build.
             self._ranked_entries = []
-            items = await self._build_masthead(0)
-            if items and self.show_title_divider:
-                items.append(divider())
-            # The board keeps its frames while empty. With no rankings card to
-            # fold into, header and footer render at the page's top level.
-            header = _as_frame_items(await await_maybe(self.build_header(0)))
-            footer = _as_frame_items(await await_maybe(self.build_footer(0)))
-            # Composed here, not in the default hook (see on_leaderboard_empty);
-            # _resolve_page accepts every shape a page value may take.
-            return [
-                [
-                    *header,
-                    *items,
-                    *self._resolve_page(await await_maybe(self.on_leaderboard_empty())),
-                    *footer,
-                ]
-            ]
+            masthead = await self._build_masthead(0)
+            if masthead and self.show_title_divider:
+                masthead.append(divider())
+            owner = type(self).__name__
+            header = _as_frame_items(await await_maybe(self.build_header(0)), owner, "build_header")
+            footer = _as_frame_items(await await_maybe(self.build_footer(0)), owner, "build_footer")
+            # Composed here, not in the default hook (see on_leaderboard_empty).
+            empty = await await_maybe(self.on_leaderboard_empty())
+            # A callable stands for the page it builds, as a page value does.
+            if callable(empty) and not isinstance(empty, Item):
+                empty = empty()
+            if empty is None:
+                # A page of None reads as a cursor page still loading.
+                raise TypeError(
+                    f"{owner}.on_leaderboard_empty() must return V2 components or a "
+                    f"string, got None\n"
+                    f"  Fix: return card(...) or a string, or "
+                    f"super().on_leaderboard_empty() for the default card."
+                )
+            body = _as_frame_items(empty, owner, "on_leaderboard_empty")
+            return [[*header, *self._empty_page(masthead, body, footer)]]
 
         top = entries[: self.leaderboard_top_n]
         # Expose the loaded top-N slice so build_header / build_footer /
         # build_title overrides can read the ranked data (aggregate stats,
         # counts) without re-fetching.
         self._ranked_entries = top
-        per_page = self._resolve_per_page()
         total_entries = len(top)
+        per_page = self._resolve_per_page(total_entries)
         total_pages = (total_entries + per_page - 1) // per_page
-
-        # Subtitle is optional; falsy values (None, empty string) skip
-        # the H3 entirely, which is the natural shape for a two-card look.
-        heading = f"### {self.subtitle}" if self.subtitle else None
 
         # One fan-out over the whole slice, so the page loop below reads by
         # absolute entry index. Per-entry fetch_user calls share one rate-limit
@@ -789,10 +1022,11 @@ class _BaseLeaderboardMixin:
             if items and self.show_title_divider:
                 items.append(divider())
 
+            heading = await self._subtitle_line(page_idx)
             if self.entry_layout == "sections":
-                if heading is not None:
+                if heading:
                     items.append(TextDisplay(heading))
-                else:
+                elif heading is None:
                     # Preserve the vertical rhythm the H3 would have occupied
                     # so the rank rows do not butt up against the divider.
                     items.append(gap())
@@ -824,22 +1058,54 @@ class _BaseLeaderboardMixin:
                 if heading:
                     items.append(TextDisplay(f"{heading}\n{body}"))
                 else:
-                    # Preserve the vertical rhythm the H3 would have occupied
-                    # so the rank rows do not butt up against the divider.
-                    items.append(gap())
+                    if heading is None:
+                        # Preserve the vertical rhythm the H3 would have occupied
+                        # so the rank rows do not butt up against the divider.
+                        items.append(gap())
                     items.append(TextDisplay(body))
 
             # Placed by return type (see build_footer). A raw footer folded in
             # also keeps the page one Container nav_inside_container can wrap.
-            footer = _as_frame_items(await await_maybe(self.build_footer(page_idx)))
+            footer = _as_frame_items(
+                await await_maybe(self.build_footer(page_idx)), type(self).__name__, "build_footer"
+            )
             footer_cards = [f for f in footer if isinstance(f, Container)]
             footer_inline = [f for f in footer if not isinstance(f, Container)]
             card_children = [*items, *footer_inline] if footer_inline else items
             page_components: list = [card(*card_children, color=self.card_color)]
-            header = _as_frame_items(await await_maybe(self.build_header(page_idx)))
+            header = _as_frame_items(
+                await await_maybe(self.build_header(page_idx)), type(self).__name__, "build_header"
+            )
             pages.append([*header, *page_components, *footer_cards])
 
         return pages
+
+    def _empty_page(self, masthead: list, body: list, footer: list) -> list:
+        """Compose the empty-state page the way a page with entries composes.
+
+        The masthead and each raw footer component sit inside one card, and a
+        ``Container`` footer renders as its own card below it. A body that is
+        one plain ``Container`` lends that card its accent, spoiler, and
+        ``id``; it is copied rather than changed, since an override may return
+        the same Container on every build. A body of raw components is wrapped
+        in a card colored by ``card_color``. Any other body (two cards, a card
+        beside raw components, a ``Container`` subclass, whose
+        ``interaction_check`` a copy would not carry, or a card marked as a
+        spoiler, which would hide the board's title) leaves the masthead and
+        frames at the page's top level.
+        """
+        footer_cards = [f for f in footer if isinstance(f, Container)]
+        footer_inline = [f for f in footer if not isinstance(f, Container)]
+        if len(body) == 1 and isinstance(body[0], Container):
+            source = body[0]
+            folded = None
+            if not source.spoiler:
+                folded = _card_from(source, *masthead, *source.children, *footer_inline)
+            if folded is not None:
+                return [folded, *footer_cards]
+        elif not any(isinstance(item, Container) for item in body):
+            return [card(*masthead, *body, *footer_inline, color=self.card_color), *footer_cards]
+        return [*masthead, *body, *footer]
 
 
 # // ========================================( V2 Leaderboard )======================================== // #
@@ -864,6 +1130,10 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
             (the ``banner`` image + ``## title`` heading). ``None``
             (default) composes the masthead from the declarative
             ``banner`` / ``title`` pair.
+        ``build_subtitle(page)``
+            Markdown line above the ranked rows. ``None`` (default)
+            renders ``subtitle`` as an H3, or a gap when it is unset;
+            ``""`` renders no line and no gap.
         ``build_header(page)``
             Content above the rankings card -- an Overview ``stats_card``,
             a banner image, any component. A ``Container`` renders as its
@@ -884,7 +1154,16 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
             title heading when both are set. URL string, ``discord.File``,
             or anything with a string ``.url`` (``guild.icon`` works
             directly). Default ``None`` (no banner). Class attribute OR
-            ``banner=`` constructor kwarg.
+            ``banner=`` constructor kwarg. A ``discord.File`` is uploaded
+            by :meth:`get_files` wherever the board goes out. A persistent
+            board saves it as its ``attachment://`` reference; restored, it
+            reads the upload back from its message when sent to a new one.
+            A file sent with ``spoiler=True`` shows blurred.
+        ``banner_description``
+            Alt text on the banner, up to 1024 characters. Class attribute
+            OR ``banner_description=`` constructor kwarg. ``None`` (default)
+            uses a ``discord.File`` banner's own ``description``, which a
+            persistent board saves with its row.
         ``title``
             H2 heading on the rankings card (default ``"Leaderboard"``).
             Class attribute OR ``title=`` constructor kwarg. Pass
@@ -898,18 +1177,21 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         ``subtitle``
             H3 subtitle above the ranking rows (default ``"Rankings"``).
             Class attribute OR ``subtitle=`` constructor kwarg. Set to
-            ``None`` (or empty string) to skip the H3 entirely, which
-            pairs naturally with an Overview ``build_header`` card that
-            already carries its own heading. Assign ``self.subtitle``
-            in a subclass ``__init__`` for dynamic content (truncation
-            count, filter context, etc.).
+            ``None`` (or empty string) to skip the H3, which pairs
+            naturally with an Overview ``build_header`` card that
+            already carries its own heading; a gap keeps its place.
+            Assign ``self.subtitle`` in a subclass ``__init__`` for
+            dynamic content (truncation count, filter context, etc.).
+            ``build_subtitle`` sets the line's markdown per page, or
+            drops the gap.
 
     Pagination controls:
         ``leaderboard_top_n``
-            Total entries to consider from the data source (default 10).
+            Total entries to rank from the data source (default 10).
+            ``None`` ranks every entry.
         ``leaderboard_per_page``
-            Entries per page (default 5). ``None`` puts every entry on one
-            page, sized by ``leaderboard_top_n``.
+            Entries per page (default 5). ``None`` puts every ranked entry
+            on one page.
 
     Avatar resolution:
         ``bot``
@@ -938,14 +1220,24 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
     state_scope = None
 
     def __init__(
-        self, *args, entries=None, title=_UNSET, subtitle=_UNSET, banner=_UNSET, bot=None, **kwargs
+        self,
+        *args,
+        entries=None,
+        title=_UNSET,
+        subtitle=_UNSET,
+        banner=_UNSET,
+        banner_description=_UNSET,
+        bot=None,
+        **kwargs,
     ):
         # Written to _bot directly: a subclass may replace the bot property
         # with its own client (a read-only property or a class attribute),
         # and assigning through it would raise or hide that client. A live
         # reference, it is left out of the persistence round-trip
-        # (_NON_PERSISTABLE_KWARGS).
-        self._bot = self._checked_bot(bot)
+        # (_NON_PERSISTABLE_KWARGS). Without bot=, a bot the subclass
+        # assigned before this call is kept, as on any other view.
+        if bot is not None or "_bot" not in self.__dict__:
+            self._bot = self._checked_bot(bot)
         # ``title`` / ``subtitle`` / ``banner`` share the sentinel shape:
         # passing ``None`` explicitly suppresses that masthead piece,
         # while omitting the kwarg falls back to the class default.
@@ -956,7 +1248,10 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
             type(self)._validate_str_or_none("subtitle", subtitle)
             self.subtitle = subtitle
         if banner is not _UNSET:
-            self.banner = _coerce_banner(banner, type(self).__name__)
+            self.banner = _banner_value(banner, type(self).__name__)
+        if banner_description is not _UNSET:
+            type(self)._validate_str_or_none("banner_description", banner_description)
+            self.banner_description = banner_description
         self._entries = (
             _normalize_entries(entries, type(self).__name__, "entries=") if entries else []
         )
@@ -968,11 +1263,19 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         # hands the paginated base an empty list until then.
         kwargs["pages"] = []
         super().__init__(*args, **kwargs)
-        # The kwargs snapshot holds banner= as passed; a discord.Asset would
-        # fail the registry row's JSON, so the resolved URL replaces it.
+        # The kwargs snapshot holds banner= as passed. The kept value replaces
+        # it: an Asset's URL, or the board's own file, which a rebuild (pop())
+        # uploads again. _registry_kwargs() saves a file as its reference,
+        # since a registry row holds JSON.
         if "banner" in self._init_kwargs:
             self._init_kwargs["banner"] = self.banner
+        # The same for entries= the board read into a list: a generator is
+        # spent and would rebuild an empty board, a mapping saves its ids as
+        # strings, and a member saves nothing.
+        if entries and self._entries is not entries:
+            self._init_kwargs["entries"] = self._entries
 
+    @_library_load
     async def on_load(self) -> None:
         """Fetch entries and rebuild the page tree before display.
 
@@ -992,8 +1295,9 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         final page count keeps ``_show_jump`` and the initial ``disabled``
         state matched to the real total, not the empty-list ``__init__``
         snapshot. An override calls ``super().on_load()`` after anything it
-        fetches: the recompose it ends with rebuilds the nav row against the
-        final page count and restores the Back button ``push()`` adds.
+        fetches, or leaves it out and has it run after the override returns:
+        the recompose it ends with rebuilds the nav row against the final
+        page count and restores the Back button ``push()`` adds.
         """
         # Entries first: the base recomposes the tree when an instance
         # override changed what it is built from, and that clamps the page
@@ -1003,6 +1307,14 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         # The nav row is rebuilt against the final page count, which __init__
         # could not know.
         self._recompose_page_tree(rebuild_nav=True)
+
+    def _check_pages_for_setting(self, name: str, value) -> None:
+        """Leave a board's pages to its render.
+
+        They are rebuilt from the entries at every load, and a row takes four
+        components or one by whether its avatar resolves, so only the render
+        knows their size. It refuses an overflow in board terms.
+        """
 
     def _recompose_page_tree(self, *, rebuild_nav: bool = False) -> None:
         """Compose the page tree, restating an overflow in board terms.
@@ -1016,7 +1328,7 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         try:
             super()._recompose_page_tree(rebuild_nav=rebuild_nav)
         except ValueError as exc:
-            if _OVER_CAPACITY_MARKER not in str(exc):
+            if _no_room_item(exc) is None:
                 raise
             raise ValueError(self._over_budget_message()) from exc
 
@@ -1028,7 +1340,7 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         """
         pages = self.pages or []
         if not pages:
-            return self.bot is not None
+            return self._avatar_client() is not None
         page = pages[min(self.current_page, len(pages) - 1)]
         items = page if isinstance(page, list) else [page]
         for item in items:
@@ -1064,7 +1376,7 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         """
         owner = type(self).__name__
         per_page = self.leaderboard_per_page
-        rows = per_page if per_page is not None else self.leaderboard_top_n
+        rows = self._resolve_per_page(len(self.ranked_entries))
         sections = self.entry_layout == "sections"
         per_row = _SECTIONS_ROW_COMPONENTS if sections and self._page_renders_sections() else 1
         rows_cost = rows * per_row
@@ -1076,13 +1388,13 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
                 f"{owner} exceeds Discord's {MAX_MESSAGE_COMPONENTS}-component "
                 f"budget for one message. Its {rows} entries account for about "
                 f"{rows_cost} of that, so the rest is page frame: whatever "
-                f"build_header, build_footer, and _build_extra_items add to "
+                f"build_header, build_footer, and build_extra_items add to "
                 f"every page.\n"
                 f"  Fix: trim those hooks, or {_per_page_advice(per_page)} "
                 f"to leave them more room."
             )
 
-        bound = "bound" if self.bot is not None else "not bound"
+        bound = "bound" if self._avatar_client() is not None else "not bound"
         # Every clause below is conditioned on what the page did, not on
         # what the layout asked for.
         as_sections = sections and per_row > 1
@@ -1092,30 +1404,42 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
                 "client is bound, so a board that fits with none can overflow "
                 "once one is."
             )
-            alternative = (
-                ", or set entry_layout='lines', which renders one component "
-                "per row whatever the client state."
-            )
         elif sections:
             note = (
                 " Its section rows render as stacked text because no avatar "
                 "resolved, so they already cost the one component a lines row "
                 "costs and entry_layout is not the knob here."
             )
-            alternative = ", or trim build_header / build_footer."
         else:
             note = ""
-            alternative = ", or trim build_header / build_footer."
+        fixes = [f"{_per_page_advice(per_page)} so fewer entries share a page"]
+        # leaderboard_top_n sets a page's rows only while one page holds every
+        # ranked entry; past that, lowering it shortens the last page alone.
+        if per_page is None or len(self.ranked_entries) <= rows:
+            fixes.append(self._top_n_advice())
+        if rows_cost < MAX_MESSAGE_COMPONENTS:
+            fixes.append("trim build_header / build_footer")
+        if as_sections:
+            fixes.append(
+                "set entry_layout='lines', which renders one component per row "
+                "whatever the client state"
+            )
         return (
             f"{owner} composes {rows} entries per page in "
             f"entry_layout={self.entry_layout!r} with a client {bound}, which "
-            f"costs {per_row} component(s) per row and exceeds Discord's "
+            f"costs {per_row} component(s) per row, {rows_cost} in all; with the rest "
+            f"of the page (the masthead, build_header, build_footer, "
+            f"build_extra_items, and the page buttons) that exceeds Discord's "
             f"{MAX_MESSAGE_COMPONENTS}-component budget for one message."
             f"{note}\n"
-            f"  Fix: {_per_page_advice(per_page)} so "
-            f"fewer entries share a page, lower leaderboard_top_n (currently "
-            f"{self.leaderboard_top_n})" + alternative
+            f"  Fix: {_any_of(fixes)}."
         )
+
+    def _top_n_advice(self) -> str:
+        top_n = self.leaderboard_top_n
+        if top_n is None:
+            return "set leaderboard_top_n to rank fewer entries"
+        return f"lower leaderboard_top_n (currently {top_n})"
 
     async def rebuild_pages(self, *, force: bool = False) -> None:
         """Re-fetch entries and rebuild the page list.
@@ -1145,7 +1469,7 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         entries = _normalize_entries(
             await await_maybe(self.get_entries()), type(self).__name__, "get_entries()"
         )
-        signature = self._entries_signature_for(entries)
+        signature = (self._entries_signature_for(entries), self._board_inputs())
         if not force and signature == getattr(self, "_entries_signature", None) and self.pages:
             return
         pages = await self._build_leaderboard_pages(entries)
@@ -1156,6 +1480,16 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         self.pages = pages
         if self.current_page >= len(self.pages):
             self.current_page = max(0, len(self.pages) - 1)
+
+    async def _reload_for_composite(self) -> Optional[RenderOutcome]:
+        """Reload for a region or collapsible, building the pages again.
+
+        One drawn by ``build_header()`` or ``build_footer()`` is part of the
+        pages built from the entries, so its click rebuilds them, as
+        ``reload(force=True)`` does: the entries are fetched again.
+        """
+        self._force_rebuild = True
+        return await super()._reload_for_composite()
 
     async def reload(self, *, force: bool = False) -> Optional[RenderOutcome]:
         """Re-fetch entries, re-render, and re-store the board out of band.
@@ -1178,6 +1512,30 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         # the boundary (the deferred re-entry calls reload with the captured
         # kwargs).
         return await super().reload(force=force)
+
+    # The attributes a page build reads beside the entries, so one changed by
+    # set_class_attribute() rebuilds the pages at the next render.
+    _BOARD_BUILD_ATTRS = (
+        "title",
+        "subtitle",
+        "banner",
+        "banner_description",
+        "leaderboard_top_n",
+        "leaderboard_per_page",
+        "entry_layout",
+        "entry_separator",
+        "podium_emojis",
+        "card_color",
+        "show_title_divider",
+        "leaderboard_empty_message",
+    )
+
+    def _board_inputs(self) -> tuple:
+        """The values of ``_BOARD_BUILD_ATTRS`` the pages are built from now."""
+        return tuple(
+            dict(value) if isinstance(value, dict) else value
+            for value in (getattr(self, name) for name in self._BOARD_BUILD_ATTRS)
+        )
 
     @staticmethod
     def _entries_signature_for(entries) -> tuple:
@@ -1237,14 +1595,14 @@ class PersistentLeaderboardLayoutView(_PersistentMixin, LeaderboardLayoutView):
     owner_only = False
     exit_policy = "disable"
 
-    @LeaderboardLayoutView.bot.getter
-    def bot(self) -> Optional[discord.Client]:
-        """The bot this panel was bound to, else the one ``PersistenceMiddleware`` holds.
+    def _avatar_client(self) -> Optional[discord.Client]:
+        """The bot this panel was given, else the one ``PersistenceMiddleware`` holds.
 
-        A panel left unbound at send uses the bot persistence holds at the
-        time it renders, so avatars still resolve.
+        Read when the panel renders, so a panel whose send resolved no client
+        still draws avatars, through the bot persistence holds at that time.
+        :attr:`bot` stays the client the panel was given.
         """
-        bot = getattr(self, "_bot", None)
+        bot = self.bot
         if bot is None:
             held = getattr(getattr(self.state_store, "persistence_manager", None), "_bot", None)
             if isinstance(held, discord.Client):
@@ -1258,12 +1616,16 @@ class PersistentLeaderboardLayoutView(_PersistentMixin, LeaderboardLayoutView):
         round-trip (it is stripped as non-serializable via
         ``_NON_PERSISTABLE_KWARGS``). The library stores the bot itself before
         calling this hook, at a send and at every restore, so the capture here
-        serves a manual ``await view.on_bind(bot)``. A panel whose send
-        resolves no client reads the one ``PersistenceMiddleware`` holds
-        through :attr:`bot`.
+        serves a manual ``await view.on_bind(bot)``, which refuses a bot that is
+        not a ``discord.Client`` as assigning ``bot`` does. A panel whose send
+        resolves no client draws its avatars through the one
+        ``PersistenceMiddleware`` holds.
         """
         await super().on_bind(bot)
-        self._bot = bot
+        # The library stores its bot before calling this hook; a bot handed in
+        # by a manual call takes the check that assigning ``bot`` takes.
+        if bot is not getattr(self, "_bot", None):
+            self._bot = self._checked_bot(bot)
 
     async def on_restore(self, bot):
         """Re-render the board from live data on every restore.

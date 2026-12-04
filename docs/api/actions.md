@@ -1,483 +1,383 @@
 # API: Built-in Actions
 
-CascadeUI dispatches these actions internally to manage the state tree. They
-are handled by built-in reducers and cannot be overridden with
-`@cascade_reducer`. User-defined actions use separate type strings and
-coexist without conflict.
-
-Every action is a dict with four top-level keys:
+The actions the library dispatches itself, with the payload each carries and what its reducer does to the
+state. [Store, Actions, and Reducers](../guide/state/store.md#built-in-actions) lists them by when they happen.
+Every action is a dict of four keys:
 
 ```python
 {
-    "type": "VIEW_CREATED",       # Action type constant
-    "payload": { ... },           # Action-specific data
-    "source": "abc123",           # View ID of the dispatcher (or None)
-    "timestamp": "2026-01-01T12:00:00.000000+00:00",  # ISO 8601 UTC at dispatch
+    "type": "VIEW_CREATED",                           # the action's type
+    "payload": {...},                                 # what the action carries, below
+    "source": "abc123",                               # the dispatching view's id, or None
+    "timestamp": "2026-01-01T12:00:00.000000+00:00",  # when it was dispatched, ISO 8601 in UTC
 }
 ```
 
-For the quick-reference table, see
-[State Management -- Built-in Actions](../guide/state.md#built-in-actions).
+A built-in type cannot take a custom reducer: `@cascade_reducer` raises `ValueError` for one. A bot's own types
+sit beside them.
+
+Event hooks hear every built-in action, and middleware every one but `BATCH_COMPLETE`. Each takes its lower-case
+name in [`store.on()`](store.md#onevent_name-callback): `store.on("view_created", ...)` is
+`store.on("VIEW_CREATED", ...)`. [`ActionCreators`](store.md#actioncreators) builds most payloads, and an entry
+names the method that builds its own.
+
+| Group | Actions |
+|---|---|
+| [Lifecycle](#lifecycle) | `VIEW_CREATED`, `VIEW_UPDATED`, `VIEW_DESTROYED`, `SESSION_CREATED`, `SESSION_UPDATED` |
+| [Navigation](#navigation) | `NAVIGATION_PUSH`, `NAVIGATION_POP`, `NAVIGATION_REPLACE` |
+| [State](#state) | `SCOPED_UPDATE`, `COMPONENT_INTERACTION`, `MODAL_SUBMITTED` |
+| [Persistence](#persistence) | `PERSISTENT_VIEW_REGISTERED`, `PERSISTENT_VIEW_UNREGISTERED`, `REGISTRY_PRUNED`, `APPLICATION_SLOTS_PRUNED`, `APPLICATION_SLOTS_RELOADED` |
+| [Inspector](#inspector) | `INSPECTOR_PURGED_STALE` |
+| [Undo and redo](#undo-redo) | `UNDO`, `REDO` |
+| [Batches](#notification-only) | `BATCH_COMPLETE` |
 
 ---
 
-## Lifecycle
+## Lifecycle { #lifecycle }
 
-### `VIEW_CREATED`
+### `VIEW_CREATED` { #view_created }
 
-Dispatched by `_register_state()` during `send()`. Creates the view's entry in
-`state["views"]` and associates it with its session.
+Sent when a view is registered: its first send, the view a push, pop, or replace moves to, and a panel restored
+after a restart. It has no `source`.
 
-**Payload:**
+Built by `ActionCreators.view_created(view_id, view_type, user_id=None, session_id=None, guild_id=None, **props)`.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `view_id` | `str` | Unique view instance ID |
-| `view_type` | `str` | Class name (e.g. `"SettingsView"`) |
-| `user_id` | `int \| None` | Owner's Discord user ID |
-| `session_id` | `str \| None` | Session this view belongs to |
-| `guild_id` | `int \| None` | Guild the view was created in |
-| `props` | `dict` | Extra properties passed at creation |
+| Key | Type | Meaning |
+|---|---|---|
+| `view_id` | `str` | The view's id |
+| `view_type` | `str` | The class's name, such as `"SettingsView"` |
+| `user_id` | `int` or `None` | The owner |
+| `session_id` | `str` | The view's session |
+| `guild_id` | `int` or `None` | The server the view was opened in |
+| `props` | `dict` | The creator's other keywords. The library sends `{}` |
 
-**State change:** Writes to `state["views"][view_id]` and appends `view_id` to
-`state["sessions"][session_id]["members"]`. The view record carries `message_id`
-and `channel_id` fields, but they arrive later via `VIEW_UPDATED` once the
-message exists; they are not part of this payload.
+Writes `state["views"][view_id]` with `id`, `type`, `user_id`, `guild_id`, `session_id`, `props`, `created_at`,
+`updated_at`, `message_id`, and `channel_id` (the last two `None` until `VIEW_UPDATED` names the message), and
+adds the view to its session's `members` when the session exists.
 
----
+### `VIEW_UPDATED` { #view_updated }
 
-### `VIEW_UPDATED`
+Sent when a view's record changes: the message it was sent to, an owner or server assigned after the send, or the
+undo history a push or pop carries to the new view.
 
-Dispatched by `dispatch()` when updating view-specific state. Merges payload
-fields into the existing view entry.
+Built by `ActionCreators.view_updated(view_id, **updates)`.
 
-**Payload:**
+| Key | Type | Meaning |
+|---|---|---|
+| `view_id` | `str` | The view to update |
+| any other | any | Written into the view's record under its own name |
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `view_id` | `str` | Target view ID |
-| `*` | any | Additional fields merged into the view's state |
+Writes every key but `view_id` into `state["views"][view_id]` and sets `updated_at`. A view with no record is left
+alone.
 
-**State change:** Updates `state["views"][view_id]` with all payload keys
-(except `view_id` itself) and sets `updated_at`.
+### `VIEW_DESTROYED` { #view_destroyed }
 
----
+Sent when a view closes: `exit()`, a timeout, its message deleted, or a navigation away from it.
 
-### `VIEW_DESTROYED`
+Built by `ActionCreators.view_destroyed(view_id, session_id=None)`.
 
-Dispatched by `exit()`, `on_timeout()`, and `_navigate_to()`. Removes the view
-from the state tree and cleans up associated data.
+| Key | Type | Meaning |
+|---|---|---|
+| `view_id` | `str` | The view that closed |
+| `session_id` | `str` | Given only when the view never reached the state (a send rolled back first): the session to drop if it has no member |
 
-**Payload:**
+Removes the view's record, its `state["components"]` and `state["modals"]` entries, and its place in its
+session's `members`, and removes the session once no member is left. A push or pop registers the new view
+before the old one's `VIEW_DESTROYED`, so the session they share never empties on the way.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `view_id` | `str` | View being destroyed |
-| `session_id` | `str` | Optional. A session to drop when the view never reached the state and the session has no member left |
+### `SESSION_CREATED` { #session_created }
 
-**State change:**
+Sent with `VIEW_CREATED` when a view is registered, every view having a session. It has no `source`.
 
-- Deletes `state["views"][view_id]`
-- Removes component interaction entries owned by this view
-- Removes modal submission entries owned by this view
-- Removes `view_id` from its session's view list
-- Deletes the session entirely once its member list is empty
-- With `session_id` and no row for the view (a send rolled back before its
-  `VIEW_CREATED` landed), deletes that session when it has no member
+Built by `ActionCreators.session_created(session_id, user_id=None, guild_id=None, **data)`, whose `data` becomes
+`shared_data`.
 
-Push and pop keep the session alive by ordering rather than by a flag:
-`_navigate_to` registers the destination view in state before dispatching the
-source view's `VIEW_DESTROYED`, so the member list is never empty mid-transition.
+| Key | Type | Meaning |
+|---|---|---|
+| `session_id` | `str` | `<module.QualName>:user_<id>:<8 hex>`, or `<module.QualName>:<8 hex>` for a view with no owner. With `session_continuity = True` the hex part is left off, and a view with no owner takes `:guild_<id>` in its place (one with neither keeps the hex part) ([Session](../guide/state/session.md)) |
+| `user_id` | `int` or `None` | The session's owner |
+| `guild_id` | `int` or `None` | Its server |
+| `shared_data` | `dict` | What `update_session()` wrote before the view's send |
 
----
+Writes `state["sessions"][session_id]` with `id`, `user_id`, `guild_id`, `created_at`, `updated_at`, `members`
+(empty, filled by `VIEW_CREATED`), and `shared_data`. A session that exists already is left as it is, so the views
+of a push and pop chain share one.
 
-### `SESSION_CREATED`
+### `SESSION_UPDATED` { #session_updated }
 
-Dispatched by `_register_state()` alongside `VIEW_CREATED`. Creates a new
-session entry if one does not already exist.
+Sent by [`update_session()`](views.md#session-data), at once unless the view is not sent yet and its session does
+not exist. Then the data waits: the session opens with it in `SESSION_CREATED`, or, when another view opened that
+session meanwhile, the view's registration sends it as `SESSION_UPDATED` with no `source`, so it makes no undo
+step.
 
-**Payload:**
+Built by `ActionCreators.session_updated(session_id, **data)`.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `session_id` | `str` | Session identifier. Default shape is `<module.QualName>:user_<id>:<8hex>` (the 8-hex suffix isolates repeat opens); views that set `session_continuity = True` drop the suffix and produce `<module.QualName>:user_<id>` |
-| `user_id` | `int \| None` | Session owner |
-| `guild_id` | `int \| None` | Guild the session belongs to |
-| `shared_data` | `dict` | Initial session data |
+| Key | Type | Meaning |
+|---|---|---|
+| `session_id` | `str` | The session |
+| `shared_data` | `dict` | The keys to change |
 
-**State change:** Writes to `state["sessions"][session_id]` with empty `members`
-and `history` lists, and `shared_data` seeded from the payload (empty when none
-was supplied). Skips if the session already exists
-(idempotent for push/pop chains that share a session).
+Merges `shared_data` one level deep into the session's `shared_data` and sets `updated_at`. A session with no
+record is left alone.
 
 ---
 
-### `SESSION_UPDATED`
+## Navigation { #navigation }
 
-Dispatched when session-level shared data changes. Use `update_session()` on
-any view to dispatch this action with the correct `session_id`:
+The three tell listeners a navigation began, before the new view's `VIEW_CREATED` and the old view's
+`VIEW_DESTROYED`. None changes the state: the navigation stack lives on the views
+([Navigation](../guide/views/navigation.md)).
 
-```python
-await self.update_session(lang="fr", difficulty="hard")
-```
+### `NAVIGATION_PUSH` { #navigation_push }
 
-Read the result with the `shared_data` property:
+Sent by `push()`. Built by `ActionCreators.navigation_push(session_id, class_name, module=None, kwargs=None,
+state_snapshot=None)`.
 
-```python
-lang = self.shared_data.get("lang", "en")
-```
+| Key | Type | Meaning |
+|---|---|---|
+| `session_id` | `str` | The session |
+| `class_name` | `str` | The pushing view's class, as `module.QualName` |
+| `module` | `str` | Its module |
+| `kwargs` | `dict` | The constructor keywords `pop()` rebuilds it with |
+| `state_snapshot` | any | The creator's argument. The library sends `None` |
 
-Session data is shared across all views in the same push/pop chain (they
-inherit the parent's `session_id`). Unlike scoped state, session data is
-ephemeral and not persisted across restarts.
+### `NAVIGATION_POP` { #navigation_pop }
 
-**Payload:**
+Sent by `pop()`. Built by `ActionCreators.navigation_pop(session_id)`, its one key `session_id`.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `session_id` | `str` | Target session |
-| `shared_data` | `dict` | Fields to shallow-merge into the session's `shared_data` dict |
+### `NAVIGATION_REPLACE` { #navigation_replace }
 
-**State change:** Shallow-merges `payload["shared_data"]` into
-`state["sessions"][session_id]["shared_data"]` and sets `updated_at`. No-op if
-the session does not exist.
+Sent by `replace()`. Built by `ActionCreators.navigation_replace(destination, **params)`.
 
----
-
-## Navigation
-
-### `NAVIGATION_PUSH`
-
-Dispatched by `push()`. Records the current view on the session's nav stack so
-`pop()` can reconstruct it later.
-
-**Payload:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `session_id` | `str` | Session owning the nav stack |
-| `class_name` | `str` | Fully qualified class name of the view being pushed from |
-| `module` | `str \| None` | Module path for dynamic import on pop |
-| `kwargs` | `dict` | Constructor kwargs snapshot (captured by `__init_subclass__`) |
-| `state_snapshot` | `any` | Optional state to restore on pop |
-
-**State change:** None. The reducer returns state untouched. The navigation
-stack is view-local, transferred between view objects by `_navigate_to`, so
-sessions carry no `nav_stack` key. The action still fires so middleware,
-subscribers, and hooks observe the transition.
+| Key | Type | Meaning |
+|---|---|---|
+| `destination` | `str` | The new view's class name |
+| `params` | `dict` | The creator's other keywords. The library sends `{}` |
 
 ---
 
-### `NAVIGATION_POP`
+## State { #state }
 
-Dispatched by `pop()`. Removes the top entry from the nav stack.
+### `SCOPED_UPDATE` { #scoped_update }
 
-**Payload:**
+Sent by [`dispatch_scoped()`](views.md#dispatch_scoped). Built by `ActionCreators.scoped_update(scope,
+identifiers, data, *, slot_name="scoped")`, which turns an identifier given as a `Member` or `Guild` into its id.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `session_id` | `str` | Session owning the nav stack |
+| Key | Type | Meaning |
+|---|---|---|
+| `scope` | `str` | `"user"`, `"guild"`, `"user_guild"`, or `"global"` |
+| `identifiers` | `dict` | The ids the scope's key holds, such as `{"user_id": 123}` |
+| `data` | `dict` or function | The keys to change, or a function of a copy of the entry's current value that returns them |
+| `slot_name` | `str` | The slot under `state["application"]`: `"scoped"`, or the view's `scoped_slot` |
 
-**State change:** None, for the same reason as `NAVIGATION_PUSH` above. The
-pop happens on the view's own `_nav_stack`.
+Merges `data` one level deep into `state["application"][slot_name][key]`, `key` being
+[`StateStore.scope_key(scope, **identifiers)`](store.md#scope_key). An unknown scope or a missing id raises in the
+reducer, which the store logs at ERROR, and changes nothing ([Scoped State](../guide/state/scoped.md)).
 
----
+### `COMPONENT_INTERACTION` { #component_interaction }
 
-### `NAVIGATION_REPLACE`
+Sent when a library control's callback finishes: a `StatefulButton`, a `StatefulSelect`, or a builder's control.
+A click the library drops sends none:
 
-Dispatched by `replace()`. Records the transition in session history. Does not
-modify the nav stack: `replace()` is a one-way transition, so the destination
-starts with its own empty view-local stack rather than inheriting the source's.
+- a double-click
+- a repeat on a toggle or confirm prompt
+- a second Submit, Finish, or Continue
+- a pick or toggle its control refuses
+- a single-select dropdown's re-pick of its active option
+- a wizard Back or Next drawn for a step the wizard has left
+- a click on a control the view holds disabled
 
-**Payload:**
+Nor does a click whose callback closed the view or moved its panel to another screen (Exit, Back, a push).
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `destination` | `str` | Class name of the replacement view |
-| `params` | `dict` | Extra transition parameters |
+Built by `ActionCreators.component_interaction(component_id, view_id, user_id=None, value=None, **extra)`, whose
+other keywords join the payload under their own names.
 
-**State change:** Appends a history entry to
-`state["sessions"][session_id]["history"]` with `from_view`, `to_view_type`,
-`timestamp`, and `params`.
+| Key | Type | Meaning |
+|---|---|---|
+| `component_id` | `str` | The control's `custom_id` |
+| `view_id` | `str` | Its view |
+| `user_id` | `int` or `None` | Who clicked |
+| `value` | any | The control's value once the callback ended: a select's picks, a toggle's new state, `True` for a button |
 
----
+Adds `{user_id, view_id, value, timestamp}` to `state["components"][component_id]["interactions"]`, keeping the
+last 50, and sets `last_interaction`. The record keeps those four whatever else the payload carries.
 
-## State
+### `MODAL_SUBMITTED` { #modal_submitted }
 
-### `SCOPED_UPDATE`
+Sent when a [`Modal`](components.md#modal) built with `view_id=` is submitted and its validators pass, with that
+view as its `source`.
 
-Dispatched by `dispatch_scoped()`. Merges data into a namespaced slice of
-application state, keyed by scope type and identifiers.
+| Key | Type | Meaning |
+|---|---|---|
+| `view_id` | `str` | The modal's view |
+| `user_id` | `int` | Who submitted |
+| `values` | `dict` | Each input's `custom_id` to its value |
 
-**Payload:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `scope` | `str` | Scope type: `"user"`, `"guild"`, `"user_guild"`, or `"global"` |
-| `identifiers` | `dict` | IDs for key construction (e.g. `{"user_id": 123}`) |
-| `data` | `dict` | Fields to merge into the scoped slice |
-
-**State change:** Shallow-merges `data` into
-`state["application"]["scoped"][scope_key]`, where `scope_key` is built
-by `StateStore._build_scope_key()`. Scoped data lives inside the
-`application` namespace so it shares the same persistence plumbing as
-named application slots.
-
----
-
-### `COMPONENT_INTERACTION`
-
-Dispatched by `StatefulButton` and `StatefulSelect` after every callback
-invocation. Records the interaction for devtools history.
-
-**Payload:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `component_id` | `str` | The component's `custom_id` |
-| `view_id` | `str` | Parent view ID |
-| `user_id` | `int \| None` | User who clicked |
-| `value` | `Any` | The component's value at the end of the callback: a select's chosen options, a toggle's new state, `True` for a plain button. Any other keyword passed to the creator lands beside it under its own name. |
-
-**State change:** Appends to
-`state["components"][component_id]["interactions"]`, capped at 50 entries.
-Sets `last_interaction` timestamp.
+Adds `{user_id, values, timestamp}` to `state["modals"][view_id]["submissions"]`, keeping the last 50, and sets
+`last_submission`.
 
 ---
 
-### `MODAL_SUBMITTED`
+## Persistence { #persistence }
 
-Dispatched by `Modal.on_submit()` when `view_id` is set. Records the
-submission for devtools history.
+### `PERSISTENT_VIEW_REGISTERED` { #persistent_view_registered }
 
-**Payload:**
+Sent when a persistent panel's send lands, when a panel sent again moves the registrations it carried to its new
+message, and when an exit hands a key back to the panel before it under `retire_previous_on_send = False`
+([Panels That Survive Restarts](../guide/persistence/panels.md)).
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `view_id` | `str` | Parent view ID |
-| `user_id` | `int \| None` | User who submitted |
-| `values` | `dict` | Field values from the modal |
+Built by `ActionCreators.persistent_view_registered(persistence_key, class_name, message_id, channel_id,
+guild_id=None, user_id=None)`.
 
-**State change:** Appends to
-`state["modals"][view_id]["submissions"]`, capped at 50 entries. Sets
-`last_submission` timestamp.
+| Key | Type | Meaning |
+|---|---|---|
+| `persistence_key` | `str` | The panel's key |
+| `class_name` | `str` | The class's session key: `module.QualName`, or its `session_class_key` |
+| `message_id` | `str` | The panel's message |
+| `channel_id` | `str` | Its channel |
+| `guild_id` | `str` or `None` | Its server, `None` in a DM |
+| `user_id` | `str` or `None` | Its owner |
 
----
+Writes `state["persistent_views"][persistence_key]` with these and `registered_at`. `PersistenceMiddleware` writes
+the registry at once, with no debounce.
 
-## Persistence
+### `PERSISTENT_VIEW_UNREGISTERED` { #persistent_view_unregistered }
 
-### `PERSISTENT_VIEW_REGISTERED`
+Sent by a persistent panel's `exit()`, and by the close of a screen pushed from a panel, which retires the
+registration it carries. Built by `ActionCreators.persistent_view_unregistered(persistence_key, message_id=None)`.
 
-Dispatched by `PersistentView.send()` after the message is sent. Stores the
-information needed to re-attach the view after a bot restart.
+| Key | Type | Meaning |
+|---|---|---|
+| `persistence_key` | `str` | The panel's key |
+| `message_id` | `str` or `None` | The message the closing panel registered under. `None` removes the key whatever message it names |
 
-**Payload:**
+Removes `state["persistent_views"][persistence_key]`, unless `message_id` is given and the entry names another
+message: a panel posted again under the key owns the registration then. Written at once, as the registration is.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `persistence_key` | `str` | Dedupe key for the persistent view |
-| `class_name` | `str` | View class name |
-| `message_id` | `str` | Discord message ID |
-| `channel_id` | `str` | Discord channel ID |
-| `guild_id` | `str \| None` | Guild ID (DMs are `None`) |
-| `user_id` | `str \| None` | Owner user ID |
+### `REGISTRY_PRUNED` { #registry_pruned }
 
-**State change:** Writes to `state["persistent_views"][persistence_key]`.
+Sent when the persistence manager deletes rows from the panel registry: a restore removing a panel whose channel or
+message is gone, the unreachable sweep, or a `prune_registry()` call
+([Cleaning Up Your Own Records](../guide/persistence/maintenance.md#cleaning-up-your-own-records)). A prune that
+deletes nothing sends nothing. Two prunes racing on one row can both report it, so a handler acts on a key only while the
+message it recorded matches the one in `messages`. A `message_id` of `None` (a row written outside the library) was
+deleted by its key alone, so it matches any record.
 
-`PersistenceMiddleware` flushes the registry namespace to disk immediately on this action.
+Built by `ActionCreators.registry_pruned(deleted, reason, keys=None, source=None, messages=None)`.
 
----
+| Key | Type | Meaning |
+|---|---|---|
+| `deleted` | `int` | How many rows went |
+| `keys` | `list[str]` | The keys removed. A key asked for but not on disk is left out |
+| `reason` | `str` | `"explicit"` for named keys, `"clear_all"` for every row, `"gone"` for a 404 found by a restore or the sweep, `"unreachable"` for rows the sweep found out of reach past its cutoff. `prune_registry(reason=)` passes any string through, so treat the set as open |
+| `source` | `str` | The call that pruned: `"reattach"`, `"prune_unreachable"`, or `"prune_registry"` |
+| `messages` | `dict[str, dict]` | Each key in `keys` to `{"message_id": ..., "channel_id": ...}` of the row deleted, as strings (`None` for an id the row lacked) |
 
-### `PERSISTENT_VIEW_UNREGISTERED`
+Removes each pruned key's `state["persistent_views"]` entry when it names the deleted row's message, or none. An
+entry naming another message (the key posted again) stays.
 
-Dispatched by `PersistentView.exit()`. Removes the persistent view from the
-registry.
+The dispatch runs on a task of its own, outside any `batch()` the pruning code opened, and runs to its end even
+when the prune is cancelled: the cancel waits up to five seconds for it. A hook counts as the code that pruned,
+so one that reloads, navigates, or closes a view that code is loading, sending, or navigating gets the
+`RuntimeError` the code would get, as long as the code awaited the prune itself. A restore's prunes are sent
+inside `setup_middleware()`: a hook registered in a cog's `setup()` hears them, one in `on_ready` does not, and
+code starting later reads `total_reattach_summary["removed"]` and `reattach_removed_messages`
+([What the Restore Reports](../guide/persistence/panels.md#what-the-restore-reports)).
 
-**Payload:**
+### `APPLICATION_SLOTS_PRUNED` { #application_slots_pruned }
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `persistence_key` | `str` | The view's dedupe key |
-| `message_id` | `str \| None` | The message the exiting view registered under. `exit()` fills it in; `None` removes the key whatever message it points at |
+Sent by `prune_application()` and the TTL sweep when they removed a slot from the database or from memory.
+Removing nothing sends nothing. It has no reducer: the slots leave `state["application"]` before it is sent
+([Pruning](../guide/persistence/maintenance.md#pruning)).
 
-**State change:** Deletes `state["persistent_views"][persistence_key]`, unless `message_id`
-is set and the entry points at a different message. That case is a panel superseded under its
-key, whose successor owns the registration now.
+Built by `ActionCreators.application_slots_pruned(deleted, cutoff=None, slots=())`.
 
-`PersistenceMiddleware` flushes the registry namespace to disk immediately on this action.
-
-### `REGISTRY_PRUNED`
-
-Dispatched when the persistence manager prunes rows from the
-`cascadeui_persistent_views` registry: a reattach pass removing the row of a
-panel whose channel or message no longer exists, the unreachable sweep, or a
-direct `prune_registry()` call. A built-in reducer drops each pruned key
-from `state["persistent_views"]`, so the store's registry mirror matches the rows
-left on disk; re-registering a pruned key afterwards is a clean first registration
-rather than a duplicate-key cleanup against a stale entry.
-
-The payload carries `deleted` (the row count), `keys` (the keys removed), `reason`
-(why they went), `source` (the call that pruned), and `messages` (the message and
-channel each removed row named).
-
-During startup reattach, `REGISTRY_PRUNED` fires synchronously inside `setup_middleware`.
-Under the canonical setup order (cogs loaded before `setup_middleware`), a subscription wired
-in a cog's `setup(bot)` is already registered and does observe the action. Code subscribing
-only in `on_ready` or later misses it (dispatches once, no replay). For that case read
-`store.persistence_manager.total_reattach_summary["removed"]` after startup instead, which
-covers every reattach pass rather than the latest one; see the
-[Persistence guide](../guide/persistence.md).
-
-**Payload:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `deleted` | `int` | Number of rows removed |
-| `keys` | `list[str]` | The `persistence_key`s actually pruned; a key passed in but absent on disk is not listed |
-| `reason` | `str` | Why the rows went: `"explicit"` for a targeted prune, `"clear_all"` for a full wipe, `"gone"` when a reattach pass or `prune_unreachable` deleted rows whose channel or message returned a 404, `"unreachable"` when `prune_unreachable` deleted rows that stayed unreachable past its cutoff. `prune_registry(reason=)` passes any caller-supplied string through, so treat the value as open rather than a closed set |
-| `source` | `str` | The call that pruned: `"reattach"` for a reattach pass, `"prune_unreachable"` for the unreachable sweep, `"prune_registry"` for a direct call |
-| `messages` | `dict[str, dict]` | Each key in `keys` mapped to `{"message_id": ..., "channel_id": ...}`, the message its row named when read just before the delete, as strings (`None` for an id that row did not have, or when no row was there to read). Compare it with a message id kept in your own records before acting on a key reused across posts |
-
-**State change:** Deletes `state["persistent_views"][key]` for every key in `keys`. The `keys` list also lets a subscriber clear exactly the affected external records without sweeping its whole domain against the registry.
-
-### `APPLICATION_SLOTS_PRUNED`
-
-Dispatched by `PersistenceManager.prune_application()` and the daily TTL sweeper
-after deleting application slots. Dispatch-only: no reducer. Subscribe or use
-`store.on("application_slots_pruned", ...)` to observe prunes.
-
-**Payload:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `deleted` | `int` | Number of application-slot rows removed |
-| `cutoff` | `Optional[int]` | The `expires_at` threshold used (epoch seconds), or `None` for a single-slot prune |
+| Key | Type | Meaning |
+|---|---|---|
+| `deleted` | `int` | How many rows left the database |
+| `cutoff` | `int` or `None` | The `expires_at` cutoff in epoch seconds, `None` for a prune of one slot |
 | `slots` | `list[str]` | The slots removed from the running bot |
 
-**State change:** None from the action. The slots in `slots` leave
-`state["application"]` before it is dispatched.
+### `APPLICATION_SLOTS_RELOADED` { #application_slots_reloaded }
+
+Sent after the persistence manager reads back saved slots another process changed or removed, on a backend that
+sends notifications ([Several Processes](../guide/persistence/backends.md#cross-process-invalidation)). A read
+that changed nothing sends nothing. It has no reducer, makes no undo step, and writes nothing back: the slots
+change in `state["application"]` before it is sent.
+
+Built by `ActionCreators.application_slots_reloaded(slots)`, its one key `slots` (`list[str]`): the slots changed
+or removed.
 
 ---
 
-## Inspector
+## Inspector { #inspector }
 
-### `INSPECTOR_PURGED_STALE`
+### `INSPECTOR_PURGED_STALE` { #inspector_purged_stale }
 
-Dispatched by `DevToolsCog`'s `/cascadeui purge` subcommand and the Inspector's Purge Stale button to drop orphaned component-interaction and modal-submission rows.
+Sent by the [DevTools](../guide/devtools.md) inspector's Purge Stale button and by `/cascadeui purge`.
 
-**Payload:**
+| Key | Type | Meaning |
+|---|---|---|
+| `inspector_id` | `str` or `None` | An inspector whose own rows stay. `None` purges every row |
 
-```python
-{
-    "inspector_id": str | None,   # Live inspector whose own rows survive
-}
-```
-
-**State change:** Drops entries from `state["components"]` and `state["modals"]` that are not owned by the given inspector. `state["views"]` is left alone. Passing `None` purges every row; omitting the key entirely is a no-op.
+Empties `state["components"]` and `state["modals"]` of every entry the inspector does not own, leaving
+`state["views"]` alone. A payload without the key changes nothing.
 
 ---
 
-## Undo / Redo
+## Undo and Redo { #undo-redo }
 
-### `UNDO`
+Sent by a view's [`undo()`](views.md#undo) and `redo()` when its history holds a step
+([Undo](../guide/state/undo.md)). Both payloads are `view_id` (the view whose history it is) and `session_id`
+(the session whose data the step puts back).
 
-Dispatched by `undo()` on views with `enable_undo = True`. Restores the
-previous application state snapshot.
+### `UNDO` { #undo }
 
-**Payload:**
+Takes the top entry off the view's `undo_stack`, puts back what it changed in the application slots and the
+session's data, and pushes the inverse onto `redo_stack`. Only what the undone step changed comes back, key by key
+inside a dict at every depth, so another user's scoped data or a session key another view wrote since stays. A
+slot that is not a dict comes back whole.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `view_id` | `str` | View owning the undo stack |
-| `session_id` | `str` | Session for shared_data restoration |
+### `REDO` { #redo }
 
-**State change:**
-
-- Builds the inverse diff of the slots and keys the undo entry names, and pushes it onto the view's `redo_stack` alongside the current `shared_data`
-- Pops the top entry from the view's `undo_stack` and applies its diff, plus the `shared_data` it carries
-
-The snapshot is a diff, not a copy of the whole `application` subtree: only
-what the undone action changed is restored, so other views' writes survive an
-undo here. Inside a dict slot the diff is per key, at every depth. Every
-user's scoped data shares the one `scoped` slot, and a guild's bucket in it
-is shared by its members, so restoring either whole would put back other
-users' state along with the undone change. A slot holding
-anything other than a dict is restored whole. Session data from
-`update_session()` is restored too.
+The mirror of `UNDO`: takes the top entry off `redo_stack`, applies it, and pushes the inverse onto `undo_stack`.
 
 ---
 
-### `REDO`
+## Batches { #notification-only }
 
-Dispatched by `redo()` on views with `enable_undo = True`. Re-applies a
-previously undone snapshot.
+### `BATCH_COMPLETE` { #batch_complete }
 
-**Payload:**
+Announces a [`batch()`](store.md#batch) when its outermost block ends. `payload["actions"]` holds the actions
+dispatched inside it, in the order they committed, and `action["source"]` is the batch's `source_id`. It goes to
+subscribers and hooks only: no middleware, no reducer, and no entry in `store.history`.
 
-| Key | Type | Description |
-|-----|------|-------------|
-| `view_id` | `str` | View owning the redo stack |
-| `session_id` | `str` | Session for shared_data restoration |
-
-**State change:**
-
-- Builds the inverse diff of the slots and keys the redo entry names, and pushes it onto the view's `undo_stack` alongside the current `shared_data`
-- Pops the top entry from the view's `redo_stack` and applies its diff, plus the `shared_data` it carries
+A subscriber whose filter names an action in the batch hears it, as does one naming `BATCH_COMPLETE`, and redraws
+once for the batch. Hooks for the batch's actions run first, then those for `BATCH_COMPLETE`. A batch that
+dispatched nothing sends none.
 
 ---
 
-## Notification-only
+## What the Built-in Middleware Does With Them { #middleware-behavior }
 
-### `BATCH_COMPLETE`
+- [`PersistenceMiddleware`](persistence.md) saves what five of them change: `PERSISTENT_VIEW_REGISTERED` and
+  `PERSISTENT_VIEW_UNREGISTERED` in the registry, written at once, and `SCOPED_UPDATE`, `UNDO`, and `REDO` in the
+  application slots, written after a 2 second debounce with a 10 second ceiling. The others change nothing a
+  restart keeps. A slot is saved only when it is marked persistent
+  ([Saving Data](../guide/persistence/saving-data.md)).
+- `UndoMiddleware` records an undo step for two of them, `SCOPED_UPDATE` and `SESSION_UPDATED`, and for a bot's own
+  actions, when the dispatching view has `enable_undo = True`.
+- `LoggingMiddleware` logs every action that reaches it ([Logging Middleware](../guide/middleware.md#logging-middleware)).
 
-Fired after a `batch()` context manager exits. Has no reducer and does not
-modify state. Subscribers listening for `BATCH_COMPLETE` can use it as a
-signal to rebuild UI once after a group of actions.
+A custom middleware that returns without passing on `SESSION_CREATED`, `VIEW_CREATED`, `VIEW_UPDATED`,
+`VIEW_DESTROYED`, `PERSISTENT_VIEW_REGISTERED`, `PERSISTENT_VIEW_UNREGISTERED`, `REGISTRY_PRUNED`, or
+`INSPECTOR_PURGED_STALE`, or passes one on under another type, raises `RuntimeError`: the library's records would
+no longer match its state
+([Short-Circuiting](../guide/middleware.md#short-circuiting)).
 
----
+## Who Hears an Undo { #action-filters-and-undo }
 
-## Middleware Behavior
-
-Three middleware components interact with these actions:
-
-- **`PersistenceMiddleware`** fans writes across two namespaces (registry,
-  application) with independent debounce windows per namespace. Scoped state
-  rides under the application namespace; a scoped slot persists when its slot
-  name is opted in via `persistent_slots` on the view class or via
-  `SlotPolicy(persistent=True)` at setup time.
-  The registry namespace carries a zero debounce, so
-  `PERSISTENT_VIEW_REGISTERED` and `PERSISTENT_VIEW_UNREGISTERED` write
-  immediately; the application namespace debounces. Skips bookkeeping actions
-  (`SESSION_CREATED`, `SESSION_UPDATED`, `VIEW_CREATED`, `VIEW_UPDATED`,
-  `VIEW_DESTROYED`, `COMPONENT_INTERACTION`, `MODAL_SUBMITTED`,
-  `NAVIGATION_PUSH`, `NAVIGATION_POP`, `NAVIGATION_REPLACE`,
-  `BATCH_COMPLETE`, `INSPECTOR_PURGED_STALE`, `APPLICATION_SLOTS_PRUNED`,
-  `REGISTRY_PRUNED`) that don't carry application state changes. `UNDO` and
-  `REDO` do, so an undone persistent slot is saved. Also skips any
-  dispatch-only action (no registered reducer) where the state reference is
-  unchanged. Slots default to in-memory; the middleware only writes slots
-  opted in through `_PERSISTENT_SLOTS`.
-
-- **`UndoMiddleware`** captures a diff (per key at every depth, for a dict slot) of `state["application"]` across
-  the reducer (holding the pre-state, computing the diff once the reducer
-  returns) plus a copy of the session's `shared_data`, and pushes both onto the
-  source view's `undo_stack`. Skips bookkeeping actions (`VIEW_CREATED`,
-  `VIEW_UPDATED`, `VIEW_DESTROYED`, `SESSION_CREATED`, `NAVIGATION_PUSH`,
-  `NAVIGATION_POP`, `NAVIGATION_REPLACE`, `COMPONENT_INTERACTION`,
-  `MODAL_SUBMITTED`, `UNDO`, `REDO`, `BATCH_COMPLETE`,
-  `PERSISTENT_VIEW_REGISTERED`, `PERSISTENT_VIEW_UNREGISTERED`,
-  `INSPECTOR_PURGED_STALE`, `APPLICATION_SLOTS_PRUNED`, `REGISTRY_PRUNED`). Only
-  snapshots when the dispatching view has `enable_undo = True`.
-  `SESSION_UPDATED` is **not** skipped - `update_session()` changes are
-  captured and restored by undo/redo.
-
-- **`LoggingMiddleware`** logs every dispatched action. The configured `level` (default `INFO`) is the action stream's *emission* level, not a threshold: pass `level="DEBUG"` to keep the routine action traffic out of INFO logs so it surfaces only when DEBUG is enabled. The middleware does not pin the logger threshold; visibility follows the `cascadeui.actions` logger and its handlers. A level name logging does not know raises `ValueError`; an int is used as given.
-
-## Action Filters and Undo
-
-`_notify_subscribers` skips the `action_filter` gate for `UNDO` and `REDO`
-actions. All subscribers become candidates regardless of their
-`subscribed_actions` set. The selector comparison still runs, so only views
-whose selected state actually changed are notified. This enables cross-view
-undo reactivity without requiring views to subscribe to `UNDO`/`REDO`
-explicitly.
+An `UNDO` or `REDO` reaches the view whose history it is and every subscriber whose `action_filter` (a view's
+`subscribed_actions`) holds a type the step takes back, as that action reached it. A subscriber with no filter
+hears every action. The selector comparison still runs, so a view whose selected state did not change does not
+redraw ([Who Redraws After an Undo](../guide/state/undo.md#who-redraws)).

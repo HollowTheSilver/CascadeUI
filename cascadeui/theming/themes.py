@@ -46,10 +46,8 @@ light_theme = Theme(
     },
 )
 
-# Register built-in themes
 register_theme(default_theme)
 register_theme(dark_theme)
 register_theme(light_theme)
 
-# Set default theme
 set_default_theme("default")

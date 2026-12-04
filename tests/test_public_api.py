@@ -13,6 +13,7 @@ import ast
 import importlib
 import os
 import pkgutil
+import re
 
 import pytest
 
@@ -153,6 +154,7 @@ _INTERNAL_NAMES = frozenset(
         "HookFn",
         "MiddlewareFn",
         "ReducerFn",
+        "ScopedData",
         "SelectorFn",
         "SubscriberFn",
         "T",
@@ -160,18 +162,22 @@ _INTERNAL_NAMES = frozenset(
         "AxisLabels",
         "CellKey",
         # DevTools @computed registrations (read via store.computed[...])
-        "application_keys",
-        "state_size_bytes",
-        "total_sessions",
-        "total_views",
+        "cascadeui_application_keys",
+        "cascadeui_state_size_bytes",
+        "cascadeui_total_sessions",
+        "cascadeui_total_views",
         # Ack and hook plumbing the library drives itself (respond_safe IS
         # exported; these are not)
         "ack_backstop",
         "answer_with_skipped_render",
         "ship_stalled_renders",
-        # The deprecation helper library code calls when it retires a name
+        # The deprecation helpers library code uses when it retires a name
         "REMOVED_IN",
         "warn_deprecated",
+        "renamed_from",
+        "refuse_removed",
+        # Run by every library base a user subclasses
+        "check_private_names",
         "open_modal_safe",
         "call_hook_safe",
         "await_maybe",
@@ -188,9 +194,13 @@ _INTERNAL_NAMES = frozenset(
         "StubClient",
         "StubFollowup",
         "StubInteraction",
+        "StubMessage",
         "StubResponse",
+        "build_as_restored",
+        "flush_notifications",
         "stub_client",
         "stub_interaction",
+        "stub_message",
         "normalize_mapping",
         "coerce_colour",
         "elapsed_since",
@@ -428,3 +438,54 @@ class TestDiagnosticBlock:
         assert "aiosqlite" in output
         assert "asyncpg" in output
         assert "redis" not in output
+
+
+class TestTheErrorsPageNamesEveryError:
+    """The errors reference lists every exception the package exports, and no other.
+
+    A class exported from the package root with no row on the page fails,
+    and so does a row left after its class is gone; the same holds between
+    ``DISCORD_CALL_ERRORS`` and the members the page lists.
+    """
+
+    PAGE = os.path.join(os.path.dirname(__file__), os.pardir, "docs", "api", "errors.md")
+
+    def _section(self, heading, stop):
+        with open(self.PAGE, encoding="utf-8") as page:
+            text = page.read()
+        start = text.index(heading)
+        end = text.find(stop, start + len(heading))
+        return text[start:] if end == -1 else text[start:end]
+
+    def test_the_class_table_names_each_exported_exception(self):
+        exported = {
+            name
+            for name in cascadeui.__all__
+            if isinstance(getattr(cascadeui, name), type)
+            and issubclass(getattr(cascadeui, name), BaseException)
+        }
+        section = self._section("## Exception Classes", "\n## ")
+        headed = set(re.findall(r"^### `(\w+)\(", section, re.MULTILINE))
+        rows = set(re.findall(r'^\| <a id="\w+"></a>`(\w+)` \|', section, re.MULTILINE))
+
+        assert "InstanceLimitError" in exported
+        assert headed | rows == exported
+
+    def test_the_tuple_members_listed_are_the_tuple(self):
+        import asyncio
+
+        import aiohttp
+        import discord
+
+        def spelled(cls):
+            for module in (discord, aiohttp, asyncio):
+                if getattr(module, cls.__name__, None) is cls:
+                    return f"{module.__name__}.{cls.__name__}"
+            raise AssertionError(f"{cls!r} is not reachable from discord, aiohttp, or asyncio")
+
+        members = {spelled(cls) for cls in cascadeui.DISCORD_CALL_ERRORS}
+        section = self._section("### `DISCORD_CALL_ERRORS`", "\n## ")
+        listed = set(re.findall(r"^- `([\w.]+)`:", section, re.MULTILINE))
+
+        assert len(members) == len(cascadeui.DISCORD_CALL_ERRORS)
+        assert listed == members

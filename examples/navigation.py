@@ -71,8 +71,8 @@ class MainMenuView(StatefulView):
     # Static content: nothing to re-render on a dispatch.
     subscribed_actions = set()
     # Sub-views pop back here without passing rebuild=, so the hub names its
-    # own edit. A V1 destination that names none ships components alone, and
-    # the sub-view's embed stays on screen above the hub's buttons.
+    # own edit. A V1 destination with neither this nor a build_ui() ships
+    # components alone, and the sub-view's embed stays above the hub's buttons.
     nav_rebuild = staticmethod(lambda v: {"embed": v.build_embed()})
 
     def __init__(self, *args, **kwargs):
@@ -144,8 +144,8 @@ class SettingsView(StatefulView):
     nav_rebuild = staticmethod(lambda v: {"embed": v.build_embed()})
     # No Redux state: this view uses session data, not scoped state.
     state_scope = None
-    # An explicit Back button, to show pop(); the other sub-views let
-    # auto_back_button add the same one.
+    # This view draws its own Back button, which calls pop(); the other
+    # sub-views get the same button from auto_back_button.
     auto_back_button = False
     # React to session data changes from update_session().
     subscribed_actions = {"SESSION_UPDATED"}

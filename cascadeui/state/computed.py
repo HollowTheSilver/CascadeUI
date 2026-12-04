@@ -2,11 +2,17 @@
 
 
 import copy
+import inspect
+import logging
 from typing import Any, Callable, Dict, Tuple
 
+from ..utils.deprecation import _in_library
+from ..utils.guards import _called_too_soon
 from ..utils.hooks import is_async_callable
 from .singleton import get_store
 from .types import SelectorFn, StateData
+
+logger = logging.getLogger(__name__)
 
 _SENTINEL = object()
 
@@ -19,12 +25,12 @@ _COMPUTED_REGISTRY: Dict[str, Tuple[SelectorFn, Callable[[Any], Any]]] = {}
 
 
 class ComputedValue:
-    """A derived value that is lazily recomputed when its input changes.
+    """A value derived from the state, recomputed only when its input changes.
 
-    Wraps a selector (picks which slice of state to watch) and a compute
-    function (transforms that slice into the derived value). On access,
-    the selector output is compared to the last-seen value -- if unchanged,
-    the cached result is returned.
+    Wraps a selector (picks the part of the state to watch) and a compute
+    function (turns that part into the value). A read compares the selection
+    with the one last computed for and returns the stored result when they
+    are equal.
     """
 
     def __init__(self, name: str, selector: SelectorFn, compute_fn: Callable[[Any], Any]):
@@ -33,25 +39,63 @@ class ComputedValue:
         self._compute_fn = compute_fn
         self._last_input: Any = _SENTINEL
         self._cached: Any = None
+        self._uncomparable_warned = False
 
     def get(self, state: StateData) -> Any:
-        """Get the computed value, recomputing only if the selector output changed."""
+        """Get the computed value, recomputing only if the selector output changed.
+
+        A compute function that raises leaves nothing cached, so the next read
+        runs it again. A selection whose ``==`` cannot be read as a bool (an
+        array-like value) is computed on every read, with one WARNING.
+
+        Raises:
+            TypeError: The compute function returned a coroutine or an async
+                generator; a read cannot await it.
+        """
         current_input = self._selector(state)
-        if self._last_input is not _SENTINEL and current_input == self._last_input:
+        if self._last_input is not _SENTINEL and self._unchanged(current_input):
             return self._cached
         # An independent copy: a slice mutated in place (``access_slot`` does,
         # on the live state ``seed_initial_state`` hands it) would carry a stored
         # reference along, and the check above would match forever. Copied only
         # on a miss, where the recompute runs anyway.
         try:
-            self._last_input = copy.deepcopy(current_input)
+            last_input = copy.deepcopy(current_input)
         except Exception:
             # Something in the slice will not copy (a live client object, an
             # open handle). Recompute every time rather than trust a
             # reference this cannot verify.
-            self._last_input = _SENTINEL
-        self._cached = self._compute_fn(current_input)
-        return self._cached
+            last_input = _SENTINEL
+        # The input and its result are stored together, after the compute: an
+        # input stored first would pair with the previous result when the
+        # compute raised, and the next read would return that result as current.
+        result = self._compute_fn(current_input)
+        if inspect.isawaitable(result) or inspect.isasyncgen(result):
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError(
+                f"@computed {self.name!r} returned {type(result).__name__}; a read "
+                f"returns the value at once and cannot await it."
+                f"\n  Fix: make the function synchronous, and load the data it needs "
+                f"into state first (in on_load() or a reducer)."
+            )
+        self._last_input = last_input
+        self._cached = result
+        return result
+
+    def _unchanged(self, current_input: Any) -> bool:
+        """Whether ``current_input`` equals the selection last computed for."""
+        try:
+            return bool(current_input == self._last_input)
+        except Exception as e:
+            if not self._uncomparable_warned:
+                self._uncomparable_warned = True
+                logger.warning(
+                    f"@computed {self.name!r}: its selection could not be compared "
+                    f"({type(e).__name__}: {e}). It is computed on every read until "
+                    f"it can be."
+                )
+            return False
 
     def invalidate(self):
         """Force recomputation on next access."""
@@ -59,6 +103,12 @@ class ComputedValue:
 
 
 # // ========================================( Decorator )======================================== // #
+
+
+def _where(fn: Any) -> str:
+    """Name a function by its module and qualified name."""
+    module = getattr(fn, "__module__", None) or "?"
+    return f"{module}.{getattr(fn, '__qualname__', repr(fn))}"
 
 
 def computed(selector: SelectorFn):
@@ -71,13 +121,22 @@ def computed(selector: SelectorFn):
 
         # Access:
         result = store.computed["total_votes"]
+
+    The function's ``__name__`` is the value's name. Decorating the same
+    function again (a cog reloaded) replaces its registration.
+
+    Raises:
+        TypeError: ``selector`` is not a synchronous callable taking
+            ``(state)``, or the decorated function is async or cannot take
+            the selected value.
+        ValueError: Another function already registered the name.
     """
 
     if not callable(selector):
         raise TypeError(
             f"@computed selector= must be a callable taking the state and returning "
             f"the slice to watch, e.g. lambda s: s['application']['votes']; got "
-            f"{type(selector).__name__}: {selector!r}"
+            f"{type(selector).__name__}: {selector!r}{_called_too_soon(selector)}"
         )
     # The selector runs inside the memo comparison, which is synchronous and
     # cannot await. An async one hands back a coroutine that the compute
@@ -90,8 +149,37 @@ def computed(selector: SelectorFn):
             "\n  Fix: read the slice from the state argument and return it directly. "
             "A computed value derives from state already in memory."
         )
+    from .store import _check_store_callable
+
+    _check_store_callable("@computed selector=", selector, 1, "(state)")
 
     def decorator(fn: Callable[[Any], Any]):
+        _check_store_callable("@computed", fn, 1, "(selected)")
+        if is_async_callable(fn):
+            raise TypeError(
+                f"@computed {_where(fn)} must be synchronous; a read returns the value "
+                f"at once and cannot await it."
+                "\n  Fix: load the data it needs into state first (in on_load() or a "
+                "reducer), then compute from the selected value."
+            )
+        registered = _COMPUTED_REGISTRY.get(fn.__name__)
+        if registered is not None and _where(registered[1]) != _where(fn):
+            # The library's own registrations (the inspector's totals) keep
+            # their names, so the fix names the other function.
+            if _in_library(getattr(registered[1], "__module__", None) or ""):
+                fix = f"rename {_where(fn)}; the library registers {fn.__name__!r} itself."
+            elif _in_library(getattr(fn, "__module__", None) or ""):
+                fix = (
+                    f"rename {_where(registered[1])}; the library registers {fn.__name__!r} itself."
+                )
+            else:
+                fix = "rename one of the two functions."
+            raise ValueError(
+                f"@computed {_where(fn)} is named {fn.__name__!r}, which "
+                f"{_where(registered[1])} already registered; store.computed holds "
+                f"one value per name."
+                f"\n  Fix: {fix}"
+            )
         _COMPUTED_REGISTRY[fn.__name__] = (selector, fn)
         cv = ComputedValue(name=fn.__name__, selector=selector, compute_fn=fn)
         store = get_store()

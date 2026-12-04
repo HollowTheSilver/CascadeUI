@@ -35,7 +35,7 @@ def is_viewstore_trace_enabled() -> bool:
     """Return whether ``setup_logging(trace=True)`` installed the tracers.
 
     The dispatch-MISS wrapper in this module and the build-time trace
-    blocks in ``views/base.py`` (``clear_items`` restoration summary,
+    blocks in ``views/_tree.py`` (``clear_items`` restoration summary,
     ``_stabilize_custom_ids`` assignment log) share the ``[viewstore-trace]``
     tag and must share a single on/off switch. Build-time blocks import
     this accessor lazily to gate their ``logger.debug`` calls.

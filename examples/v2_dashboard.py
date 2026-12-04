@@ -12,12 +12,13 @@ impossible with V1 embeds:
     - Separators for visual hierarchy between content blocks
     - Module toggles held on the view, with live visual feedback
     - The V2 builder set on the Controls tab: ``tab_nav`` inner navigation,
-      ``button_row``, ``toggle_button``, ``cycle_button``, and a
+      ``button_row`` with ``RowButton`` entries, ``toggle_button``,
+      ``cycle_button``, and a
       ``choice_row`` dropdown placed inside a card
     - A ``Collapsible`` revealing a ``confirm_section`` for a reveal-on-click
       reset, re-rendering through the tab's own rebuild path when toggled
     - ``link_section`` for text paired with a link button (About tab)
-    - Session limiting (one dashboard per user per guild)
+    - Instance limit (one dashboard per user per guild)
     - ``@computed`` aggregate (``dashboard_total_visits``) read from the store
 
 A V1 view shows one embed (one color) with buttons separated below.
@@ -34,8 +35,6 @@ Usage:
 # // ========================================( Modules )======================================== // #
 
 
-import logging
-
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
@@ -43,6 +42,7 @@ from discord.ui import ActionRow, TextDisplay
 
 from cascadeui import (
     Collapsible,
+    RowButton,
     TabLayoutView,
     access_slot,
     action_section,
@@ -62,9 +62,6 @@ from cascadeui import (
     toggle_button,
     toggle_section,
 )
-
-logger = logging.getLogger(__name__)
-
 
 # Default module enablement, restored by the Controls > Reset action.
 _MODULE_DEFAULTS = {
@@ -141,7 +138,7 @@ class DashboardView(TabLayoutView):
         About     -- Rich text layout with separators, containers, and links
     """
 
-    # // ----( Policy surface )---- // #
+    # // ----( Policies )---- // #
     owner_only = True
     instance_limit = 1
     instance_scope = "user_guild"
@@ -248,7 +245,7 @@ class DashboardView(TabLayoutView):
         roles = len(guild.roles) if guild else "?"
         enabled = sum(1 for v in self._modules.values() if v)
         # ``store.computed[name]`` returns the cached value produced by
-        # the ``@computed`` registration above. The selector recomputes
+        # the ``@computed`` registration above. The sums recompute
         # only when some guild's visits change; subsequent tab renders
         # read the cached mapping. Both reads take this guild's own key
         # so a different server's tab clicks never show up here.
@@ -338,8 +335,9 @@ class DashboardView(TabLayoutView):
     def _make_toggle(self, module_name):
         """Create a toggle callback for a specific module."""
 
-        # The second parameter is the state the click asks for, so a
-        # double-click sets it twice instead of flipping it back.
+        # The second parameter is the state the click asks for, the flip of
+        # what the user saw, so the callback stores it rather than flipping
+        # whatever the state holds now.
         async def callback(interaction, active):
             self._modules[module_name] = active
             await self.refresh_content()
@@ -378,7 +376,8 @@ class DashboardView(TabLayoutView):
         Demonstrates:
             - tab_nav() for lightweight inner sub-navigation (Preferences /
               Appearance) without a second TabLayoutView
-            - button_row(), toggle_button(), cycle_button(), and a
+            - button_row() with RowButton entries, toggle_button(),
+              cycle_button(), and a
               choice_row(multi=True) toggle group on Preferences
             - choice_row() as a single-select dropdown inside a card on Appearance
         """
@@ -408,8 +407,8 @@ class DashboardView(TabLayoutView):
                     }
                 ),
                 # A standalone toggle and a value-cycler share one ActionRow.
-                # Both are rebuilt each render, so start= re-seeds the cycler
-                # from the stored value rather than resetting to the first.
+                # Both are rebuilt each render, so each takes the value the
+                # view stores rather than going back to its first.
                 ActionRow(
                     toggle_button(
                         active=self._notifications,
@@ -418,15 +417,24 @@ class DashboardView(TabLayoutView):
                     ),
                     cycle_button(
                         values=_REFRESH_INTERVALS,
-                        start=_REFRESH_INTERVALS.index(self._refresh_interval),
+                        selected=self._refresh_interval,
                         on_change=self._on_interval,
                         emoji="\N{ANTICLOCKWISE DOWNWARDS AND UPWARDS OPEN CIRCLE ARROWS}",
                     ),
                 ),
-                # button_row turns a {label: callback} map into one ActionRow.
+                # button_row turns entries into one ActionRow. A RowButton
+                # entry sets its own style or emoji; the row's style covers
+                # the rest.
                 button_row(
-                    {"Save": self._on_save, "Reset": self._on_reset_prefs},
-                    style=discord.ButtonStyle.primary,
+                    [
+                        RowButton("Save", self._on_save, style=discord.ButtonStyle.primary),
+                        RowButton(
+                            "Reset",
+                            self._on_reset_prefs,
+                            emoji="\N{LEFTWARDS ARROW WITH HOOK}",
+                        ),
+                    ],
+                    style=discord.ButtonStyle.secondary,
                 ),
                 # choice_row(multi=True) renders one toggle button per type
                 # (4 <= the 5-button threshold). on_select receives the full
@@ -562,6 +570,7 @@ class V2DashboardExample(commands.Cog, name="v2_dashboard_example"):
         name="v2dashboard",
         description="Open a V2 dashboard with tabs, sections, and themed containers.",
     )
+    @commands.guild_only()
     async def v2dashboard(self, context: Context) -> None:
         """Open a multi-tab V2 dashboard.
 
@@ -569,10 +578,6 @@ class V2DashboardExample(commands.Cog, name="v2_dashboard_example"):
         multiple colored containers, sections with inline action buttons,
         and state-driven toggles -- all in one message.
         """
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         # instance_policy = "replace" closes this user's previous dashboard
         # in the server (replace_policy = "delete" removes its message).
         view = DashboardView(context=context)

@@ -13,8 +13,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # A regression that deadlocks a test hangs rather than fails; the -v log
-    # names the test that stopped.
+    # A regression that deadlocks a test hangs rather than fails. A worker
+    # reports a test only once it ends, so faulthandler_timeout prints the
+    # stuck worker's stack, naming the test that stopped.
     timeout-minutes: 30
     strategy:
       matrix:
@@ -25,7 +26,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev,sqlite]"
-      - run: pytest tests/ -v
+      - run: pytest tests/ -v -n auto --dist loadgroup -o faulthandler_timeout=300
       # examples/ is outside `testpaths`, so nothing else in CI parses it.
       # A syntax error legal on one interpreter and not another (a backslash
       # in an f-string expression before 3.12) otherwise reaches a release.
@@ -49,7 +50,26 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -e ".[dev,sqlite,postgres]"
-      - run: pytest tests/ -v
+      # --dist loadgroup keeps every test that uses the container on one
+      # worker, so the job starts one Postgres container (tests/conftest.py).
+      - run: pytest tests/ -v -n auto --dist loadgroup -o faulthandler_timeout=300
+
+  # Every event loop in the run starts a task's body inside create_task
+  # (asyncio.eager_task_factory, Python 3.12+), where code that records a
+  # task after creating it reads the record before it exists. The matrix
+  # above never schedules that way.
+  eager-tasks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CASCADEUI_EAGER_TASKS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: pip install -e ".[dev,sqlite]"
+      - run: pytest tests/ -v -n auto --dist loadgroup -o faulthandler_timeout=300
 
   lint:
     runs-on: ubuntu-latest

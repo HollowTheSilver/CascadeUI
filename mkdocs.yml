@@ -1,24 +1,36 @@
-site_name: CascadeUI
+site_name: cascadeUI
 site_description: Redux-inspired UI framework for discord.py
 site_author: HollowTheSilver
+copyright: CascadeUI is not affiliated with or endorsed by Discord Inc. Discord and the Discord logo are trademarks of Discord Inc.
 repo_url: https://github.com/HollowTheSilver/CascadeUI
 repo_name: HollowTheSilver/CascadeUI
 
+# A link to a missing heading is logged at INFO by default, which --strict lets through.
+validation:
+  links:
+    anchors: warn
+
+# Lazy images and the per-page image budget; the hook file itself is not published.
+hooks:
+  - docs/hooks.py
+exclude_docs: |
+  /hooks.py
+
 theme:
   name: material
-  logo: assets/logo.png
-  favicon: assets/logo.png
+  logo: assets/logo.svg
+  favicon: assets/favicon.png
   icon:
     repo: fontawesome/brands/github
   palette:
     - scheme: slate
-      primary: deep purple
+      primary: custom
       accent: purple
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
     - scheme: default
-      primary: deep purple
+      primary: custom
       accent: purple
       toggle:
         icon: material/brightness-7
@@ -30,9 +42,13 @@ theme:
     - navigation.top
     - navigation.indexes
     - content.code.copy
+    - content.code.annotate
     - content.tabs.link
     - search.highlight
     - search.suggest
+
+extra_css:
+  - stylesheets/brand.css
 
 markdown_extensions:
   - admonition
@@ -41,6 +57,8 @@ markdown_extensions:
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      check_paths: true
   - pymdownx.tabbed:
       alternate_style: true
   - attr_list
@@ -49,29 +67,95 @@ markdown_extensions:
 
 nav:
   - Home: index.md
-  - Getting Started:
+  - Learn:
       - Installation: guide/installation.md
-      - Quick Start: guide/quickstart.md
-      - Core Concepts: guide/concepts.md
-      - Five Pillars: guide/five-pillars.md
+      - Your First Panel: learn/first-panel.md
+      - Adding Shared State: learn/shared-state.md
+      - How CascadeUI Thinks: learn/how-it-thinks.md
+      - The Five Pillars: guide/five-pillars.md
+      - Coming from discord.py: learn/from-discord-py.md
   - Guide:
-      - Views: guide/views.md
-      - Components: guide/components.md
-      - State Management: guide/state.md
-      - View Patterns: guide/patterns.md
-      - Persistence: guide/persistence.md
-      - Middleware: guide/middleware.md
-      - Theming: guide/theming.md
-      - Validation: guide/validation.md
-      - DevTools: guide/devtools.md
-      - Performance: guide/performance.md
-      - Known Limitations: guide/known-limitations.md
-  - API Reference:
+      - Views:
+          - guide/views/index.md
+          - Building and Sending: guide/views/building.md
+          - Class Settings: guide/views/class-settings.md
+          - Lifecycle and Closing: guide/views/lifecycle.md
+          - Who Can Click: guide/views/access.md
+          - How Many Can Exist: guide/views/instances.md
+          - Navigation: guide/views/navigation.md
+          - How Discord Interactions Work: guide/views/interactions.md
+          - Responding to Clicks: guide/views/responding.md
+          - Ephemeral Views: guide/views/ephemeral.md
+      - Components:
+          - guide/components/index.md
+          - Buttons and Selects: guide/components/buttons-selects.md
+          - Modals and Inputs: guide/components/modals.md
+          - Layout Builders: guide/components/layout-builders.md
+          - Choice and Toggle Controls: guide/components/choice-controls.md
+          - Files and Media: guide/components/files.md
+          - Layout Rules and Limits: guide/components/layout-rules.md
+          - Grids: guide/components/grids.md
+          - Composites: guide/components/composites.md
+          - Wrappers, Emoji, and V1 Composites: guide/components/extras.md
+      - Patterns:
+          - guide/patterns/index.md
+          - Menu: guide/patterns/menu.md
+          - Form: guide/patterns/form.md
+          - Wizard: guide/patterns/wizard.md
+          - Tabs: guide/patterns/tabs.md
+          - Paginated: guide/patterns/paginated.md
+          - Leaderboard: guide/patterns/leaderboard.md
+          - Roles: guide/patterns/roles.md
+      - State:
+          - guide/state/index.md
+          - Store, Actions, and Reducers: guide/state/store.md
+          - Subscribers and Slots: guide/state/subscribers-slots.md
+          - Scoped State: guide/state/scoped.md
+          - Session Data: guide/state/session.md
+          - Batching, Hooks, and Computed Values: guide/state/batching.md
+          - Undo and Redo: guide/state/undo.md
+          - Middleware: guide/middleware.md
+      - Persistence:
+          - guide/persistence/index.md
+          - Choosing an Approach: guide/persistence/choosing.md
+          - Setup and Shutdown: guide/persistence/setup.md
+          - Saving Data: guide/persistence/saving-data.md
+          - Panels That Survive Restarts: guide/persistence/panels.md
+          - Dynamic Persistent Buttons: guide/persistence/dynamic-buttons.md
+          - Backends: guide/persistence/backends.md
+          - Custom Backends and Raw SQL: guide/persistence/custom-backends.md
+          - Migrations, Pruning, and Observability: guide/persistence/maintenance.md
+      - More:
+          - Theming: guide/theming.md
+          - Validation: guide/validation.md
+          - Conventions: guide/conventions.md
+      - Operate:
+          - DevTools: guide/devtools.md
+          - Performance: guide/performance.md
+          - Troubleshooting: guide/troubleshooting.md
+          - Known Limitations: guide/known-limitations.md
+  - How-to:
+      - howto/index.md
+      - Example Cogs: examples.md
+  - Reference:
       - Views: api/views.md
+      - Patterns: api/patterns.md
       - Components: api/components.md
       - State Store: api/store.md
       - Built-in Actions: api/actions.md
       - Persistence: api/persistence.md
       - Theming: api/theming.md
       - Validation: api/validation.md
-  - Examples: examples.md
+      - Utilities: api/utilities.md
+      - Testing: api/testing.md
+      - Errors: api/errors.md
+      - Discord Limits: api/discord-limits.md
+      - Upgrading from 3.x: upgrading.md
+      - Stability Policy: stability.md
+      - Changelog: changelog.md
+  - Contribute:
+      - Contributing: contribute/index.md
+      - How It Is Built: contribute/architecture.md
+      - Code Map: contribute/code-map.md
+      - Writing the Docs: contribute/writing.md
+      - Extension Strategies: contribute/extension-strategies.md

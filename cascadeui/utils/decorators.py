@@ -73,15 +73,23 @@ def cascade_reducer(action_type: str):
     snapshot is per-call and outside refs grow stale. The reducer may be a
     plain ``def`` or an ``async def``. One that returns anything but a dict
     (a forgotten ``return``) raises ``TypeError`` at dispatch, which the
-    store logs while keeping the previous state.
+    store logs while keeping the previous state. The decorator registers a
+    copy-and-check wrapper with the store and returns the function
+    unchanged, so calling the decorated name runs only the function.
 
+    Raises ``TypeError`` when ``action_type`` is not a string and
+    ``ValueError`` when it is empty, since no dispatch could reach either.
     Raises ``ValueError`` at decoration time when ``action_type`` collides
     with a built-in action (VIEW_CREATED, NAVIGATION_PUSH, UNDO, etc.).
     Reach for middleware or a store hook instead -- shadowing the built-in
     reducer would silently break sessions, navigation, and undo bookkeeping.
+    Raises ``TypeError`` at decoration time when the function cannot be
+    called with ``(action, state)``.
     """
     from ..state.reducers import _BUILTIN_REDUCER_ACTIONS
+    from ..state.store import _checked_action_type
 
+    _checked_action_type("@cascade_reducer()", action_type)
     if action_type in _BUILTIN_REDUCER_ACTIONS:
         raise ValueError(
             f"Cannot register a custom reducer for built-in action {action_type!r}. "
@@ -91,6 +99,12 @@ def cascade_reducer(action_type: str):
         )
 
     def decorator(func: Callable):
+        from ..state.store import _check_store_callable
+
+        # The wrapper takes (action, state) whatever func does, so func is the
+        # one checked.
+        _check_store_callable(f"@cascade_reducer({action_type!r})", func, 2, "(action, state)")
+
         @wraps(func)
         async def wrapper(action: Dict[str, Any], state: Dict[str, Any]):
             result = await await_maybe(func(action, _copy_state(state)))
@@ -110,7 +124,7 @@ def cascade_reducer(action_type: str):
         get_store()._register_reducer(action_type, wrapper)
         logger.debug(f"Registered reducer for action type: {action_type}")
 
-        return wrapper
+        return func
 
     return decorator
 
@@ -121,11 +135,9 @@ def cascade_component(component_id: str = None):
     def decorator(func: Callable):
         @wraps(func)
         async def wrapper(self, interaction):
-            # Get component ID
             nonlocal component_id
             actual_id = component_id or func.__name__
 
-            # Dispatch interaction action
             await self.dispatch(
                 "COMPONENT_INTERACTION",
                 {
@@ -136,7 +148,6 @@ def cascade_component(component_id: str = None):
                 },
             )
 
-            # Call original function
             return await await_maybe(func(self, interaction))
 
         return wrapper

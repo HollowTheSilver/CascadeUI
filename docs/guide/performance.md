@@ -1,574 +1,214 @@
 # Performance
 
-CascadeUI's dispatch pipeline is designed so the hot path does as little
-work as the feature set allows. When a bot starts feeling sluggish,
-three things matter: what the profiler says, which layer is slow, and
-which user-level knob tightens that layer.
+When a bot slows down, measure before changing anything. The inspector's Performance tab times every action the store handles, every run of a view the action reaches, and every redraw. This page reads those numbers and names the setting that changes each one.
 
-This guide covers the profiler (what to measure), the dispatch
-breakdown (what each number means), and the main optimization knob
-every view author has access to -- the state selector.
+![Bar chart: what one action costs the event loop for each view it reaches, measured with 1,000 and 5,000 views whose on_state_changed() does nothing. A view whose subscribed_actions leave the action out costs the least, a view whose state_selector() returns the same value costs a little more, and a view that runs costs several times more, before any work of its own.](../assets/guide/performance/fanout.svg)
 
----
+## Turning On Profiling { #the-performance-tab }
 
-## The Performance Tab
-
-`/cascadeui inspect` opens the `InspectorView`. One of its tabs is
-**Performance**. Profiling is off by default -- enabling it costs a
-handful of `time.perf_counter()` calls per dispatch, which is
-negligible against any Discord round-trip but non-zero, so recording
-is opt-in.
-
-**Enable recording.** Click **Enable** on the Performance tab, then
-interact with the views you want to profile in another channel. The
-inspector self-filters its own view and session from the samples, so
-clicking around inside the inspector does not pollute the data.
-
-**Return and click Refresh.** The tab displays three cards once
-samples are present:
-
-| Card | What it shows |
-|------|---------------|
-| Dispatch Timings | Per-phase wall time for every action dispatched |
-| Subscriber Timings | Per-subscriber callback wall time, ranked by p95 |
-| Refresh Timings | Per-view `refresh()` wall time, grouped by view class |
-
-The Dispatch card answers "which phase is slow?" The Subscriber card
-answers "which subscriber is slow?" The Refresh card answers "which
-view class is slow to render?"
-
----
-
-## Reading the Dispatch Breakdown
-
-Each dispatch records five timing fields:
-
-| Field | What it measures |
-|-------|------------------|
-| `reducer_ms` | The reducer function alone, from entry to return |
-| `middleware_ms` | Everything in the dispatch chain that is not the reducer (logging, persistence, undo snapshots) |
-| `notify_ms` | Subscriber fan-out -- inline wall time for the acting view's callback plus the scheduling overhead of background tasks for every other subscriber |
-| `hooks_ms` | Registered `on()` hooks fired after notify |
-| `total_ms` | Sum of all phases, end-to-end |
-
-The split between `reducer_ms` and `middleware_ms` exists so that
-slow middleware cannot inflate `reducer_ms` and misdirect attention.
-If `total_ms` is high, start with the largest phase:
-
-- **`reducer_ms` dominates** -- the reducer itself is slow. Check for
-  deepcopy usage: library reducers shallow-spread, but a custom reducer
-  registered via `@cascade_reducer` still deepcopies state on entry by
-  design ("mutate freely" is the documented contract, and the copy is
-  what makes that safe). It is the largest fixed cost on a custom-reducer
-  dispatch, and it scales with how much state the store holds, not with
-  how much the reducer writes. Heavy computation should live in a
-  selector or a computed value, not the reducer.
-- **`middleware_ms` dominates** -- something in the chain is slow.
-  Common culprits: a logging middleware writing synchronously, a
-  persistence middleware serializing large state on every action
-  (check that `PersistenceMiddleware` is installed via
-  `setup_middleware(...)`), a custom middleware awaiting network calls.
-- **`notify_ms` dominates** -- the acting view's own `on_state_changed`
-  is slow, or the store has many subscribers and the scheduling loop
-  itself is heavy. Move to the Subscriber card for the per-subscriber
-  breakdown.
-- **`hooks_ms` dominates** -- a registered `store.on()` hook is slow.
-  Hooks are awaited inline after `notify_ms` completes, so their wall
-  time lands on the interaction's critical path. Hooks whose body has
-  no ordering relationship with the dispatch can run out-of-band by
-  wrapping the work in `asyncio.create_task(...)` and returning
-  immediately.
-
----
-
-## Reading the Subscriber Breakdown
-
-The Subscriber card ranks subscriber callbacks by p95 descending,
-showing the top 10. Each line:
-
-```
-ViewClass:scope_key  n=34  p95=48.22ms  max=156.03ms
-```
-
-- `n` is the number of samples (one per dispatch that reached this
-  subscriber).
-- `p95` is the 95th percentile wall time.
-- `max` is the slowest single sample.
-
-**A high p95 with low median is the most interesting signal.** It
-means the subscriber is fast most of the time but occasionally hits a
-slow path -- typically a `message.edit()` round-trip, a database
-write, or a cold-cache computation. That's the exact profile where
-selector-based skipping pays off: if the subscriber does not need to
-react to this dispatch, the ideal outcome is to skip it entirely
-rather than run the slow path.
-
-**A high median is a different story.** The subscriber is doing real
-work on every notification. Optimizing means reducing the work itself
--- caching, memoizing, splitting into finer state slices.
-
----
-
-## How the Dispatch Pipeline Handles Notifications
-
-CascadeUI's subscriber fan-out is a hybrid. The *acting* view (the
-subscriber whose id matches `action["source"]`) is awaited inline
-inside `dispatch()`. Every other subscriber is scheduled as a
-background task under the shared `"state_store_notify"` owner and
-runs concurrently.
-
-The split has three consequences:
-
-- **The acting view's refresh lands flush with the button re-enable.**
-  A component callback dispatches, the store runs the reducer, the
-  acting subscriber's `on_state_changed` is awaited inline, and
-  `dispatch()` returns. The interaction's own ack cycle carries the
-  refresh, so the visual transition is synchronous with the click.
-- **Cross-view subscribers cannot stall the acting dispatch.** A
-  secondary view sitting behind a 429 backoff or a slow selector
-  runs on the background task queue. The acting click keeps moving.
-- **Batched dispatches inherit the same contract.** `push()`, `pop()`,
-  and `send()` wrap their dispatches in `store.batch(source_id=...)`,
-  which threads the acting view's id onto the batch's single
-  `BATCH_COMPLETE` notification. The view the user is navigating *to*
-  rides the ack cycle; background subscribers fan out as usual.
-- **The acting view's refresh ships as one REST round-trip, not two.**
-  When the handled interaction is a component click targeting this
-  view's message, or the submission of a modal opened from one, and its
-  response slot is still open, `refresh()` routes the edit through
-  `interaction.response.edit_message()`, which combines the Discord ack
-  packet with the edit payload in a single request. Disqualified cases
-  (cross-view dispatches, missing message, already-deferred responses)
-  fall through to the
-  channel `PATCH` endpoint with no behavior change. On a 429 the
-  reactive backoff arms and the edit is re-queued to ship once the
-  window clears; on any other HTTP error the edit falls through to the
-  channel path so a transient interaction-endpoint failure never loses
-  the refresh. On a stall
-  past `auto_defer_delay - 1.0` seconds (default 1.5s), the
-  bound cancels the in-flight edit and `refresh()` returns
-  immediately rather than falling through -- a second edit on top of
-  the cancelled fast path would consume the auto-defer timer's ack
-  budget under genuine Discord latency; the render is sent again once
-  the interaction is acknowledged. See
-  [Fast-Path Stall Under Discord Edit Latency](known-limitations.md#fast-path-stall-under-discord-edit-latency)
-  for the trade-off. **Pattern callbacks deliberately do NOT
-  pre-defer** because a manual `defer()` consumes the response slot
-  and forces the refresh onto the slower two-call channel path. The
-  post-callback defer in `_scheduled_task` acks the interaction after
-  the callback returns, keeping the fast path engaged for every
-  rebuild+refresh click.
-
-The ordering tradeoff: subscriber completion relative to hook
-completion is no longer strict. Hooks are awaited inline after
-`_notify_subscribers` returns, but background subscriber tasks keep
-running after that return, so a hook and a cross-view subscriber
-scheduled on the same dispatch can complete in either order. Code
-that needs a strict sequence should use an explicit subscription
-chain rather than the implicit subscriber-then-hook ordering.
-
-Tests that assert on cross-view subscriber side effects (a counter
-incremented in a secondary view, a list written by a non-acting
-subscriber) need to drain the background tasks before the assertion
-runs. The store exposes an internal flush helper the test suite uses
-for this purpose; see the cross-view notification tests in
-`tests/test_state_store.py` for the pattern. Production code has no
-flush requirement: views subscribe once and never block on subscriber
-completion mid-interaction.
-
-### Fan-out cost at scale
-
-Background subscriber notification is scheduled work, not free work --
-each subscribed view costs roughly 0.25ms of CPU on the event loop per
-dispatch it reacts to. A single dispatch is negligible at that rate.
-The ceiling shows up when the *subscriber count* grows with the
-deployment: a bot running hundreds of guilds with hundreds of
-persistent, always-subscribed views turns one broadcast-style dispatch
-(a global announcement, a scheduled sweep, anything that touches state
-every subscriber selects on) into a proportionally larger block of
-scheduling work on the same event loop that also has to ack every
-other bot's interactions within Discord's 3-second window.
-
-This is not a per-dispatch latency problem: the acting view's own
-refresh is unaffected, since it is awaited inline and every other
-subscriber runs in the background. It is an event-loop saturation
-problem: past the point where scheduled subscriber work outpaces the
-loop's spare capacity, the failure mode is bot-wide, not scoped to the
-view that dispatched. Interactions unrelated to the dispatch start
-missing the 3-second ack deadline because the loop is busy running
-notification callbacks. `state_selector()` is the mitigation -- a
-tight selector removes a subscriber from the fan-out entirely for
-dispatches it does not care about, which is the only lever that
-reduces subscriber *count* rather than per-subscriber cost. Watch the
-Subscriber card's `n` column at deployment scale, not just `p95`: a
-high `n` across many view classes is the signal that selectors are
-under-applied, even when no single subscriber looks slow.
-
----
-
-## Exporting a Profile
-
-The Performance tab's **Export Report** button produces a complete
-profiling snapshot as an ephemeral file attachment: a markdown summary
-followed by a JSON appendix containing every recorded sample (no
-truncation, no top-N filtering). The on-screen cards aggregate for
-readability; the export is the raw record.
-
-**Use it when:**
-
-- Filing a performance bug report. Attach the exported file instead of
-  screenshotting a truncated summary.
-- Capturing a before/after comparison during selector or `@computed`
-  work. Export, make the change, clear samples, replay the same
-  interactions, export again, diff.
-- Sharing a profile with a reviewer asynchronously. The markdown
-  renders in any GitHub comment or gist; the JSON appendix makes the
-  data machine-readable for custom analysis.
-
-The inspector self-filters its own view and session from the export,
-so the data reflects the application workload only.
-
----
-
-## The Primary Knob: State Selectors
-
-Every `StatefulView` and `StatefulLayoutView` inherits a
-`state_selector()` method that returns `None` by default. When a
-subclass overrides it, the store calls the selector on every dispatch
-and compares the return value to the previous one. If the values are
-equal, the subscriber is **not notified** -- the view's
-`on_state_changed()` never runs, no `build_ui()` rebuild happens,
-no `message.edit()` is queued.
-
-This is the library's primary user-facing optimization knob.
-Subscribers that react to every dispatch are the ones that show up at
-the top of the Subscriber card.
-
-### Minimal selector
+Profiling is off by default. Turn it on with **Enable** on the inspector's [Performance tab](devtools.md#performance-tab), with `/cascadeui perf on`, or from code:
 
 ```python
-class CounterView(StatefulLayoutView):
-    def state_selector(self, state):
-        # Only re-render when this user's counter actually changes.
-        return self.user_scoped_state().get("count")
+from cascadeui import get_store
+
+store = get_store()
+store.enable_perf()  # (1)!
+# ... use the panels you want to measure ...
+store.disable_perf()  # (2)!
+for sample in store.perf_samples:  # (3)!
+    print(sample["action"], f"{sample['total_ms']:.1f} ms")
 ```
 
-Before the selector: every dispatch in the session (navigation, modal
-submissions, unrelated component clicks) fires
-`on_state_changed()` on `CounterView`. After the selector: only
-dispatches that change `count` fire the update.
+1. From here on, each action costs a few extra reads of the clock.
+2. Stops recording and keeps what was recorded. [`clear_perf()`](../api/store.md#enable_perf) empties it.
+3. The last 100 actions, oldest first, each a dict of the fields in [Reading the Numbers](#reading-the-dispatch-breakdown).
 
-### Selector return value rules
+The store keeps the last 100 actions, the last 100 redraws, and the last 500 runs of a view or subscriber. The tab leaves out the inspector's own records, so use the bot in another channel, then click **Refresh** on the tab. It shows three cards:
 
-The store skips the subscriber when the selector's return value is
-unchanged. The comparison checks identity (`is`) first and falls back
-to equality (`==`) only when identity fails. Anything hashable or
-comparable works:
+| Card | One row per | Answers |
+|---|---|---|
+| Dispatch Timings | Phase, then the last 10 actions | Which part of handling an action is slow |
+| Subscriber Timings | Subscriber, the 10 slowest | Which view is slow to run |
+| Refresh Timings | View class, slowest first | Which panel is slow to redraw |
 
-- A scalar (`int`, `str`, `bool`, `None`)
-- A tuple of scalars
-- A `frozenset` of scalars
+Each figure gives the minimum, p50 (half the samples are faster), p95 (95 in 100 are faster), and maximum, in milliseconds.
 
-The identity check is what makes a bare whole-bucket selector cheap:
-the built-in reducers shallow-spread, so a slice the current dispatch
-did not touch is the *same object* it was before, and `is` answers
-"unchanged" without walking it. Dict equality has no such shortcut of
-its own, so this is worth more than it looks: comparing a
-50,000-key dict to *itself* still walks every entry.
+### Exporting a Profile { #exporting-a-profile }
 
-Two things switch the shortcut off. A selector that builds a fresh
-container on every call (`dict(...)`, a comprehension, a manual
-snapshot) returns a new object whether or not the underlying data
-changed, so every comparison falls through to `==`. And a dispatch
-handled by a custom `@cascade_reducer` hands the reducer its own copy to
-mutate, which rebuilds every dict and list in the state. A slice that is a scalar or a tuple of scalars comes
-back as the same object and still matches by identity. Every
-bucket-shaped slice is a new object and falls through to `==` for that
-dispatch, whether or not the reducer touched it. Equality is still the
-backstop and it short-circuits on the first difference, so this costs
-the most when a large slice is *unchanged*, which is the case identity
-would otherwise have answered for free.
+**Export Report** sends you a private Markdown file with every sample the store holds: the summary, a table for each kind of sample with its times in UTC, and the same records as JSON. **Clear Samples** empties the store's samples, so a run before a change and a run after it can be compared.
 
-Mutable collections compare by value in Python (`dict == dict` does
-element comparison), so returning a dict works. Both dict and tuple
-comparison stop at the first difference, so the cost that matters is
-the *matching* case, which has to walk to the end either way. Prefer a
-tuple of the specific keys the view cares about: it holds fewer
-elements than the bucket it came from, and each comparison is a slot
-read rather than a hash lookup.
+## Reading the Numbers { #reading-the-dispatch-breakdown }
+
+![Timeline: Kael clicks +1 on their counter, and the click's action is measured. A middleware waits first, then the reducer runs in well under a millisecond. Kael's redraw answers the click in one edit, which Discord takes 120 ms to accept, while Mira's counter on another message redraws at the same time as a task of its own. The hook runs after Kael's edit lands, and dispatch() returns when the hook ends.](../assets/guide/performance/click.svg)
+
+Each action records:
+
+| Field | Times |
+|---|---|
+| `reducer_ms` | The reducer |
+| `middleware_ms` | The middleware, less the reducer |
+| `notify_ms` | Choosing the views the action reaches, starting the runs of all but one, and the clicked view's own run, its edit to Discord included |
+| `hooks_ms` | The [`store.on()`](../api/store.md#on) hooks |
+| `total_ms` | From the first middleware to the last hook |
+| `subscribers` | How many subscribers the store had |
+| `edits` | The edits to Discord the action led to, other views' included |
+
+The timeline above is one click, measured with stand-ins for the waits a bot has: Discord takes 120 ms to accept each edit, and a middleware and a hook each sleep, as a database call would. The sample reads `middleware_ms` 30.9, `reducer_ms` 0.06, `notify_ms` 125.3, and `hooks_ms` 46.9. Kael sees the new count when that edit lands, at 156 ms. Mira's counter redraws at the same time, so its edit adds nothing to Kael's click, and [`dispatch()`](../api/views.md#dispatch) returns at 203 ms, after the hook.
+
+Actions dispatched inside a [`batch()`](state/batching.md#action-batching) record no sample of their own. The batch records one, [`BATCH_COMPLETE`](../api/actions.md#batch_complete), with a `batch_size`, and its `reducer_ms` and `middleware_ms` read 0, since each action's reducer ran when it was dispatched.
+
+Start with the largest field:
+
+- **`reducer_ms`.** A [`@cascade_reducer`](state/store.md#custom-reducers) gets a copy of the whole state, and the copy takes longer as the state grows, however little the reducer changes. Work out derived values in a selector or a [`@computed`](state/batching.md#computed-values) value instead.
+- **`middleware_ms`.** Every middleware runs on every action, so one that waits on a database or a file adds that wait to each one.
+- **`notify_ms`.** For a click, mostly the clicked view's edit to Discord. Without a click, a large figure points at many views or slow selectors: see the Subscriber card and [At Scale](#fan-out-cost-at-scale).
+- **`hooks_ms`.** A slow `store.on()` hook. `dispatch()` waits for every hook, so start work that need not finish first as a task.
+
+### The Subscriber Card { #reading-the-subscriber-breakdown }
+
+```text
+FleetPanel f3f5d7f0 n=34 p95=48.22ms max=156.03ms
+```
+
+A view is named by its class and the first 8 characters of its id, and a [`store.subscribe()`](state/subscribers-slots.md#outside-a-view) subscriber by the id it was given. `n` counts the runs: the actions its [`subscribed_actions`](../api/views.md#shared-class-attributes) and [`state_selector()`](../api/views.md#state_selector) let through. A view's run is its [`on_state_changed()`](../api/views.md#on_state_changed), by default its [`build_ui()`](../api/views.md#build_ui) and its edit.
+
+- A high p95 over a low p50: usually fast, sometimes slow, often an edit waiting on Discord. If those runs change nothing on screen, a selector stops them before they start.
+- A high p50: real work on every run. Make the run cheaper, or rarer.
+
+The Refresh card times [`refresh()`](../api/views.md#refresh) by view class, including the redraws that matched the panel on screen and sent nothing.
+
+## How an Action Reaches the Views { #how-the-dispatch-pipeline-handles-notifications }
+
+The view whose click dispatched an action runs inside `dispatch()`, so its redraw is the click's answer, sent in one request (see [Two Ways to Edit a Message](views/interactions.md#two-ways-to-edit-a-message)). Every other view the action reaches runs as a task of its own, so a slow one holds up no click. [`send()`](../api/views.md#send), [`push()`](../api/views.md#push), and [`pop()`](../api/views.md#pop) [batch their actions](state/batching.md#the-library-already-batches-its-own-pipelines) with the view being shown as the one that runs inside.
+
+Hooks run once the clicked view's run ends, alongside the other views' runs, so a hook can finish before another view has redrawn. A test that checks what another view did awaits [`flush_notifications()`](../api/testing.md#flush_notifications) first.
+
+### At Scale { #fan-out-cost-at-scale }
+
+Every view an action reaches costs the event loop something before any work of its own, as the chart at the top shows:
+
+| The view | Per view, per action |
+|---|---|
+| Leaves the action out of `subscribed_actions` | A microsecond or a few |
+| Hears it, and its `state_selector()` returns what it did last time | A few microseconds |
+| Hears it and runs | Tens of microseconds, before its own build and edit |
+
+The same loop answers every click in the bot. An action that 5,000 panels hear and run holds it for a tenth of a second or more on the machine measured, while every other click waits, so a bot with thousands of panels gives each one only the actions it needs.
+
+## Fewer Runs { #the-primary-knob-state-selectors }
+
+Two settings decide whether a view runs at all. [Subscribers and Slots](state/subscribers-slots.md) has their rules:
+
+1. `subscribed_actions`, the action types the view hears. It is empty by default, so a view hears only an undo of its own, and an action left out costs the least.
+2. `state_selector()`, what the panel shows. When it returns what it returned last time, nothing runs.
 
 ```python
-def state_selector(self, state):
-    # Tuple of sorted items -- stable, hashable, fast to compare.
-    settings = self.user_scoped_state().get("settings") or {}
-    return tuple(sorted(settings.items()))
+from cascadeui import StatefulLayoutView, read_slot
+
+
+class MatchPanel(StatefulLayoutView):
+    subscribed_actions = {"SCORE_CHANGED"}  # (1)!
+
+    def state_selector(self, state):  # (2)!
+        match = read_slot(state, "matches", str(self.guild_id), default={})
+        return match.get("red", 0), match.get("blue", 0)
 ```
 
-### Composite selectors
+1. Every other action passes this panel by.
+2. The two numbers the panel shows. A tuple of them compares in one step.
 
-A view that cares about two independent slices returns a tuple of
-both:
+<a id="minimal-selector"></a><a id="selector-return-value-rules"></a><a id="composite-selectors"></a>The selector runs inside `dispatch()` for every view that hears the action, so keep it a lookup, and return the values the panel shows rather than the dict they sit in. A dict is compared entry by entry whenever it is a new object, and after a `@cascade_reducer` runs every dict in the state is one, since the reducer works on a copy.
+
+<a id="when-a-selector-returns-none"></a>`None` is a value like any other: a selector that returns it after returning it runs nothing. <a id="undo-and-redo-bypass-the-action-filter-not-the-selector"></a>An undo reaches the views [Who Redraws After an Undo](state/undo.md#who-redraws) names, and their selectors are asked as for any other action.
+
+### Measuring a Change { #beforeafter-workflow }
+
+1. Enable profiling, use the panel, and note its row on the Subscriber card.
+2. Narrow its `subscribed_actions` or its `state_selector()`.
+3. Click **Clear Samples**, repeat the same clicks, and compare the row.
+
+A good change lowers `n` and leaves `p95` about where it was. If the panel stops showing a change, the selector leaves out a value it shows.
+
+## Less Work per Run { #when-selectors-are-not-enough }
+
+When a view has to run, make the run cheaper:
+
+- [`batch()`](state/batching.md#action-batching) turns several actions into one notification. A reset that changes six settings runs six reducers and each view once.
+- [`@computed`](state/batching.md#computed-values) keeps a value worked out from the state and works it out again only when what it reads changes, so a build that reads it does not repeat the work.
+
+## Timing Settings { #timing-and-concurrency-knobs }
+
+These class attributes set when a click is answered and how edits are paced:
+
+| Attribute | Default | What it does | More |
+|---|---|---|---|
+| [`auto_defer`](../api/views.md#shared-class-attributes) | `True` | Acknowledges a click the callback leaves unanswered | [Responding](views/responding.md#changing-the-defaults) |
+| [`auto_defer_delay`](../api/views.md#shared-class-attributes) | `2.5` | Seconds before that acknowledgement, under `3.0`. The redraw that answers a click gets a second less, and at least half a second | [Responding](views/responding.md#changing-the-defaults) |
+| [`ack_first`](../api/views.md#shared-class-attributes) | `False` | Acknowledges every click before anything else runs | [Responding](views/responding.md#changing-the-defaults) |
+| [`serialize_interactions`](../api/views.md#shared-class-attributes) | `True` | Runs clicks on one view one at a time | [Responding](views/responding.md#changing-the-defaults) |
+| [`refresh_cooldown_ms`](../api/views.md#shared-class-attributes) | `None` | The shortest gap between redraws no click asked for. Redraws inside it become one, and a [`reload()`](../api/views.md#reload) inside it waits too, a click's included | [Below](#pacing-a-panel-vs-guarding-a-button) |
+| [`edit_timeout`](../api/views.md#shared-class-attributes) | `60.0` | Seconds an edit may stall before it is cancelled. `None` leaves aiohttp's own five minutes | [Known Limitations](known-limitations.md) |
+| [`timeout`](../api/views.md#timeout) | `180` | Seconds after the last click or edit before the view closes | [Lifecycle](views/lifecycle.md#timeout) |
+
+[`PersistenceMiddleware(restore_concurrency=8)`](../api/persistence.md#persistencemiddleware) sets how many panels a start restores at once (see the [persistence reference](../api/persistence.md)).
+
+The acknowledgement timer is a task on the event loop. A callback that awaits a slow call still has its click acknowledged on time, but one that blocks the loop, with heavy computation or a synchronous database call, holds up the timer with everything else. That case is what `ack_first` is for.
+
+### Watching the Safety Net { #watching-the-safety-net }
+
+The timer logs when it had to answer for the callback, naming the view and the handler:
+
+```text
+INFO     Auto-defer backstop acked for FleetPanel (FleetPanel.place_ship) after the handler used its full 2.50s budget: 2.61s since interaction creation by local clock
+WARNING  Auto-defer ack missed the 3s deadline in FleetPanel (FleetPanel.place_ship): 3.42s since interaction creation by local clock (event-loop congestion, slow pre-callback work, or a rate-limit wait inside an earlier HTTP call)
+```
+
+The INFO line means the click worked only because the timer answered it, and a handler that logs it when the bot is quiet is the one that fails when the bot is busy. The WARNING means Discord had already dropped the click and the person saw "didn't respond in time". Both count from the click's arrival, so a wait for the view's earlier clicks is included. A handler with no name of its own is named by its control's label, placeholder, or `custom_id`.
+
+### Pacing a Panel vs. Guarding a Button { #pacing-a-panel-vs-guarding-a-button }
+
+| The question | The tool | Applies to |
+|---|---|---|
+| "This panel redraws itself too often." | `refresh_cooldown_ms` | The whole view, for everyone looking at it |
+| "People mash this one expensive button." | [`with_cooldown()`](components/extras.md#a-cooldown) | One button, for each person by default |
+| "Discord is telling the bot to slow down." | Nothing: the library waits as long as Discord asks | Every edit |
+
+`refresh_cooldown_ms` paces a panel that redraws on its own, such as a scoreboard fed by match results. It is the wrong guard for a button: it holds the panel for everyone, and a `reload()` the button starts waits out the window too. Guard the button instead:
 
 ```python
-def state_selector(self, state):
-    user_s = self.user_scoped_state().get("settings")
-    guild_s = self.user_guild_scoped_state().get("settings")
-    return (
-        tuple(sorted(user_s.items())) if user_s else None,
-        tuple(sorted(guild_s.items())) if guild_s else None,
-    )
-```
+from discord.ui import ActionRow
 
-The store re-renders when either slice changes.
+from cascadeui import StatefulButton, StatefulLayoutView, card, with_cooldown
 
-### When a selector returns None
 
-`None` is a normal return value, not a sentinel. The store remembers
-the selector's last value and skips notification when the current
-value compares equal, so returning `None` twice in a row *does* skip
-the subscriber (`None == None` is `True`). The internal sentinel that
-forces notification is a private `object()` instance used only for
-"no previous value recorded yet" and for selector errors.
-
-Prefer explicit empty values (`()`, `0`, `""`) over `None` when the
-slice might legitimately be absent. It keeps the selector's intent
-readable -- `()` says "no items," while `None` is ambiguous between
-"no data yet" and "data exists but is empty."
-
-### UNDO and REDO bypass the action filter, not the selector
-
-`UNDO` and `REDO` skip the `action_filter` gate so cross-view
-subscribers receive them even when their filter excludes those
-action types. The selector comparison still runs afterward. A
-selector that returns the same value before and after a revert
-(because the slice it watches happened to land on the same data)
-will correctly skip the subscriber -- the revert is not a re-render
-signal on its own.
-
----
-
-## Before/After Workflow
-
-The Performance tab makes selector work falsifiable. The measurement
-loop:
-
-1. Open the inspector, enable recording, click the view you suspect
-   is over-rendering.
-2. Note the view's row in the Subscriber card. Record `n` and `p95`.
-3. Add or tighten the view's `state_selector()`.
-4. Click **Clear Samples**, repeat the same interactions.
-5. Compare the new `n` and `p95` for the same subscriber.
-
-A good selector reduces `n` dramatically (the subscriber is skipped
-on most dispatches) and leaves `p95` roughly the same (when it does
-run, the work is unchanged). If `n` drops but `p95` rises, the new
-selector is missing a case the view actually needs.
-
----
-
-## When Selectors Are Not Enough
-
-Selectors remove notifications that don't need to run. They do not
-help when the notification itself is the critical path -- for example,
-a view that *must* re-render on every game-state change and the
-re-render is inherently slow.
-
-For that case, the library has two complementary tools:
-
-- **`batch()` for multi-action sequences.** `async with store.batch()`
-  coalesces every dispatch inside the block into a single
-  `BATCH_COMPLETE` notification at exit. A "reset all" button that
-  writes six settings fires six reducer passes and one subscriber
-  fan-out, not six. The library already batches its own pipelines
-  (`send()`, `push()`/`pop()`, attached-child cleanup), so user code
-  only needs to wrap application-level multi-dispatch sequences. See
-  [State Management -- Action Batching](state.md#action-batching)
-  for the full idiom and transitivity rules.
-- **`@computed` for expensive derived values.** If the view's
-  `build_ui()` does heavy computation from state, cache the result
-  via `@computed` so repeated dispatches against the same underlying
-  data reuse the cached value. See
-  [State Management -- Computed Values](state.md#computed-values) for
-  the full API.
-
-The ordering for optimization work:
-
-1. Measure with the Performance tab.
-2. Add or tighten selectors on the subscribers at the top of the
-   list.
-3. Wrap related dispatch sequences in `batch()`.
-4. Cache expensive derived values with `@computed`.
-5. Re-measure.
-
-Each step produces a number the Performance tab can compare against.
-
----
-
-## Timing and Concurrency Knobs
-
-Selectors, `batch()`, and `@computed` reduce how much *work* a dispatch
-does. A separate family of class attributes governs interaction
-*timing* and edit *concurrency* -- the dials that matter when a view
-does unavoidable async work per interaction (a database read, an
-attachment upload, a heavy render). They live on every `StatefulView`
-and `StatefulLayoutView`:
-
-| Attribute | Default | What it governs | Raise or change it when |
-|-----------|---------|-----------------|-------------------------|
-| `auto_defer` | `True` | The ack safety net. A background timer acknowledges the interaction if the callback has not responded in time. | Keep it on. Turning it off removes the only thing standing between a slow callback and Discord's 3-second ack wall. |
-| `auto_defer_delay` | `2.5` | How long the safety net waits before acking (seconds). | Rarely. Two edit budgets derive from it by `-1.0` (the acting-view fast path and the ack-coupled navigation edits), so lowering it to ack sooner also shrinks the in-place edit window. The default leaves headroom under the 3s wall, and a value of `3.0` or more raises `ValueError` when the class is defined. |
-| `ack_first` | `False` | Acks before the access checks and the callback run, so the ack lands even if the callback then starves the event loop. | A callback does synchronous work heavy enough to delay the safety-net timer. It costs the one-call refresh fast path on every render, and `open_modal()` degrades to an ephemeral message because the slot is already spent. |
-| `serialize_interactions` | `True` | Serializes callbacks behind a lock so rapid clicks cannot fire racing `message.edit()` calls. | Keep it on for views that edit one shared message. It serializes the callbacks; `on_load()` runs are serialized separately, per view, whether a send, a push or pop, `reload()`, or `load()` started them. |
-| `refresh_cooldown_ms` | `None` | A proactive throttle on **background** re-renders: state-driven edits inside the window coalesce into one deferred render, and a `reload()` in the window defers its `on_load()` fetch too, not just the edit. Edits answering a click on the view's own message, and the redraw after a failed push or pop, are exempt. | A view re-renders rapidly on its own and you want fewer REST round-trips. Not a spam guard (see below). The reactive 429 backoff is always on regardless. |
-| `edit_timeout` | `60.0` | The ceiling on every edit the library issues after the initial send. A stalled edit is cancelled at this bound. | Uploads or large payloads need longer than 60s per edit. Set `None` to await with no ceiling. |
-| `timeout` | `180` (discord.py default) | The discord.py view timeout, in seconds. Values over 900s engage the ephemeral refresh handoff automatically. | Long-lived panels. A persistent view sets `timeout = None`. |
-
-One more knob lives on the persistence layer rather than the view:
-`PersistenceMiddleware(restore_concurrency=8)` bounds how many
-persistent views reattach concurrently on startup. Raise it when a bot
-restores many panels and the serial fetch cost dominates `setup_hook`.
-The post-ready repaint that follows serializes panels sharing a channel
-regardless of this value (message edits rate-bucket per channel), so
-raising the bound speeds deployments whose panels are spread across
-channels, not stacked in one.
-
-`auto_defer` is the one to understand. The safety-net timer runs
-independently of the serialization lock, so a callback that *awaits* for a
-long time still gets acked at `auto_defer_delay` seconds: it produces a
-slow response, not a failed one. The timer is an ordinary task on the
-event loop, though, so a callback that *blocks* the loop (a long CPU-bound
-render, a synchronous file or database call) starves the timer along with
-everything else and the ack never lands. `ack_first = True` covers that
-case by acking before the callback runs at all. Otherwise the 3-second
-wall becomes a risk only when the safety net is weakened
-(`auto_defer = False`, or `auto_defer_delay` raised toward 3s) *and* the
-render is slow.
-
-### Watching the safety net
-
-The net reports the two outcomes worth acting on, so a slow surface is
-visible before it starts failing:
-
-```
-INFO     Auto-defer backstop acked for FleetPanel after the handler used its
-         full 2.50s budget: 2.61s since interaction creation by local clock
-WARNING  Auto-defer ack missed the 3s deadline in FleetPanel: 3.42s since
-         interaction creation by local clock (event-loop congestion, slow
-         pre-callback work, or a rate-limit wait inside an earlier HTTP call)
-```
-
-The INFO line is the one to watch for. It means the handler spent its
-entire budget without answering and the net caught it, so the click still
-worked and nobody complained. A surface that logs it under load is the
-same surface that logs the WARNING once the loop gets busier. The
-WARNING means Discord already dropped the interaction and the user saw
-"This interaction failed".
-
-The window both lines measure opens before the access checks and before
-any `serialize_interactions` lock wait, not just around your callback, so
-the elapsed time covers queueing behind another click as well as the work
-itself. Nothing is timed on the healthy path: a callback that answers in
-time cancels the timer mid-sleep and no measurement is taken.
-
-Neither line is a substitute for the profiler above. They price the ack
-window; `enable_perf()` prices the dispatch and the render that follow.
-
-### Pacing a Panel vs. Guarding a Button
-
-Two throttles exist and they solve different problems. Reaching for the
-wrong one is the common mistake, so pick by the question you are
-answering:
-
-| The question | The tool | Scope |
-|--------------|----------|-------|
-| "This panel re-renders itself too often." | `refresh_cooldown_ms` | The whole view. Paces re-renders the library starts. |
-| "This one control is expensive and people mash it." | `with_cooldown` | One component, one clicker. |
-| "Discord is telling the bot to slow down." | Nothing. It is automatic. | Always on, never configurable. |
-
-`refresh_cooldown_ms` paces **background** work: a live scoreboard
-re-rendering on every ingest, a panel that reloads on a timer. Edits made
-in direct answer to a click are exempt: a user who pressed a button is
-owed a response, and making them wait out a window some unrelated
-background reload happened to arm is not pacing, it is a lag bug.
-
-That exemption is also why it is the wrong spam guard. It is view-wide,
-so it would punish every viewer of a shared panel for one person's
-clicking. It no longer touches the clicks anyway:
-
-```python
-# Wrong: this paces the panel's own re-renders. It does nothing to the
-# clicking, and it slows every other viewer down.
 class BoardView(StatefulLayoutView):
-    refresh_cooldown_ms = 2500
+    def build_ui(self):
+        self.clear_items()
+        refresh = StatefulButton(label="Refresh", callback=self.refresh_scores)
+        with_cooldown(refresh, seconds=5)  # (1)!
+        self.add_item(card("## Scores", ActionRow(refresh)))
 
-# Right: throttle the control, for the clicker, and leave the rest alone.
-def build_ui(self):
-    self.clear_items()
-    refresh = StatefulButton(label="Refresh", callback=self._reload_data)
-    with_cooldown(refresh, seconds=5, scope="user")
-    self.add_item(ActionRow(refresh))
+    async def refresh_scores(self, interaction):
+        await self.reload()
 ```
 
-`with_cooldown` holds its deadlines on the owning view, so wrapping a
-component your build method constructs fresh each render works: the
-deadline outlives the component. Its default key is the `custom_id` you
-set, or the wrapped callback's qualified name when you set none. Two
-buttons calling two named handlers get two cooldowns for free. Buttons
-built in a loop do not: their per-item callbacks all carry the factory's
-qualified name, so they default to one shared deadline and throttle each
-other. Give those a `custom_id=` or an explicit `key=`, the same fix that
-separates buttons deliberately wired to one handler. Scope follows the
-same four-value grammar as `state_scope` (`"user"`, `"guild"`,
-`"user_guild"`, `"global"`).
+1. Each person may refresh once every 5 seconds, and nobody else waits for it.
 
-Neither knob touches Discord's own rate limiting. That backoff is always
-on, never configurable, and reads the delay Discord asks for.
+## Keep Requests Off the Render Path { #keep-http-off-the-render-path }
 
----
+A view's `build_ui()` and [`on_load()`](../api/views.md#on_load) run before its panel appears or changes, so every request they make adds to the wait. One request per row is the costly shape, such as `bot.fetch_user()` for each of twenty rows: every `fetch_user()` shares one Discord rate-limit bucket, so `asyncio.gather()` runs only as many at once as Discord allows, and the first runs alone until Discord's answer says how many that is.
 
-## Keep HTTP Off the Render Path
+- Read from the cache: `bot.get_user()`, `guild.get_member()`, and the other `get_*` methods send no request.
+- Fetch once, in `on_load()`, and draw from what it returned.
 
-`build_ui()` runs synchronously on the render path (the lead-up to
-the interaction's response), and `on_load()`, though async, is awaited
-before the first paint. Any HTTP a view issues in either still competes
-with that interaction's own acknowledgement and adds directly to how
-long the view takes to appear.
+The library logs a WARNING, once per view class, when `on_load()` runs longer than `auto_defer_delay`:
 
-The sharp edge is a per-item fan-out. Resolving an avatar per row with
-`bot.fetch_user(...)`, syncing a role per entry, or looking a record up
-per cell reads as parallel work but is not: calls that share a Discord
-rate-limit bucket (and `fetch_user` calls all share one -- the user id
-is not a bucket-routing parameter) run **serially**, so `asyncio.gather`
-over them does not overlap the round-trips. A leaderboard that fetches
-twenty avatars on open pays twenty sequential round-trips before the
-first paint.
+```text
+ProfileView.on_load() took 4.2s, over auto_defer_delay (2.5s). Slow preloads on the render path delay navigation and compete with interaction acks. Keep HTTP off the render path -- resolve from cache or batch fetches into one round-trip.
+```
 
-Resolve it off the hot path instead:
+## Related { #see-also }
 
-- **Read from cache.** `bot.get_user(id)` is a synchronous cache lookup
-  with no HTTP; pair it with a default fallback when the cache misses.
-  The same applies to `guild.get_member`, `guild.get_role`, and the
-  other `get_*` accessors.
-- **Do bulk I/O once, in a preload.** If a view genuinely needs remote
-  data, fetch it a single time in `on_load()` and render from the
-  result, rather than issuing one request per rendered element.
-
-The principle generalizes: a view should render from data it already
-holds. When it must reach out, it reaches out once, not once per row.
-
-CascadeUI flags this automatically. When `on_load()` overruns
-`auto_defer_delay` (the interaction-timing budget, default 2.5s), the
-library logs a warning naming the view and the elapsed time, once per view
-class so a consistently slow preload surfaces without flooding the log. A
-`ProfileView.on_load() took 4.2s` line names the exact view to move off the
-hot path.
-
----
-
-## See Also
-
-- [DevTools](devtools.md) for the Inspector's other tabs.
-- [State Management](state.md) for batching, computed values, and
-  scoped state.
-- [`cascadeui/devtools.py`](https://github.com/HollowTheSilver/CascadeUI/blob/main/cascadeui/devtools.py)
-  for the Performance tab implementation.
+- [DevTools](devtools.md): the inspector's other tabs and the `/cascadeui` commands.
+- [Subscribers and Slots](state/subscribers-slots.md): what a view hears and when it redraws.
+- [Known Limitations](known-limitations.md): what happens when Discord is slow or a request fails.

@@ -73,10 +73,10 @@ class CounterView(StatefulLayoutView):
     # -- State scope --
     # Count is stored per user, independent of guild. The same user
     # sees the same counter across every server that shares this bot.
-    # At the state-tree level, writes from ``dispatch_scoped({"count": N})``
-    # land at ``state["application"]["scoped"]["user:<id>"]["count"]``.
+    # At the state-tree level, the ``dispatch_scoped()`` write in ``_increment``
+    # lands at ``state["application"]["scoped"]["user:<id>"]["count"]``.
     # Other shapes: "guild" -> "guild:<id>", "user_guild" -> "user_guild:<uid>:<gid>",
-    # "global" -> "global". See docs/guide/state.md for the full scope model.
+    # "global" -> "global". See docs/guide/state/scoped.md for the full scope model.
     state_scope = "user"
 
     # -- Reactivity --
@@ -88,14 +88,14 @@ class CounterView(StatefulLayoutView):
     subscribed_actions = {"SCOPED_UPDATE"}
 
     def state_selector(self, state):
-        # Selectors must read from the ``state`` argument so the comparison
-        # sees the post-reduce snapshot. ``self.scoped_state`` reads from
-        # the live store and would race the dispatcher.
+        # Read from the ``state`` argument rather than ``self.scoped_state``:
+        # the selector stays a function of the state it is handed, which is
+        # the state the store compares.
         return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("count", 0)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        # First render happens in __init__ so send() has components to ship.
+        # The first panel is drawn here; send() would otherwise call build_ui() itself.
         # Subsequent renders are driven by on_state_changed() reacting to
         # the SCOPED_UPDATE dispatched from _increment().
         self.build_ui()
@@ -111,13 +111,17 @@ class CounterView(StatefulLayoutView):
                     label="+1",
                     style=discord.ButtonStyle.primary,
                     callback=self._increment,
+                    # Every click adds one, so a quick second click counts
+                    # too instead of being dropped as a double-click.
+                    allow_double_click=True,
                 )
             )
         )
 
     async def _increment(self, interaction: discord.Interaction):
-        count = self.scoped_state.get("count", 0)
-        await self.dispatch_scoped({"count": count + 1})
+        # A function of the current value runs on the stored count when the
+        # write lands, which keeps every click when several panels share a count.
+        await self.dispatch_scoped(lambda current: {"count": current.get("count", 0) + 1})
 
 
 # // ========================================( Cog )======================================== // #

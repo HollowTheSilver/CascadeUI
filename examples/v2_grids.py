@@ -2,28 +2,33 @@
 V2 Grids -- CascadeUI Dynamic Grid Display Showcase
 ===================================================
 
-A display-only showcase for the grid helpers plus the V2 media builders:
+A showcase for the grid helpers plus the V2 media builders:
 
     - emoji_grid()    -- live TextDisplay subclass with mutable cells,
                         optional axis labels, and bulk assignment
     - button_grid()   -- (row, col) -> Button factory packed into ActionRows,
-                        enforcing Discord's 5x5 component cap
+                        within Discord's 5-per-row and 40-component caps
     - gallery()       -- MediaGallery from any MediaInput: a URL string, a
-                        discord.File, a discord.Asset, or an UnfurledMediaItem
+                        discord.File, or an UnfurledMediaItem (a
+                        discord.Asset is read through its .url)
     - image_section() -- Section with a Thumbnail accessory
 
 This cog demonstrates that grids and media components are standalone
 primitives: they can be assembled from slash-command arguments and dropped
 into any V2 card without surrounding game logic. The buttons produced by
-/button_grid are disabled on purpose -- the showcase only exercises the
-rendering path, not interaction handling. For interactive grid usage, see
-`v2_battleship.py` and `v2_tictactoe.py`.
+/button_grid are disabled on purpose -- that showcase only exercises the
+rendering path. /daily_chest is the interactive one: a pick board whose
+cells open on click. For full games on a grid, see `v2_battleship.py` and
+`v2_tictactoe.py`.
 
 Commands:
+    /daily_chest    A pick board: three picks, each opening a cell to show
+                    its prize
     /emoji_grid     Render an EmojiGrid from slash arguments
     /button_grid    Render a disabled button grid from slash arguments
-    /grid_gallery   Eight grid-layout variants (uses card() + emoji_grid();
-                    for the gallery() media builder see /image_gallery)
+    /grid_gallery   Eight grid-layout variants (card() with emoji_grid() and
+                    button_grid(); for the gallery() media builder see
+                    /image_gallery)
     /image_gallery  Render a MediaGallery + Thumbnail Section from
                     invoker/bot avatars to demonstrate the media builders
 
@@ -34,7 +39,7 @@ Usage:
 # // ========================================( Modules )======================================== // #
 
 
-import logging
+from functools import partial
 from typing import Literal, Optional
 
 import discord
@@ -44,6 +49,7 @@ from discord.ext.commands import Context
 from discord.ui import TextDisplay
 
 from cascadeui import (
+    StatefulButton,
     StatefulLayoutView,
     button_grid,
     card,
@@ -54,9 +60,6 @@ from cascadeui import (
     image_section,
 )
 
-logger = logging.getLogger(__name__)
-
-
 # // ========================================( Showcase View )======================================== // #
 
 
@@ -64,7 +67,7 @@ class GridShowcaseView(StatefulLayoutView):
     """Display-only host for a pre-built card of grid components.
 
     The view owns no state and subscribes to no actions -- its only job
-    is to ferry a ready-made component list into a V2 message.
+    is to ferry a prebuilt component list into a V2 message.
     """
 
     owner_only = True
@@ -77,11 +80,80 @@ class GridShowcaseView(StatefulLayoutView):
     def __init__(self, *args, items=None, **kwargs):
         super().__init__(*args, **kwargs)
         # Components are populated at construction time and never mutate
-        # afterwards, so no ``build_ui`` is needed -- the default
-        # ``on_state_changed`` no-op is the correct rebuild contract for
-        # a static display view.
+        # afterwards, so no ``build_ui`` is needed, and the empty
+        # ``subscribed_actions`` keeps any dispatch from redrawing it.
         for item in items or ():
             self.add_item(item)
+
+
+# // ========================================( Daily Chest View )======================================== // #
+
+
+COIN, GEM, KEY = "\N{COIN}", "\N{GEM STONE}", "\N{KEY}"
+# One prize under each cell, row by row: its emoji, how many, and the word for them.
+PRIZES = [
+    [(COIN, 50, "coins"), (GEM, 1, "gem"), (GEM, 2, "gems")],
+    [(KEY, 1, "key"), (COIN, 100, "coins"), (GEM, 2, "gems")],
+    [(COIN, 30, "coins"), (KEY, 2, "keys"), (COIN, 10, "coins")],
+]
+PICKS = 3
+
+
+class DailyChestView(StatefulLayoutView):
+    """A pick board: nine closed cells and three picks, each opening its cell.
+
+    The whole board is built from ``self.opened``, so the line under the
+    heading, every cell, and the rewards line always agree. The picks live on
+    the view, so each /daily_chest is a new chest; a bot that allows one chest
+    a day keeps the picks in scoped state instead.
+    """
+
+    # Only the person who opened the chest picks from it.
+    owner_only = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.opened = []
+        self.build_ui()
+
+    def build_ui(self) -> None:
+        self.clear_items()
+        left = PICKS - len(self.opened)
+        prizes = (PRIZES[row][col] for row, col in self.opened)
+        found = " \N{MIDDLE DOT} ".join(f"{emoji} {count} {noun}" for emoji, count, noun in prizes)
+        self.add_item(
+            card(
+                "## Daily Chest",
+                "-# Three picks a day",
+                divider(),
+                f"Pick {left} more!" if left else "That's all for today!",
+                *button_grid(3, 3, self.cell),
+                divider(),
+                f"**Rewards:** {found or 'nothing yet'}",
+            )
+        )
+
+    def cell(self, row: int, col: int) -> discord.ui.Button:
+        # An opened cell shows its prize on a green button that cannot be
+        # clicked again: an indicator, so a plain discord.ui.Button.
+        if (row, col) in self.opened:
+            emoji, count, _ = PRIZES[row][col]
+            return discord.ui.Button(
+                label=str(count), emoji=emoji, style=discord.ButtonStyle.success, disabled=True
+            )
+        # Once the picks run out, every closed cell is disabled too. A click
+        # sent before then that waits its turn finds its cell disabled and runs
+        # nothing, so pick() needs no check of its own.
+        return StatefulButton(
+            label="?",
+            disabled=len(self.opened) == PICKS,
+            callback=partial(self.pick, row, col),
+        )
+
+    async def pick(self, row: int, col: int, interaction: discord.Interaction) -> None:
+        self.opened.append((row, col))
+        self.build_ui()
+        await self.refresh()
 
 
 # // ========================================( Helpers )======================================== // #
@@ -109,6 +181,16 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
 
     def __init__(self, bot) -> None:
         self.bot = bot
+
+    # // ==================( /daily_chest )================== // #
+
+    @commands.hybrid_command(
+        name="daily_chest",
+        description="Open a chest of nine cells and pick three.",
+    )
+    async def daily_chest_cmd(self, context: Context) -> None:
+        """Send a pick board whose cells open on click to show their prizes."""
+        await DailyChestView(context=context).send()
 
     # // ==================( /emoji_grid )================== // #
 
@@ -152,9 +234,9 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
             await context.send(f"\N{WARNING SIGN}\N{VARIATION SELECTOR-16} `{exc}`", ephemeral=True)
             return
 
-        # Demo overlays: a star in the top-left and a 2x2 accent block
-        # anchored near the center. Both are safe for any grid >= 3x3.
-        grid[(0, 0)] = "\N{WHITE MEDIUM STAR}"
+        # Demo overlays: a 2x2 accent block near the center, then a star in
+        # the top-left, painted last because on a 3x3 grid the block covers
+        # that corner.
         if rows >= 3 and cols >= 3:
             mid_r, mid_c = rows // 2, cols // 2
             grid.fill_rect(
@@ -162,6 +244,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
                 (min(rows - 1, mid_r), min(cols - 1, mid_c)),
                 "\N{LARGE BLUE SQUARE}",
             )
+        grid[(0, 0)] = "\N{WHITE MEDIUM STAR}"
 
         showcase = card(
             f"## EmojiGrid `{rows}x{cols}`",
@@ -182,7 +265,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
         description="Render a disabled button grid from slash arguments.",
     )
     @app_commands.describe(
-        rows="Number of rows (1-5, Discord cap).",
+        rows="Number of rows (up to 6 at 5 columns, 7 at 4, 9 at 3, 12 at 2, 18 at 1).",
         cols="Number of columns (1-5, Discord cap).",
         label_style="How to label each cell: coords (A1), numeric (0,1,2...), or blank.",
     )
@@ -196,8 +279,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
         """Render an inert button grid from user-supplied dimensions.
 
         Every button is disabled with no callback -- the showcase is
-        purely visual. Interactive button grids belong in gameplay
-        examples like TicTacToe.
+        purely visual. /daily_chest is the board people click.
         """
 
         def cell_factory(row: int, col: int) -> discord.ui.Button:
@@ -215,18 +297,18 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
                 disabled=True,
             )
 
-        try:
-            action_rows = button_grid(rows, cols, cell_factory)
-        except (ValueError, TypeError) as exc:
-            await context.send(f"\N{WARNING SIGN}\N{VARIATION SELECTOR-16} `{exc}`", ephemeral=True)
-            return
-
         header = card(
             f"## button_grid `{rows}x{cols}`",
             TextDisplay(f"-# label_style=`{label_style}` \N{BULLET} buttons are display-only"),
             color=discord.Color.green(),
         )
-        await _send_showcase(context, [header, gap(), *action_rows])
+        # The header shares the message's 40-component cap with the grid, so
+        # a grid button_grid accepts can still overflow once it is added.
+        try:
+            action_rows = button_grid(rows, cols, cell_factory)
+            await _send_showcase(context, [header, gap(), *action_rows])
+        except (ValueError, TypeError) as exc:
+            await context.send(f"\N{WARNING SIGN}\N{VARIATION SELECTOR-16} `{exc}`", ephemeral=True)
 
     # // ==================( /grid_gallery )================== // #
 
@@ -246,7 +328,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
             5. Fully labeled square -- alpha + numeric, custom corner.
             6. Bulk-assigned pattern -- iterable-of-keys assignment.
             7. 2x5 inert button strip -- rectangular button_grid.
-            8. 5x5 inert button grid -- max component density.
+            8. 5x5 inert button grid -- a dense square board.
 
         Split across three sends because Discord's 40-component View cap
         counts every nested container child recursively, and a 5x5
@@ -320,7 +402,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
 
         strip_rows = button_grid(2, 5, strip_factory)
 
-        # 8. 5x5 coord button grid -- max component density.
+        # 8. 5x5 coord button grid -- a dense square board.
         def coord_factory(row: int, col: int) -> discord.ui.Button:
             return discord.ui.Button(
                 label=f"{chr(ord('A') + row)}{col + 1}",
@@ -366,9 +448,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
             color=discord.Color.gold(),
         )
 
-        # Split across three messages: Discord's 40-component View cap
-        # counts every nested container child recursively, and a 5x5
-        # button grid alone is 30 components. Each send fits comfortably.
+        # The first of three sends (see the docstring for the split).
         await _send_showcase(context, [emoji_gallery])
 
         strip_header = card(
@@ -378,7 +458,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
         await _send_showcase(context, [strip_header, gap(), *strip_rows])
 
         coord_header = card(
-            "## 8. button_grid 5\N{MULTIPLICATION SIGN}5  (coord labels, max density)",
+            "## 8. button_grid 5\N{MULTIPLICATION SIGN}5  (coord labels)",
             color=discord.Color.green(),
         )
         await _send_showcase(context, [coord_header, gap(), *coord_rows])
@@ -407,7 +487,7 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
         ``UnfurledMediaItem``) and coerce a ``discord.Asset`` through its
         ``.url``; this showcase uses URL strings so the example runs
         without local file assets. For the ``discord.File`` form plus ``view.send(files=[...])``
-        pairing, see ``docs/guide/components.md#local-file-attachments``.
+        pairing, see ``docs/guide/components/files.md#uploading-a-file``.
         """
         invoker_url = context.author.display_avatar.url
         bot_user = context.bot.user

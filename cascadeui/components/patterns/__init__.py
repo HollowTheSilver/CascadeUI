@@ -7,6 +7,7 @@ from .v2 import (
     Collapsible,
     EmojiGrid,
     PaginatedRegion,
+    RowButton,
     action_section,
     alert,
     button_grid,
@@ -48,6 +49,7 @@ __all__ = [
     "link_section",
     "confirm_section",
     # V2 buttons & rows
+    "RowButton",
     "button_row",
     "cycle_button",
     "toggle_button",

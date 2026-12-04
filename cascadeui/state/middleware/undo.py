@@ -3,8 +3,12 @@
 
 import copy
 import logging
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ...utils.deprecation import refuse_removed
+from ...utils.overrides import check_private_names
+from ...utils.tasks import _destroyed
 from .._batching import current_batch, next_commit_sequence
 from ..store import _ON_COMMIT, _SOURCE_VIEW
 from ..types import Action, StateData
@@ -64,6 +68,30 @@ class _KeyedDiff(dict):
         self.created = created
 
 
+@dataclass(frozen=True)
+class _SessionData:
+    """The key a step files a session's ``shared_data`` under, beside its slots.
+
+    Session data is then diffed and restored per key by the same code as the
+    application slots, so an undo puts back only the keys its step changed and
+    leaves other writes to the session alone. No slot name can equal it.
+    """
+
+    session_id: str
+
+
+def _undoable(state: StateData, session_id: Optional[str]) -> Dict[str, Any]:
+    """The application slots, with ``session_id``'s ``shared_data`` beside them.
+
+    The session's data is left out when the session has no row.
+    """
+    application = state.get("application", {})
+    session = state.get("sessions", {}).get(session_id) if session_id else None
+    if session is None:
+        return application
+    return {**application, _SessionData(session_id): session.get("shared_data", {})}
+
+
 # Actions that create no undo entry. The prune actions report rows already
 # deleted from disk, so restoring them would describe a registry that no longer
 # exists, and INSPECTOR_PURGED_STALE drops component and modal entries, not slots.
@@ -84,6 +112,7 @@ _SKIP_ACTIONS: Set[str] = {
     "COMPONENT_INTERACTION",
     "INSPECTOR_PURGED_STALE",
     "APPLICATION_SLOTS_PRUNED",
+    "APPLICATION_SLOTS_RELOADED",
     "REGISTRY_PRUNED",
 }
 
@@ -267,6 +296,24 @@ def _entry_seq(entry: Any) -> int:
     return entry.get("seq", -1) if isinstance(entry, dict) else -1
 
 
+def _step_types(records: list, session_id: Optional[str]) -> Tuple[str, ...]:
+    """The action types of the batch records whose changes reach a view's entry.
+
+    An undo of the entry is heard by the views that hear one of them. A record
+    reaches the entry with a slot change, or a change to the view's own session.
+    """
+    return tuple(
+        dict.fromkeys(
+            record[6]
+            for record in records
+            if any(
+                not isinstance(name, _SessionData) or name.session_id == session_id
+                for name in record[2]
+            )
+        )
+    )
+
+
 def _restricted(combined: Dict[str, Any], shape: Dict[str, Any]) -> Dict[str, Any]:
     """The entries of ``combined`` at the slots and keys ``shape`` records."""
     out: Dict[str, Any] = {}
@@ -309,7 +356,16 @@ def _with_interleaved(
     place when nothing sits above it, as the prune edits the result.
     """
     first, last = records[0][0], records[-1][0]
-    final = records[-1][5]
+    # The last record left the slots as the batch ended (a slot it no longer
+    # holds was deleted). Each record holds only its own session's data, so a
+    # session's newest is the last record that holds it.
+    final = {
+        name: value for name, value in records[-1][4].items() if not isinstance(name, _SessionData)
+    }
+    for record in records:
+        final.update(
+            (name, value) for name, value in record[4].items() if isinstance(name, _SessionData)
+        )
     above, beside = list(open_above), list(open_beside)
     for entry in stack:
         # A batch's entry holds its changes merged at its first stamp, which is
@@ -350,11 +406,25 @@ class UndoMiddleware:
     commits, so the entry restores the state the batch started from.
 
     Usage:
-        from cascadeui import setup_middleware
-        from cascadeui.state.middleware import UndoMiddleware
+        from cascadeui import UndoMiddleware, setup_middleware
 
         await setup_middleware(UndoMiddleware())
     """
+
+    # Every view's history lives in the one store, so a repeat install
+    # takes the installed one's place instead of recording each step twice.
+    _one_per_store = True
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        refuse_removed(
+            cls,
+            "finalize_batch",
+            "4.0.0",
+            instead="a batch's exit merges its steps into one undo entry itself",
+            fix="remove the override: nothing in your code needs to call it.",
+        )
+        check_private_names(cls)
 
     def __init__(self) -> None:
         self._store = None
@@ -366,9 +436,9 @@ class UndoMiddleware:
     async def __call__(self, action: Action, state: StateData, next_fn: Callable) -> StateData:
         """Record an undo step for the source view's action as its reducer commits.
 
-        The step is a per-slot diff of what the commit changed, plus the
-        session's shared_data before it, so slots other views write survive
-        this view's undo. It is recorded at the commit rather than when the
+        The step is a per-key diff of what the commit changed in the
+        application slots and the session's shared_data, so what other views
+        write survives this view's undo. It is recorded at the commit rather than when the
         chain returns: middlewares around this one may await, and another
         dispatch may commit meanwhile, so what this one was handed and what
         the chain returns can both hold other writes. Called outside a
@@ -389,12 +459,16 @@ class UndoMiddleware:
         if not (self._source_has_undo(source_id) or handed_on):
             return await next_fn(action, state)
 
-        def record(prior: StateData, committed: StateData) -> None:
+        def record(prior: StateData, committed: StateData, reduced: Action) -> None:
+            # The type the reducer ran: a middleware after this one may have
+            # handed on another action in place of this one.
+            if reduced["type"] in _SKIP_ACTIONS:
+                return
             try:
-                self._record_commit(source_id, view, prior, committed)
+                self._record_commit(source_id, view, prior, committed, reduced["type"])
             except Exception:
                 logger.exception(
-                    f"Undo could not record {action_type} for view {source_id}; "
+                    f"Undo could not record {reduced['type']} for view {source_id}; "
                     f"the change has no undo step"
                 )
 
@@ -402,10 +476,17 @@ class UndoMiddleware:
         try:
             return await next_fn(action, state)
         finally:
+            if _destroyed():
+                raise
             on_commit.remove(record)
 
     def _record_commit(
-        self, source_id: str, view: Any, prior: StateData, committed: StateData
+        self,
+        source_id: str,
+        view: Any,
+        prior: StateData,
+        committed: StateData,
+        action_type: str,
     ) -> None:
         """Record the entry for one commit of ``source_id``'s action.
 
@@ -415,22 +496,21 @@ class UndoMiddleware:
         what a mapping a middleware built changed. The entry goes onto the
         state just committed, or into the batch collecting it.
         """
-        pre_application, pre_session_id, pre_shared = self._pre_state(source_id, prior, view)
-        post_application = committed.get("application", {})
-        diff = _diff_application_slots(pre_application, post_application)
+        session_id = self._session_of(source_id, prior, view)
+        # A session that appears or goes with the action is no change of its data.
+        held = (
+            session_id
+            if all(session_id in state.get("sessions", {}) for state in (prior, committed))
+            else None
+        )
+        post = _undoable(committed, held)
+        diff = _diff_application_slots(_undoable(prior, held), post)
         batch = current_batch()
         if batch is not None:
             # The batch pushes one entry for all its actions when it ends.
-            batch.add_undo_record(
-                source_id,
-                diff,
-                pre_session_id,
-                pre_shared,
-                post_application,
-                view,
-            )
+            batch._add_undo_record(source_id, diff, session_id, post, view, action_type)
             return
-        if not diff and self._restores_nothing(pre_shared, pre_session_id, committed):
+        if not diff:
             # An entry that can put nothing back still takes a slot on a
             # bounded stack, and a run of them evicts the history a user wants.
             return
@@ -439,40 +519,28 @@ class UndoMiddleware:
             return
         snapshot = {
             "application_slots": diff,
-            "shared_data": pre_shared,
             "seq": next_commit_sequence(),
+            "types": (action_type,),
         }
         limit = self._get_undo_limit(target)
         new_views = self._views_with_undo_pushed(committed, target, snapshot, limit)
         if new_views is not None:
             self._store.state = {**committed, "views": new_views}
 
-    def _pre_state(
-        self, source_id: str, state: StateData, view: Any = None
-    ) -> Tuple[dict, Optional[str], dict]:
-        """The application slots, session id, and a copy of that session's shared_data.
+    def _session_of(self, source_id: str, state: StateData, view: Any = None) -> Optional[str]:
+        """The session ``source_id``'s step belongs to.
 
-        The session is read from the source's row, or from ``view`` once a push
-        has torn that row down; the view the step goes to shares the session.
+        Read from the source's row, or from ``view`` once a push has torn that
+        row down; the view the step goes to shares the session.
         """
-        # Held by identity: reducers shallow-spread, so the nested application
-        # dict survives the reducer unmutated and the diff can read it back.
-        pre_application = state.get("application", {})
-        pre_session_id = self._find_session_id(source_id, state) or getattr(
-            view, "session_id", None
-        )
-        pre_shared: dict = {}
-        if pre_session_id:
-            session = state.get("sessions", {}).get(pre_session_id, {})
-            pre_shared = copy.deepcopy(session.get("shared_data", {}))
-        return pre_application, pre_session_id, pre_shared
+        return self._find_session_id(source_id, state) or getattr(view, "session_id", None)
 
     def _source_has_undo(self, source_id: str) -> bool:
         """Check if the source view has enable_undo set."""
         return source_id in self._store._undo_enabled_views
 
-    def _get_undo_limit(self, source_id: str) -> int:
-        """Get the undo stack limit for a given view."""
+    def _get_undo_limit(self, source_id: str) -> Optional[int]:
+        """Get the undo stack limit for a given view, ``None`` for no limit."""
         return self._store._undo_enabled_views.get(source_id, 20)
 
     def _find_session_id(self, source_id: str, state: StateData = None) -> Optional[str]:
@@ -482,30 +550,11 @@ class UndoMiddleware:
         view_data = views.get(source_id, {})
         return view_data.get("session_id")
 
-    def _restores_nothing(
-        self, pre_shared: Optional[dict], session_id: Optional[str], state: StateData
-    ) -> bool:
-        """Whether a snapshot with an empty slot diff would revert anything.
-
-        Only the ``shared_data`` half is left to check, and the question is
-        whether it *changed*, not whether it holds anything. Those come apart
-        on the case that matters: an action creating a session's first
-        shared_data records a pre-value of ``{}``, which is both falsy and
-        exactly what an UNDO has to put back. Reading the emptiness instead of
-        the change drops that entry and the creation becomes unrevertable.
-        """
-        post_shared: dict = {}
-        if session_id:
-            post_shared = state.get("sessions", {}).get(session_id, {}).get("shared_data", {})
-        return (pre_shared if pre_shared is not None else {}) == post_shared
-
-    def finalize_batch(
+    def _finalize_batch(
         self,
-        records: List[
-            Tuple[int, str, Dict[str, Any], Optional[str], Optional[dict], Dict[str, Any], Any]
-        ],
+        records: List[Tuple[int, str, Dict[str, Any], Optional[str], Dict[str, Any], Any, str]],
     ) -> None:
-        """Push a single per-slot undo diff onto each participating view's stack.
+        """Push a single per-key undo diff onto each participating view's stack.
 
         Called by ``BatchContext.__aexit__`` at the outermost exit, an abort
         included, with the per-action records captured while the batch was open, in
@@ -513,7 +562,8 @@ class UndoMiddleware:
         first-write-wins, so the template holds each value from before the
         batch first touched it, and every participating view receives that
         template because they all saw the same slot changes roll up at the
-        same boundary. The entry takes the stamp of the batch's first change
+        same boundary; each takes only its own session's data from it. The
+        entry takes the stamp of the batch's first change
         and sits on each stack where that change committed, below entries
         other tasks pushed while the batch was open.
 
@@ -521,34 +571,27 @@ class UndoMiddleware:
         keeps concurrent batches apart: live state holds every open batch's
         writes, so a whole-window diff would put one batch's slots into
         another's undo entry and its UNDO would revert them.
-
-        ``shared_data`` is cached per session because session-mates share a
-        single shared_data timeline.
         """
         if not records:
             return
 
         diff_template: Dict[str, Any] = {}
-        shared_data_cache: Dict[str, dict] = {}
-        sources: Dict[str, Tuple[Any, str]] = {}
-        targets: Dict[str, str] = {}
+        sources: Dict[str, Tuple[Any, Optional[str]]] = {}
+        targets: Dict[str, Optional[str]] = {}
 
-        for _sequence, source_id, diff, session_id, shared, _post, view in records:
+        for _sequence, source_id, diff, session_id, _post, view, _type in records:
             for name, value in diff.items():
                 _merge_first_write(diff_template, name, value)
-            cache_key = session_id or ""
-            sources.setdefault(source_id, (view, cache_key))
-            if cache_key not in shared_data_cache:
-                shared_data_cache[cache_key] = shared if shared is not None else {}
+            sources.setdefault(source_id, (view, session_id))
 
         live_state = self._store.state
         views = live_state.get("views", {})
-        for source_id, (view, cache_key) in sources.items():
+        for source_id, (view, session_id) in sources.items():
             target = self._undo_target(source_id, view, views)
             if target is not None:
                 # A view and the one it pushed to can both hold records,
                 # and both resolve to the view on screen: one entry.
-                targets.setdefault(target, cache_key)
+                targets.setdefault(target, session_id)
 
         # Batches still open read these when they place their own steps, since
         # a step that pruned to nothing leaves nothing on the stack.
@@ -556,29 +599,27 @@ class UndoMiddleware:
             if batch._placing is not records:
                 batch._handed.append(records)
 
-        for source_id, cache_key in targets.items():
+        for source_id, session_id in targets.items():
             try:
                 # A copy per view, so one view's entry cannot change another's;
                 # ``_MISSING`` stays the same object for the reducer's ``is`` check.
                 view_diff = {
                     name: value if value is _MISSING else copy.deepcopy(value)
                     for name, value in diff_template.items()
+                    if not isinstance(name, _SessionData) or name.session_id == session_id
                 }
                 stack = live_state.get("views", {}).get(source_id, {}).get("undo_stack", [])
                 above, beside = self._open_batch_steps(source_id, records)
                 view_diff = _with_interleaved(view_diff, records, stack, above, beside)
-                if not view_diff and self._restores_nothing(
-                    shared_data_cache[cache_key], cache_key or None, live_state
-                ):
+                if not view_diff:
                     # Same reasoning as the per-dispatch path: a batch whose
-                    # slot writes all pruned, against unchanged shared_data,
-                    # has nothing to give back and must not push a bounded
-                    # stack.
+                    # writes all pruned has nothing to give back and must not
+                    # push a bounded stack.
                     continue
                 snapshot = {
                     "application_slots": view_diff,
-                    "shared_data": shared_data_cache[cache_key],
                     "seq": records[0][0],
+                    "types": _step_types(records, session_id),
                     # Another batch reads this one's changes while it is open, or
                     # as handed on here, never from this entry (see _with_interleaved).
                     "batch": True,
@@ -630,8 +671,8 @@ class UndoMiddleware:
     def _undo_target(self, source_id: str, view: Any, views: dict) -> Optional[str]:
         """The view whose stack takes an entry for ``source_id``'s change, or ``None``.
 
-        The source view, until a ``push()``, ``pop()``, or ephemeral Continue
-        has passed its panel on; then the view on the panel now, which carried
+        The source view, until a ``push()`` or ``pop()`` has passed its panel
+        on; then the view on the panel now, which carried
         the stack. That holds while the source's row still exists too, since
         the row is removed after the hand-over and an entry written to it then
         goes with it. A view its bot's close released is left out, as a
@@ -645,7 +686,7 @@ class UndoMiddleware:
         return source_id if source_id in views else None
 
     def _views_with_undo_pushed(
-        self, state: StateData, view_id: str, snapshot: dict, limit: int
+        self, state: StateData, view_id: str, snapshot: dict, limit: Optional[int]
     ) -> Optional[dict]:
         """Return a fresh ``views`` mapping with ``snapshot`` pushed onto
         ``view_id``'s undo stack, or ``None`` when the view is absent.
@@ -674,7 +715,7 @@ class UndoMiddleware:
         while at and _entry_seq(undo_stack[at - 1]) > _entry_seq(snapshot):
             at -= 1
         new_undo_stack = [*undo_stack[:at], snapshot, *undo_stack[at:]]
-        if len(new_undo_stack) > limit:
+        if limit is not None and len(new_undo_stack) > limit:
             new_undo_stack = new_undo_stack[-limit:]
 
         # Clear redo stack on new action (standard undo/redo behavior)

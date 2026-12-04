@@ -85,6 +85,21 @@ def coerce_snowflake_id(value) -> Optional[int]:
     )
 
 
+def _id_of(value: Any) -> Any:
+    """Return the ``int`` ``.id`` of a Snowflake-shaped object, else *value* as given.
+
+    For a key built by formatting an id, where a ``Member`` formats as its
+    name and builds a key nothing else holds. An ``int`` and a digit
+    string format the same and pass through.
+    """
+    if isinstance(value, int):
+        return value
+    snowflake_id = getattr(value, "id", None)
+    if isinstance(snowflake_id, int) and not isinstance(snowflake_id, bool):
+        return snowflake_id
+    return value
+
+
 def coerce_snowflake_id_set(values: Optional[Iterable]) -> Set[int]:
     """Coerce an iterable of snowflake-shaped values into a ``set[int]``.
 

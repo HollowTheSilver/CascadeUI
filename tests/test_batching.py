@@ -160,6 +160,21 @@ class TestBatchContext:
         # After second dispatch, should have ["first", "second"]
         assert seen_values[1] == ["first", "second"]
 
+    async def test_the_batch_shows_closed_and_source_id_and_keeps_its_plumbing_private(self):
+        """add_entry() and add_undo_record() were public, and only the store and
+        UndoMiddleware called them."""
+        store = get_store()
+        heard = []
+        store.subscribe("batch-source-sub", lambda state, action: heard.append(action))
+        async with store.batch() as batch:
+            assert batch.closed is False
+            batch.source_id = "panel"
+            await store.dispatch("P64_SET", {})
+        await store._flush_notifications()
+        assert batch.closed is True
+        assert not hasattr(batch, "add_entry") and not hasattr(batch, "add_undo_record")
+        assert [a["source"] for a in heard if a["type"] == "BATCH_COMPLETE"] == ["panel"]
+
 
 class TestTransitiveBatching:
     """store.dispatch() calls inside a batch block queue into the batch."""

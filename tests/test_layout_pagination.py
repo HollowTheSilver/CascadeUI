@@ -3,6 +3,7 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 from discord.ui import ActionRow, Container, LayoutView, TextDisplay
 from helpers import make_interaction as _make_interaction
@@ -61,6 +62,68 @@ class TestPaginatedLayoutViewInit:
         view = PaginatedLayoutView(interaction=interaction, pages=[])
 
         assert view.current_page == 0
+
+    def test_a_page_callable_the_render_cannot_call_is_refused(self):
+        """A page callable runs with no arguments when its page is drawn, so
+        a wrong one on a later page raised on the page turn that reached it,
+        naming neither the page nor pages=."""
+        pages = [[Container(TextDisplay("one"))], lambda guild: [TextDisplay("two")]]
+        with pytest.raises(
+            TypeError,
+            match=r"PaginatedLayoutView: pages\[1\] <lambda>\(guild\) cannot be called with no",
+        ):
+            PaginatedLayoutView(interaction=_make_interaction(), pages=pages)
+
+    def test_an_async_page_callable_is_refused(self):
+        """A page is drawn synchronously: an async one put a coroutine where
+        the page's items go, raising ``expected Item not coroutine`` at
+        construction for page one and on the page turn for any later page."""
+
+        async def later_page():
+            return [TextDisplay("two")]
+
+        with pytest.raises(TypeError, match=r"pages\[1\] later_page\(\) is async"):
+            PaginatedLayoutView(
+                interaction=_make_interaction(),
+                pages=[[Container(TextDisplay("one"))], later_page],
+            )
+
+    def test_a_page_callable_taking_nothing_is_accepted_and_drawn(self):
+        """The guard must not cost the shape the render calls."""
+        view = PaginatedLayoutView(
+            interaction=_make_interaction(), pages=[lambda: [Container(TextDisplay("drawn"))]]
+        )
+        assert "drawn" in _tree_text(view)
+        view.stop()
+
+    async def _later_page_raises(self, page, refusal):
+        view = PaginatedLayoutView(
+            interaction=_make_interaction(),
+            pages=[[Container(TextDisplay("one"))], [Container(TextDisplay("two"))]],
+        )
+        view.pages[1] = page
+        with pytest.raises(TypeError, match=rf"PaginatedLayoutView: pages\[1\] .*{refusal}"):
+            await view._go_to_page(1)
+        view.stop()
+
+    async def test_a_page_callable_set_after_construction_is_refused_when_drawn(self):
+        """Pages assigned in on_load() or by refresh_data() skip the
+        constructor's check; one that cannot be called with no arguments
+        raised Python's own message, naming neither the page nor pages=."""
+
+        def needs_row(row):
+            return [TextDisplay("two")]
+
+        await self._later_page_raises(needs_row, r"cannot be called with no arguments")
+
+    async def test_an_async_page_callable_set_after_construction_is_refused_when_drawn(self):
+        """It put a coroutine where the page's items go and raised
+        ``expected Item not coroutine``, with a never-awaited warning."""
+
+        async def later():
+            return [TextDisplay("two")]
+
+        await self._later_page_raises(later, r"is async")
 
 
 class TestPaginatedLayoutViewNavigation:
@@ -159,6 +222,42 @@ class TestPaginatedLayoutViewFromData:
         await view.refresh_data(list(range(30)))
         assert len(view.pages) == 3
 
+    async def test_refresh_data_takes_what_from_data_takes(self):
+        """A generator reached len() and raised; from_data has always read one into a list."""
+
+        def formatter(chunk):
+            return [Container(TextDisplay(",".join(map(str, chunk))))]
+
+        view = await PaginatedLayoutView.from_data(
+            items=[1, 2], per_page=2, formatter=formatter, interaction=_make_interaction()
+        )
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+
+        await view.refresh_data(n for n in range(5))
+
+        assert len(view.pages) == 3
+        with pytest.raises(TypeError, match="refresh_data: items must be a sequence"):
+            await view.refresh_data(5)
+
+    @pytest.mark.parametrize("method", ["from_data", "refresh_data"])
+    async def test_a_mapping_is_refused_naming_the_method(self, method):
+        """Chunking sliced the dict, which raised KeyError naming a slice."""
+
+        def formatter(chunk):
+            return [Container(TextDisplay(",".join(map(str, chunk))))]
+
+        view = await PaginatedLayoutView.from_data(
+            items=[1, 2], per_page=1, formatter=formatter, interaction=_make_interaction()
+        )
+        with pytest.raises(TypeError, match=rf"(?s){method}: items must be a sequence.*values\(\)"):
+            if method == "from_data":
+                await PaginatedLayoutView.from_data(
+                    items={"a": 1, "b": 2}, per_page=1, formatter=formatter
+                )
+            else:
+                await view.refresh_data({"a": 1, "b": 2})
+
     async def test_refresh_data_clamps_page(self):
         items = list(range(30))
 
@@ -211,6 +310,210 @@ class TestPaginatedLayoutViewFromData:
             if isinstance(item, TextDisplay)
         ]
         assert shown == ["new"]
+
+
+class TestWhatAPageTakes:
+    """A V2 page takes what the other V2 builders take, and anything else is
+    refused naming its place in ``pages``. These shapes raised discord.py's
+    ``expected Item not tuple`` from inside the library, naming no page."""
+
+    @pytest.mark.parametrize(
+        "make, shown",
+        [
+            (lambda: (Container(TextDisplay("A")),), "A"),
+            (lambda: ["text A"], "text A"),
+            (lambda: (lambda: (Container(TextDisplay("A")),)), "A"),
+            (lambda: (lambda: "text A"), "text A"),
+            (lambda: (lambda: (x for x in [TextDisplay("A")])), "A"),
+        ],
+        ids=["tuple", "text-in-list", "callable-tuple", "callable-text", "callable-generator"],
+    )
+    async def test_a_page_shaped_as_the_other_builders_take_is_drawn(self, make, shown):
+        view = PaginatedLayoutView(pages=[make(), make()], interaction=_make_interaction())
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+
+        await view.set_page(1)
+
+        assert shown in _tree_text(view)
+        view._message.edit.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "page, refusal",
+        [
+            ({"content": "A"}, r"(?s)pages\[1\] is dict.*PaginatedView \(V1\) page"),
+            (5, r"pages\[1\] is int"),
+            ((x for x in [TextDisplay("A")]), r"pages\[1\] is a generator"),
+            ([TextDisplay("A"), 5], r"pages\[1\] is a list holding int"),
+        ],
+        ids=["dict", "int", "generator", "list-holding-int"],
+    )
+    def test_a_page_of_another_type_is_refused_when_the_view_is_built(self, page, refusal):
+        with pytest.raises(TypeError, match=refusal):
+            PaginatedLayoutView(pages=["first", page], interaction=_make_interaction())
+
+    async def test_a_page_callable_that_returns_nothing_is_refused_when_its_page_is_drawn(self):
+        view = PaginatedLayoutView(pages=["first", lambda: None], interaction=_make_interaction())
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+
+        with pytest.raises(TypeError, match=r"pages\[1\] returned None\."):
+            await view.set_page(1)
+
+        assert view.current_page == 0, "the cursor stays on the page still shown"
+
+    async def test_a_formatter_that_returns_nothing_is_refused_naming_the_page(self):
+        """None marks a page not loaded yet, so a from_data() page of None
+        showed "Loading..." with nothing to replace it."""
+        with pytest.raises(TypeError, match=r"formatter returned None for page 2"):
+            await PaginatedLayoutView.from_data(
+                ["a", "b"], 1, lambda chunk: None if chunk == ["b"] else chunk[0]
+            )
+
+    async def test_refresh_data_refuses_a_page_of_nothing_and_keeps_its_pages(self):
+        view = await PaginatedLayoutView.from_data(
+            ["a"], 1, lambda chunk: chunk[0], interaction=_make_interaction()
+        )
+        view._formatter = lambda chunk: None
+
+        with pytest.raises(TypeError, match=r"formatter returned None for page 1"):
+            await view.refresh_data(["b"])
+
+        assert view.pages == ["a"]
+
+    def test_a_page_of_none_given_directly_still_reads_as_not_loaded(self):
+        """``pages=[None, ...]`` is how a view that fills its own pages
+        marks one it has not loaded; only a formatter's None is refused."""
+        view = PaginatedLayoutView(pages=[None, "B"], interaction=_make_interaction())
+
+        assert "Loading..." in _tree_text(view)
+
+
+class TestATextPageIsACard:
+    """A page given as text is drawn as ``card(text)``, in the theme's accent,
+    as are the "Loading..." and "No pages." placeholders. 3.14.2 drew all three
+    in a plain container with no accent bar."""
+
+    @staticmethod
+    def _gold():
+        from cascadeui.theming.core import Theme
+
+        return Theme("gold", {"accent_colour": discord.Color.gold()})
+
+    def _view(self, pages):
+        cls = type("_Pages", (PaginatedLayoutView,), {"theme": self._gold()})
+        return cls(pages=pages, interaction=_make_interaction())
+
+    @staticmethod
+    def _cards(view):
+        return [item for item in view.children if isinstance(item, Container)]
+
+    async def test_a_text_page_shows_the_themes_accent_on_every_page(self):
+        view = self._view(["A", "B"])
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+
+        assert [c.accent_colour for c in self._cards(view)] == [discord.Color.gold()]
+        await view.set_page(1)
+
+        assert _tree_text(view).startswith("B")
+        assert [c.accent_colour for c in self._cards(view)] == [discord.Color.gold()]
+
+    def test_the_placeholders_show_the_themes_accent(self):
+        loading = self._view([None, "B"])
+        empty = self._view([])
+
+        assert [c.accent_colour for c in self._cards(loading)] == [discord.Color.gold()]
+        assert [c.accent_colour for c in self._cards(empty)] == [discord.Color.gold()]
+
+    def test_a_container_the_caller_built_keeps_its_own_look(self):
+        view = self._view([Container(TextDisplay("A")), "B"])
+
+        assert [c.accent_colour for c in self._cards(view)] == [None]
+
+
+class TestEmptyingThePages:
+    """``refresh_data([])`` and ``refresh_pages(new_total=0)`` sent no edit,
+    so the message kept showing the last page's items."""
+
+    async def test_refresh_data_to_nothing_shows_the_no_pages_card(self):
+        view = await PaginatedLayoutView.from_data(
+            ["a", "b", "c"], 1, lambda chunk: chunk[0], interaction=_make_interaction()
+        )
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+
+        await view.refresh_data([])
+
+        view._message.edit.assert_called_once()
+        assert _tree_text(view) == "No pages."
+        assert not any(isinstance(item, ActionRow) for item in view.children)
+
+    async def test_refresh_pages_to_no_rows_shows_the_no_pages_card(self):
+        async def fetch(offset, limit):
+            return ["row"]
+
+        view = PaginatedLayoutView.from_cursor(
+            fetch,
+            total=3,
+            per_page=1,
+            formatter=lambda chunk: chunk[0],
+            interaction=_make_interaction(),
+        )
+        await view.on_load()
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+
+        await view.refresh_pages(new_total=0)
+
+        view._message.edit.assert_called_once()
+        assert _tree_text(view) == "No pages."
+
+    async def test_a_state_change_on_an_empty_view_edits_nothing(self):
+        view = PaginatedLayoutView(pages=[], interaction=_make_interaction())
+        view._message = MagicMock(id=1)
+        view._message.edit = AsyncMock()
+
+        await view.on_state_changed(view.state_store.state)
+
+        view._message.edit.assert_not_called()
+
+
+class TestArrowEmoji:
+    """An arrow given an emoji showed its default glyph beside it, and a
+    label of None or "" fell back to the glyph, so no arrow could show an
+    emoji alone (a custom server emoji cannot be a label)."""
+
+    def _arrows(self, view):
+        return {
+            button.custom_id: (button.label, str(button.emoji) if button.emoji else None)
+            for button in view._nav_row.children
+        }
+
+    def test_an_emoji_stands_in_for_the_default_glyph(self):
+        class Arrows(PaginatedLayoutView):
+            prev_button_emoji = "\N{LEFTWARDS BLACK ARROW}"
+            last_button_emoji = "\N{BLACK RIGHTWARDS ARROW}"
+
+        arrows = self._arrows(Arrows(pages=list("abcdef"), interaction=_make_interaction()))
+
+        assert arrows["paginated_prev"] == (None, "\N{LEFTWARDS BLACK ARROW}")
+        assert arrows["paginated_last"] == (None, "\N{BLACK RIGHTWARDS ARROW}")
+        assert arrows["paginated_next"] == ("▶", None), "an arrow with no emoji is unchanged"
+
+    def test_a_label_of_its_own_is_kept_beside_an_emoji(self):
+        class Labeled(PaginatedLayoutView):
+            prev_button_label = "Back"
+            prev_button_emoji = "\N{LEFTWARDS BLACK ARROW}"
+            next_button_label = ""
+
+        arrows = self._arrows(Labeled(pages=["a", "b"], interaction=_make_interaction()))
+
+        assert arrows["paginated_prev"] == ("Back", "\N{LEFTWARDS BLACK ARROW}")
+        assert arrows["paginated_next"] == (
+            "▶",
+            None,
+        ), "an empty label with no emoji keeps the glyph"
 
 
 class TestPaginatedLayoutViewJump:
@@ -311,6 +614,22 @@ class TestPaginatedLayoutViewCursorRestore:
 
         assert calls == []
 
+    async def test_a_formatter_that_returns_nothing_is_refused_when_the_page_loads(self):
+        """None is the unloaded placeholder, so the page showed "Loading..."
+        and was fetched again on every render, with nothing raised."""
+        view = PaginatedLayoutView.from_cursor(
+            self._make_fetch(8),
+            total=8,
+            per_page=4,
+            formatter=lambda chunk: None,
+            interaction=_make_interaction(),
+        )
+
+        with pytest.raises(TypeError, match=r"formatter returned None for page 1"):
+            await view.on_load()
+        assert view.pages[0] is None
+        view.stop()
+
 
 class TestPopAfterRefreshData:
     async def test_pop_back_shows_the_refreshed_items(self):
@@ -336,3 +655,55 @@ class TestPopAfterRefreshData:
         texts = [c.content for c in back.walk_children() if isinstance(c, TextDisplay)]
         assert len(back.pages) == 3
         assert texts[0] == "new-a"
+
+    async def test_pop_back_keeps_the_total_refresh_pages_set(self):
+        """pop() rebuilt a cursor paginator from its constructor kwargs, which
+        still held the total refresh_pages(new_total=) had replaced."""
+        from helpers import RenderableLayoutView
+
+        class _Detail(RenderableLayoutView):
+            pass
+
+        async def fetch(offset, limit):
+            return [f"row-{offset}"]
+
+        view = PaginatedLayoutView.from_cursor(
+            fetch,
+            total=2,
+            per_page=1,
+            formatter=lambda chunk: chunk[0],
+            interaction=_make_interaction(user_id=1, guild_id=100),
+        )
+        await view.send()
+        await view.refresh_pages(new_total=5)
+        detail = await view.push(_Detail, interaction=_make_interaction(user_id=1, guild_id=100))
+
+        back = await detail.pop(interaction=_make_interaction(user_id=1, guild_id=100))
+
+        assert len(back.pages) == 5
+
+
+# // ========================================( An empty paginator's theme )======================================== // #
+
+
+class TestAnEmptyPaginatorReadsItsThemeAtTheRender:
+    """The "No pages." card was drawn under ``get_theme()`` in ``__init__``,
+    so an override reading a field set after ``super().__init__()`` raised
+    from the constructor. The card takes the theme when it is sent."""
+
+    async def test_it_constructs_and_sends_in_its_theme(self):
+        from cascadeui import Theme
+
+        class _Late(PaginatedLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.palette = Theme("late", {"accent_colour": discord.Color.gold()})
+
+            def get_theme(self):
+                return self.palette
+
+        view = _Late(pages=[], interaction=_make_interaction())
+        await view.send()
+
+        cards = [item for item in view.children if isinstance(item, Container)]
+        assert [card.accent_colour for card in cards] == [discord.Color.gold()]

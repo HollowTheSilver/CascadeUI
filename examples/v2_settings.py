@@ -6,7 +6,7 @@ The V2 counterpart of ``settings_menu.py``. A mock server settings panel
 demonstrating most of CascadeUI's core features using V2 components:
 
     - ``MenuLayoutView``  (category-based hub with auto-wired push callbacks)
-    - Session limiting    (one settings panel per user per guild)
+    - Instance limit      (one settings panel per user per guild)
     - Scoped state        (user-level and user_guild-level preferences)
     - Navigation stack    (hub -> sub-pages with push/pop)
     - Theming             (live theme switching with accent colors)
@@ -28,8 +28,6 @@ Usage:
 # // ========================================( Modules )======================================== // #
 
 
-import logging
-
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
@@ -49,9 +47,6 @@ from cascadeui import (
     toggle_section,
     with_confirmation,
 )
-
-logger = logging.getLogger(__name__)
-
 
 # // ========================================( Reducer )======================================== // #
 
@@ -247,13 +242,13 @@ class V2SettingsHubView(MenuLayoutView):
         ]
 
     def build_footer(self):
-        """Footer with session note and Reset All + Exit buttons.
+        """Footer with the instance-limit note and Reset All + Exit buttons.
 
         ``with_confirmation`` wraps the Reset All button in an ephemeral
         confirmation prompt. The wrapped callback is only invoked after
         the user confirms.
 
-        The session-limit note is wrapped in a ``card()`` so it reads as
+        The instance-limit note is wrapped in a ``card()`` so it reads as
         a final panel of the view rather than floating unstyled below the
         cards; its accent follows the user-selected theme automatically,
         the same as the header and categories.
@@ -266,7 +261,7 @@ class V2SettingsHubView(MenuLayoutView):
         )
         return [
             card(
-                TextDisplay("-# Session limited: only one settings panel per user per guild."),
+                TextDisplay("-# Only one settings panel per user per server."),
             ),
             ActionRow(
                 with_confirmation(
@@ -292,9 +287,8 @@ class V2SettingsHubView(MenuLayoutView):
     def state_selector(self, state):
         """Only re-render when this user's scoped settings change.
 
-        Selectors must read from the ``state`` argument, never from the live
-        store -- the dispatcher passes the post-reduce snapshot here so the
-        equality check sees the same view of the world the subscriber will.
+        Reads the ``state`` argument rather than the store, so the selector
+        stays a function of the state the store compares.
         """
         user_s = StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("settings")
         guild_s = StateStore.get_scoped_from(
@@ -403,7 +397,7 @@ class V2AppearanceView(StatefulLayoutView):
         self.add_item(ActionRow(self.make_back_button()))
 
     async def on_theme_select(self, interaction, values):
-        # auto_defer handles acknowledgment.
+        # The render this dispatch triggers answers the pick.
         await self.dispatch_scoped_as("SETTINGS_UPDATED", {"theme": values[0]}, scope="user")
 
 
@@ -426,7 +420,8 @@ class V2NotificationsView(StatefulLayoutView):
     timeout = 600.0
     enable_undo = True
     undo_limit = 10
-    # Undo and Redo re-render every view whose selection changed, so they
+    # An undo reaches this view, whose history it is, and every view that
+    # lists SETTINGS_UPDATED, the action it takes back, so UNDO and REDO
     # need no entry here.
     subscribed_actions = {"SETTINGS_UPDATED"}
 
@@ -506,16 +501,17 @@ class V2NotificationsView(StatefulLayoutView):
         over ``_TOGGLES`` would alias every callback to the last key.
         """
 
-        # The second parameter is the state the click asks for, so a
-        # double-click sets it twice instead of flipping it back.
+        # The second parameter is the state the click asks for, the flip of
+        # what the user saw, so the callback stores it rather than flipping
+        # whatever the state holds now.
         async def callback(interaction, active):
             await self.dispatch_scoped_as("SETTINGS_UPDATED", {key: active}, scope="user")
 
         return callback
 
     async def do_undo(self, interaction):
-        # auto_defer handles acknowledgment; undo()/redo() do not consume
-        # the interaction.
+        # undo() and redo() do not take the interaction; the render each
+        # triggers answers the click.
         await self.undo()
 
     async def do_redo(self, interaction):
@@ -610,7 +606,7 @@ class V2LocaleView(StatefulLayoutView):
         self.add_item(ActionRow(self.make_back_button()))
 
     async def on_language(self, interaction, values):
-        # auto_defer handles acknowledgment.
+        # The render this dispatch triggers answers the pick.
         await self.dispatch_scoped_as("SETTINGS_UPDATED", {"language": values[0]}, scope="user")
 
     async def on_timezone(self, interaction, values):
@@ -711,23 +707,21 @@ class V2SettingsMenuExample(commands.Cog, name="v2_settings_menu_example"):
         name="v2settings",
         description="Open the V2 server settings panel.",
     )
+    # The Server page keeps each person's settings per server, so the command runs only in servers.
+    @commands.guild_only()
     async def v2settings(self, context: Context) -> None:
         """Open an interactive settings panel using V2 components.
 
         Only one panel can be open per user per guild. Invoking this
         command again will automatically close the previous panel.
         """
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         view = V2SettingsHubView(context=context)
         await view.send()
 
 
 async def setup(bot) -> None:
     # UndoMiddleware is required for this cog's undo/redo buttons.
-    # Install it from your bot's setup_hook before loading this cog::
+    # Install it from your bot's setup_hook::
     #
     #     from cascadeui import UndoMiddleware, setup_middleware
     #     await setup_middleware(UndoMiddleware())

@@ -24,6 +24,7 @@ from .patterns import (
     PaginatedRegion,
     PaginationControls,
     ProgressBar,
+    RowButton,
     ToggleGroup,
     action_section,
     alert,
@@ -51,6 +52,7 @@ from .patterns import (
 from .selects import ChannelSelect, Dropdown, MentionableSelect, RoleSelect, UserSelect
 from .types import (
     MAX_COMPONENT_ID,
+    MAX_MEDIA_DESCRIPTION_CHARACTERS,
     MAX_MESSAGE_CHARACTERS,
     MAX_MESSAGE_COMPONENTS,
     MAX_SELECT_OPTIONS,
@@ -109,6 +111,7 @@ __all__ = [
     "link_section",
     "confirm_section",
     # V2 buttons & rows
+    "RowButton",
     "button_row",
     "cycle_button",
     "toggle_button",
@@ -140,6 +143,7 @@ __all__ = [
     "MediaInput",
     # Discord limits
     "MAX_COMPONENT_ID",
+    "MAX_MEDIA_DESCRIPTION_CHARACTERS",
     "MAX_MESSAGE_CHARACTERS",
     "MAX_MESSAGE_COMPONENTS",
     "MAX_SELECT_OPTIONS",

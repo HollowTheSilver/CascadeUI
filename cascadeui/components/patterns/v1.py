@@ -6,10 +6,12 @@ from typing import Callable, List, Optional
 import discord
 from discord import ButtonStyle, Interaction
 
+from ...utils.guards import _items_of, _require_custom_id
 from ...utils.hooks import await_maybe
 from ...utils.responses import trailing_ack
 from ..base import StatefulButton, _answer_buttons, require_value_callback
 from ..v1_composition import CompositeComponent, register_component
+from .v2 import _check_composed_ids, _progress_shown, _stamp_custom_id
 
 # // ========================================( Classes )======================================== // #
 
@@ -20,10 +22,16 @@ class ConfirmationButtons(CompositeComponent):
     ``on_confirm`` and ``on_cancel`` each take ``(interaction)``, sync or
     async. The buttons pass no second value. The prompt takes one answer:
     once one button's callback runs, a click on either button sent before
-    its result was on screen is dropped.
+    that callback finishes is dropped, whoever sent it. ``custom_id`` is the
+    base of the two buttons' ids, ``{custom_id}_confirm`` and
+    ``{custom_id}_cancel``; a ``PersistentView`` needs it, since generated
+    ids do not survive a restart.
 
     Raises:
-        TypeError: A callback cannot be called with ``(interaction)``.
+        TypeError: A callback cannot be called with ``(interaction)``, or
+            ``custom_id`` is not a str.
+        ValueError: ``custom_id`` is too long for its suffixed ids to fit
+            Discord's 100-character cap.
     """
 
     def __init__(
@@ -34,21 +42,54 @@ class ConfirmationButtons(CompositeComponent):
         cancel_label: str = "No",
         confirm_style: ButtonStyle = ButtonStyle.success,
         cancel_style: ButtonStyle = ButtonStyle.danger,
+        custom_id: Optional[str] = None,
     ) -> None:
         super().__init__()
+        _require_custom_id(custom_id, "ConfirmationButtons")
 
         self.confirm_button, self.cancel_button = _answer_buttons(
             "ConfirmationButtons",
-            ("on_confirm", on_confirm, {"label": confirm_label, "style": confirm_style}),
-            ("on_cancel", on_cancel, {"label": cancel_label, "style": cancel_style}),
+            (
+                "on_confirm",
+                on_confirm,
+                {
+                    "label": confirm_label,
+                    "style": confirm_style,
+                    "custom_id": _stamp_custom_id(custom_id, "confirm"),
+                },
+            ),
+            (
+                "on_cancel",
+                on_cancel,
+                {
+                    "label": cancel_label,
+                    "style": cancel_style,
+                    "custom_id": _stamp_custom_id(custom_id, "cancel"),
+                },
+            ),
         )
 
         self.add_component(self.confirm_button)
         self.add_component(self.cancel_button)
 
 
-# Register the component
 register_component("confirmation_buttons", ConfirmationButtons)
+
+
+def _page_step_button(controls: "PaginationControls", step: str, **button_kwargs) -> StatefulButton:
+    """A page-step button that runs the method ``step`` of ``controls`` on each click.
+
+    The controls are read off the button at click time rather than held by
+    the callback: generated ids compare what a callback holds, and controls
+    rebuilt on every render are a new object each time.
+    """
+
+    async def page_step(interaction: Interaction) -> None:
+        await getattr(button._cascadeui_controls, step)(interaction)
+
+    button = StatefulButton(callback=page_step, allow_double_click=True, **button_kwargs)
+    button._cascadeui_controls = controls
+    return button
 
 
 class PaginationControls(CompositeComponent):
@@ -56,43 +97,78 @@ class PaginationControls(CompositeComponent):
 
     ``on_page_change`` takes ``(interaction, page)`` and receives the new
     zero-based page after each move. When it raises, the controls return to
-    the page they left before the exception propagates.
+    the page they left before the exception propagates. ``custom_id`` is
+    the base of the three buttons' ids, ``{custom_id}_prev``,
+    ``{custom_id}_indicator``, and ``{custom_id}_next``; a ``PersistentView``
+    needs it, since generated ids do not survive a restart. Controls a
+    restart rebuilds start from ``current_page`` while the message still
+    shows the page it was on; keep the page where ``__init__`` can read it
+    after a restart and pass it back, or repaint the panel in
+    ``on_restore()``.
 
     Raises:
-        TypeError: ``on_page_change`` cannot accept ``(interaction, page)``.
+        TypeError: ``on_page_change`` cannot accept ``(interaction, page)``,
+            ``page_count`` or ``current_page`` is not an int, or
+            ``custom_id`` is not a str.
+        ValueError: ``custom_id`` is too long for its suffixed ids to fit
+            Discord's 100-character cap.
     """
 
     def __init__(
-        self, page_count: int, current_page: int = 0, on_page_change: Optional[Callable] = None
+        self,
+        page_count: int,
+        current_page: int = 0,
+        on_page_change: Optional[Callable] = None,
+        custom_id: Optional[str] = None,
     ) -> None:
         super().__init__()
+        # Both clamp, so any int is accepted; a float page_count would show as
+        # "Page 1/2.5".
+        for name, value in (("page_count", page_count), ("current_page", current_page)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    f"PaginationControls: {name} must be an int, got "
+                    f"{type(value).__name__}: {value!r}"
+                )
+        _require_custom_id(custom_id, "PaginationControls")
         self.page_count = max(1, page_count)
         self.current_page = min(max(0, current_page), self.page_count - 1)
         self.on_page_change = on_page_change
-        require_value_callback(on_page_change, "PaginationControls", "on_page_change", "page")
+        require_value_callback(
+            on_page_change, "PaginationControls", "on_page_change", "page", optional=True
+        )
 
-        # Create buttons
-        self.prev_button = StatefulButton(
+        # The longest suffix first: a base too long for any of the three is
+        # refused naming the length that fits all of them.
+        indicator_id = _stamp_custom_id(custom_id, "indicator")
+        prev_id = _stamp_custom_id(custom_id, "prev")
+        next_id = _stamp_custom_id(custom_id, "next")
+
+        self.prev_button = _page_step_button(
+            self,
+            "_on_prev",
             label="Previous",
             style=ButtonStyle.secondary,
             disabled=self.current_page <= 0,
-            callback=self._on_prev,
+            custom_id=prev_id,
         )
 
         self.indicator = discord.ui.Button(
             label=f"Page {self.current_page + 1}/{self.page_count}",
             style=ButtonStyle.secondary,
             disabled=True,
+            custom_id=indicator_id,
         )
 
-        self.next_button = StatefulButton(
+        self.next_button = _page_step_button(
+            self,
+            "_on_next",
             label="Next",
             style=ButtonStyle.secondary,
             disabled=self.current_page >= self.page_count - 1,
-            callback=self._on_next,
+            custom_id=next_id,
         )
 
-        # Add buttons to composite
         self.add_component(self.prev_button)
         self.add_component(self.indicator)
         self.add_component(self.next_button)
@@ -142,7 +218,6 @@ class PaginationControls(CompositeComponent):
         self.indicator.label = f"Page {self.current_page + 1}/{self.page_count}"
 
 
-# Register the component
 register_component("pagination_controls", PaginationControls)
 
 
@@ -162,7 +237,12 @@ class ToggleGroup(CompositeComponent):
         group.add_to_view(my_view)
 
     Raises:
-        TypeError: ``on_select`` cannot accept ``(interaction, value)``.
+        TypeError: ``on_select`` cannot accept ``(interaction, value)``, or
+            ``options`` is a str, not iterable, or holds something other
+            than a str.
+        ValueError: ``options`` is empty, ``default`` is not one of them,
+            or an option's id, ``{key}_{option}`` (lowercased, spaces as
+            underscores), is past Discord's 100-character cap.
     """
 
     def __init__(
@@ -174,11 +254,33 @@ class ToggleGroup(CompositeComponent):
         key: str = "toggle",
     ):
         super().__init__()
+        options = _items_of(
+            options,
+            f"ToggleGroup: options must be a list of option labels, got "
+            f"{type(options).__name__}: {options!r}",
+        )
+        for option in options:
+            if not isinstance(option, str):
+                raise TypeError(
+                    f"ToggleGroup: each option must be a str (its label), got "
+                    f"{type(option).__name__}: {option!r}"
+                )
+        if not options:
+            raise ValueError("ToggleGroup: options must not be empty.")
+        if default is not None and default not in options:
+            raise ValueError(
+                f"ToggleGroup: default {default!r} is not one of the options {options!r}."
+            )
         self.key = key
         self.options = options
         self.on_select = on_select
-        require_value_callback(on_select, "ToggleGroup", "on_select", "value")
-        self.selected = default or options[0] if options else None
+        require_value_callback(on_select, "ToggleGroup", "on_select", "value", optional=True)
+        _check_composed_ids(
+            "ToggleGroup",
+            [f"{key}_{option.lower().replace(' ', '_')}" for option in options],
+            "shorten key, or the option label the id is built from",
+        )
+        self.selected = default or options[0]
         # Captured by add_to_view so callbacks can refresh the host view
         # after mutating button styles in place.
         self._view = None
@@ -225,6 +327,16 @@ class ToggleGroup(CompositeComponent):
 register_component("toggle_group", ToggleGroup)
 
 
+def _require_number(name: str, value) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"ProgressBar: {name} must be a number, got {type(value).__name__}: {value!r}"
+        )
+    # Every comparison with NaN is false, so the bar would draw an empty 0%.
+    if value != value:
+        raise ValueError(f"ProgressBar: {name} must be a number, got nan.")
+
+
 class ProgressBar:
     """Visual progress indicator rendered as a text-based bar for embeds.
 
@@ -235,6 +347,13 @@ class ProgressBar:
         bar = ProgressBar(total=100, fill_char="█", empty_char="░", width=20)
         embed.add_field(name="Progress", value=bar.render(current=65))
         # Output: █████████████░░░░░░░ 65%
+
+    Raises:
+        TypeError: ``total`` is not a number, ``width`` is not an int, or
+            ``fill_char`` or ``empty_char`` is not a str. ``render()``
+            raises it too for a ``current`` that is not a number.
+        ValueError: ``total`` is NaN, or ``width`` is not positive.
+            ``render()`` raises it too for a NaN ``current``.
     """
 
     def __init__(
@@ -244,16 +363,34 @@ class ProgressBar:
         fill_char: str = "\u2588",
         empty_char: str = "\u2591",
     ):
+        # Checked here rather than at render, where each fails naming nothing:
+        # a str total in a comparison, a float width multiplying a str, and an
+        # int glyph turning the bar into a number.
+        _require_number("total", total)
+        if isinstance(width, bool) or not isinstance(width, int):
+            raise TypeError(
+                f"ProgressBar: width must be an int, got {type(width).__name__}: {width!r}"
+            )
+        for name, glyph in (("fill_char", fill_char), ("empty_char", empty_char)):
+            if not isinstance(glyph, str):
+                raise TypeError(
+                    f"ProgressBar: {name} must be a str, got {type(glyph).__name__}: {glyph!r}"
+                )
+        # A bar of no cells would show the percentage alone.
+        if width <= 0:
+            raise ValueError(f"ProgressBar: width must be positive, got {width}.")
         self.total = total
         self.width = width
         self.fill_char = fill_char
         self.empty_char = empty_char
 
     def render(self, current: int) -> str:
-        """Render the progress bar for the given value."""
-        clamped = max(0, min(current, self.total))
-        ratio = clamped / self.total if self.total > 0 else 0
-        filled = int(self.width * ratio)
-        empty = self.width - filled
-        percent = int(ratio * 100)
-        return f"{self.fill_char * filled}{self.empty_char * empty} {percent}%"
+        """Render the progress bar for the given value.
+
+        The cells and the percent round to the nearest whole, halves up
+        (5 of 8 reads 63%), and a value short of ``total`` never shows a
+        full bar or 100%, as ``render_progress()`` draws it.
+        """
+        _require_number("current", current)
+        filled, percent = _progress_shown(current, self.total, self.width)
+        return f"{self.fill_char * filled}{self.empty_char * (self.width - filled)} {percent}%"

@@ -2,24 +2,270 @@
 
 
 import contextlib
+import inspect
 import logging
 from collections import OrderedDict
-from typing import Any, Callable, ClassVar, Iterable, List, Optional
+from collections.abc import Iterator
+from typing import Any, Callable, ClassVar, Iterable, List, Mapping, Optional, Tuple
 
 import discord
 from discord import Interaction
 from discord.ui import ActionRow, Button, Container, TextDisplay
 
-from ...components.base import StatefulButton, _describe_callback
-from ...components.types import EmojiInput
-from ...utils.hooks import await_maybe, can_accept_positional
-from ..base import RenderOutcome, _StatefulMixin
-from ..layout import StatefulLayoutView
+from ...components.base import StatefulButton, _arrow_label, _describe_callback
+from ...components.patterns.v2 import _built_join, _join_plan, card, divider
+from ...components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
+from ...utils.deprecation import renamed_from
+from ...utils.guards import (
+    _ACTION_ROW_MAX_ITEMS,
+    _MESSAGE_CONTENT_MAX_CHARS,
+    _MESSAGE_MAX_EMBEDS,
+    _TEXTDISPLAY_MAX_CHARS,
+    _called_too_soon,
+    _refuse_misspelled_keys,
+    _require_callable,
+    _require_int,
+)
+from ...utils.hooks import await_maybe, can_accept_positional, is_async_callable
+from ...utils.identity import _added, _holds
+from .._common import _extras_source, _no_room, _no_room_item, _rewind_and_raise
+from .._sending import _fill_send_fields
+from ..base import RenderOutcome, _library_load, _StatefulMixin
+from ..layout import (
+    StatefulLayoutView,
+    _components_in,
+    _fits_first,
+    _room_beside,
+    count_components,
+)
 from ..view import StatefulView
 
 logger = logging.getLogger(__name__)
 
 # // ========================================( Shared Mixin )======================================== // #
+
+
+def _pageable(method: str, items: Any) -> Any:
+    """Return ``items`` in a form chunking can read more than once.
+
+    A sequence (list, tuple, range, string) passes as it is; any other
+    iterable, a generator for one, is read into a list, since a second read
+    would yield nothing. A mapping is refused, since reading it as an
+    iterable would page its keys.
+    """
+    if isinstance(items, Mapping):
+        raise TypeError(
+            f"{method}: items must be a sequence, got {type(items).__name__}"
+            "\n  Fix: pass list(items.values()) or list(items.items())."
+        )
+    if hasattr(items, "__len__") and hasattr(items, "__getitem__"):
+        return items
+    try:
+        return list(items)
+    except TypeError:
+        raise TypeError(
+            f"{method}: items must be a sequence or an iterable of them, got "
+            f"{type(items).__name__}"
+        ) from None
+
+
+def _page_list(owner: str, pages: Any) -> Any:
+    """Return the ``pages=`` the view indexes, ``[]`` for ``None``.
+
+    Read as it is, since the constructor's captured kwargs hold the same
+    object and rebuild the view from it: a generator read here would rebuild
+    empty. A str would index one character per page, and a mapping by key.
+    """
+    if pages is None:
+        return []
+    if isinstance(pages, (str, bytes, Mapping)) or not (
+        hasattr(pages, "__len__") and hasattr(pages, "__getitem__")
+    ):
+        raise TypeError(
+            f"{owner}: pages must be a list of pages, got {type(pages).__name__}: {pages!r:.60}"
+            "\n  Fix: pass a list, one entry per page ([text] for a single page of text)."
+        )
+    return pages
+
+
+def _paging_source(kwargs: dict) -> Tuple[Any, Any, Any, Any, int]:
+    """Take the keywords ``from_data()`` and ``from_cursor()`` pass out of a constructor's kwargs.
+
+    Returns ``(per_page, formatter, fetch_fn, total, cache_size)``. They come back on a rebuild
+    from the captured kwargs, and stay out of the public signature.
+    """
+    return (
+        kwargs.pop("_per_page", None),
+        kwargs.pop("_formatter", None),
+        kwargs.pop("_fetch_fn", None),
+        kwargs.pop("_cursor_total", None),
+        kwargs.pop("_cache_size", 10),
+    )
+
+
+def _check_page_callable(owner: str, index: int, page: Any) -> None:
+    """Refuse a page callable the render cannot call, naming its place in ``pages``.
+
+    A V2 page given as a callable is called with no arguments each time its
+    page is drawn, synchronously, so a wrong one would raise from inside the
+    library on the page turn that reached it, naming neither the page nor
+    ``pages=``. An async one would return a coroutine where the page's items
+    go (``expected Item not coroutine``).
+    """
+    if is_async_callable(page):
+        raise TypeError(
+            f"{owner}: pages[{index}] {_describe_callback(page)} is async, and a page "
+            f"is drawn synchronously.\n"
+            f"  Fix: load async data with from_cursor() or in on_load(), and draw "
+            f"the page from what it loaded."
+        )
+    if can_accept_positional(page, 0) is False:
+        raise TypeError(
+            f"{owner}: pages[{index}] {_describe_callback(page)} cannot be called "
+            f"with no arguments.\n"
+            f"  Fix: the page is drawn by calling it with no arguments; bind what "
+            f"it reads (functools.partial, or a closure)."
+        )
+
+
+# Shown where a paginator has no pages: a card on V2, the message text on V1.
+_NO_PAGES = "No pages."
+
+# The second fix a refusal names when a page and build_extra_items() pass 40 components.
+_LESS_PER_PAGE = "put less on each page"
+
+# The settings that can leave a page no room: more page buttons, or an Exit
+# beside them. nav_inside_container and nav_divider cannot, since a page that
+# cannot join its buttons in one card is drawn beside them, which takes fewer.
+_PAGE_ROOM_SETTINGS = frozenset({"jump_threshold", "auto_exit_button"})
+
+# What PaginatedView._build_navigation_buttons() binds on the view.
+_V1_NAV_BUILT = (
+    "_nav_buttons",
+    "_nav_built_for",
+    "_show_jump",
+    "_first_btn",
+    "_prev_btn",
+    "_indicator_btn",
+    "_next_btn",
+    "_last_btn",
+)
+
+
+async def _format_page(owner: str, formatter: Callable, chunk: Any, index: int, theme: Any) -> Any:
+    """Run ``formatter`` over one page's items, refusing a page it leaves empty.
+
+    The formatter runs inside ``theme`` (the view's, or ``None`` before a view
+    whose ``get_theme()`` is overridden exists), as builders elsewhere do, so
+    ``divider()`` and ``get_current_theme()`` read it.
+
+    ``None`` marks a page not loaded yet, so a page the formatter returned as
+    ``None`` would show nothing, or "Loading..." on V2, with nothing to replace it.
+
+    No view is rendering: the page is kept and shown as built, so a composite
+    in it is the same one on every render.
+    """
+    from ...theming.context import theme_context
+
+    with theme_context(theme, view=None):
+        page = await await_maybe(formatter(chunk))
+    if page is None:
+        raise TypeError(
+            f"{owner}: the formatter returned None for page {index + 1}.\n"
+            f"  Fix: return the page from the formatter."
+        )
+    return page
+
+
+def _check_page_text(where: str, text: str, cap: int, place: str, fix: str) -> None:
+    """Refuse a page's text past the cap Discord sets for ``place``, naming the page.
+
+    discord.py sends any length, and Discord's 400 comes on the click that
+    turns to the page, naming no page.
+    """
+    if len(text) > cap:
+        raise ValueError(
+            f"{where} is {len(text)} characters; Discord shows at most {cap} in "
+            f"{place}.\n  Fix: {fix}"
+        )
+
+
+def _check_v1_page_content(where: str, content: str) -> None:
+    """Refuse a V1 page's text past the cap on a message's content."""
+    _check_page_text(
+        where,
+        content,
+        _MESSAGE_CONTENT_MAX_CHARS,
+        "a message's content",
+        "split the text across pages, or put it in an embed's description.",
+    )
+
+
+def _check_v2_page_text(where: str, text: str) -> None:
+    """Refuse a V2 page's text past the cap on one text display."""
+    _check_page_text(
+        where,
+        text,
+        _TEXTDISPLAY_MAX_CHARS,
+        "one text display",
+        "split the text across pages, or into several TextDisplay items.",
+    )
+
+
+def _page_items(owner: str, index: int, page: Any, *, built: bool = False) -> list:
+    """The components one V2 page shows.
+
+    Text is a ``card()``, with the theme's accent, and a component stands
+    alone; a list or tuple holds
+    components, text among them shown as a ``TextDisplay``, as the other V2
+    builders take it. ``built`` marks what a page callable returned, which may
+    also be any other iterable, since the callable builds it again each time
+    the page is drawn. A generator given as the page itself is refused: it
+    would show nothing the second time.
+    """
+    where = f"{owner}: pages[{index}]" + (" returned" if built else " is")
+    text = f"{owner}: " + (f"the text pages[{index}] returned" if built else f"pages[{index}]")
+    if isinstance(page, str):
+        _check_v2_page_text(text, page)
+        return [card(page)]
+    if isinstance(page, discord.ui.Item):
+        return [page]
+    if page is None:
+        raise TypeError(f"{where} None.\n  Fix: return the page's components.")
+    if isinstance(page, (list, tuple)) or (
+        built and isinstance(page, Iterable) and not isinstance(page, (bytes, Mapping))
+    ):
+        items = []
+        for position, item in enumerate(page):
+            if isinstance(item, str):
+                _check_v2_page_text(f"{text}[{position}]", item)
+                item = TextDisplay(item)
+            items.append(item)
+        for item in items:
+            if not isinstance(item, discord.ui.Item):
+                raise TypeError(
+                    f"{where} a list holding {type(item).__name__}: {item!r:.60}; a page's "
+                    f"list holds components and text.\n"
+                    f"  Fix: build the item with card(...) or another builder."
+                )
+        return items
+    if isinstance(page, Iterator):
+        raise TypeError(
+            f"{where} a {type(page).__name__}, which can be read once, and a page is "
+            f"read each time it is shown.\n  Fix: pass a list, or a callable that builds "
+            f"the page."
+        )
+    fix = (
+        "a dict page is a PaginatedView (V1) page; give this one components"
+        if isinstance(page, Mapping)
+        else "return card(...) or a list of components"
+    )
+    shown = f"{type(page).__name__}: {page!r:.60}"
+    fix_line = _called_too_soon(page) or f"\n  Fix: {fix}."
+    raise TypeError(
+        f"{where} {shown}; a V2 page is text, a component, a list of them, or a callable "
+        f"that returns one.{fix_line}"
+    )
 
 
 class _BasePaginatedMixin:
@@ -36,8 +282,11 @@ class _BasePaginatedMixin:
     (``PaginatedView`` / ``PaginatedLayoutView``) is unchanged.
     """
 
-    # Minimum page count at which first/last and go-to-page buttons appear
-    jump_threshold: int = 5
+    _SYNC_HOOKS: ClassVar[tuple] = ("build_extra_items",)
+
+    # Minimum page count at which first/last and go-to-page buttons appear;
+    # None never shows them.
+    jump_threshold: Optional[int] = 5
     _POSITIVE_INT_ATTRS: ClassVar[tuple] = (
         *_StatefulMixin._POSITIVE_INT_ATTRS,
         "jump_threshold",
@@ -129,6 +378,7 @@ class _BasePaginatedMixin:
         "nav_divider",
         "auto_exit_button",
     )
+    _HOOK_CALLS: ClassVar[dict] = {"on_page_changed": "page"}
 
     # // ----( Override hook )---- // #
 
@@ -136,8 +386,11 @@ class _BasePaginatedMixin:
         """Called after ``self.current_page`` updates, before the refresh.
 
         ``page`` is the zero-based index of the new current page. Default
-        is a no-op. Override for analytics, async prefetch, or per-page
-        validation that should fire on every page turn.
+        is a no-op. Override for analytics or async prefetch that should
+        run on every page turn. It cannot stop the turn: one that raises is
+        logged and the page still changes. A jump to the page already shown
+        (``set_page()`` with the current index, or a go-to number past the
+        end while on the last page) redraws and does not call it.
 
         Fires before the repaint, so it reports the page the user asked
         for. When that repaint's edit never reaches Discord the cursor is
@@ -150,9 +403,13 @@ class _BasePaginatedMixin:
 
     # // ----( Label resolvers )---- // #
 
+    def _page_position(self) -> tuple:
+        """The one-based page shown and the page count, ``(0, 0)`` with no pages."""
+        total = len(self.pages)
+        return (self.current_page + 1 if total else 0), total
+
     def _resolve_indicator_label(self) -> str:
-        total = max(len(self.pages), 1)
-        current = self.current_page + 1
+        current, total = self._page_position()
         if self.indicator_button_label is not None:
             return self.indicator_button_label
         if self.indicator_button_format is not None:
@@ -160,8 +417,7 @@ class _BasePaginatedMixin:
         return f"Page {current}/{total}"
 
     def _resolve_goto_label(self) -> str:
-        total = max(len(self.pages), 1)
-        current = self.current_page + 1
+        current, total = self._page_position()
         if self.indicator_button_label is not None:
             return self.indicator_button_label
         if self.indicator_button_format is not None:
@@ -205,7 +461,7 @@ class _BasePaginatedMixin:
         (``_build_navigation_buttons`` / ``_build_nav_buttons``) and the
         page-turn handlers (``_update_page``). Every render path that rebuilds
         the row runs the same computation, so a rebuild triggered off the
-        page-turn path (a reload, an ``on_load``) can no longer leave the
+        page-turn path (a reload, an ``on_load``) cannot leave the
         buttons at page-one defaults while the content shows a later page.
         Buttons are already constructed by the time any caller runs this, so
         the only guards are the ``_first_btn`` / ``_last_btn`` None-checks for
@@ -237,6 +493,17 @@ class _BasePaginatedMixin:
 
     def _nav_is_stale(self) -> bool:
         return self._nav_inputs() != getattr(self, "_nav_built_for", None)
+
+    def _shows_jump(self, total: int) -> bool:
+        """Whether ``total`` pages get the first, last, and go-to buttons."""
+        return self.jump_threshold is not None and total >= self.jump_threshold
+
+    def _page_button_count(self, total: int) -> int:
+        """How many page buttons ``total`` pages get: previous, indicator, and next, plus the jumps."""
+        return 5 if self._shows_jump(total) else 3
+
+    def _check_pages_fit(self, pages) -> None:
+        """Refuse a page the message has no room for; a V1 page takes no components."""
 
     # // ----( Navigation state )---- // #
 
@@ -272,6 +539,7 @@ class _BasePaginatedMixin:
             self._clamp_page()
             self._sync_nav_state()
 
+    @_library_load
     async def on_load(self) -> None:
         """Fetch the current page before the view renders.
 
@@ -303,8 +571,9 @@ class _BasePaginatedMixin:
     async def set_page(self, page: int, *, notify: bool = True) -> None:
         """Jump to a zero-based page index and re-render.
 
-        Clamps to the valid range, fires the ``on_page_changed`` hook, and
-        edits the message. The public counterpart to the nav buttons, for a
+        Clamps to the valid range, fires the ``on_page_changed`` hook when the
+        page moves, and edits the message (a jump to the page shown redraws it
+        and fires no hook). The public counterpart to the nav buttons, for a
         subclass that needs a programmatic "jump to page N" control (a search
         hit, a "find me" button). Setting ``current_page`` directly does not
         re-render; this is the supported way to move the cursor.
@@ -317,7 +586,12 @@ class _BasePaginatedMixin:
         Not to be confused with ``PaginatedRegion.set_page``, which is
         synchronous and moves the cursor without rendering; the region's
         rendering equivalent is ``PaginatedRegion.show_page``.
+
+        Raises ``TypeError`` for a ``page`` that is not an int (a ``bool``
+        included), before anything moves or fires.
         """
+        if isinstance(page, bool) or not isinstance(page, int):
+            raise TypeError(f"set_page: page must be an int, got {type(page).__name__}: {page!r}")
         if not self.pages:
             return
         await self._go_to_page(page, notify=notify)
@@ -331,7 +605,9 @@ class _BasePaginatedMixin:
         target = max(0, min(len(self.pages) - 1, page))
         previous = self.current_page
         self.current_page = target
-        if notify:
+        # A jump to the page already shown redraws and fires no hook, as a click
+        # on the open tab does.
+        if notify and target != previous:
             await self._call_hook_safe(self.on_page_changed, target)
         await self._update_page(previous_page=previous)
 
@@ -400,8 +676,9 @@ class _BasePaginatedMixin:
 
         ``items`` may be any sequence: a list, tuple, range, or string is
         paged as it arrives. A one-shot iterable, a generator for one, is read
-        into a list first, since chunking reads it more than once. Anything
-        that is not iterable raises ``TypeError``.
+        into a list first, since chunking reads it more than once. A mapping
+        (which would page its keys) or anything that is not iterable raises
+        ``TypeError``.
 
         A coroutine, because the formatter runs here (once per chunk, up
         front) and it may itself be async. Its sibling ``from_cursor`` is
@@ -412,24 +689,15 @@ class _BasePaginatedMixin:
             view = await PaginatedView.from_data(items, 10, fmt)   # awaited
             view = PaginatedView.from_cursor(fetch, total=n, ...)  # not
         """
-        if not callable(formatter):
-            raise TypeError(f"formatter must be callable, got {type(formatter).__name__}")
-        if not isinstance(per_page, int) or isinstance(per_page, bool) or per_page < 1:
-            raise ValueError(f"per_page must be a positive int, got {per_page!r}")
-        # A generator read twice would yield nothing the second time.
-        if not hasattr(items, "__len__") or not hasattr(items, "__getitem__"):
-            try:
-                items = list(items)
-            except TypeError:
-                raise TypeError(
-                    f"items must be a sequence or an iterable of them, got "
-                    f"{type(items).__name__}"
-                ) from None
+        _require_callable("from_data: formatter", formatter)
+        _require_int(per_page, f"per_page must be a positive int, got {per_page!r}", minimum=1)
+        items = _pageable("from_data", items)
 
         chunks = [items[i : i + per_page] for i in range(0, len(items), per_page)]
+        theme = cls._theme_before_init(kwargs.get("theme"))
         pages = []
-        for chunk in chunks:
-            pages.append(await await_maybe(formatter(chunk)))
+        for index, chunk in enumerate(chunks):
+            pages.append(await _format_page(cls.__name__, formatter, chunk, index, theme))
         return cls(pages=pages, _per_page=per_page, _formatter=formatter, **kwargs)
 
     @classmethod
@@ -506,16 +774,19 @@ class _BasePaginatedMixin:
         Raises:
             TypeError: ``fetch_fn`` or ``formatter`` is not callable, or cannot
                 be called with the arguments cursor mode passes it.
+            TypeError: ``total``, ``per_page``, or ``cache_size`` is not an int
+                (a bool included).
             ValueError: ``total``, ``per_page``, or ``cache_size`` fails
                 range validation.
+            TypeError: when a page loads, ``formatter`` returned ``None``
+                for it (``None`` marks a page not loaded yet).
 
         Returns:
             A paginated view instance with lazy page loading. Page 0
             loads during ``send()`` before the first Discord message
             is shipped.
         """
-        if not callable(fetch_fn):
-            raise TypeError(f"fetch_fn must be callable, got {type(fetch_fn).__name__}")
+        _require_callable("from_cursor: fetch_fn", fetch_fn)
         # Checked where the mistake is made: cursor mode first calls it from
         # inside the page loader.
         if can_accept_positional(fetch_fn, 2) is False:
@@ -525,8 +796,7 @@ class _BasePaginatedMixin:
                 f"  Fix: accept (offset, limit) -- cursor mode asks for one page "
                 f"at a time and passes both."
             )
-        if not callable(formatter):
-            raise TypeError(f"formatter must be callable, got {type(formatter).__name__}")
+        _require_callable("from_cursor: formatter", formatter)
         if can_accept_positional(formatter, 1) is False:
             raise TypeError(
                 f"from_cursor: formatter {_describe_callback(formatter)} cannot be "
@@ -534,12 +804,11 @@ class _BasePaginatedMixin:
                 f"  Fix: accept (chunk) -- the formatter renders one page's "
                 f"items into page content."
             )
-        if not isinstance(total, int) or isinstance(total, bool) or total < 0:
-            raise ValueError(f"total must be a non-negative int, got {total!r}")
-        if not isinstance(per_page, int) or isinstance(per_page, bool) or per_page < 1:
-            raise ValueError(f"per_page must be a positive int, got {per_page!r}")
-        if not isinstance(cache_size, int) or isinstance(cache_size, bool) or cache_size < 1:
-            raise ValueError(f"cache_size must be a positive int, got {cache_size!r}")
+        _require_int(total, f"total must be a non-negative int, got {total!r}", minimum=0)
+        _require_int(per_page, f"per_page must be a positive int, got {per_page!r}", minimum=1)
+        _require_int(
+            cache_size, f"cache_size must be a positive int, got {cache_size!r}", minimum=1
+        )
 
         total_pages = (total + per_page - 1) // per_page
         pages = [None] * total_pages
@@ -561,7 +830,9 @@ class _BasePaginatedMixin:
         """True when the view was constructed via ``from_cursor``."""
         return getattr(self, "_fetch_fn", None) is not None
 
-    async def _update_page(self, *, previous_page: Optional[int] = None) -> Optional[RenderOutcome]:
+    async def _update_page(
+        self, *, previous_page: Optional[int] = None, show_empty: bool = False
+    ) -> Optional[RenderOutcome]:
         """Load the current page if needed and render it.
 
         A cursor-mode view runs this under its reload turn, since the load
@@ -569,16 +840,23 @@ class _BasePaginatedMixin:
         running at once let the one that read older rows finish last and
         overwrite the newer page. An eager view fetches nothing here, so a
         page turn never waits behind a reload.
+
+        ``show_empty`` is for the calls that replace the pages: with none
+        left, the message shows that there are none instead of keeping the
+        page it had. Other renders of a view with no pages edit nothing.
         """
         async with self._page_load_turn("a page load"):
             declined = self._declined_render()
             if declined is not None:
                 return declined
+            if show_empty and not self.pages:
+                return await self._render_empty()
             try:
                 return await self._render_page(previous_page=previous_page)
-            except Exception:
-                self._rewind_page(previous_page, raised=True)
-                raise
+            except Exception as error:
+                await _rewind_and_raise(
+                    error, lambda: self._rewind_page(previous_page, raised=True)
+                )
 
     def _page_load_turn(self, method: str):
         """The view's reload turn in cursor mode, or no lock in eager mode."""
@@ -604,7 +882,10 @@ class _BasePaginatedMixin:
 
         offset = page_idx * self._per_page
         chunk = await await_maybe(self._fetch_fn(offset, self._per_page))
-        content = await await_maybe(self._formatter(chunk))
+        # Cached as None, the page would also be fetched again on every render.
+        content = await _format_page(
+            type(self).__name__, self._formatter, chunk, page_idx, self.get_theme()
+        )
 
         self.pages[page_idx] = content
         self._touch_cache(page_idx)
@@ -659,6 +940,10 @@ class _BasePaginatedMixin:
         views raise ``RuntimeError`` -- use ``refresh_pages`` instead
         because the data lives behind ``fetch_fn``, not in a caller-owned
         list.
+
+        ``items`` takes what ``from_data`` takes: any sequence as it is, any
+        other iterable read into a list first, and ``TypeError`` for a
+        mapping or anything that is not iterable.
         """
         if self._is_cursor_mode:
             raise RuntimeError(
@@ -667,24 +952,29 @@ class _BasePaginatedMixin:
             )
         if self._per_page is None or self._formatter is None:
             raise RuntimeError("refresh_data() requires a view created via from_data()")
+        items = _pageable("refresh_data", items)
 
         # One refresh at a time, in the order called: with an async formatter
         # an earlier call finishing last would put the older data on screen.
         async with self._within_reload_turn("refresh_data()"):
             chunks = [items[i : i + self._per_page] for i in range(0, len(items), self._per_page)]
+            theme = self.get_theme()
             pages = []
-            for chunk in chunks:
-                pages.append(await await_maybe(self._formatter(chunk)))
+            for index, chunk in enumerate(chunks):
+                pages.append(
+                    await _format_page(type(self).__name__, self._formatter, chunk, index, theme)
+                )
+            self._check_pages(pages)
+            self._check_pages_fit(pages)
 
             self.pages = pages or []
-            # A rebuild (the ephemeral Continue button, a pop back to this view)
-            # replays the constructor's kwargs, which would otherwise still hold
-            # the old pages.
+            # A rebuild (a pop back to this view) replays the constructor's
+            # kwargs, which would otherwise still hold the old pages.
             self._init_kwargs["pages"] = self.pages
             if self.current_page >= len(self.pages):
                 self.current_page = max(0, len(self.pages) - 1)
 
-            await self._update_page()
+            await self._update_page(show_empty=True)
 
     async def refresh_pages(self, *, new_total: Optional[int] = None) -> None:
         """Invalidate the cursor-mode page cache and re-render.
@@ -712,8 +1002,9 @@ class _BasePaginatedMixin:
             )
 
         if new_total is not None:
-            if not isinstance(new_total, int) or isinstance(new_total, bool) or new_total < 0:
-                raise ValueError(f"new_total must be a non-negative int, got {new_total!r}")
+            _require_int(
+                new_total, f"new_total must be a non-negative int, got {new_total!r}", minimum=0
+            )
 
         # Invalidated inside the turn: a load already in flight would
         # otherwise write its older page into the fresh cache, where this
@@ -721,6 +1012,9 @@ class _BasePaginatedMixin:
         async with self._within_reload_turn("refresh_pages()"):
             if new_total is not None:
                 new_page_count = (new_total + self._per_page - 1) // self._per_page
+                # Before anything changes, as refresh_data() does: a V1 count
+                # past jump_threshold may need page buttons row 0 has no room for.
+                self._check_pages_fit([None] * new_page_count)
                 self._cursor_total = new_total
                 self.pages = [None] * new_page_count
                 # A rebuild replays the constructor's kwargs, which would
@@ -734,7 +1028,7 @@ class _BasePaginatedMixin:
             if self.current_page >= len(self.pages):
                 self.current_page = max(0, len(self.pages) - 1)
 
-            await self._update_page()
+            await self._update_page(show_empty=True)
 
     async def on_state_changed(self, state):
         """Update pagination when state changes."""
@@ -750,10 +1044,11 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
     Pages can be:
     - ``discord.Embed`` objects
     - ``str`` for plain text content
-    - ``dict`` with keys ``"embed"`` and/or ``"content"`` for mixed content
+    - ``dict`` giving ``"embed"``, ``"embeds"``, or ``"content"`` for mixed content
 
     When the page count reaches ``jump_threshold`` or above, first/last jump
-    buttons and a go-to-page modal button are shown automatically.
+    buttons and a go-to-page modal button are shown automatically;
+    ``jump_threshold = None`` never shows them.
 
     Customization:
         Each of the five navigation buttons (``first``, ``prev``, ``indicator``,
@@ -764,25 +1059,24 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
     Override hook:
         ``async def on_page_changed(self, page: int)`` runs after the
         ``current_page`` cursor is updated, before the refresh. Default
-        is a no-op. Use for analytics, prefetch, or async validation.
+        is a no-op. Use for analytics or prefetch; it cannot stop a turn.
 
     Use the ``from_data`` classmethod to auto-paginate a list of items.
     """
 
-    def __init__(
-        self,
-        *args,
-        pages=None,
-        _per_page=None,
-        _formatter=None,
-        _fetch_fn=None,
-        _cursor_total=None,
-        _cache_size=10,
-        **kwargs,
-    ):
+    _SYNC_HOOKS: ClassVar[tuple] = ("page_kwargs",)
+
+    _send_records = ("_page_fields_shown", "_sent_fields")
+
+    def __init__(self, *args, pages=None, **kwargs):
+        _per_page, _formatter, _fetch_fn, _cursor_total, _cache_size = _paging_source(kwargs)
+        pages = _page_list(type(self).__name__, pages)
+        # A cursor view's pages are placeholders until each one loads.
+        if _fetch_fn is None:
+            self._check_pages(pages)
         super().__init__(*args, **kwargs)
 
-        self.pages = pages if pages is not None else []
+        self.pages = pages
         self.current_page = 0
 
         # Restored from _init_kwargs on pop, or set by from_data() / from_cursor()
@@ -792,15 +1086,20 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         self._cursor_total: Optional[int] = _cursor_total
         self._cache_size: int = _cache_size
         self._page_cache_order: OrderedDict = OrderedDict()
+        # The message fields ("content", "embeds") this view's own pages may
+        # have left on the message, so the next page clears what it does not set.
+        self._page_fields_shown: set = set()
+        # What the caller passed to send(), shown again by a page that sets none of it.
+        self._sent_fields: dict = {}
 
         self._build_navigation_buttons()
         for btn in self._nav_buttons:
             self.add_item(btn)
-        self._build_extra_items()
+        self._run_extras_hook("the page buttons")
         if self.auto_exit_button:
             self._add_auto_exit_button("paginated_exit", row=4)
 
-    def _build_extra_items(self):
+    def build_extra_items(self):
         """Hook for subclasses to add components below the navigation buttons.
 
         Called once during init. Nav buttons are mutated in place on page
@@ -808,6 +1107,8 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         The default implementation does nothing.
         """
         pass
+
+    _build_extra_items = renamed_from("build_extra_items")
 
     def _build_navigation_buttons(self):
         """Build navigation buttons into instance attributes and ``self._nav_buttons``.
@@ -824,7 +1125,7 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         render. Mirrors the V2 ``_build_nav_buttons`` contract.
         """
         total = len(self.pages)
-        show_jump = total >= self.jump_threshold
+        show_jump = self._shows_jump(total)
         self._show_jump = show_jump
 
         self._first_btn: Optional[StatefulButton] = None
@@ -833,7 +1134,7 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
 
         if show_jump:
             self._first_btn = StatefulButton(
-                label=self.first_button_label or "\u23ee",
+                label=_arrow_label(self.first_button_label, self.first_button_emoji, "\u23ee"),
                 emoji=self.first_button_emoji,
                 style=self.first_button_style,
                 custom_id="paginated_first",
@@ -844,13 +1145,14 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
             self._nav_buttons.append(self._first_btn)
 
         self._prev_btn = StatefulButton(
-            label=self.prev_button_label or "\u25c0",
+            label=_arrow_label(self.prev_button_label, self.prev_button_emoji, "\u25c0"),
             emoji=self.prev_button_emoji,
             style=self.prev_button_style,
             custom_id="paginated_prev",
             disabled=True,
             row=0,
             callback=self._make_step_callback(-1),
+            allow_double_click=True,
         )
         self._nav_buttons.append(self._prev_btn)
 
@@ -874,19 +1176,20 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         self._nav_buttons.append(self._indicator_btn)
 
         self._next_btn = StatefulButton(
-            label=self.next_button_label or "\u25b6",
+            label=_arrow_label(self.next_button_label, self.next_button_emoji, "\u25b6"),
             emoji=self.next_button_emoji,
             style=self.next_button_style,
             custom_id="paginated_next",
             disabled=total <= 1,
             row=0,
             callback=self._make_step_callback(1),
+            allow_double_click=True,
         )
         self._nav_buttons.append(self._next_btn)
 
         if show_jump:
             self._last_btn = StatefulButton(
-                label=self.last_button_label or "\u23ed",
+                label=_arrow_label(self.last_button_label, self.last_button_emoji, "\u23ed"),
                 emoji=self.last_button_emoji,
                 style=self.last_button_style,
                 custom_id="paginated_last",
@@ -902,57 +1205,276 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         self._sync_nav_state()
         self._nav_built_for = self._nav_inputs()
 
-    def _extract_page(self, page) -> dict:
-        """Extract embed/content kwargs from a page entry.
+    def page_kwargs(self, page) -> dict:
+        """Return the message keywords that show ``page``, one entry of ``pages``.
 
-        Only includes keys that are actually present -- omitted keys won't
-        be sent to the API, preserving existing message fields.
+        An ``Embed`` becomes the embed and a str the content; a dict gives
+        its ``embed``, ``embeds``, and ``content``, and its other keys are
+        left alone. Only the fields a page names are returned; a page turn
+        also clears what the view's previous page set and this one does not,
+        and keeps content passed to ``send()``. A subclass whose pages are another type
+        overrides this, and its pages are then not checked when the view is
+        built.
+
+        Raises:
+            TypeError: ``page`` is another type; a dict giving none of
+                ``embed``, ``embeds``, and ``content``, or both ``embed`` and
+                ``embeds``; an ``embed`` that is not an ``Embed``; or
+                ``embeds`` that is not a list or tuple of ``Embed``.
+            ValueError: ``embeds`` holds more than 10, Discord's cap.
         """
-        result = {}
+        return self._page_fields(page, self.current_page)
+
+    _extract_page = renamed_from("page_kwargs")
+
+    def _page_fields(self, page, index: int) -> dict:
+        """``page_kwargs()`` for the page at ``index``, which its errors name.
+
+        A page that shows nothing would leave the previous page's content on
+        screen under the new page number.
+        """
+        where = f"{type(self).__name__}: pages[{index}]"
+        if page is None and self._is_cursor_mode:
+            # Not loaded yet; the render loads it before it is shown.
+            return {}
+        if isinstance(page, discord.Embed):
+            return {"embed": page}
+        if isinstance(page, str):
+            _check_v1_page_content(where, page)
+            return {"content": page}
         if isinstance(page, dict):
-            if page.get("embed") is not None:
-                result["embed"] = page["embed"]
-            if page.get("content") is not None:
-                result["content"] = page["content"]
-        elif isinstance(page, discord.Embed):
-            result["embed"] = page
-        elif isinstance(page, str):
-            result["content"] = page
-        return result
+            # Other keys are the page's own; one a letter off a read key
+            # ("contnet") would be dropped on every render, so it is refused.
+            _refuse_misspelled_keys(where, page, ("embed", "embeds", "content"))
+            fields = {
+                key: page[key]
+                for key in ("embed", "embeds", "content")
+                if page.get(key) is not None
+            }
+            if "embed" in fields and "embeds" in fields:
+                raise TypeError(
+                    f"{where} gives both 'embed' and 'embeds'.\n"
+                    f"  Fix: put the embed in the 'embeds' list."
+                )
+            if not fields:
+                raise TypeError(
+                    f"{where} is a dict giving none of 'embed', 'embeds', or "
+                    f"'content'.\n  Fix: give the page one of the three; its other keys "
+                    f"are left alone."
+                )
+            # discord.py reads these only when the page is shown, and its
+            # errors then name no page.
+            embed = fields.get("embed")
+            if embed is not None and not isinstance(embed, discord.Embed):
+                raise TypeError(
+                    f"{where} gives 'embed' as {type(embed).__name__}: {embed!r:.60}; it "
+                    f"takes a discord.Embed.\n  Fix: pass an Embed, or the text as 'content'."
+                )
+            embeds = fields.get("embeds")
+            if embeds is not None:
+                if not isinstance(embeds, (list, tuple)) or not all(
+                    isinstance(item, discord.Embed) for item in embeds
+                ):
+                    raise TypeError(
+                        f"{where} gives 'embeds' as {type(embeds).__name__}: "
+                        f"{embeds!r:.60}; it takes a list of discord.Embed.\n"
+                        f"  Fix: pass a list of Embeds, or one Embed as 'embed'."
+                    )
+                if len(embeds) > _MESSAGE_MAX_EMBEDS:
+                    raise ValueError(
+                        f"{where} gives {len(embeds)} embeds; Discord shows at most "
+                        f"{_MESSAGE_MAX_EMBEDS} on a message.\n"
+                        f"  Fix: split them across pages."
+                    )
+            content = fields.get("content")
+            if isinstance(content, str):
+                _check_v1_page_content(f"{where} 'content'", content)
+            return fields
+        if page is None:
+            raise TypeError(
+                f"{where} is None (a formatter that returns nothing makes one); a V1 "
+                f"page is an Embed, a str, or a dict with 'embed', 'embeds', or "
+                f"'content'.\n  Fix: return the page from the formatter."
+            )
+        shown = f"{type(page).__name__}: {page!r:.60}"
+        raise TypeError(
+            f"{where} is {shown}; a V1 page is an Embed, a str, or a dict with "
+            f"'embed', 'embeds', or 'content'.\n"
+            f"  Fix: a callable or a list of components is a PaginatedLayoutView page; "
+            f"for a page type of another kind, override page_kwargs()."
+        )
+
+    def _check_pages(self, pages) -> None:
+        """Refuse a page ``page_kwargs()`` could not show, naming its place.
+
+        An override of ``page_kwargs()`` decides what its pages may be.
+        """
+        if type(self).page_kwargs is not PaginatedView.page_kwargs:
+            return
+        for index, page in enumerate(pages):
+            self._page_fields(page, index)
+
+    def _current_page_kwargs(self) -> dict:
+        """``page_kwargs()`` for the page on screen, refused when it is no mapping.
+
+        An override returning anything else would fail in the render with an
+        ``AttributeError`` naming neither the hook nor the fix.
+        """
+        fields = self.page_kwargs(self.pages[self.current_page])
+        if isinstance(fields, Mapping):
+            return fields
+        if inspect.iscoroutine(fields):
+            fields.close()
+            raise TypeError(
+                f"{type(self).__name__}.page_kwargs() returned a coroutine, and a page is "
+                f"drawn where nothing can wait for it.\n  Fix: return the page's keywords; "
+                f"load what they read in on_load() or a cursor page's fetch."
+            )
+        raise TypeError(
+            f"{type(self).__name__}.page_kwargs() must return a dict of message keywords "
+            f"(content, embed, embeds), got {type(fields).__name__}."
+        )
+
+    def _fields_to_show(self, fields: dict) -> dict:
+        """``fields`` plus replacing what this view's last page left and these do not set.
+
+        A page edit names only its own fields and Discord keeps the rest, so a
+        text page after an embed page would show above that embed. Only fields
+        this view's own pages set are replaced, by what the caller passed to
+        ``send()`` for that field, else cleared.
+        """
+        shown = dict(fields)
+        if "content" in self._page_fields_shown and "content" not in shown:
+            shown["content"] = self._sent_fields.get("content")
+        if "embeds" in self._page_fields_shown and not {"embed", "embeds"} & shown.keys():
+            shown["embeds"] = self._sent_fields.get("embeds", [])
+        return shown
+
+    def _note_page_fields(self, fields: dict, outcome: Optional[RenderOutcome]) -> None:
+        """Record the fields ``fields`` put on the message for the next page to clear.
+
+        An edit that did not land leaves the old fields where they were, so
+        they stay on the record beside the new ones.
+        """
+        set_now = set()
+        if fields.get("content") is not None:
+            set_now.add("content")
+        if fields.get("embed") is not None or fields.get("embeds"):
+            set_now.add("embeds")
+        if outcome is not RenderOutcome.RENDERED:
+            set_now |= self._page_fields_shown
+        self._page_fields_shown = set_now
+
+    async def _render_empty(self) -> Optional[RenderOutcome]:
+        """Show that there are no pages, clearing what the last page left."""
+        self._match_controls()
+        fields = self._fields_to_show({"content": _NO_PAGES})
+        outcome = await self.refresh(**fields)
+        self._note_page_fields(fields, outcome)
+        return outcome
 
     async def _preload_send_content(self, send_kwargs: dict) -> None:
-        """Send the current page as the content when the caller gives none.
+        """Send the current page with the message, in the fields the caller leaves out.
 
         The current page is the one the buttons show, so a view sent again
         from page 2 posts page 2, and a ``current_page`` past the end sends the
         last page. Cursor mode may not have loaded the page yet, so it is
         fetched here and the message ships real content instead of the
-        ``None`` placeholder. An explicit ``content``, ``embed``, or
-        ``embeds`` wins.
+        ``None`` placeholder. With no pages the message says so. What the
+        caller passes wins where the two meet: its ``content`` over the page's
+        text, its ``embed`` or ``embeds`` over the page's embeds. A later page
+        that sets none of a field shows the caller's again.
         """
         if self.pages:
             self._clamp_page()
             await self._load_current_page()
         self._match_controls()
-        if self.pages and not {"content", "embed", "embeds"} & send_kwargs.keys():
-            send_kwargs.update(self._extract_page(self.pages[self.current_page]))
+        # A new message carries nothing from an earlier page.
+        self._page_fields_shown = set()
+        self._sent_fields = {}
+        if send_kwargs.get("content") is not None:
+            self._sent_fields["content"] = send_kwargs["content"]
+        if send_kwargs.get("embed") is not None:
+            self._sent_fields["embeds"] = [send_kwargs["embed"]]
+        elif send_kwargs.get("embeds") is not None:
+            self._sent_fields["embeds"] = list(send_kwargs["embeds"])
+        fields = self._current_page_kwargs() if self.pages else {"content": _NO_PAGES}
+        self._note_page_fields(_fill_send_fields(send_kwargs, fields), RenderOutcome.RENDERED)
 
     def _match_controls(self) -> None:
         """Bring the buttons in line with what they are built from, at a render.
 
         V1 mutates the tree in place, so a stale nav set (a page count past
-        ``jump_threshold``, an instance override) is removed and rebuilt, and
-        otherwise re-synced to the current page.
+        ``jump_threshold``, an instance override) is removed and rebuilt where
+        it stood, and otherwise re-synced to the current page.
         """
         if self._nav_is_stale():
-            for btn in self._nav_buttons:
-                self.remove_item(btn)
-            self._build_navigation_buttons()
-            for btn in self._nav_buttons:
-                self.add_item(btn)
+            # Everything the builder rebinds: the page sync writes through the
+            # handles, so a refused set puts them back with the tree.
+            kept = {name: self.__dict__.get(name) for name in _V1_NAV_BUILT}
+            built: list = []
+            at = self._place_of(self._nav_buttons)
+            try:
+                with self._tree_kept_on_raise():
+                    for btn in self._nav_buttons:
+                        self.remove_item(btn)
+                    self._build_navigation_buttons()
+                    built = self._nav_buttons
+                    for btn in built:
+                        self.add_item(btn)
+                    self._move_to(built, at)
+            except Exception as error:
+                self.__dict__.update(kept)
+                item = _no_room_item(error) if isinstance(error, ValueError) else None
+                if item is None or not any(button is item for button in built):
+                    raise
+                raise _no_room(
+                    f"{type(self).__name__} has no room on row 0 for its "
+                    f"{len(built)} page buttons beside the other "
+                    f"items there (build_extra_items() puts an item given no row on the first "
+                    f"row with room).\n  Fix: give those items a row of their own (row=1 to 4).",
+                    item,
+                ) from error
         else:
             self._sync_nav_state()
         self._match_auto_exit("paginated_exit", row=4)
+
+    def _check_setting(self, name: str, value) -> None:
+        # The buttons are the view's only components, so the rows as they stand
+        # are the rows the next render lays out.
+        super()._check_setting(name, value)
+        if name == "auto_exit_button":
+            self._check_auto_exit_room(value, "paginated_exit")
+        elif name == "jump_threshold":
+            with self._trying_setting(name, value):
+                wanted = self._page_button_count(len(self.pages))
+            row_0 = self._View__weights.weights[0] - sum(
+                button.width for button in self._nav_buttons if _holds(self._children, button)
+            )
+            if row_0 + wanted > _ACTION_ROW_MAX_ITEMS:
+                raise ValueError(
+                    f"set_class_attribute('jump_threshold', {value!r}) on "
+                    f"{type(self).__name__} gives its {len(self.pages)} pages {wanted} page "
+                    f"buttons, and row 0 has room for {_ACTION_ROW_MAX_ITEMS - row_0} beside "
+                    f"the other items there (build_extra_items() puts an item given no row on "
+                    f"the first row with room).\n  Fix: give those items a row of their own "
+                    f"(row=1 to 4)."
+                )
+
+    def _check_pages_fit(self, pages) -> None:
+        """Refuse new pages whose page buttons have no room beside the other items.
+
+        A V1 page takes no components, but crossing ``jump_threshold`` adds
+        the first, last, and go-to buttons to row 0. Tried before the pages
+        change, so ``refresh_data()`` keeps the pages shown when it refuses.
+        """
+        shown = self.pages
+        self.pages = pages
+        try:
+            self._match_controls()
+        finally:
+            self.pages = shown
+            self._match_controls()
 
     nav_rebuild = staticmethod(lambda v: v._nav_edit_kwargs())
 
@@ -970,7 +1492,10 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         if not self.pages:
             return {}
         self._match_controls()
-        return self._extract_page(self.pages[self.current_page])
+        fields = self._fields_to_show(self._current_page_kwargs())
+        # Whether the edit lands is not known here, so both stay on the record.
+        self._note_page_fields(fields, None)
+        return fields
 
     async def _reload_render(self) -> Optional[RenderOutcome]:
         return await self._render_page()
@@ -998,13 +1523,14 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         # for eager mode and for cached cursor pages.
         with self._render_scope() as began:
             await self._load_current_page()
-        page_kwargs = self._extract_page(self.pages[self.current_page])
-        declined = await self._declined_late(began, page_kwargs)
+        fields = self._fields_to_show(self._current_page_kwargs())
+        declined = await self._declined_late(began, fields)
         if declined is not None:
             return declined
 
         self._match_controls()
-        outcome = await self.refresh(**page_kwargs)
+        outcome = await self.refresh(**fields)
+        self._note_page_fields(fields, outcome)
         self._rewind_page(previous_page)
         return outcome
 
@@ -1021,8 +1547,10 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
 
     Pages can be:
     - A list of V2 items (Container, TextDisplay, etc.)
-    - A callable (sync or async) that returns a list of V2 items
-    - A ``str`` wrapped in a Container + TextDisplay automatically
+    - A synchronous callable taking no arguments that returns a list of V2
+      items, called each time the page is drawn (async data loads through
+      ``from_cursor()`` or ``on_load()``)
+    - A ``str``, drawn as a ``card()`` in the theme's accent
 
     Customization + override hook mirror ``PaginatedView``.
 
@@ -1031,7 +1559,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
             are wrapped in a single ``Container`` so the paginator renders
             as one cohesive card. When ``False`` (default), page content
             and the nav row are separate top-level children of the view --
-            the original layout. ``_build_extra_items`` items remain
+            the original layout. ``build_extra_items`` items remain
             outside the wrapping Container in either mode. A page that
             mixes a Container with other top-level items cannot be
             wrapped (Discord forbids Container nesting); such pages keep
@@ -1045,20 +1573,13 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
     nav_inside_container: ClassVar[bool] = False
     nav_divider: ClassVar[bool] = False
 
-    def __init__(
-        self,
-        *args,
-        pages=None,
-        _per_page=None,
-        _formatter=None,
-        _fetch_fn=None,
-        _cursor_total=None,
-        _cache_size=10,
-        **kwargs,
-    ):
+    def __init__(self, *args, pages=None, **kwargs):
+        _per_page, _formatter, _fetch_fn, _cursor_total, _cache_size = _paging_source(kwargs)
+        pages = _page_list(type(self).__name__, pages)
+        self._check_pages(pages)
         super().__init__(*args, **kwargs)
 
-        self.pages = pages if pages is not None else []
+        self.pages = pages
         self.current_page = 0
         self._per_page: Optional[int] = _per_page
         self._formatter: Optional[Callable] = _formatter
@@ -1071,29 +1592,48 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         self._extra_items: List = []
         self._nav_row: Optional[ActionRow] = None
 
-        # Nav row first, since the composition reads it; the same seam renders
-        # every page turn, so the first render matches them.
+        # Nav row first, since the composition and the page check read it; the
+        # same seam renders every page turn, so the first render matches them.
         self._build_nav_buttons()
+        self._check_pages_fit(self.pages)
         self._compose_pagination_tree()
 
         # Snapshot extras: anything added by the subclass in
-        # _build_extra_items() is preserved through page turns.
+        # build_extra_items() is preserved through page turns.
         pre_extra = list(self.children)
-        self._build_extra_items()
+        self._run_extras_hook(self._page_named(), _LESS_PER_PAGE)
         if self.auto_exit_button:
             self._add_auto_exit_button("paginated_exit")
-        self._extra_items = [c for c in self.children if c not in pre_extra]
+        self._extra_items = _added(self.children, pre_extra)
         self._tree_built_for = self._tree_inputs()
+        if self._extra_items:
+            self._check_pages_fit(self.pages)
 
-    def _build_extra_items(self):
+    def build_extra_items(self):
         """Hook for subclasses to add components below the navigation row.
 
         Called ONCE during init. Items added here are snapshotted by the
         framework and preserved through every page turn; the nav row is
         mutated in place. Override to add select menus, buttons, or other
-        components that should live alongside the paginated content.
+        components that should live alongside the paginated content. A
+        click on a ``Collapsible`` or ``PaginatedRegion`` drawn here runs
+        this hook again, so the click shows.
         """
         pass
+
+    _build_extra_items = renamed_from("build_extra_items")
+
+    def _check_pages(self, pages) -> None:
+        """Refuse a page callable the render could not call, naming its place in ``pages``.
+
+        What a callable returns is checked when its page is drawn. Every other
+        page is read once, by ``_check_pages_fit()``, which refuses a page of
+        the wrong type as it sizes it.
+        """
+        owner = type(self).__name__
+        for index, page in enumerate(pages):
+            if callable(page) and not isinstance(page, discord.ui.Item):
+                _check_page_callable(owner, index, page)
 
     def _resolve_page(self, page):
         """Resolve a page entry to a list of V2 items.
@@ -1101,20 +1641,16 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         A ``None`` entry is a cursor-mode placeholder for a not-yet-loaded
         page; it renders as a transient "Loading..." card that is replaced
         by real content once ``_ensure_page_loaded`` completes. Sync init
-        can therefore run before any fetch has happened.
+        can therefore run before any fetch has happened. Pages assigned after
+        construction (in ``on_load()``) meet the constructor's checks here.
         """
         if page is None:
-            return [Container(TextDisplay("Loading..."))]
-        if isinstance(page, str):
-            return [Container(TextDisplay(page))]
-        if isinstance(page, list):
-            return page
-        if callable(page):
-            result = page()
-            if isinstance(result, list):
-                return result
-            return [result]
-        return [page]
+            return [card("Loading...")]
+        owner, index = type(self).__name__, self.current_page
+        if callable(page) and not isinstance(page, discord.ui.Item):
+            _check_page_callable(owner, index, page)
+            return _page_items(owner, index, page(), built=True)
+        return _page_items(owner, index, page)
 
     def _compose_pagination_tree(self):
         """Add page content + nav row to the view in the configured layout.
@@ -1133,12 +1669,15 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         Mixed pages that a Container cannot legally hold fall back to the
         sibling layout; see :meth:`_build_nav_wrapper`.
 
-        Extras from ``_build_extra_items`` stay outside the wrapping
+        Extras from ``build_extra_items`` stay outside the wrapping
         Container; the caller adds them after this method returns.
         """
+        from ...theming.context import theme_context
+
         self._page_content_items = []
         if not self.pages:
-            placeholder = Container(TextDisplay("No pages."))
+            with theme_context(self._render_theme(), view=self):
+                placeholder = card(_NO_PAGES)
             self.add_item(placeholder)
             self._page_content_items.append(placeholder)
             return
@@ -1150,9 +1689,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
 
         # Callable page formatters run inside the view's theme context
         # so card() calls in user formatters inherit the view's accent.
-        from ...theming.context import theme_context
-
-        with theme_context(self.get_theme()):
+        with theme_context(self._render_theme(), view=self):
             items = self._resolve_page(self.pages[self.current_page])
         show_nav = len(self.pages) > 1
 
@@ -1175,9 +1712,9 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
     def _build_nav_wrapper(self, items) -> Optional[Container]:
         """Build the ``nav_inside_container`` wrapper, or decline with ``None``.
 
-        Two page shapes wrap cleanly. A single-``Container`` page gets a
+        Two page shapes wrap cleanly. A page of one plain ``Container`` gets a
         fresh wrapper that copies the source Container's metadata (accent,
-        spoiler) and adopts its children alongside the nav row: Discord
+        spoiler, ``id``) and adopts its children alongside the nav row: Discord
         rejects Container-in-Container (type 17 inside type 17) with HTTP
         400 "Invalid Form Body", and the source Container in ``self.pages``
         is never mutated -- page turns rebuild the wrapper from scratch each
@@ -1190,43 +1727,108 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         rankings card plus ``build_header``/``build_footer`` frames or a
         standalone summary card) cannot be wrapped: nesting the Container
         is forbidden, and adopting its children would merge deliberately
-        separate cards into one. Returns ``None`` so the caller falls back
-        to the sibling layout with the page content intact.
+        separate cards into one. Neither can a ``Container`` subclass, whose
+        ``interaction_check`` over its children the wrapper would not carry.
+        Nor a page card marked as a spoiler, which would hide the page
+        buttons until the page is revealed. Nor a page that fits Discord's
+        40 components only in the sibling layout, since the new card is one
+        more. Returns ``None`` so the caller falls back to the sibling layout
+        with the page content intact.
         """
-        # nav_divider (opt-in) inserts a divider between the card content and
-        # the in-card nav row. A fresh node each call keeps the divider
-        # single-owned across renders of the same source page, honoring the
-        # rebuild-from-scratch contract.
-        nav_prefix: list = []
-        if self.nav_divider:
-            from ...components.patterns.v2 import divider
-
-            nav_prefix = [divider()]
-
-        if len(items) == 1 and isinstance(items[0], Container):
-            source = items[0]
-            wrapper = Container(
-                *list(source.children),
-                *nav_prefix,
-                self._nav_row,
-                accent_color=source.accent_color,
-                spoiler=source.spoiler,
-            )
-            # A theme-managed source keeps its marker on the wrapper, so
-            # the render-time accent resolution reaches wrapped pages the
-            # same as sibling-layout pages.
-            if getattr(source, "_cascadeui_theme_accent", False):
-                wrapper._cascadeui_theme_accent = True
-            return wrapper
-        if not any(isinstance(item, Container) for item in items):
-            return Container(*items, *nav_prefix, self._nav_row)
+        layouts = self._page_layouts(items, len(self.pages))
+        plan = layouts[0][1]
+        if plan is not None:
+            sizes = [size for size, _ in layouts]
+            if _fits_first(sizes, _room_beside(self, self._extra_items)) != 1:
+                return _built_join(plan)
         if not getattr(self, "_nav_wrap_declined", False):
             self._nav_wrap_declined = True
             logger.debug(
-                f"nav_inside_container declined for {type(self).__name__}: the page mixes "
-                f"a Container with other top-level items; rendering the sibling layout."
+                f"nav_inside_container declined for {type(self).__name__}: the page is a "
+                f"spoiler card, a Container subclass, a Container beside other top-level "
+                f"items, or fits the message only beside its buttons; rendering the sibling "
+                f"layout."
             )
         return None
+
+    def _page_layouts(self, items, total: int) -> list:
+        """Each way a page of ``items`` can be drawn among ``total`` pages, as ``(size, plan)``.
+
+        In the order the render tries them: under ``nav_inside_container``
+        the page joined into one card with its buttons (``plan`` is the join,
+        see ``_join_plan``), then the page beside its buttons (``plan`` is
+        ``None``). Sizes count the buttons ``total`` pages get, so a page list
+        can be sized before the buttons are built for it. The join builds
+        nothing, so counting a page never adopts its items.
+        """
+        shown = total > 1
+        buttons = self._nav_size(total) if shown else 0
+        layouts = []
+        if self.nav_inside_container and shown:
+            # A fresh divider each call keeps it single-owned across renders.
+            tail = ((divider(),) if self.nav_divider else ()) + (self._nav_row,)
+            plan = _join_plan(None, items, tail)
+            if plan is not None:
+                joined = _components_in(plan[1]) - count_components(self._nav_row)
+                layouts.append((1 + joined + buttons, plan))
+        layouts.append((_components_in(items) + buttons, None))
+        return layouts
+
+    def _nav_size(self, total: int) -> int:
+        """What the page buttons ``_build_nav_buttons`` draws for ``total`` pages take."""
+        return 1 + self._page_button_count(total)
+
+    def _capacity_fixes(self, item) -> list:
+        return [*super()._capacity_fixes(item), _LESS_PER_PAGE]
+
+    def _page_named(self) -> str:
+        """The page on screen, as a refusal names it."""
+        if len(self.pages) > 1:
+            return f"page {self.current_page + 1} and its buttons"
+        return "the page"
+
+    def _check_pages_fit(self, pages, *, extras=None, setting: Optional[str] = None) -> None:
+        """Refuse a page that cannot be drawn beside its buttons and the extras.
+
+        Checked when the pages are given (construction, ``refresh_data()``)
+        and when a setting that sizes them changes (``setting`` names the
+        call, ``extras`` the items the render would lay beside them), so a
+        page past Discord's 40 components fails at the call that made it
+        rather than at the click that turns to it. Pages drawn later (a page
+        callable, a page a cursor fetches) are checked when drawn.
+        """
+        owner = type(self).__name__
+        extra_items = self._extra_items if extras is None else extras
+        beside = _room_beside(self, extra_items)
+        for index, page in enumerate(pages):
+            if page is None or (callable(page) and not isinstance(page, discord.ui.Item)):
+                continue
+            items = _page_items(owner, index, page)
+            sizes = [size for size, _ in self._page_layouts(items, len(pages))]
+            if _fits_first(sizes, beside) >= 0:
+                continue
+            size, extras = min(sizes), beside[0]
+            if setting is not None:
+                also = f", and the items beside it take {extras} more" if extras else ""
+                raise ValueError(
+                    f"set_class_attribute({setting}) on {owner} leaves no room for page "
+                    f"{index + 1}: the page and its buttons would take {size} of Discord's "
+                    f"{MAX_MESSAGE_COMPONENTS} components{also}.\n  Fix: {_LESS_PER_PAGE}, or "
+                    f"leave the setting as it is."
+                )
+            if extras:
+                raise ValueError(
+                    f"{owner} cannot draw page {index + 1} beside the items from "
+                    f"{_extras_source(extra_items)}: the page and its buttons "
+                    f"take {size} of Discord's {MAX_MESSAGE_COMPONENTS} components, and those "
+                    f"items take {extras} more.\n  Fix: move items out of build_extra_items(), or "
+                    f"{_LESS_PER_PAGE}."
+                )
+            raise ValueError(
+                f"{owner} cannot draw page {index + 1}: the page and its buttons take "
+                f"{size} components, past Discord's {MAX_MESSAGE_COMPONENTS}.\n"
+                f"  Fix: {_LESS_PER_PAGE}."
+            )
 
     def _build_nav_buttons(self):
         """Build nav buttons into a fresh ``self._nav_row`` ActionRow.
@@ -1244,7 +1846,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         page turns by ``_update_page``.
         """
         total = len(self.pages)
-        show_jump = total >= self.jump_threshold
+        show_jump = self._shows_jump(total)
         self._show_jump = show_jump
 
         self._first_btn: Optional[StatefulButton] = None
@@ -1253,7 +1855,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
 
         if show_jump:
             self._first_btn = StatefulButton(
-                label=self.first_button_label or "\u23ee",
+                label=_arrow_label(self.first_button_label, self.first_button_emoji, "\u23ee"),
                 emoji=self.first_button_emoji,
                 style=self.first_button_style,
                 custom_id="paginated_first",
@@ -1263,12 +1865,13 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
             buttons.append(self._first_btn)
 
         self._prev_btn = StatefulButton(
-            label=self.prev_button_label or "\u25c0",
+            label=_arrow_label(self.prev_button_label, self.prev_button_emoji, "\u25c0"),
             emoji=self.prev_button_emoji,
             style=self.prev_button_style,
             custom_id="paginated_prev",
             disabled=True,
             callback=self._make_step_callback(-1),
+            allow_double_click=True,
         )
         buttons.append(self._prev_btn)
 
@@ -1290,18 +1893,19 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         buttons.append(self._indicator_btn)
 
         self._next_btn = StatefulButton(
-            label=self.next_button_label or "\u25b6",
+            label=_arrow_label(self.next_button_label, self.next_button_emoji, "\u25b6"),
             emoji=self.next_button_emoji,
             style=self.next_button_style,
             custom_id="paginated_next",
             disabled=total <= 1,
             callback=self._make_step_callback(1),
+            allow_double_click=True,
         )
         buttons.append(self._next_btn)
 
         if show_jump:
             self._last_btn = StatefulButton(
-                label=self.last_button_label or "\u23ed",
+                label=_arrow_label(self.last_button_label, self.last_button_emoji, "\u23ed"),
                 emoji=self.last_button_emoji,
                 style=self.last_button_style,
                 custom_id="paginated_last",
@@ -1332,6 +1936,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         if self.pages:
             self._recompose_page_tree()
 
+    @_library_load
     async def on_load(self) -> None:
         """Fetch the current page, then rebuild the tree around it.
 
@@ -1346,9 +1951,22 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         needs_recompose = (
             self._is_cursor_mode and self.pages and self.pages[self.current_page] is None
         )
+        # Taken before the first await, so a click asking while this load runs
+        # leaves its request for the next one.
+        asked = self.__dict__.pop("_cascadeui_recompose_wanted", False)
         await super().on_load()
-        if needs_recompose or self._tree_inputs() != self._tree_built_for:
+        if needs_recompose or asked or self._tree_inputs() != self._tree_built_for:
             self._recompose_page_tree()
+
+    async def _reload_for_composite(self) -> Optional[RenderOutcome]:
+        """Reload for a region or collapsible, composing the page again.
+
+        One drawn by a page callable or ``build_extra_items()`` is drawn when
+        the page is composed, which a load skips while nothing the tree is
+        built from has changed.
+        """
+        self.__dict__["_cascadeui_recompose_wanted"] = True
+        return await super()._reload_for_composite()
 
     def _tree_inputs(self) -> tuple:
         """What the tree is composed from besides the page itself."""
@@ -1358,6 +1976,18 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
             self.nav_divider,
             self.auto_exit_button,
         )
+
+    def _check_setting(self, name: str, value) -> None:
+        super()._check_setting(name, value)
+        if name in _PAGE_ROOM_SETTINGS:
+            self._check_pages_for_setting(name, value)
+
+    def _check_pages_for_setting(self, name: str, value) -> None:
+        """Size the given pages with ``name`` read as ``value``, beside the extras the render would lay out."""
+        with self._trying_setting(name, value):
+            extras = list(self._extra_items)
+            self._match_auto_exit("paginated_exit", extras=extras)
+            self._check_pages_fit(self.pages, extras=extras, setting=f"{name!r}, {value!r}")
 
     def _recompose_page_tree(self, *, rebuild_nav: bool = False) -> None:
         """Clear the tree and re-add page content, extras, and the back button.
@@ -1372,21 +2002,21 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         ``push()`` injected one and is a no-op otherwise. A nav set gone
         stale (see ``_nav_inputs``) is rebuilt without being asked.
         """
-        self.clear_items()
-        if rebuild_nav or self._nav_is_stale():
-            self._build_nav_buttons()
-        self._compose_pagination_tree()
-        self._match_auto_exit("paginated_exit", extras=self._extra_items)
-        for extra in self._extra_items:
-            self.add_item(extra)
-        self._restore_navigation_artifacts()
+        with self._tree_kept_on_raise():
+            self.clear_items()
+            if rebuild_nav or self._nav_is_stale():
+                self._build_nav_buttons()
+            self._compose_pagination_tree()
+            self._match_auto_exit("paginated_exit", extras=self._extra_items)
+            self._add_extra_items(self._page_named(), _LESS_PER_PAGE)
+            self._restore_navigation_artifacts()
         self._tree_built_for = self._tree_inputs()
 
     async def _render_page(self, *, previous_page: Optional[int] = None) -> Optional[RenderOutcome]:
         """Mutate nav in place, rebuild page content, preserve extra items.
 
         Removes only the current page-content children and re-adds new
-        ones; the nav row and any ``_build_extra_items``-registered items
+        ones; the nav row and any ``build_extra_items``-registered items
         keep their identity across page turns.
 
         ``previous_page`` is the cursor value the caller moved away from, so
@@ -1419,3 +2049,8 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         # refresh would ship the page the cursor no longer names.
         self._sync_nav_state()
         self._recompose_page_tree()
+
+    async def _render_empty(self) -> Optional[RenderOutcome]:
+        """Show the "No pages." card in place of the page the message had."""
+        self._recompose_page_tree()
+        return await self.refresh()

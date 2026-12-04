@@ -1,9 +1,12 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/banner.png?v=2" alt="CascadeUI - A Redux-Inspired Framework for Discord.py" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/banner-outline-dark.png">
+    <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/banner-outline-light.png" alt="CascadeUI - A Redux-Inspired Framework for discord.py" width="100%">
+  </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/HollowTheSilver/CascadeUI/stargazers"><img src="https://img.shields.io/github/stars/HollowTheSilver/CascadeUI?style=flat&logo=github&label=stars" alt="Stars"></a>
+  <a href="https://github.com/HollowTheSilver/CascadeUI/stargazers"><img src="https://img.shields.io/github/stars/HollowTheSilver/CascadeUI?logo=github&label=stars" alt="Stars"></a>
   <a href="https://github.com/sponsors/HollowTheSilver"><img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor"></a>
   <a href="https://pypi.org/project/pycascadeui/"><img src="https://img.shields.io/pypi/dm/pycascadeui?logo=pypi&logoColor=white&label=downloads" alt="Downloads"></a>
   <a href="https://pypi.org/project/pycascadeui/"><img src="https://img.shields.io/pypi/v/pycascadeui?logo=pypi&logoColor=white" alt="PyPI"></a>
@@ -17,58 +20,479 @@
 
 <p align="center">
   <strong>Build predictable, state-driven interfaces with <a href="https://github.com/Rapptz/discord.py">discord.py</a>.</strong><br>
-  A flexible, Redux-inspired UI framework that introduces centralized state, access control, lifecycle control, and predictable data flow to Discord applications.<br>
+  A Redux-inspired UI framework that introduces centralized state, access control, lifecycle control, and predictable data flow to Discord applications.<br>
 </p>
-
-<div align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-devtools.gif?v=2" alt="CascadeUI Hero Demo" width="600">
-</div>
 
 <p align="center">
-  <a href="https://hollowthesilver.github.io/CascadeUI/"><strong>Read the Docs</strong></a>
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/hero.svg" alt="One interface card, close up. A click on its button sends one change down into the store, and the view pulls back to twelve interfaces of different kinds under the store, in tiers that widen as they fall. The change flows down tier by tier: each interface whose data it changes lights up and redraws (a bar grows, two leaderboard rows swap, a grid cell fills, a switch turns on), the clicked interface redraws too, and the three whose data it does not change stay quiet." width="700">
 </p>
+
+<p align="center">
+  <a href="https://hollowthesilver.github.io/CascadeUI/"><strong>Documentation</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#quick-start">Quick Start</a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://hollowthesilver.github.io/CascadeUI/examples/">Example Cogs</a>
+</p>
+
+---
+
+## Built with CascadeUI
+
+<div align="center">
+<table>
+<tr>
+<td valign="top" align="center">
+<a href="https://www.youtube.com/watch?v=sQwwZUjYRf0"><img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/berrypacks.jpg" alt="Watch the BerryPacks trailer on YouTube" width="400"></a><br>
+<b><a href="https://www.youtube.com/watch?v=sQwwZUjYRf0">BerryPacks</a></b><br>
+<sub>A Celeste card-collecting game for Discord from Celeste Modding Central.</sub><br>
+<sub><a href="https://www.youtube.com/watch?v=sQwwZUjYRf0">Trailer</a> · <a href="https://discord.gg/uSU4Xx4C76">Discord</a></sub>
+</td>
+</tr>
+</table>
+</div>
 
 ---
 
 ## Why CascadeUI
 
-> Interactive Discord UIs become difficult to manage as they grow. State accumulates across `View` subclass attributes, components stop responding after bot restarts, multi-step forms lose data between pages, and sharing data between views requires manual `message.edit()` plumbing in every callback.
+discord.py provides views, buttons, and message edits. CascadeUI adds the structure around them that a bot would otherwise build by hand.
 
-CascadeUI introduces structure built on a Redux-inspired core:
-
-- **Centralized state** instead of scattered view attributes, so every view reads from a single source of truth and stays in sync automatically.
-- **Predictable updates** through dispatched actions, with one way to change state and one way to read it. No callback spaghetti.
-- **Clear separation** between logic and presentation. Reducers handle data, views render it, and neither knows about the other.
-- **Reusable UI patterns** instead of one-off implementations. Menus, pagination, forms, wizards, tabs, and persistent panels are first-class library primitives.
-- **Built-in interaction control** for ownership, instance limits, and navigation. Restrict who can click what, cap how many concurrent instances a user or guild can hold, and push, pop, or replace views without tracking message history by hand.
-- **Persistence, undo/redo, and lifecycle handling** without the boilerplate. Components survive bot restarts, state history is one method call away, and session cleanup happens automatically.
-
-The pattern scales from simple panels to full application-style interfaces.
+| | discord.py on its own | With CascadeUI |
+|---|---|---|
+| **Shared state** | Each view keeps its own attributes, and other messages are edited by hand | One store, and every view that listens redraws, in any server |
+| **Restarts** | Each persistent view class is added back in `setup_hook`, its state rebuilt by hand | Persistent interfaces come back on their own messages |
+| **Who can click** | Anyone, unless the view writes `interaction_check` | Only the person who opened it, unless `allowed_users` lets others in (a persistent interface answers anyone) |
+| **Copies** | Nothing stops a second copy | `instance_limit` replaces the old one or refuses the new one |
+| **The 3-second deadline** | A slow callback calls `defer()` first, or the click fails | Clicks are acknowledged automatically |
+| **Double clicks** | Each click runs the callback | A quick second click is dropped |
+| **Ephemeral replies** | Buttons stop answering after 15 minutes | A Continue button carries the interface on |
+| **Screens** | The bot swaps views and tracks the way back | `push()` opens a screen, and Back returns |
+| **Undo** | Not available | `enable_undo = True` |
+| **Common interfaces** | Built from scratch | Menus, forms, wizards, tabs, pages, and leaderboards |
 
 ---
 
-## Architecture
+## Quick Start
 
-CascadeUI follows a unidirectional data flow model:
-
-```
-User interaction -> dispatch(action)
-  -> middleware
-  -> reducer (state update)
-  -> subscribers notified
-  -> views re-render
+```bash
+pip install pycascadeui
 ```
 
-All state lives in a single store. Actions describe what happened. Reducers define how state changes. Views subscribe to relevant state and update automatically.
+Python 3.10+ and discord.py 2.7+. For a database backend, install `"pycascadeui[sqlite]"` or `"pycascadeui[postgres]"`.
+
+A counter that redraws on every click. Only the person who opened it can click, opening a second one in the same server closes their first, and it freezes after three minutes without a click.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/learn/first-panel/counter.svg" alt="A counter panel whose count goes up from 0 to 3 as its +1 button is clicked" width="246">
+</p>
+
+```python
+import discord
+
+from cascadeui import StatefulButton, StatefulLayoutView, card
+
+
+class CounterView(StatefulLayoutView):
+    instance_limit = 1
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.count = 0
+        self.build_ui()
+
+    def build_ui(self):
+        self.clear_items()
+        self.add_item(card(f"Count: **{self.count}**"))
+        self.add_item(
+            discord.ui.ActionRow(
+                StatefulButton(
+                    label="+1",
+                    style=discord.ButtonStyle.primary,
+                    callback=self.increment,
+                    allow_double_click=True,  # every click counts, even a quick second one
+                )
+            )
+        )
+
+    async def increment(self, interaction: discord.Interaction):
+        self.count += 1
+        self.build_ui()
+        await self.refresh()
+
+
+@bot.tree.command(description="Open a counter")  # bot is your commands.Bot
+async def counter(interaction: discord.Interaction):
+    await CounterView(interaction=interaction).send()
+```
 
 <details>
-<summary><b>Coming from Redux or React?</b></summary>
+<summary>The same counter with discord.py on its own</summary>
+
+```python
+import discord
+
+open_counters = {}  # (user id, server id) -> the counter open there
+
+
+class CounterView(discord.ui.LayoutView):
+    def __init__(self, owner_id: int, key: tuple):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.key = key
+        self.message = None
+        self.count = 0
+        self.build_ui()
+
+    def build_ui(self):
+        self.clear_items()
+        self.add_item(discord.ui.Container(discord.ui.TextDisplay(f"Count: **{self.count}**")))
+        button = discord.ui.Button(label="+1", style=discord.ButtonStyle.primary)
+        button.callback = self.increment
+        self.add_item(discord.ui.ActionRow(button))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:  # refuses everyone but the owner
+            await interaction.response.send_message("You cannot interact with this.", ephemeral=True)
+            return False
+        return True
+
+    async def increment(self, interaction: discord.Interaction):
+        self.count += 1
+        self.build_ui()
+        await interaction.response.edit_message(view=self)  # has to reach Discord within 3 seconds
+
+    async def on_timeout(self):  # without this, the button stays enabled and a click on it fails
+        if open_counters.get(self.key) is self:
+            del open_counters[self.key]
+        for item in self.walk_children():
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        await self.message.edit(view=self)
+
+
+@bot.tree.command(description="Open a counter")  # bot is your commands.Bot
+async def counter(interaction: discord.Interaction):
+    key = (interaction.user.id, interaction.guild_id)
+    old = open_counters.pop(key, None)  # one counter per person in each server
+    if old is not None:
+        old.stop()
+        await old.message.delete()
+    view = CounterView(interaction.user.id, key)
+    await interaction.response.send_message(view=view)
+    view.message = await interaction.original_response()
+    open_counters[key] = view
+```
+
+[Coming from discord.py](https://hollowthesilver.github.io/CascadeUI/learn/from-discord-py/) walks through what replaces each part.
+
+</details>
+
+[Your First Panel](https://hollowthesilver.github.io/CascadeUI/learn/first-panel/) builds it step by step, with the whole bot file.
+
+---
+
+## Highlights
+
+### Centralized State
+
+Keep state for each person, each server, or everyone. Every interface that shows it redraws on its own, wherever it was posted.
+
+```python
+class CounterView(StatefulLayoutView):
+    state_scope = "user"  # one count for each person, in every server
+    subscribed_actions = {"SCOPED_UPDATE"}
+
+    def build_ui(self):
+        count = self.scoped_state.get("count", 0)
+        ...  # the card and the +1 button, as in the Quick Start
+
+    async def increment(self, interaction):
+        await self.dispatch_scoped(lambda current: {"count": current.get("count", 0) + 1})
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/learn/shared-state/badge.svg" alt="Kael&#x27;s counter in one server and Kael&#x27;s score badge in another both show 2, and Mira&#x27;s badge shows 5. Kael clicks +1: Kael&#x27;s counter and badge redraw to show 3, and Mira&#x27;s badge, whose count did not change, is left alone.">
+</p>
+
+### Scalability
+
+An interface that leaves an action out of `subscribed_actions` costs the event loop a microsecond or a few, and one whose `state_selector()` returns what it did last time costs a few more, so thousands of interfaces share one store and only the ones a change reaches redraw. A bot split into processes by shard restores only the interfaces on its own shards, and on PostgreSQL every saved write reaches the other processes, which read it into their own stores.
+
+```python
+import os
+
+from discord.ext import commands
+
+from cascadeui import (
+    PersistenceMiddleware,
+    PostgresBackend,
+    StatefulLayoutView,
+    read_slot,
+    setup_middleware,
+)
+
+
+class ScoreBadge(StatefulLayoutView):
+    subscribed_actions = {"SCORE_CHANGED"}  # every other action passes this interface by
+
+    def state_selector(self, state):
+        return read_slot(state, "scores", self.user_id)  # redraws only when this person's score changes
+
+
+class MyBot(commands.AutoShardedBot):
+    async def setup_hook(self):
+        backend = PostgresBackend(os.environ["DATABASE_URL"])  # one database for every process
+        await setup_middleware(PersistenceMiddleware(backend=backend, bot=self))
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/scale.svg" alt="A steady stream of events flows into a bot's process from the left. A first gate lets through only the events an interface listens for, and the rest fall away; a second lets through only the changes that alter what an interface shows. Changes that arrive together share one redraw of an interface on the right, and their saves wait in a queue and go to the database in one batch. The view pulls back to a second process sharing that database, and a batch it saves reaches the first process." width="700">
+</p>
+
+### Persistent Interfaces
+
+discord.py answers clicks after a restart only for views the bot registers again itself, with their state rebuilt by hand. CascadeUI records each persistent interface it posts and restores it on its own message, built with the arguments it was posted with. Turning persistence on is one line in `setup_hook`.
+
+```python
+import discord
+from discord.ext import commands
+
+from cascadeui import (
+    PersistenceMiddleware,
+    PersistentLayoutView,
+    SQLiteBackend,
+    StatefulButton,
+    card,
+    setup_middleware,
+)
+
+
+class MyBot(commands.Bot):
+    async def setup_hook(self):
+        await setup_middleware(PersistenceMiddleware(backend=SQLiteBackend("cascadeui.db"), bot=self))
+
+
+class TicketDesk(PersistentLayoutView):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        button = StatefulButton(label="Open Ticket", custom_id="desk:open", callback=self.open_ticket)
+        self.add_item(card("## Support", "Click the button to open a ticket.", discord.ui.ActionRow(button)))
+
+    async def open_ticket(self, interaction):
+        await self.respond(interaction, "Ticket opened.", ephemeral=True)
+
+
+await TicketDesk(context=ctx, persistence_key=f"desk:{ctx.guild.id}").send()  # in a command
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/guide/persistence/panels/restart.svg" alt="Kael posts the support desk, and its row is written to the database. Mira clicks Open Ticket, and the panel answers. The bot restarts while the message stays in the channel: the panel is put back on the same message, and Ren&#x27;s click is answered again.">
+</p>
+
+### Access Control
+
+By default an interface answers only the person who opened it (a persistent one answers anyone), and `allowed_users` lets others in. Anyone else gets a private reply, and the callback never runs. `instance_limit` caps how many copies can be open at once.
+
+```python
+class MatchView(StatefulLayoutView):
+    instance_limit = 1  # one open match for each person in each server
+    unauthorized_message = "This match is between two other players."
+
+    def __init__(self, *, opponent, **kwargs):
+        super().__init__(**kwargs)
+        self.allowed_users = {self.user_id, opponent}
+        forfeit = StatefulButton(label="Forfeit", callback=self.forfeit)
+        self.add_item(card(f"<@{self.user_id}> challenged {opponent.mention}."))
+        self.add_item(discord.ui.ActionRow(forfeit))
+
+    async def forfeit(self, interaction):
+        await self.respond(interaction, f"{interaction.user.mention} forfeits.", ephemeral=False)
+        await self.exit()
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/access.svg" alt="Kael's challenge to Mira. Ren clicks Forfeit and gets a reply only Ren sees, and the panel does not change. Mira clicks Forfeit, and the panel closes with its button disabled." width="387">
+</p>
+
+### Navigation
+
+`push()` opens a screen on the same message, and Back rebuilds the one before.
+
+```python
+class HubView(StatefulLayoutView):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        settings = StatefulButton(label="Settings", callback=self.open_settings)
+        self.add_item(card("## Hub"))
+        self.add_item(discord.ui.ActionRow(settings))
+
+    async def open_settings(self, interaction):
+        await self.push(SettingsView, interaction)
+
+
+class SettingsView(StatefulLayoutView):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.add_item(card("## Settings"))
+        self.add_item(self.make_nav_row())  # Back and Exit
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/navigation.svg" alt="Kael clicks Settings, and the same message shows the Settings screen. Back edits the message back to the hub." width="274">
+</p>
+
+### Long-Lived Ephemeral Interfaces
+
+Discord lets a bot edit an ephemeral reply for 15 minutes after the last click that updated it. An ephemeral interface with no timeout offers a Continue button before then, and one click brings the same interface back, on the same message, with 15 more minutes.
+
+```python
+class SettingsView(StatefulLayoutView):
+    timeout = None  # a Continue button carries it past 15 minutes
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.add_item(card("## Settings", "Only you can see this panel."))
+
+
+await SettingsView(interaction=interaction).send(ephemeral=True)
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/guide/views/ephemeral/continue.svg" alt="A Settings panel only Kael sees. At 13.5 minutes without a click, a Continue Session button replaces it. Kael clicks it: the same panel comes back on the same message, with 15 more minutes from the click.">
+</p>
+
+### Undo and Redo
+
+With undo on, every change a view's actions make becomes a step. A step holds only the keys it changed, so an undo leaves everything else as it stands.
+
+```python
+class NotificationsPanel(StatefulLayoutView):
+    enable_undo = True  # with UndoMiddleware installed in setup_hook
+
+    def build_ui(self):
+        ...  # the toggles, and Undo and Redo buttons that call the two methods below
+
+    async def undo_last(self, interaction):
+        await self.undo()
+
+    async def redo_last(self, interaction):
+        await self.redo()
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/undo.svg" alt="Kael's notifications panel beside its undo and redo history. Kael turns Direct messages on and Mentions off, two steps on the Undo side. Undo puts Mentions back On and moves its step to Redo, a second Undo puts Direct messages back Off, and Redo turns Direct messages On again." width="672">
+</p>
+
+### Components V2 and Embeds
+
+`StatefulLayoutView` builds the whole message from components, with text and controls together in cards. `StatefulView` sends embeds with rows of buttons under them. Both read the same store, so one poll written both ways stays in step.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/guide/views/index/kinds.svg" alt="The same lunch poll twice in one channel: on the left a card with a Vote button beside each dish, on the right an embed listing the dishes with Pizza, Tacos, and Sushi buttons under it. Kael votes Tacos on the card and both panels show Tacos 1. Mira votes Pizza under the embed and both panels show Pizza 1.">
+</p>
+
+### Developer Tools
+
+An inspector and an owner-only `/cascadeui` command group show open views, sessions, the action history, and render timings without leaving Discord.
+
+```python
+await bot.add_cog(DevToolsCog(bot))
+```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/inspector.svg" alt="The /cascadeui inspect panel. Kael clicks through Overview, Views, Sessions, History, and Config, each tab drawn in one edit." width="560">
+</p>
+
+---
+
+## Patterns
+
+Prebuilt views for the interfaces most bots need. Subclass one and fill in the parts that change. Composites and grids are components you add to any view.
+
+<table>
+<tr>
+<td width="50%" valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/menu/">Menu</a></b><br>
+<sub>Each category opens on the same message, and Back returns to the menu.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/menu.svg" alt="A Settings menu of Appearance and Notifications buttons. Kael opens Appearance on the same message, goes Back to the menu, then opens Notifications." width="400">
+</td>
+<td width="50%" valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/tabs/">Tabs</a></b><br>
+<sub>Several tabs on one message, each drawn when it is opened.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/tabs.svg" alt="A profile with Overview, Stats, and Badges tabs, opening on Kael's avatar, level, games, and win rate. Kael clicks Stats, then Badges, and each click redraws the panel with that tab highlighted." width="349">
+</td>
+</tr>
+<tr>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/form/">Form</a></b><br>
+<sub>Buttons, toggles, and modal fields, radio groups and checkboxes included, with validators on any field.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/form.svg" alt="A sign-up form in one card. Kael clicks Edit, and one dialog opens with a text box for Name, a radio group for Role, and checkboxes for Interests. Kael types Ada, picks Coach, ticks Ranked and Events, and submits it, and the card shows the three answers. Kael clicks Submit; the bot replies Welcome, Ada! and the form closes." width="400">
+</td>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/wizard/">Wizard</a></b><br>
+<sub>Steps with an optional check before each Next, and a progress bar.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/wizard.svg" alt="The character creator from the wizard example on its Class step: Clyde, an Elf, with a portrait and a character sheet. Kael picks Wizard, and a Subclass row appears while the sheet reads Elf Wizard. Kael picks Evoker, and the sheet reads Elf Wizard, Evoker. Kael clicks Continue, and the Attributes step opens with the progress bar at 60%." width="400">
+</td>
+</tr>
+<tr>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/paginated/">Paginated</a></b><br>
+<sub>Any list a page at a time, or pages fetched from a database.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/pages.svg" alt="An inventory card, each item with its icon and value, opens at Page 1/3. Kael clicks the next-page arrow twice, and on Page 3/3 the arrow greys out." width="360">
+</td>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/components/composites/">Paginated Region</a></b><br>
+<sub>Page buttons for one card, while the rest of the interface stays as it is.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/region.svg" alt="Three cards with page buttons in the middle one. Kael turns the page twice, and only the middle card changes, to ranks 6 to 10 and then 11 to 15." width="360">
+</td>
+</tr>
+<tr>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/leaderboard/">Leaderboard</a></b><br>
+<sub>Ranked pages built from a list of scores, with avatars when given the bot.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/leaderboard.svg" alt="An Arena Rankings board in one card, five players to a page, each with an avatar, a record, and a win-rate bar. Kael turns the page to ranks 6 to 10." width="363">
+</td>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/components/composites/">Collapsible</a></b><br>
+<sub>A section that opens and closes inside the card.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/disclosure.svg" alt="A Filters card showing Region EU. Kael clicks Edit Region and a row of regions opens inside the card. Picking North America closes it with Region NA." width="400">
+</td>
+</tr>
+<tr>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/components/grids/">Button Grid</a></b><br>
+<sub>A board of buttons, each built from its row and column.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/grid_buttons.svg" alt="A Daily Chest card holding nine buttons marked with a question mark. Kael picks three cells, and each opens in green to show its prize, an emoji and a number, while the rewards line under the board lists what was found. After the third pick the closed cells are disabled." width="400">
+</td>
+<td valign="top" align="center">
+<b><a href="https://hollowthesilver.github.io/CascadeUI/guide/components/grids/">Emoji Grid</a></b><br>
+<sub>An emoji board that rewrites its own text when a cell changes.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/grid_emoji.svg" alt="A five-by-five emoji board with rows A to E and columns 1 to 5. Kael clicks Fire twice, and each shot lands on the board." width="367">
+</td>
+</tr>
+</table>
+
+The [Patterns guide](https://hollowthesilver.github.io/CascadeUI/guide/patterns/) covers each pattern and the hooks it offers, and the [Components guide](https://hollowthesilver.github.io/CascadeUI/guide/components/) covers composites and grids.
+
+---
+
+## Under the Hood
+
+Every change to the store is an action. Middleware sees it first, a reducer turns it into the new state, and each view that listens redraws its own message from that state.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/learn/how-it-thinks/flow.svg" alt="Kael clicks +1 on a counter. The callback dispatches a SCOPED_UPDATE action: LoggingMiddleware logs it, the reducer writes Kael&#x27;s new count, and the store keeps it. Kael&#x27;s counter and Kael&#x27;s score badge in another server both listen for the action, see the count change from 2 to 3, and redraw.">
+</p>
+
+<details>
+<summary><b>Coming From Redux or React?</b></summary>
 
 <br>
 
-CascadeUI ports Redux's mental model onto Discord. Most core primitives have a closest analogue in frameworks you already know:
+CascadeUI brings Redux's design to Discord. Most of its core pieces have a close analogue in Redux or React:
 
-| CascadeUI | Closest Redux / React analogue |
+| CascadeUI | Closest Redux / React Analogue |
 |-----------|-------------------------------|
 | `StateStore` | Redux store |
 | `@cascade_reducer` | Redux reducer |
@@ -79,812 +503,48 @@ CascadeUI ports Redux's mental model onto Discord. Most core primitives have a c
 | Middleware chain | `applyMiddleware` |
 | `PersistenceMiddleware` | `redux-persist` (opt-in per slot) |
 
-The table is the whole mapping; the analogues stop being useful where Discord's platform does not resemble a browser. Middleware is async, state outlives the process because Discord messages do, and the interaction model (a three-second acknowledgement wall, webhook tokens that expire at fifteen minutes, per-channel rate limits) has no React or Redux equivalent. Those are covered on their own terms in [Core Concepts](https://hollowthesilver.github.io/CascadeUI/guide/concepts/) under Data Flow, State Topology, and Discord Interactions, rather than as a comparison.
+The analogues stop where Discord does not resemble a browser. Middleware can await, saved state outlives the process as Discord messages do, and the interaction model has no React or Redux equivalent: a 3-second deadline to acknowledge a click, webhook tokens that expire after 15 minutes, and per-channel rate limits. [How CascadeUI Thinks](https://hollowthesilver.github.io/CascadeUI/learn/how-it-thinks/) covers those on their own terms.
 
 </details>
 
 ---
 
-## When to Use
+## What's Included
 
-> Every discord.py view requires access control, session cleanup, and interaction safety. CascadeUI handles all of that out of the box with class-level declarations - no boilerplate, no manual checks.
-
-Even a single-view panel benefits from `owner_only = True` and `instance_limit = 1`. As your interface grows, the same framework scales to:
-
-- Shared state across multiple views via `StateStore`
-- Real data and message persistence via `PersistenceMiddleware`
-- Cross-view reactivity with `dispatch()` and `subscribed_actions`
-- Multi-step flows and validation via `WizardLayoutView` and `FormLayoutView`
-- Navigation stacks (`push()` / `pop()` / `replace()`), session policies, and `participant_limit`
-- Grid-based game boards with `emoji_grid()` and `button_grid()`
-
----
-
-## Getting Started
-
-```bash
-pip install pycascadeui
-```
-
-Optional dependencies:
-
-```bash
-pip install pycascadeui[sqlite]      # single-process persistence
-pip install pycascadeui[postgres]    # multi-process persistence with LISTEN/NOTIFY
-```
-
-Requirements:
-- Python 3.10+
-- discord.py 2.7+
-
-### Hello World
-
-A minimal CascadeUI view: per-user counter with ownership, instance replacement, and state-driven rebuilds - in about 20 lines.
-
-```python
-import discord
-from discord.ui import ActionRow
-from cascadeui import StatefulButton, StatefulLayoutView, card
-
-class CounterView(StatefulLayoutView):
-    # Class-level policy -- ownership and instance control in three lines.
-    owner_only = True              # Only the opener can click
-    instance_limit = 1             # One live counter per user
-    instance_policy = "replace"    # Second open replaces the first
-
-    # Reactivity -- build_ui() re-runs whenever scoped state changes.
-    subscribed_actions = {"SCOPED_UPDATE"}
-    state_scope = "user"
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()  # First render: send() needs components to ship
-
-    def build_ui(self):
-        self.clear_items()
-        count = self.scoped_state.get("count", 0)
-        self.add_item(card(f"Count: **{count}**"))
-        self.add_item(ActionRow(StatefulButton(
-            label="+1",
-            style=discord.ButtonStyle.primary,
-            callback=self._increment,
-        )))
-
-    async def _increment(self, interaction):
-        count = self.scoped_state.get("count", 0)
-        await self.dispatch_scoped({"count": count + 1})
-
-# In a cog command:
-#   view = CounterView(context=ctx)
-#   await view.send()
-```
-
-See the [Quickstart](https://hollowthesilver.github.io/CascadeUI/guide/quickstart/) for the detailed walkthrough and [examples/v2_hello_world.py](examples/v2_hello_world.py) for the full runnable cog.
+| Area | What It Covers | Guide |
+|---|---|---|
+| State | One store, actions and reducers, `@computed` values, scoped state (per person, per server, or global), batching, middleware, undo and redo | [State](https://hollowthesilver.github.io/CascadeUI/guide/state/) |
+| Views | Both message layouts, redraws from `build_ui()`, navigation, ephemeral views past 15 minutes, child views, timeouts | [Views](https://hollowthesilver.github.io/CascadeUI/guide/views/) |
+| Access and limits | Owner-only clicks by default, `allowed_users`, participant caps, instance limits that replace or refuse | [Who Can Click](https://hollowthesilver.github.io/CascadeUI/guide/views/access/), [How Many Can Exist](https://hollowthesilver.github.io/CascadeUI/guide/views/instances/) |
+| Components | Buttons, selects, modals and their inputs with validators, layout builders, choice and toggle controls, files and media, grids, composites | [Components](https://hollowthesilver.github.io/CascadeUI/guide/components/), [Validation](https://hollowthesilver.github.io/CascadeUI/guide/validation/) |
+| Patterns | Menu, form, wizard, tabs, pages from a list or a database, leaderboard | [Patterns](https://hollowthesilver.github.io/CascadeUI/guide/patterns/) |
+| Persistence | Persistent interfaces, saved state, and backends for SQLite, PostgreSQL, in-memory, or your own | [Persistence](https://hollowthesilver.github.io/CascadeUI/guide/persistence/) |
+| Theming | Themes for cards, separators, and embeds | [Theming](https://hollowthesilver.github.io/CascadeUI/guide/theming/) |
+| Running a bot | The DevTools inspector and `/cascadeui` commands, a profiler, logging, performance notes | [DevTools](https://hollowthesilver.github.io/CascadeUI/guide/devtools/), [Performance](https://hollowthesilver.github.io/CascadeUI/guide/performance/) |
+| Testing | Stand-ins that drive a view, a modal, or the store with no Discord connection | [Testing](https://hollowthesilver.github.io/CascadeUI/api/testing/) |
 
 ---
 
-## Feature Showcase
-
-### Cross-View Reactivity
-
-> Dispatch actions from any view and update all subscribers instantly across the interface.
-
-```python
-# Any view can dispatch a named action.
-await self.dispatch("SETTINGS_UPDATED", {"theme": "light"})
-
-# Any other open view that subscribes wakes up automatically --
-# no manual message.edit(), no cross-view wiring.
-class NotificationPanel(StatefulLayoutView):
-    subscribed_actions = {"SETTINGS_UPDATED"}
-    # build_ui() re-runs whenever SETTINGS_UPDATED fires anywhere.
-```
-
-![Cross-View](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-cross-view-reactivity.gif?v=2)
-
----
-
-### Dynamic Rendering
-
-> Define `build_ui()` once. The library calls it on every relevant state change and ships the edit for you. No `on_state_changed()` override, no manual `refresh()`, no `message.edit()` plumbing.
-
-```python
-SHIP_COLORS = {
-    "Carrier": "\U0001f7e5",
-    "Battleship": "\U0001f7e7",
-    "Cruiser": "\U0001f7e8",
-    "Submarine": "\U0001f7e9",
-    "Destroyer": "\U0001f7ea",
-}
-
-class MyFleetView(StatefulLayoutView):
-    state_scope = "user"
-    subscribed_actions = {"FLEET_REROLLED"}
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()  # First render: send() needs components to ship
-
-    def build_ui(self):
-        self.clear_items()
-        grid = emoji_grid(10, 10, fill="⬛", row_labels="alpha", col_labels="numeric")
-        for ship, cells in self.ship_cells().items():
-            grid[cells] = SHIP_COLORS[ship]
-        legend = " • ".join(f"{color} **{ship}**" for ship, color in SHIP_COLORS.items())
-
-        self.add_item(card(
-            "## \U0001f6a2 My Fleet (Setup)",
-            divider(),
-            grid,
-            divider(),
-            legend,
-            "Generate a new board layout, or close and hit **Ready**.",
-            color=discord.Color.blue(),
-        ))
-        self.add_item(ActionRow(
-            StatefulButton(label="Regenerate", emoji="\U0001f3b2",
-                           style=discord.ButtonStyle.primary, callback=self._reroll),
-            self.make_exit_button(label="Close"),
-        ))
-
-    async def _reroll(self, interaction):
-        await self.dispatch("FLEET_REROLLED", {"cells": random_placement()})
-
-# build_ui() runs automatically on every FLEET_REROLLED dispatch --
-# no manual refresh() or on_state_changed() override needed.
-```
-
-![Dynamic Rendering](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-dynamic-rendering.gif?v=2)
-
----
-
-### Navigation and Flow
-
-> Push, pop, and replace views on a shared navigation stack. `MenuLayoutView` handles the wiring for category-based hubs -- declare your categories and target views, the pattern generates the push callbacks and `action_section()` items automatically.
-
-```python
-from cascadeui import MenuLayoutView
-
-class SettingsMenu(MenuLayoutView):
-    instance_limit = 1
-    instance_scope = "user_guild"
-    instance_policy = "replace"
-
-    def __init__(self, *args, **kwargs):
-        categories = [
-            {"label": "Appearance", "emoji": "\N{ARTIST PALETTE}",
-             "description": "Customize theme and accent colors", "view": AppearanceView},
-            {"label": "Notifications", "emoji": "\N{BELL}",
-             "description": "Configure DM, mention, and event alerts", "view": NotificationsView},
-            {"label": "Locale", "emoji": "\N{GLOBE WITH MERIDIANS}",
-             "description": "Set language and timezone preferences", "view": LocaleView},
-            {"label": "Server", "emoji": "\N{HOUSE BUILDING}",
-             "description": "Per-server display and layout options", "view": GuildPrefsView},
-        ]
-        super().__init__(*args, categories=categories, **kwargs)
-```
-
-![Navigation](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-settings.gif?v=2)
-
----
-
-### Ownership Control
-
-> Views are owner-only by default - only the user who opened it can interact. For multi-user scenarios, `allowed_users` and `participant_limit` extend that control.
-
-```python
-class BattleshipView(StatefulLayoutView):
-    unauthorized_message = "You're not part of this game."
-    instance_limit = 1
-    instance_policy = "reject"
-    participant_limit = 2
-    auto_register_participants = True
-
-    def __init__(self, *args, opponent_id: int, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.allowed_users = {self.user_id, opponent_id}
-```
-
-![Ownership Control](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-ownership-control.gif?v=2)
-
----
-
-### Lifecycle Control
-
-> Cap active sessions per user, guild, or globally. Pick how a collision resolves and how the old view cleans up when a new one opens.
-
-```python
-class SettingsHubView(MenuLayoutView):
-    instance_limit = 1               # Only one open at a time
-    instance_scope = "user_guild"    # Per user per guild
-    instance_policy = "replace"      # Exit the old one, open the new one
-    exit_policy = "disable"          # Old view's buttons grey out, message stays
-```
-
-![V2 Instance Limiting](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-session-limiting.gif?v=2)
-
----
-
-### Persistence and Continuity
-
-> Persist views and state across restarts with automatic restoration.
-
-```python
-from cascadeui import PersistenceMiddleware, SQLiteBackend, setup_middleware
-
-# Install PersistenceMiddleware once in your bot's setup_hook:
-async def setup_hook(self):
-    await setup_middleware(
-        PersistenceMiddleware(backend=SQLiteBackend("cascadeui.db"), bot=self),
-    )
-```
-
-Subclass `PersistentRolesLayoutView` and declare your categories. The pattern handles button rendering, cardinality enforcement, and restart re-attachment. A stable `persistence_key` is the match identity the middleware uses to find this panel after restart:
-
-```python
-class GuildRoles(PersistentRolesLayoutView):
-    categories = [
-        RoleCategory(
-            name="Color Roles", color=discord.Color.red(), exclusive=True,
-            roles={"Red": 101, "Blue": 102, "Green": 103, "Purple": 104},
-        ),
-        RoleCategory(
-            name="Gaming Roles", color=discord.Color.dark_teal(),
-            roles={"Minecraft": 201, "Valorant": 202, "League": 203},
-        ),
-        RoleCategory(
-            name="Pronoun Roles", color=discord.Color.blurple(), exclusive=True,
-            roles={"He/Him": 301, "She/Her": 302, "They/Them": 303, "Neopronoun/Other": 304},
-        ),
-    ]
-
-# Same key in, same panel out -- across bot restarts.
-panel = GuildRoles(context=ctx, persistence_key=f"roles:{ctx.guild.id}")
-await panel.send()
-```
-
-![Persistence](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-persistence-restart.gif?v=2)
-
----
-
-### State History (Undo/Redo)
-
-> Snapshot-based state history per session with built-in undo and redo support.
-
-```python
-class NotificationsView(StatefulLayoutView):
-    enable_undo = True   # Every dispatch captures a snapshot
-    undo_limit = 10      # Stack depth cap (self.undo_depth / self.redo_depth read live)
-
-    async def _undo(self, interaction):
-        await self.undo()   # Restore previous snapshot
-
-    async def _redo(self, interaction):
-        await self.redo()   # Reapply the reverted snapshot
-```
-
-![Undo/Redo](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-undo-redo.gif?v=2)
-
----
-
-### Ephemeral Refresh
-
-> Discord ephemeral messages become uneditable after 15 minutes. CascadeUI handles the token handoff automatically.
-
-```python
-class FleetView(StatefulLayoutView):
-    timeout = 3600                       # Handoff auto-engages for timeout > 900s
-    refresh_button_label = "Refresh"     # Default: "Continue Session"
-```
-
-![Ephemeral Refresh](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-refresh.gif?v=2)
-
----
-
-### Inline Disclosure
-
-> `Collapsible` hides a region behind a trigger that relabels itself. The host owns the revealed content and when to collapse it, so two per view stay independent.
-
-```python
-from cascadeui import Collapsible, card, key_value
-
-self.details = Collapsible(
-    label="Show Details",
-    expanded_label="Hide Details",
-    summary=lambda: "**Match 14** - Gold Tier",
-    reveal=lambda: [card(key_value({"Score": "12 - 9", "Duration": "24m", "MVP": "@player"}))],
-    key="match_14",
-)
-
-def build_ui(self):
-    self.clear_items()
-    for item in self.details.render(self):
-        self.add_item(item)
-```
-
-![Collapsible](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-collapsible.gif?v=2)
-
----
-
-### Developer Tools
-
-> Inspect live state, session activity, and performance timings without leaving your Discord client.
-
-```python
-from cascadeui import DevToolsCog
-
-# In your bot's setup_hook:
-await bot.add_cog(DevToolsCog(bot))
-```
-
-![DevTools](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-devtools.gif?v=2)
-
----
-
-## View Patterns
-
-### Category Menu
-
-> Category-based navigation hubs with automatic drill-down, themed cards, and declarative per-category styling.
-
-```python
-from cascadeui import MenuLayoutView, card, divider, get_theme, key_value
-
-class SettingsMenu(MenuLayoutView):
-    # categories=[...] as in Navigation and Flow above.
-    auto_exit_button = False  # Exit sits beside Reset All in build_footer()
-
-    def get_theme(self):
-        # The theme the user picked restyles every card on the next render.
-        return get_theme(self.settings["theme"]) or super().get_theme()
-
-    def build_header(self):
-        s, on = self.settings, self.check_or_cross
-        return [card(
-            "## \N{GEAR}\N{VARIATION SELECTOR-16} Server Settings",
-            divider(),
-            key_value({
-                "\N{ARTIST PALETTE} Theme": s["theme"].title(),
-                "\N{BELL} Notifications": (
-                    f"DMs {on(s['dm'])}  Mentions {on(s['mentions'])}  Events {on(s['events'])}"
-                ),
-                "\N{GLOBE WITH MERIDIANS} Locale": f"{s['language']} / {s['timezone']}",
-                "\N{HOUSE BUILDING} Server": (
-                    f"Nickname {on(s['nickname'])}  Events {on(s['highlight'])}"
-                    f"  Compact {on(s['compact'])}"
-                ),
-            }),
-        )]
-
-    # build_footer() adds the session note, Reset All, and Exit.
-```
-
-![Category Menu](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-settings.gif?v=2)
-
----
-
-### Tabbed Dashboard
-
-> Structured, multi-section interfaces with tab-based navigation and composable layouts. Each tab is an async builder returning that panel's components; the pattern owns the button row, the active-tab styling, and the swap.
-
-```python
-from cascadeui import TabLayoutView, action_section, card, divider, gap, key_value
-
-class DashboardView(TabLayoutView):
-    instance_limit = 1
-    instance_scope = "user_guild"
-    instance_policy = "replace"
-    active_tab_style = discord.ButtonStyle.success  # The open tab renders green
-
-    def __init__(self, *args, **kwargs):
-        tabs = {
-            "\N{BAR CHART} Overview": self.build_overview,
-            "\N{JIGSAW PUZZLE PIECE} Modules": self.build_modules,
-            "\N{GEAR}\N{VARIATION SELECTOR-16} Controls": self.build_controls,
-            "\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} About": self.build_about,
-        }
-        super().__init__(*args, tabs=tabs, **kwargs)
-
-    async def build_overview(self):
-        guild = self.context.guild
-        stats = card(
-            f"## {guild.name}",
-            action_section(f"**Members:** {guild.member_count}",
-                           label="Refresh", emoji="\U0001f504",
-                           callback=self._refresh_overview),
-            divider(),
-            key_value(await self._server_stats()),
-            color=discord.Color.green(),
-        )
-        actions = card(
-            "## Quick Actions",
-            action_section("View and manage active bot modules",
-                           label="Modules", style=discord.ButtonStyle.primary,
-                           callback=self._go_to_modules),
-            color=discord.Color.blurple(),
-        )
-        return [stats, gap(), actions, self.make_nav_row(back=False, exit_label="Close")]
-```
-
-![Dashboard](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-dashboard.gif?v=2)
-
----
-
-### Dynamic Pagination
-
-> Generate paginated interfaces from raw data with built-in navigation and formatting helpers.
-
-```python
-import discord
-from cascadeui import PaginatedLayoutView, card, divider
-
-RARITY_COLORS = {
-    "Common": discord.Color.light_grey(),
-    "Uncommon": discord.Color.green(),
-    "Rare": discord.Color.blue(),
-    "Legendary": discord.Color.gold(),
-}
-
-class InventoryView(PaginatedLayoutView):
-    auto_exit_button = True  # Exit below the page buttons, kept through every turn
-
-def format_page(items):
-    lines = [f"**{item['name']}** ` {item['rarity']} ` - {item['value']}g" for item in items]
-    total = sum(item["value"] for item in items)
-    return [card(
-        "## Inventory",
-        "\n".join(lines),
-        divider(),
-        f"-# {len(items)} items | Page value: {total:,}g",
-        # The list is sorted by rarity, so the last item is the rarest on the page.
-        color=RARITY_COLORS[items[-1]["rarity"]],
-    )]
-
-view = await InventoryView.from_data(
-    items=all_items,
-    per_page=4,
-    formatter=format_page,
-    context=ctx,
-)
-await view.send()
-```
-
-![Pagination](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-pagination.gif?v=2)
-
----
-
-### Sectional Pagination
-
-> `PaginatedRegion` pages one slice of a view while the host owns the rest. Give two regions distinct keys and they page independently in the same message.
-
-```python
-from cascadeui import PaginatedRegion, card, divider, key_value
-
-self.region = PaginatedRegion(items=standings, per_page=5, key="standings")
-
-def build_ui(self):
-    self.clear_items()
-    # The view owns the header and footer; they stay put on every page.
-    self.add_item(card(
-        "## Season 4 Standings",
-        key_value({"Region": "EU West", "Bracket": "Ranked", "Updated": "2m ago"}),
-    ))
-    start = self.region.page * 5 + 1
-    rows = "\n".join(
-        f"**{start + i}.** {name} • {mmr} MMR • {record}"
-        for i, (name, mmr, record) in enumerate(self.region.page_items)
-    )
-    # The page buttons sit inside the card they page.
-    self.add_item(card(
-        f"### Ranks {start}\N{EN DASH}{start + 4}", rows, divider(), *self.region.controls(self),
-    ))
-    self.add_item(card("-# Header and footer belong to the view. Only the middle card pages."))
-    self.add_item(self.make_nav_row(back=False, exit_label="Close"))
-```
-
-![Paginated Region](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-paginated-region.gif?v=2)
-
----
-
-### Leaderboards
-
-> Paginated ranked displays with cross-page numbering, optional page-frame hooks (`build_header` / `build_footer`) for aggregate stats, and a persistent variant for admin-posted panels that refresh on live data without a bot restart.
-
-```python
-from discord.ui import TextDisplay
-from cascadeui import (
-    LeaderboardLayoutView, PersistentLeaderboardLayoutView,
-    action_section, card, divider, image_section, key_value, render_progress,
-)
-
-class ServerLeaderboard(LeaderboardLayoutView):
-    leaderboard_top_n = 25
-    leaderboard_per_page = 5
-    jump_threshold = 6  # Five pages show prev / next only, no first / last
-    entry_layout = "sections"  # Two-line rows, each with an avatar beside it
-    bars = True
-
-    def format_secondary(self, rank, user_id, stats):
-        line = f"`{stats['mmr']}` MMR • {stats['wins']}W / {stats['games']}G"
-        if self.bars:
-            line += f" • {render_progress(stats['wins'], stats['games'] or 1, width=6)}"
-        return line
-
-    def build_header(self, page):
-        # An Overview card above the rankings, on every page.
-        entries = self.ranked_entries
-        icon = self.context.guild.icon  # The guild icon rides beside the heading
-        return card(
-            image_section("## Overview", url=icon.url) if icon else "## Overview",
-            divider(),
-            key_value({
-                "Ranked players": str(len(entries)),
-                "Games played": str(sum(s["games"] for _, s in entries)),
-                "Average MMR": str(sum(s["mmr"] for _, s in entries) // len(entries) if entries else 0),
-            }),
-            action_section(f"Win-rate bars: {'on' if self.bars else 'off'}",
-                           label="Toggle bars", callback=self._toggle_bars),
-        )
-
-    def build_footer(self, page):
-        return TextDisplay("-# Rankings sorted by MMR")  # Folds inside the rankings card
-
-    async def _toggle_bars(self, interaction):
-        self.bars = not self.bars
-        await self.reload(force=True)  # Same entries, new rows: rebuild anyway
-
-
-view = ServerLeaderboard(
-    context=ctx,
-    entries=entries,  # [(user_id, {"mmr": ..., "wins": ..., "games": ...}), ...]
-    title=f"Leaderboard - {ctx.guild.name}",
-    subtitle=None,
-    bot=ctx.bot,  # Avatars resolve from the bot's user cache
-)
-await view.send(ephemeral=True)
-
-
-# Persistent variant -- admin-posted panel that survives bot restarts
-# and re-fetches live data on every restore.
-class PersistentBoard(PersistentLeaderboardLayoutView):
-    pass
-
-panel = PersistentBoard(
-    context=ctx,
-    persistence_key=f"leaderboard:{ctx.guild.id}",
-)
-await panel.send()
-```
-
-![Leaderboards](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-leaderboard.gif?v=2)
-
-The recording comes from `examples/v2_leaderboard.py`, which adds a Mode row naming its demo data.
-
----
-
-### Forms and Validation
-
-> Define structured input flows with declarative fields, native text inputs, and per-field validation.
-
-```python
-from cascadeui import FormField, FormLayoutView, min_length, regex
-
-class RegistrationForm(FormLayoutView):
-    instance_limit = 1
-    instance_policy = "reject"
-    exit_policy = "delete"
-
-    def __init__(self, *args, **kwargs):
-        # Each group renders as its own card; text fields share one Edit Fields modal.
-        fields = [
-            FormField(id="username", label="Username", required=True, group="Account",
-                      placeholder="3-20 chars, alphanumeric + underscores",
-                      min_length=3, max_length=20,
-                      validators=[min_length(3),
-                                  regex(r"^[a-zA-Z0-9_]+$", "Alphanumeric and underscores only")]),
-            FormField(id="email", label="Email", required=True, group="Account",
-                      placeholder="you@example.com"),
-            FormField(id="password", label="Password", required=True, group="Account",
-                      placeholder="8+ chars, letters and digits", min_length=8, secret=True),
-            FormField(id="age", label="Age", type="integer", required=True, group="Profile",
-                      placeholder="13-120", min_value=13, max_value=120),
-            FormField(id="bio", label="Bio", group="Profile",
-                      placeholder="Tell us about yourself (optional)",
-                      style=discord.TextStyle.paragraph),
-            FormField(id="country", label="Country", type="select", required=True,
-                      group="Location", placeholder="Select your country...",
-                      options=[{"label": "United States", "value": "us"},
-                               {"label": "Japan", "value": "jp"}]),
-        ]
-        super().__init__(*args, title="Registration Form", fields=fields, **kwargs)
-
-    async def on_submit(self, interaction, values):
-        await self.respond(
-            interaction, f"Welcome, {values['username']}!", ephemeral=True,
-        )
-        await self.exit()
-```
-
-![Forms](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-form.gif?v=2)
-
----
-
-### Multi-Step Wizard
-
-> Multi-step flows with back/next/finish navigation, per-step builders and validators, and fully customizable button styling.
-
-```python
-from cascadeui import WizardLayoutView
-
-class CharacterCreator(WizardLayoutView):
-    instance_limit = 1
-    instance_policy = "reject"
-    exit_policy = "delete"
-    show_progress_bar = True
-
-    back_button_label = "Previous"
-    back_button_emoji = "⬅️"
-    next_button_label = "Continue"
-    next_button_emoji = "➡️"
-    next_button_style = discord.ButtonStyle.primary
-    finish_button_label = "Create Character"
-    finish_button_emoji = "\U0001f3b2"
-    finish_button_style = discord.ButtonStyle.success
-
-    def __init__(self, *args, **kwargs):
-        steps = [
-            {"name": "Identity",   "builder": self.build_identity, "validator": self.check_identity},
-            {"name": "Class",      "builder": self.build_class, "validator": self.check_class},
-            {"name": "Abilities",  "builder": self.build_abilities},
-            {"name": "Background", "builder": self.build_background},
-            # Shown only when Background turns on Heroic Destiny; the step count adjusts.
-            {"name": "Destiny",    "builder": self.build_destiny,
-             "condition": lambda v: v.heroic_destiny},
-            {"name": "Review",     "builder": self.build_review},
-        ]
-        super().__init__(*args, steps=steps, **kwargs)
-```
-
-![Wizard](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-wizard.gif?v=2)
-
----
-
-### Emoji Grid
-
-> Text-rendered grids with optional axis labels and a mutation API. Plugs directly into `card()` and `Container`.
-
-```python
-from cascadeui import emoji_grid, card
-
-grid = emoji_grid(3, 8, fill="\u2b1b", col_labels="numeric")
-grid.fill_rect((1, 0), (1, 7), "\U0001f7e6")  # A stripe across the middle row
-
-view.add_item(card(grid))
-```
-
-### Button Grid
-
-> Interactive cell grids packed into `ActionRow` components. Discord's 5x5 limit is enforced automatically.
-
-```python
-from cascadeui import button_grid, StatefulButton
-
-rows = button_grid(5, 5, lambda r, c: StatefulButton(
-    label=f"{chr(65 + r)}{c + 1}",
-    style=discord.ButtonStyle.secondary,
-    callback=on_cell_click,
-))
-for row in rows:
-    view.add_item(row)
-```
-
-<div align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/pngs/v2-emoji-grid.PNG?v=2" width="30%" alt="Emoji Grid" style="border-radius: 8px; margin: 5px;" />
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/pngs/v2-button-grid.PNG?v=2" width="30%" alt="Button Grid" style="border-radius: 8px; margin: 5px;" />
-</div>
-
-Both images come from one gallery of eight grids. The emoji grid above is its second panel and the button grid its last.
-
----
-
-## Features
-
-> For full details, see the official <a href="https://hollowthesilver.github.io/CascadeUI/"><strong>documentation</strong></a>.
-
-### State
-- Centralized store with dispatch and reducer cycle
-- Custom reducers via `@cascade_reducer` with automatic deep copy and collision guards
-- Action batching with nested-batch collapse and a single notification per commit
-- `@computed` values with selector-based cache invalidation (≈ Reselect / `useMemo`)
-- Selector-based subscriptions for targeted re-renders
-- Scoped state family: `get_scoped()`, `set_scoped()`, `merge_scoped()`, `iter_scoped()`
-- Slot helpers: `access_slot()`, `read_slot()`, `slot_property`
-- Middleware pipeline for logging, persistence, and transformation (Redux-style, async)
-- Event hooks for lifecycle observation
-- Cross-view reactivity: dispatch from any view, all subscribers update instantly
-
-### Views
-- V2 layout-based system for structured, container-driven interfaces
-- Full support for traditional discord.py Views (V1)
-- Pre-built patterns: menus, tabs, wizards, forms, pagination, leaderboards, roles
-- `PaginatedView.from_cursor()` for lazy cursor-driven pagination with LRU page cache
-- `DisplayLayoutView` for one-shot V2 sends from a pre-built container
-- Automatic state-driven rebuilds: define `build_ui()`, the library handles the edit (≈ React `render()`)
-- `refresh_cooldown_ms` to pace library-initiated re-renders, with always-on reactive 429 backoff that retries at the window boundary
-- Theming with per-view overrides and a `ContextVar` that propagates through builders (≈ `React.Context`)
-
-### Components
-- Stateful buttons, selects, and modals with state integration
-- Modal inputs beyond text: `Checkbox`, `CheckboxGroup`, `RadioGroup`, `FileUpload`, sharing one validator + custom_id contract with `TextInput`
-- Select callbacks can opt into a `values` second parameter
-- V2 builders: `card()`, `stats_card()`, `action_section()`, `toggle_section()`, `image_section()`, `link_section()`, `confirm_section()`, `button_row()`, `cycle_button()`, `toggle_button()`, `tab_nav()`, `choice_row()`, `key_value()`, `alert()`, `progress_bar()`, `divider()`, `gap()`, `gallery()`, `file_attachment()`
-- V2 stateful composites: `PaginatedRegion` (per-section pager), `Collapsible` (inline disclosure)
-- Grid helpers: `emoji_grid()` and `button_grid()`
-- Typed modal fields (`text`, `integer`, `float`, `date`) with per-field validation
-- Declarative `FormSchema` and `WizardSchema` base classes
-- Component wrappers: loading states, confirmation dialogs, cooldowns
-
-### Interaction Control
-- Owner-only views by default; `allowed_users` opens access to specific users
-- Instance limits per user, guild, user+guild, or globally with replace or reject policies
-- `participant_limit` with `on_participant_limit` hook and `auto_register_participants`
-- `check_instance_available()` for fail-fast pre-checks before constructing expensive views
-- Auto-defer with `respond()`, `open_modal()`, and `safe_defer()` helpers
-- Interaction serialization so rapid clicks process sequentially
-- `with_cooldown()` to rate-limit one control per clicker, surviving the component being rebuilt
-- `edit_timeout` ceiling that cancels stalled Discord edits before they pin a view
-- Silent snowflake coercion at every public boundary
-- Class-attribute validation at subclass-definition time
-
-### Navigation and Lifecycle
-- Navigation stack: `push()`, `pop()`, `replace()` on one shared message (≈ React Router)
-- Parent/child view lifecycle via `attach_child()` or `parent=` with automatic cleanup
-- `session_continuity` opt-in for repeat-open state coalescing
-- `auto_refresh_ephemeral` for user-driven token handoff past the 15-minute ephemeral wall
-- Automatic message re-fetch so long-lived views survive the interaction token's 15-minute window
-
-### Persistence
-- Persistent views that survive bot restarts with automatic message re-attachment
-- Opt-in per slot via `persistent_slots = (...)` (≈ `redux-persist`)
-- Built-in SQLite, PostgreSQL, and in-memory backends; custom backends via capability-flag `Protocol`
-- Cross-process scoped invalidation through PostgreSQL `LISTEN`/`NOTIFY` (multi-worker bots)
-- Named scoped buckets via `scoped_slot` for per-subsystem persistence
-- Two-namespace model (`registry` and `application`) with per-namespace debounce and retry backoff
-- Undo and redo via snapshot-based state history (opt in with `enable_undo`)
-
-### Developer Tools
-- Built-in profiler with markdown and JSON exports
-- `DevToolsCog` with a tabbed state inspector and owner-only `/cascadeui` command group
-
----
-
-## Examples
-
-> The <a href="https://hollowthesilver.github.io/CascadeUI/examples/"><strong>documentation</strong></a> includes full implementations demonstrating practical usage:
-
-- Dashboards and control panels
-- Settings systems
-- Pagination
-- Forms and wizards
-- Persistent views
-- Multi-user games with shared state, hidden information, and challenge flows (TicTacToe, Battleship)
-- Open-join lobbies with capacity caps and host-vs-participant authority (Werewolf-style)
-
-![Examples](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v2-hero.gif?v=2)
-
----
-
-## V1 Components
-
-> CascadeUI supports traditional discord.py Views and embeds.
-
-Use V1 when you need:
-- Embed-specific features such as fields or timestamps
-- Simpler layouts without containers
-
-All core features such as navigation, persistence, and undo/redo are supported.
-
-![Ticket System](https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/gifs/v1-ticket-system.gif?v=2)
+## Example Cogs
+
+The repository has 19 example cogs, each a complete feature a bot can load, from settings menus and dashboards to multiplayer games with hidden information.
+
+<table>
+<tr>
+<td width="50%" valign="top" align="center">
+<sub><a href="https://github.com/HollowTheSilver/CascadeUI/blob/main/examples/v2_tictactoe.py"><code>v2_tictactoe.py</code></a></sub><br>
+<sub>Two players take turns on one board, and everyone else's clicks are refused.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/tictactoe.svg" alt="TicTacToe: Kael challenges Mira, Mira accepts, and the two take turns until Kael completes the top row and wins." width="343">
+</td>
+<td width="50%" valign="top" align="center">
+<sub><a href="https://github.com/HollowTheSilver/CascadeUI/blob/main/examples/v2_player.py"><code>v2_player.py</code></a></sub><br>
+<sub>A card its own timer redraws, with Back, Pause, Skip, and a queue.</sub><br><br>
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/player.svg" alt="A music player card: cover art, the track and artist, a progress bar, and Back, Pause, and Skip buttons. With no click, the bar fills and the time moves on, from 1:10 to 1:38. Kael clicks Pause, and the card reads Paused with a Play button. Kael clicks Skip, and the next track's cover and title show from 0:00. Kael clicks Up Next, and the queue opens inside the card." width="415">
+</td>
+</tr>
+</table>
+
+<a href="https://hollowthesilver.github.io/CascadeUI/examples/">Example Cogs</a> lists every cog and the bot that loads them.
 
 ---
 
@@ -908,7 +568,7 @@ git clone https://github.com/HollowTheSilver/CascadeUI.git
 cd CascadeUI
 pip install -e ".[dev,sqlite,postgres]"
 
-pytest tests/ -v
+pytest tests/ -n auto --dist loadgroup
 black cascadeui/
 isort cascadeui/
 ```
@@ -917,7 +577,7 @@ isort cascadeui/
 
 ## Developer's Note
 
-> I built CascadeUI with over **ten years** of Python, and roughly fifteen years of development experience. All documentation, docstrings and test modules are written and designed using custom **Anthropic Opus** sub-agents. I do not attempt to conceal this fact. I'm a proponent of efficient and responsible agent application in software design. That experience is what makes these tools effective. They're amplifiers, not substitutes.
+> I built CascadeUI on more than ten years of Python and roughly fifteen years of development experience. This project uses Anthropic agents across the entire codebase, and I don't attempt to hide that. The design and every decision that ships are exclusively my own. The agents are amplifiers, not substitutes.
 >
 > *-- Hollow*
 
@@ -925,4 +585,6 @@ isort cascadeui/
 
 <p align="center">
   MIT License
+  <br>
+  <sub>CascadeUI is not affiliated with or endorsed by Discord Inc. Discord and the Discord logo are trademarks of Discord Inc.</sub>
 </p>

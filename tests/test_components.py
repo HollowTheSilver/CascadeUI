@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import inspect
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -10,8 +11,10 @@ import pytest
 from discord.ui import ActionRow
 from helpers import RenderableLayoutView
 from helpers import make_interaction as _make_interaction
+from helpers import signatures_compare_with_type
 
 from cascadeui.components.base import StatefulButton, StatefulComponent, StatefulSelect
+from cascadeui.components.selects import Dropdown, MentionableSelect, RoleSelect, UserSelect
 from cascadeui.components.v1_composition import (
     CompositeComponent,
     get_component,
@@ -131,12 +134,197 @@ class TestCallbackArityRefusal:
         btn = StatefulButton(label="Test", callback=Cog().on_click)
         assert btn.original_callback is not None
 
+    def test_a_callback_that_cannot_be_called_is_refused(self):
+        """The arity check reads an unreadable signature as allowed, and a
+        value that is not callable has none, so ``callback="x"`` built a
+        button whose every click failed with "'str' object is not callable"."""
+        with pytest.raises(TypeError, match=r"StatefulButton callback must be callable, got str"):
+            StatefulButton(label="Test", callback="on_click")
+
+    @staticmethod
+    def _called_by_mistake():
+        import cascadeui as c
+        from cascadeui.testing import stub_interaction
+
+        class Tabbed(c.TabLayoutView):
+            pass
+
+        return {
+            "StatefulButton": lambda co: StatefulButton(label="x", callback=co),
+            "StatefulSelect": lambda co: StatefulSelect(
+                options=[discord.SelectOption(label="a")], callback=co
+            ),
+            "Modal": lambda co: c.Modal(title="t", inputs=[c.TextInput(label="a")], callback=co),
+            "choice_row": lambda co: c.choice_row({"a": "a", "b": "b"}, on_select=co),
+            "with_confirmation": lambda co: c.with_confirmation(
+                StatefulButton(label="x", callback=AsyncMock()), on_cancel=co
+            ),
+            "WizardStep": lambda co: c.WizardStep(name="x", builder=co),
+            "TabLayoutView": lambda co: Tabbed(interaction=stub_interaction(), tabs={"A": co}),
+            "from_cursor": lambda co: c.PaginatedLayoutView.from_cursor(
+                co, total=2, per_page=1, formatter=str, interaction=stub_interaction()
+            ),
+            "store.on": lambda co: c.get_store().on("THING_HAPPENED", co),
+        }
+
+    @pytest.mark.parametrize(
+        "site",
+        [
+            "StatefulButton",
+            "StatefulSelect",
+            "Modal",
+            "choice_row",
+            "with_confirmation",
+            "WizardStep",
+            "TabLayoutView",
+            "from_cursor",
+            "store.on",
+        ],
+    )
+    async def test_a_method_called_by_mistake_is_refused_and_closed(self, site):
+        """``builder=self.build_step()`` passes what an ``async def`` returned.
+        The refusal says to drop the ``()`` and closes the coroutine, so no
+        "was never awaited" warning follows it; the component callbacks
+        accepted one and failed at the click."""
+        import gc
+        import warnings
+
+        async def build_step(*args):
+            return None
+
+        coroutine = build_step()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(TypeError, match=r"Fix: pass build_step without the \(\) after it"):
+                self._called_by_mistake()[site](coroutine)
+            gc.collect()
+        assert coroutine.cr_frame is None, "the refusal closes the coroutine"
+        assert not [w for w in caught if "never awaited" in str(w.message)]
+
+    def test_an_async_generator_given_by_mistake_gets_the_fix_line(self):
+        """An ``async def`` with a ``yield`` returns an async generator, which
+        was refused without saying to drop the ``()``."""
+        from cascadeui import StatefulButton
+
+        async def on_click(*args):
+            yield None
+
+        with pytest.raises(TypeError, match=r"Fix: pass on_click without the \(\) after it"):
+            StatefulButton(label="Go", callback=on_click())
+
     def test_star_args_callback_accepted(self):
         def cb(*args):
             pass
 
         btn = StatefulButton(label="Test", callback=cb)
         assert btn.original_callback is cb
+
+    @staticmethod
+    def _strict(call):
+        """A callable object whose ``__eq__`` reads the other side's attribute.
+
+        Reading its signature compared it with ``type`` on Python 3.12 and
+        earlier, and its ``__eq__`` raised ``AttributeError`` from inside the
+        library. The tests below put that comparison back on every interpreter.
+        """
+
+        class Strict:
+            tag = "t"
+
+            def __eq__(self, other):
+                return self.tag == other.tag
+
+            __hash__ = object.__hash__
+
+            __call__ = call
+
+        return Strict()
+
+    async def _values_reaching(self, callback, received):
+        view = RenderableLayoutView(user_id=1, guild_id=2)
+        select = StatefulSelect(
+            custom_id="strict",
+            options=[discord.SelectOption(label="L", value="v")],
+            callback=callback,
+        )
+        view.add_item(ActionRow(select))
+        await select.callback(_make_interaction())
+        assert received == [select.values]
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="read when evaluated from 3.14")
+    async def test_a_callback_annotated_with_a_type_checking_import_receives_values(self):
+        # Before 3.14 such an annotation fails at the def; from 3.14 reading
+        # the signature evaluated it, and building the select raised NameError.
+        namespace = {}
+        exec(
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from discord import Interaction\n"
+            "received = []\n"
+            "async def picked(interaction: Interaction, values: list[str]):\n"
+            "    received.append(values)\n",
+            namespace,
+        )
+        await self._values_reaching(namespace["picked"], namespace["received"])
+
+    def test_a_callable_object_whose_eq_reads_the_other_side_is_accepted(self, monkeypatch):
+        signatures_compare_with_type(monkeypatch)
+
+        async def call(self, interaction):
+            pass
+
+        callback = self._strict(call)
+        btn = StatefulButton(label="Test", callback=callback)
+        assert btn.original_callback is callback
+
+    async def test_a_callable_object_whose_eq_reads_the_other_side_receives_values(
+        self, monkeypatch
+    ):
+        signatures_compare_with_type(monkeypatch)
+        received = []
+
+        async def call(self, interaction, values):
+            received.append(values)
+
+        await self._values_reaching(self._strict(call), received)
+
+    def test_a_callable_object_whose_eq_reads_the_other_side_is_refused_by_arity(self, monkeypatch):
+        signatures_compare_with_type(monkeypatch)
+
+        async def call(self, interaction, extra, more):
+            pass
+
+        with pytest.raises(TypeError, match=r"cannot be called with \(interaction\)"):
+            StatefulButton(label="Test", callback=self._strict(call))
+
+    def test_a_partial_around_a_callable_object_whose_eq_reads_the_other_side_is_accepted(
+        self, monkeypatch
+    ):
+        signatures_compare_with_type(monkeypatch)
+
+        async def call(self, prefix, interaction):
+            pass
+
+        callback = functools.partial(self._strict(call), "prefix")
+        btn = StatefulButton(label="Test", callback=callback)
+        assert btn.original_callback is callback
+
+    async def test_a_wraps_adapter_around_a_callable_object_whose_eq_reads_the_other_side_receives_values(
+        self, monkeypatch
+    ):
+        signatures_compare_with_type(monkeypatch)
+        received = []
+
+        async def call(self, interaction, values):
+            received.append(values)
+
+        target = self._strict(call)
+
+        @functools.wraps(target)
+        async def adapter(*args, **kwargs):
+            await target(*args, **kwargs)
+
+        await self._values_reaching(adapter, received)
 
     async def test_star_args_callback_receives_one_argument(self):
         """Variadic callbacks keep the one-argument contract: only a declared
@@ -329,6 +517,58 @@ class TestStatefulSelectEmptyOptions:
         assert [o.value for o in sel.options] == ["a", "b"]
         assert sel.disabled is False
 
+    @pytest.mark.parametrize("low, high, expected", [(2, 5, (1, 1)), (0, 3, (0, 1))])
+    def test_empty_options_fit_the_bounds_to_the_one_placeholder(self, low, high, expected):
+        """A multi-select whose filter came back empty kept its bounds, so a
+        minimum of 2 against the one placeholder failed the send."""
+        sel = StatefulSelect(options=[], min_values=low, max_values=high)
+        assert (sel.min_values, sel.max_values) == expected
+
+
+class TestSelectValueBounds:
+    """``min_values`` and ``max_values`` are checked when a select is built.
+
+    discord.py stores both unchecked on every select type, so a value Discord
+    refuses failed only at send, naming no select.
+    """
+
+    @pytest.mark.parametrize(
+        "kwargs, error, refusal",
+        [
+            ({"min_values": "2"}, TypeError, r"min_values must be an int from 0 to 25, got '2'"),
+            ({"max_values": True}, TypeError, r"max_values must be an int from 1 to 25"),
+            ({"max_values": 26}, ValueError, r"max_values must be an int from 1 to 25, got 26"),
+            ({"max_values": 0}, ValueError, r"max_values must be an int from 1 to 25, got 0"),
+            ({"min_values": -1}, ValueError, r"min_values must be an int from 0 to 25"),
+            ({"min_values": 3, "max_values": 2}, ValueError, r"min_values=3 is above max_values=2"),
+        ],
+        ids=["str", "bool", "past-25", "zero-max", "negative-min", "min-above-max"],
+    )
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda **kw: StatefulSelect(
+                options=[discord.SelectOption(label=f"o{i}", value=f"v{i}") for i in range(4)],
+                **kw,
+            ),
+            lambda **kw: Dropdown(options=[{"label": "a", "value": "a"}], **kw),
+            RoleSelect,
+            MentionableSelect,
+        ],
+        ids=["stateful", "dropdown", "role", "mentionable"],
+    )
+    def test_a_bound_discord_refuses_is_refused_at_construction(self, make, kwargs, error, refusal):
+        with pytest.raises(error, match=refusal):
+            make(**kwargs)
+
+    def test_the_refusal_names_the_select(self):
+        with pytest.raises(ValueError, match=r"^RoleSelect 'pick': max_values"):
+            RoleSelect(custom_id="pick", max_values=26)
+
+    def test_the_documented_extremes_are_accepted(self):
+        sel = UserSelect(min_values=0, max_values=25)
+        assert (sel.min_values, sel.max_values) == (0, 25)
+
 
 class TestStatefulSelectOptionShape:
     """Entries are checked at construction, not by discord.py at send.
@@ -450,6 +690,25 @@ class TestCompositeComponent:
         result = get_component("nonexistent_component_xyz")
         assert result is None
 
+    async def test_a_nested_composite_adds_its_components_in_place(self):
+        inner = CompositeComponent().add_component(StatefulButton(label="B"))
+        outer = CompositeComponent().add_component(StatefulButton(label="A"))
+        outer.add_component(inner).add_component(StatefulButton(label="C"))
+        view = discord.ui.View()
+
+        outer.add_to_view(view)
+
+        assert [child.label for child in view.children] == ["A", "B", "C"]
+
+    def test_a_class_defining_the_old_build_name_is_refused(self):
+        with pytest.raises(
+            TypeError, match=r"(?s)Grouped defines create_discord_components\(\).*add_component"
+        ):
+
+            class Grouped(CompositeComponent):
+                def create_discord_components(self):
+                    return list(self.components)
+
 
 class TestV1CompositeAck:
     """A V1 composite with no callback of its own acks the click, and the
@@ -488,10 +747,12 @@ class TestV1CompositeAck:
 
 
 class TestV1ConfirmationButtonsDoubleClick:
-    """The V1 sibling of confirm_section: a double-click answered twice."""
+    """The V1 sibling of confirm_section: one answer, however many clicks the
+    render sent. The view drops one user's double-click on its own, so these
+    tests send the clicks from two users."""
 
     @pytest.mark.parametrize("label", ["Yes", "No"])
-    async def test_a_double_clicked_answer_runs_once(self, label):
+    async def test_an_answer_clicked_twice_at_once_runs_once(self, label):
         from helpers import make_interaction
 
         from cascadeui import ConfirmationButtons, StatefulView
@@ -503,12 +764,13 @@ class TestV1ConfirmationButtonsDoubleClick:
             await asyncio.sleep(0)
 
         view = StatefulView(interaction=make_interaction())
+        view.owner_only = False
         ConfirmationButtons(on_confirm=answer, on_cancel=answer).add_to_view(view)
         button = next(b for b in view.children if getattr(b, "label", None) == label)
 
         await asyncio.gather(
-            view._scheduled_task(button, make_interaction()),
-            view._scheduled_task(button, make_interaction()),
+            view._scheduled_task(button, make_interaction(user_id=100)),
+            view._scheduled_task(button, make_interaction(user_id=101)),
         )
 
         assert len(calls) == 1
@@ -529,12 +791,13 @@ class TestV1ConfirmationButtonsDoubleClick:
             calls.append("no")
 
         view = StatefulView(interaction=make_interaction())
+        view.owner_only = False
         prompt = ConfirmationButtons(on_confirm=yes, on_cancel=no)
         prompt.add_to_view(view)
 
         await asyncio.gather(
-            view._scheduled_task(prompt.confirm_button, make_interaction()),
-            view._scheduled_task(prompt.cancel_button, make_interaction()),
+            view._scheduled_task(prompt.confirm_button, make_interaction(user_id=100)),
+            view._scheduled_task(prompt.cancel_button, make_interaction(user_id=101)),
         )
 
         assert calls == ["yes"]
@@ -688,6 +951,179 @@ class TestV1CompositeCallbackArity:
         interaction.response.defer.assert_awaited_once()
 
 
+class TestV1CompositeInputs:
+    """Each V1 composite refuses a wrong input where it is passed, naming the
+    parameter, rather than at a render or a click that names nothing."""
+
+    @pytest.mark.parametrize(
+        "options, error, match",
+        [
+            ("abc", TypeError, "options must be a list of option labels"),
+            ([1, 2], TypeError, "each option must be a str"),
+            ([], ValueError, "options must not be empty"),
+        ],
+        ids=["str", "ints", "empty"],
+    )
+    def test_toggle_group_refuses_options_it_cannot_label(self, options, error, match):
+        """A str made one toggle per character; ints raised AttributeError on .lower()."""
+        from cascadeui.components.patterns.v1 import ToggleGroup
+
+        with pytest.raises(error, match=f"ToggleGroup: {match}"):
+            ToggleGroup(options=options)
+
+    def test_toggle_group_refuses_a_default_that_is_not_an_option(self):
+        """No toggle showed as selected, and nothing said why."""
+        from cascadeui.components.patterns.v1 import ToggleGroup
+
+        with pytest.raises(ValueError, match="default 'C' is not one of the options"):
+            ToggleGroup(options=["A", "B"], default="C")
+        assert ToggleGroup(options=["A", "B"], default="B").selected == "B"
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"page_count": 2.5}, {"page_count": "5"}, {"current_page": "1"}]
+    )
+    def test_pagination_controls_refuse_a_count_that_is_not_an_int(self, kwargs):
+        """A float count showed "Page 1/2.5"; a str raised a comparison error."""
+        from cascadeui.components.patterns.v1 import PaginationControls
+
+        kwargs = {"page_count": 3, **kwargs}
+        with pytest.raises(TypeError, match="PaginationControls: .* must be an int"):
+            PaginationControls(**kwargs)
+
+    def test_pagination_controls_still_clamp_any_int(self):
+        from cascadeui.components.patterns.v1 import PaginationControls
+
+        controls = PaginationControls(page_count=0, current_page=9)
+        assert (controls.page_count, controls.current_page) == (1, 0)
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            ({"total": "100"}, "total must be a number"),
+            ({"width": 2.5}, "width must be an int"),
+            ({"fill_char": 5}, "fill_char must be a str"),
+            ({"empty_char": None}, "empty_char must be a str"),
+        ],
+        ids=["total", "width", "fill", "empty"],
+    )
+    def test_progress_bar_refuses_what_its_render_cannot_use(self, kwargs, match):
+        """Each constructed and then failed at render, or drew "50" for the fill."""
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        with pytest.raises(TypeError, match=f"ProgressBar: {match}"):
+            ProgressBar(**kwargs)
+
+    def test_progress_bar_render_refuses_a_current_that_is_not_a_number(self):
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        bar = ProgressBar(width=4)
+        assert bar.render(50) == "██░░ 50%"
+        with pytest.raises(TypeError, match="ProgressBar: current must be a number"):
+            bar.render("50")
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            ({"total": float("nan")}, "total must be a number, got nan"),
+            ({"width": 0}, "width must be positive, got 0"),
+            ({"width": -3}, "width must be positive, got -3"),
+        ],
+        ids=["nan-total", "zero-width", "negative-width"],
+    )
+    def test_progress_bar_refuses_a_value_that_draws_no_bar(self, kwargs, match):
+        """A NaN total drew an empty 0% and a width of zero or less the
+        percentage alone, where render_progress() refuses both."""
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        with pytest.raises(ValueError, match=f"ProgressBar: {match}"):
+            ProgressBar(**kwargs)
+
+    def test_progress_bar_render_refuses_a_nan_current(self):
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        with pytest.raises(ValueError, match="ProgressBar: current must be a number, got nan"):
+            ProgressBar(width=4).render(float("nan"))
+
+    def test_progress_bar_keeps_drawing_a_total_of_zero(self):
+        """Zero of zero is a real count (an empty task list), drawn as 0%."""
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        assert ProgressBar(total=0, width=4).render(0) == "░░░░ 0%"
+
+    @pytest.mark.parametrize(
+        "value, total, cells, percent",
+        [(5, 8, 5, 63), (7, 8, 7, 88), (11, 16, 6, 69), (199, 200, 7, 99), (8, 8, 8, 100)],
+        ids=["half-percent", "exact-cell", "half-cell", "nearly", "done"],
+    )
+    def test_progress_bar_rounds_halves_up(self, value, total, cells, percent):
+        """It rounded down: 5 of 8 read 62% and 11 of 16 drew five cells."""
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        assert ProgressBar(total=total, width=8).render(value) == (
+            f"{'█' * cells}{'░' * (8 - cells)} {percent}%"
+        )
+
+    @pytest.mark.parametrize(
+        "value, total, cells, percent",
+        [(0.285, 1, 2, 29), (0.9, 1.6, 5, 56)],
+        ids=["half-percent", "half-cell"],
+    )
+    def test_progress_bar_rounds_a_float_as_it_reads(self, value, total, cells, percent):
+        """Rounded on the binary value, 0.285 of 1 read 28%."""
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        assert ProgressBar(total=total, width=8).render(value) == (
+            f"{'█' * cells}{'░' * (8 - cells)} {percent}%"
+        )
+
+    def test_progress_bar_draws_what_render_progress_draws(self):
+        """The two bars rounded by different rules, so one value read differently."""
+        from cascadeui import render_progress
+        from cascadeui.components.patterns.v1 import ProgressBar
+
+        bar = ProgressBar(total=16, width=8)
+        for value in range(17):
+            assert f"[{bar.render(value).replace(' ', '] ', 1)}" == render_progress(
+                value, 16, width=8
+            )
+
+
+class TestComponentInteractionRecord:
+    """The store records a click under the id the button carries when clicked."""
+
+    async def test_a_click_is_recorded_under_the_id_discord_holds(self):
+        """The record was keyed by the id discord.py drew when the button was
+        built, which the view replaces before the send, so every click on a
+        button rebuilt each render added an entry no other id named."""
+
+        class Host(RenderableLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            async def _bump(self, interaction):
+                self.build_ui()
+                await self.refresh()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(ActionRow(StatefulButton(label="Bump", callback=self._bump)))
+
+        view = Host(interaction=_make_interaction())
+        await view.send()
+        clicked = set()
+        for _ in range(3):
+            button = next(c for c in view.walk_children() if isinstance(c, discord.ui.Button))
+            clicked.add(button.custom_id)
+            interaction = _make_interaction(message=view._message)
+            interaction.data = {"component_type": 2, "custom_id": button.custom_id}
+            await view._scheduled_task(button, interaction)
+
+        components = view.state_store.state["components"]
+        assert set(components) == clicked
+        assert len(next(iter(components.values()))["interactions"]) == 3
+
+
 class TestStatefulCallbackTokenDiscipline:
     """``_CURRENT_INTERACTION`` resets after ``stateful_callback`` returns,
     regardless of which exit path the wrapped callback takes.
@@ -763,6 +1199,29 @@ class TestStatefulCallbackTokenDiscipline:
             await stateful_cb(make_interaction())
         assert _CURRENT_INTERACTION.get() is None
         view.dispatch.assert_not_called()
+
+    async def test_a_click_destroyed_after_its_loop_is_gone_raises_nothing(self):
+        # A coroutine destroyed unfinished is closed with GeneratorExit from
+        # another context, where resetting the token raised "created in a
+        # different Context" out of close().
+        import contextvars
+
+        from helpers import make_interaction
+
+        stalled = asyncio.get_running_loop().create_future()
+
+        async def user_cb(interaction):
+            await stalled
+
+        view = self._make_view(is_finished=False)
+        component = self._make_component(view)
+        stateful_cb = StatefulComponent().create_stateful_callback(component, user_cb)
+        click = stateful_cb(make_interaction())
+        assert contextvars.copy_context().run(click.send, None) is stalled
+        try:
+            await asyncio.to_thread(click.close)
+        finally:
+            stalled.cancel()
 
 
 class TestButtonOwnerOnly:
@@ -885,6 +1344,115 @@ class TestButtonOwnerOnly:
 
         assert btn_default._button_owner_only is False
         assert btn_owner._button_owner_only is True
+
+    @pytest.mark.parametrize("value", [1, "true", None])
+    @pytest.mark.parametrize(
+        "build, keyword",
+        [
+            (lambda v: StatefulButton(label="Host", owner_only=v), "owner_only"),
+            (lambda v: StatefulButton(label="Step", allow_double_click=v), "allow_double_click"),
+            (
+                lambda v: StatefulSelect(options=[discord.SelectOption(label="a")], owner_only=v),
+                "owner_only",
+            ),
+        ],
+        ids=["button-owner_only", "button-allow_double_click", "select-owner_only"],
+    )
+    def test_a_setting_that_is_not_a_bool_is_refused(self, build, keyword, value):
+        """The gate reads only ``True``, so ``owner_only=1`` built a control
+        open to every user with nothing raised."""
+        message = f"{keyword} must be a bool, got {type(value).__name__}"
+
+        with pytest.raises(TypeError, match=message):
+            build(value)
+
+
+class TestOwnerOnlyReachesEveryControl:
+    """``owner_only`` on the typed selects and through the builders.
+
+    The four typed selects refused the keyword and no builder forwarded it,
+    while the guide taught it for "a single button or select". Each case
+    builds the real control and drives its real callback.
+    """
+
+    def _host(self):
+        view = MagicMock()
+        view.user_id = 1
+        view.id = "view-under-test"
+        view.is_finished = MagicMock(return_value=False)
+        view.dispatch = AsyncMock()
+        view.on_unauthorized = AsyncMock()
+        return view
+
+    def _interaction(self, user_id):
+        interaction = _make_interaction()
+        interaction.user.id = user_id
+        return interaction
+
+    async def _drive(self, control, view):
+        control._view = view
+        await control.callback(self._interaction(user_id=999))
+        await control.callback(self._interaction(user_id=1))
+
+    @pytest.mark.parametrize(
+        "cls", ["RoleSelect", "ChannelSelect", "UserSelect", "MentionableSelect"]
+    )
+    async def test_a_typed_select_takes_owner_only(self, cls):
+        from cascadeui.components import selects
+
+        picks = []
+
+        async def picked(interaction):
+            picks.append(interaction.user.id)
+
+        view = self._host()
+        await self._drive(getattr(selects, cls)(callback=picked, owner_only=True), view)
+        assert picks == [1]
+        view.on_unauthorized.assert_awaited_once()
+
+    @pytest.mark.parametrize("cls", ["RoleSelect", "MentionableSelect"])
+    def test_a_typed_select_refuses_an_owner_only_that_is_not_a_bool(self, cls):
+        from cascadeui.components import selects
+
+        with pytest.raises(TypeError, match="owner_only must be a bool"):
+            getattr(selects, cls)(owner_only=1)
+
+    async def test_the_builders_forward_owner_only(self):
+        from cascadeui import RowButton, action_section, button_row, tab_nav
+
+        presses = []
+
+        async def pressed(interaction):
+            presses.append(interaction.user.id)
+
+        controls = [
+            action_section("Start", label="Start", callback=pressed, owner_only=True).accessory,
+            button_row([RowButton("Start", pressed, owner_only=True)]).children[0],
+            tab_nav([RowButton("Admin", pressed, owner_only=True)]).children[0],
+        ]
+        view = self._host()
+        for control in controls:
+            await self._drive(control, view)
+        assert presses == [1, 1, 1]
+        assert view.on_unauthorized.await_count == 3
+
+    def test_a_builder_names_itself_when_owner_only_is_not_a_bool(self):
+        """The button's own check would refuse it too, naming ``StatefulButton``."""
+        from cascadeui import RowButton, action_section, button_row, tab_nav
+
+        async def pressed(interaction):
+            pass
+
+        builds = {
+            "button_row": lambda: button_row([RowButton("Start", pressed, owner_only=1)]),
+            "tab_nav": lambda: tab_nav([RowButton("Start", pressed, owner_only=1)]),
+            "action_section": lambda: action_section(
+                "Start", label="Start", callback=pressed, owner_only=1
+            ),
+        }
+        for name, build in builds.items():
+            with pytest.raises(TypeError, match=f"^{name}: owner_only must be a bool"):
+                build()
 
 
 class TestToggleButton:
@@ -1128,6 +1696,115 @@ class TestBuilderCustomIdAndDisabled:
 
         assert stats_card("Title", {"a": 1}, spoiler=True).spoiler is True
 
+    @pytest.mark.parametrize(
+        "builder",
+        [
+            "toggle_button",
+            "cycle_button",
+            "choice_row",
+            "button_row",
+            "confirm_section",
+            "action_section",
+            "tab_nav",
+            "ConfirmationButtons",
+            "PaginationControls",
+        ],
+    )
+    def test_a_custom_id_that_is_not_a_str_is_refused(self, builder):
+        """Four builders raised len()'s message naming nothing, and the composing
+        ones shipped "5_confirm". discord.py refuses an int id itself."""
+        from cascadeui.components.patterns import v1, v2
+
+        make = {
+            "toggle_button": lambda: v2.toggle_button(
+                active=True, on_toggle=self._cb_value, custom_id=5
+            ),
+            "cycle_button": lambda: v2.cycle_button(
+                values=[1, 2], on_change=self._cb_value, custom_id=5
+            ),
+            "choice_row": lambda: v2.choice_row(
+                {"a": 1, "b": 2}, on_select=self._cb_value, custom_id=5
+            ),
+            "button_row": lambda: v2.button_row({"a": self._cb}, custom_id=5),
+            "confirm_section": lambda: v2.confirm_section(
+                "ok?", on_confirm=self._cb, on_cancel=self._cb, custom_id=5
+            ),
+            "action_section": lambda: v2.action_section(
+                "text", label="Go", callback=self._cb, custom_id=5
+            ),
+            "tab_nav": lambda: v2.tab_nav({"a": self._cb}, custom_id=5),
+            "ConfirmationButtons": lambda: v1.ConfirmationButtons(custom_id=5),
+            "PaginationControls": lambda: v1.PaginationControls(page_count=3, custom_id=5),
+        }[builder]
+        with pytest.raises(TypeError, match=rf"^{builder}: custom_id must be a str, got int"):
+            make()
+
+    async def test_pagination_controls_rebuilt_per_render_keep_their_ids(self):
+        """The buttons called methods bound to the controls, and generated ids
+        compare a bound method's object by identity, so controls rebuilt on
+        every render gave Previous and Next new ids each time and a page step
+        sent while a render was on its way was dropped as stale."""
+        from cascadeui import StatefulView
+        from cascadeui.components.patterns.v1 import PaginationControls
+
+        received = []
+
+        async def cb(interaction, page):
+            received.append(page)
+
+        view = StatefulView(interaction=_make_interaction())
+
+        def render():
+            view.clear_items()
+            controls = PaginationControls(page_count=3, current_page=1, on_page_change=cb)
+            controls.add_to_view(view)
+            view._stabilize_custom_ids()
+            return controls, [item.custom_id for item in view.children]
+
+        _, first = render()
+        controls, second = render()
+
+        assert second == first
+        await controls.next_button.callback(_make_interaction())
+        assert received == [2]
+
+    @pytest.mark.parametrize("kind", ["pagination", "confirmation"])
+    async def test_a_persistent_view_sends_the_composite_given_a_custom_id(self, kind):
+        """A persistent view refuses a generated id, and neither composite
+        took one: the send told the caller to set a custom_id the class
+        offered no way to pass."""
+        from cascadeui import PersistentView
+        from cascadeui.components.patterns.v1 import ConfirmationButtons, PaginationControls
+
+        async def page(interaction, page):
+            pass
+
+        async def answer(interaction):
+            pass
+
+        def build(custom_id):
+            if kind == "pagination":
+                return PaginationControls(page_count=3, on_page_change=page, custom_id=custom_id)
+            return ConfirmationButtons(on_confirm=answer, on_cancel=answer, custom_id=custom_id)
+
+        class Panel(PersistentView):
+            def __init__(self, *args, custom_id=None, **kwargs):
+                super().__init__(*args, **kwargs)
+                build(custom_id).add_to_view(self)
+
+        refused = Panel(interaction=_make_interaction(), persistence_key=f"{kind}_none")
+        with pytest.raises(ValueError, match="is missing a custom_id"):
+            await refused.send()
+
+        view = Panel(interaction=_make_interaction(), persistence_key=f"{kind}_set", custom_id="pg")
+        assert await view.send() is not None
+        expected = (
+            ["pg_prev", "pg_indicator", "pg_next"]
+            if kind == "pagination"
+            else ["pg_confirm", "pg_cancel"]
+        )
+        assert [item.custom_id for item in view.children] == expected
+
 
 class TestComposedCustomIdLength:
     """The builders concatenate, so the composed length is theirs to answer for.
@@ -1161,6 +1838,18 @@ class TestComposedCustomIdLength:
 
         with pytest.raises(ValueError, match="at most 98 characters"):
             tab_nav({"A": self._cb}, custom_id="x" * 99)
+
+    def test_a_composite_custom_id_too_long_for_its_suffix_is_refused(self):
+        """The longest suffix is checked first, so the length a refusal names
+        fits every id the controls compose. Checked in order, a 96-character
+        base was told 95, which the next suffix refused again."""
+        from cascadeui.components.patterns.v1 import PaginationControls
+
+        with pytest.raises(
+            ValueError, match=r"(?s)custom_id 'x+_indicator' is 106 characters.*at most 90 "
+        ):
+            PaginationControls(page_count=2, custom_id="x" * 96)
+        assert PaginationControls(page_count=2, custom_id="x" * 90).indicator.custom_id
 
 
 class TestImageSectionEmptyLines:
@@ -1199,3 +1888,52 @@ class TestImageSectionEmptyLines:
         view = RenderableLayoutView()
         view.add_item(image_section("Ada", "", url="https://x.dev/a.png"))
         validate_placement(view)
+
+
+# // ========================================( Checked when built )======================================== // #
+
+
+class TestTheToggledLabelIsChecked:
+    """A ``ToggleButton``'s toggled label shows only after a click, so the
+    send's check never saw it and the click that showed it was refused."""
+
+    def test_a_toggled_label_past_the_cap_is_refused(self):
+        from cascadeui.components.buttons import ToggleButton
+
+        with pytest.raises(ValueError, match=r"ToggleButton toggled_label is 81 characters"):
+            ToggleButton(label="a", toggled_label="x" * 81)
+
+    def test_the_default_toggled_label_is_checked_too(self):
+        from cascadeui.components.buttons import ToggleButton
+
+        with pytest.raises(ValueError, match=r"toggled_label \(the default, .* is 81 characters"):
+            ToggleButton(label="y" * 79)
+        ToggleButton(label="y" * 78)
+
+
+class TestADropdownOptionKeyIsChecked:
+    """A misspelled option key was read as absent: ``"valeu"`` sent the
+    label as the value, so the pick never matched what the code compared."""
+
+    @pytest.mark.parametrize(
+        "option",
+        [{"label": "Red", "valeu": "r"}, {"label": "Red", "value": "r", "desciption": "warm"}],
+        ids=["value", "description"],
+    )
+    def test_a_misspelled_key_is_refused(self, option):
+        with pytest.raises(TypeError, match=r"Dropdown options\[0\]"):
+            Dropdown(options=[option])
+
+    def test_every_key_it_reads_is_taken(self):
+        drop = Dropdown(
+            options=[
+                {
+                    "label": "Red",
+                    "value": "r",
+                    "description": "warm",
+                    "emoji": "\N{LARGE RED CIRCLE}",
+                    "default": True,
+                }
+            ]
+        )
+        assert drop.options[0].value == "r"

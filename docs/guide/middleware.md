@@ -1,77 +1,126 @@
 # Middleware
 
-Middleware sits between `dispatch()` and the reducer, letting you intercept, transform, log, or block actions without modifying core logic.
+A middleware is a function the store runs around every reducer. It sees each action on its way to the reducer, can
+change the action or stop it, and runs again once the reducer has committed.
 
-## How Middleware Works
+## How Middleware Works { #how-middleware-works }
 
-A middleware function receives three arguments:
-
-- `action` - the action being dispatched
-- `state` - the current state
-- `next_fn` - call this to pass the action to the next middleware (or the reducer)
+A middleware takes three arguments: the `action` being dispatched, the `state` it is handed, and `next_fn`, which
+passes the action on to the next middleware or, from the last one, to the reducer. One that cannot take all three
+is refused with `TypeError` when it is installed.
 
 ```python
-async def my_middleware(action, state, next_fn):
-    # Before the reducer runs
-    print(f"Action: {action['type']}")
+import logging
+import time
 
-    # Pass to next middleware / reducer
+logger = logging.getLogger("bot.timing")
+
+
+async def time_reducers(action, state, next_fn):
+    started = time.perf_counter()  # (1)!
     result = await next_fn(action, state)
-
-    # After the reducer runs
-    print(f"New state keys: {list(result.keys())}")
-
+    elapsed = (time.perf_counter() - started) * 1000
+    logger.info(f"{action['type']} took {elapsed:.1f} ms")  # (2)!
     return result
 ```
 
-`result` is the state after the reducer ran. What a middleware returns goes
-back up the chain and is not stored, so returning a different mapping changes
-nothing; to change the state, dispatch an action a reducer handles. A
-middleware that raises after `next_fn` returns leaves the change in place:
-subscribers, hooks, and persistence still see it, and then `dispatch()` raises.
-An action that changes nothing, such as a broadcast only hooks handle, is
-announced the same way. A dispatch cancelled after the reducer ran still saves
-the change and tells subscribers, but hooks that had not started when the
-cancel landed do not run. Persistence saves what a reducer commits, so a
-change made by assigning `store.state` directly is not saved.
+1. Before `next_fn`, the action has not reached the reducer.
+2. After `next_fn`, the reducer has committed, and `result` is the store's state with the change in it.
 
-Middleware executes in registration order. Each middleware wraps the next one, forming a chain:
+![Animation: one action through two middlewares. Kael votes, and VOTE_CAST passes LoggingMiddleware and the page's rate limiter on its way in, the reducer commits it, raising the votes from 0 to 1, and it passes back out through the limiter and the logger. Then the panel redraws and the hook runs. Kael votes again a moment later: the logger passes it on, and the limiter returns the state without passing it on, so the reducer does not run, the panel does not redraw, and the hook does not run.](../assets/guide/middleware/chain.svg)
 
+Each middleware wraps the one installed after it. With two installed, the first one's code before `next_fn` runs,
+then the second one's, then the reducer, then the second one's code after `next_fn`, then the first one's.
+Subscribers and [`store.on()`](../api/store.md#on) hooks hear the action once the whole chain has returned.
+
+What a middleware returns goes back to the middleware before it and is not stored, and [`dispatch()`](../api/views.md#dispatch) returns the
+store's state. To change the state, pass on an action a reducer handles.
+
+A middleware can be a plain `def`. Returning `next_fn(action, state)` passes the action on, and returning `state`
+stops it.
+
+## Changing an Action { #changing-an-action }
+
+The action a middleware passes on is the action. Its type picks the reducer, and subscribers, hooks, undo,
+persistence, and `store.history` all get it. Build a new action rather than changing the one you were handed,
+whose payload is the caller's own dict:
+
+```python
+async def clamp_scores(action, state, next_fn):
+    if action["type"] == "SCORE_UPDATED":
+        score = max(0, action["payload"].get("score", 0))
+        action = {**action, "payload": {**action["payload"], "score": score}}
+    return await next_fn(action, state)
 ```
-dispatch -> middleware_1 -> middleware_2 -> reducer
-```
 
-### Awaiting Before `next_fn`
+A `SCORE_UPDATED` dispatched with a score of `-5` reaches the reducer, every listener, and the history with `0`,
+and the dict the caller passed still holds `-5`.
 
-A middleware can await before passing the action on, to write an audit row or
-check a rate limit. Other dispatches can run and commit while it waits, so when
-it passes on the `state` it was given, the next middleware and the reducer
-receive the store's current state instead, and a change another dispatch made in
-the meantime is kept. Each call to `next_fn` applies the action to the state
-current at that call, so calling it twice applies the action twice.
+- A new type runs that type's reducer and reaches that type's listeners. Renaming `PLUS` to `ADD` runs the `ADD`
+  reducer, and hooks for `PLUS` do not run.
+- An action built with only a `type` keeps the dispatch's `source` (the view that dispatched it, which redraws
+  first) and `timestamp`, and its `payload` is `{}`.
+- Passing on anything that is not an action, or calling `next_fn(state, action)` with the two swapped, raises
+  `TypeError` naming the middleware.
 
-A middleware that passes a new mapping (`{**state, ...}`) has that mapping
-reduced as it is, so a change another dispatch commits while a middleware after
-it awaits is not in it. Install a middleware that builds a mapping after any
-middleware that awaits.
+### Short-Circuiting { #short-circuiting }
 
-### Short-Circuiting
-
-Return early without calling `next_fn` to block an action:
+Return without calling `next_fn` to stop an action:
 
 ```python
 async def block_spam(action, state, next_fn):
     if action["type"] == "SPAM_ACTION":
-        return state  # Action never reaches the reducer
+        return state  # (1)!
     return await next_fn(action, state)
 ```
 
-A blocked action changes nothing and is not announced: no subscriber is told
-and no `store.on()` hook runs. It still appears in `store.history`.
+1. The action never reaches the reducer.
 
-## Adding Middleware
+A stopped action changes nothing and is not announced: no subscriber is told and no `store.on()` hook runs. It
+stays in `store.history` as it was dispatched.
 
-The canonical install path is `setup_middleware`, which routes every middleware through a uniform install + `async initialize(store)` pipeline. Call it once from the bot author's `setup_hook`:
+Stop only your own action types. The library keeps its record of views, sessions, and persistent panels through
+actions of its own, and stopping one would leave a closed view holding its instance slot for good, or a panel
+missing from the registry after a restart. So a middleware that returns without passing one of these on, or
+passes it on under another type, raises `RuntimeError`, naming the middleware and the action:
+[`SESSION_CREATED`](../api/actions.md#session_created), [`VIEW_CREATED`](../api/actions.md#view_created), [`VIEW_UPDATED`](../api/actions.md#view_updated), [`VIEW_DESTROYED`](../api/actions.md#view_destroyed), [`PERSISTENT_VIEW_REGISTERED`](../api/actions.md#persistent_view_registered),
+[`PERSISTENT_VIEW_UNREGISTERED`](../api/actions.md#persistent_view_unregistered), [`REGISTRY_PRUNED`](../api/actions.md#registry_pruned), and [`INSPECTOR_PURGED_STALE`](../api/actions.md#inspector_purged_stale).
+
+The send that registers a view raises it. Once Discord has accepted the message, and during a close, it is
+logged at ERROR instead, and a close keeps the view registered.
+
+### Awaiting Before `next_fn` { #awaiting-before-next_fn }
+
+A middleware can await before passing the action on, to write an audit row or check a rate limit. Other
+dispatches run and commit while it waits. When it passes on the `state` it was handed, the next middleware and the
+reducer get the store's current state instead, so a change another dispatch made meanwhile is kept.
+
+![Diagram: two votes while a middleware awaits. Kael's VOTE_CAST reaches an audit middleware, which waits 1 second on its write. Mira's VOTE_CAST is sent 0.2 seconds later, its write takes 0.25 seconds, and its reducer commits Mira's vote first. Kael's write then finishes and Kael's action reaches the reducer with the store's current state, so the store ends with both votes. A middleware before the audit that passed on a mapping of its own would have handed the reducer the state from before Mira's vote, and that vote would be lost.](../assets/guide/middleware/awaiting.svg)
+
+- A middleware that passes on a mapping of its own (`{**state, ...}`) has that mapping reduced as it is. A change
+  another dispatch commits while a middleware after it awaits is not in that mapping, and is lost. Install a
+  middleware that builds a mapping after any middleware that awaits.
+- Each call to `next_fn` applies the action to the state current at that call, so calling it twice applies the
+  action twice.
+
+### When a Middleware Raises { #when-a-middleware-raises }
+
+- One that raises before `next_fn` stops the action as a return would, and `dispatch()` raises its error.
+- One that raises after `next_fn` leaves the change in place: subscribers, hooks, and persistence still see it,
+  and then `dispatch()` raises. An action that changes nothing, such as a broadcast only hooks handle, is
+  announced the same way.
+- A dispatch cancelled after the reducer ran keeps the change and tells subscribers. Hooks that had not started
+  when the cancel landed do not run.
+- Persistence saves what a reducer commits, so a change a middleware makes by assigning `store.state` is not
+  saved.
+
+A middleware can dispatch another action from its body. That action runs the whole chain, this middleware
+included, and is committed and announced before the first one goes on, so dispatch only for a type the middleware
+does not act on again.
+
+## Adding Middleware { #adding-middleware }
+
+Install middleware with [`setup_middleware`](../api/store.md#setup_middleware), once, from the bot's `setup_hook`:
 
 ```python
 from discord.ext import commands
@@ -79,10 +128,11 @@ from discord.ext import commands
 from cascadeui import (
     LoggingMiddleware,
     PersistenceMiddleware,
+    SQLiteBackend,
     UndoMiddleware,
     setup_middleware,
 )
-from cascadeui.persistence import SQLiteBackend
+
 
 class MyBot(commands.Bot):
     async def setup_hook(self):
@@ -93,109 +143,134 @@ class MyBot(commands.Bot):
         )
 ```
 
-`setup_middleware` gates duplicate installs via `store.has_middleware(type(mw))`, then awaits each middleware's `initialize(store)` method when one is defined. Middlewares that need async startup (backend init, migrations, blocking rehydrate) own that work themselves.
+It adds each middleware to the chain in the order given, then awaits its `initialize(store)` method when it has
+one. That is where a middleware does its async startup: a backend opens, migrations run, saved data loads.
+`initialize()` runs on every call, so it must be safe to run twice.
+
+After a bot closes, a call puts a new middleware in the place of the one installed before of the same kind: the
+same class, or for a function the same code, so a closure a factory builds again counts. The second of a kind
+in one call takes the place of the second installed. A restart in the same process needs exactly that:
+discord.py cannot log a closed bot in again, so the new bot's `setup_hook` builds every middleware again, and the
+chain comes out as a fresh process builds it, with no middleware left holding the old bot.
+
+While one bot runs, a middleware is added beside any of its kind, so two cogs that each install their own both run.
+The store sees a bot's close once the bot has sent a view or been given to [`PersistenceMiddleware(bot=)`](../api/persistence.md#persistencemiddleware). A bot
+that closes before either has the next call's middleware added beside the old ones, so each runs twice.
+
+- A middleware that keeps state of its own starts fresh when a call passes a new instance. Pass the same object
+  to keep it.
+- [`UndoMiddleware`](../api/store.md#undomiddleware), `PersistenceMiddleware`, and [`LoggingMiddleware`](../api/store.md#loggingmiddleware) are one per store: a new one always takes
+  the installed one's place. `PersistenceMiddleware` keeps its open backends and takes the new instance's bot.
+- [`store.has_middleware()`](../api/store.md#has_middleware) answers whether one is installed. Given a class, any instance of it or of a subclass counts.
+  Given a function, one built from the same code counts, and a `functools.partial` counts as the function it wraps.
 
 !!! warning "Cogs do not install middleware"
-    Middleware install belongs to the bot author, not a cog. A cog that called `setup_middleware(...)` inside its own `setup(bot)` would silently mutate the bot's store without the author's consent. Declare the dependency in the cog's docstring instead and let the bot's `setup_hook` satisfy it.
+    Middleware install belongs to the bot author, not a cog. A cog that called `setup_middleware(...)` inside its
+    own `setup(bot)` would change the bot's store without the author knowing. Name the middleware the cog needs
+    in its docstring instead, and let the bot's `setup_hook` install it.
 
-## Built-in Middleware
+## Built-in Middleware { #built-in-middleware }
 
-### Logging Middleware
+| Middleware | What it does | Its page |
+|---|---|---|
+| `LoggingMiddleware` | Logs every action | [below](#logging-middleware) |
+| `UndoMiddleware` | Records each change a view's actions make | [Undo and Redo](state/undo.md#undo-middleware) |
+| `PersistenceMiddleware` | Saves state and restores panels after a restart | [Setup and Shutdown](persistence/setup.md) |
 
-Logs every dispatched action at INFO level:
+### Logging Middleware { #logging-middleware }
 
 ```python
-from cascadeui import LoggingMiddleware
+from cascadeui import LoggingMiddleware, setup_middleware
 
 await setup_middleware(LoggingMiddleware())
 ```
 
-The `level` (default `INFO`) is the action stream's *emission* level, not a threshold: pass `level="DEBUG"` to keep routine action traffic out of INFO logs so it surfaces only when DEBUG is enabled. `setup_logging(actions=True)` (the default) auto-installs `LoggingMiddleware` at `INFO` for callers who already call `setup_logging` during startup; pass `setup_logging(actions="DEBUG")` to install it at a lower level instead, so a separate install step is not required.
+It logs each action's type, its source, and its payload's keys (never the values) on the `cascadeui.actions`
+logger, at `INFO` by default. The `level` is the level the lines are written at, not a filter:
+`LoggingMiddleware(level="DEBUG")` keeps routine traffic out of an INFO log. [`setup_logging()`](../api/utilities.md#setup_logging) installs one at
+`INFO` when none is installed (`actions=False` leaves it out, and `actions="DEBUG"` picks the level), so a
+`setup_middleware(LoggingMiddleware(level="DEBUG"))` after it takes its place.
 
-### Persistence
+## Custom Middleware Examples { #custom-middleware-examples }
 
-Fans writes across two namespaces (registry, application) with independent debounce windows per namespace. Flushes immediately on the registry lifecycle actions (`PERSISTENT_VIEW_REGISTERED`, `PERSISTENT_VIEW_UNREGISTERED`), which reach a namespace configured with a zero debounce, and routes each action to the namespaces it touches via identity-diff. Scoped state rides under the application namespace; a scoped slot persists when its slot name is opted in (either via `persistent_slots = ("scoped",)` on the view class or via `SlotPolicy(persistent=True)` in `ApplicationPersistence.slots`).
-
-Construct `PersistenceMiddleware` directly with the backends and bot reference it needs; `setup_middleware` installs it and its `initialize(store)` method runs the full pipeline (manager build, backend init, migrations, blocking rehydrate, message-cleanup listener, reattach). See [Persistence](persistence.md) for the full setup flow.
-
-The middleware uses a state identity check to skip actions that don't mutate state, so dispatch-only or pure-bookkeeping actions never trigger a write. Only state-mutating actions on opted-in slots reach disk. Slots default to in-memory, and the scan looks only at the opted-in slot names, never the whole `application` tree. A slot is written when what it stores changes. A `@cascade_reducer` hands every slot back as a copy, so after such an action each opted-in slot is serialized and compared with what was last loaded or saved, and one that matches is not written again. A slot opts in via the `persistent_slots` class attribute on a `_StatefulMixin` subclass, `access_slot(..., persistent=True)` from a reducer, or `SlotPolicy(persistent=True)` at setup time.
-
-### Undo Middleware
-
-Captures state snapshots for views with `enable_undo = True`. Install once during setup:
+### Rate Limiting { #rate-limiting }
 
 ```python
-from cascadeui import UndoMiddleware, setup_middleware
+import time
 
-await setup_middleware(UndoMiddleware())
-```
+_last_vote = {}
 
-`UndoMiddleware()` takes no arguments. Its `initialize(store)` method binds the middleware to the store during the install pass.
 
-The middleware automatically:
-
-- Checks if the dispatching view has `enable_undo = True`
-- Records, as the reducer commits the action, a per-slot diff of the `application` keys it changed, plus the session's `shared_data` as it was, so steps follow the order the store committed them even when a middleware around it awaits or dispatches after `next_fn`
-- Pushes the diff onto the view's undo stack. Only what the action touched is snapshotted: whole slots, and within a dict slot only the keys it changed, at any depth. Every user's scoped data shares the `scoped` slot, so one user's undo restores that user's keys and leaves every other user's alone. A write to the same key by another view is still overwritten
-- Skips internal lifecycle actions (view creation, navigation, etc.)
-- Respects batching (one snapshot per batch, not per action, placed where the batch's first change was made)
-
-See [State Management -- Undo/Redo](state.md#undoredo) for the view-side API.
-
-## Custom Middleware Examples
-
-### Rate Limiting
-
-```python
-from datetime import datetime, timedelta
-
-_last_dispatch = {}
-
-async def rate_limit(action, state, next_fn):
-    key = action.get("source")
-    if key:
-        now = datetime.now()
-        last = _last_dispatch.get(key)
-        if last and (now - last) < timedelta(seconds=1):
-            return state  # Rate limited, skip
-        _last_dispatch[key] = now
+async def one_vote_a_second(action, state, next_fn):
+    if action["type"] == "VOTE_CAST":  # (1)!
+        user = action["payload"]["user"]
+        now = time.monotonic()  # (2)!
+        if now - _last_vote.get(user, float("-inf")) < 1.0:
+            return state
+        _last_vote[user] = now
     return await next_fn(action, state)
 ```
 
-### Action Validation
+1. It acts on its own action type only, and every other action, the library's included, passes on.
+2. A change to the system clock does not move a monotonic clock.
+
+### Action Validation { #action-validation }
 
 ```python
-async def validate_actions(action, state, next_fn):
-    if action["type"] == "SCORE_UPDATED":
-        score = action["payload"].get("score", 0)
-        if score < 0:
-            action["payload"]["score"] = 0  # Clamp to minimum
+async def require_amount(action, state, next_fn):
+    if action["type"] == "DONATION_MADE":
+        amount = action["payload"].get("amount")
+        if not isinstance(amount, int) or amount <= 0:
+            raise ValueError(f"DONATION_MADE needs a positive whole amount, got {amount!r}")
     return await next_fn(action, state)
 ```
 
-### Analytics
+Raised before `next_fn`, the error stops the action and reaches the code that dispatched it, so a mistake fails
+where it was made. To correct a value instead, change the action as in [Changing an Action](#changing-an-action).
+
+### Analytics { #analytics }
+
+Work that follows a change belongs in a `store.on()` hook, not after `next_fn`:
 
 ```python
-async def analytics(action, state, next_fn):
-    result = await next_fn(action, state)
-    if action["type"] == "PURCHASE_COMPLETED":
-        await send_to_analytics(action["payload"])
-    return result
+from cascadeui import get_store
+
+
+async def record_purchase(action, state):
+    await send_to_analytics(action["payload"])
+
+
+get_store().on("PURCHASE_COMPLETED", record_purchase)
 ```
 
-## Middleware Order
+The panel that dispatched an action redraws once the chain returns, so a middleware awaiting a one-second call
+after `next_fn` makes the person who clicked wait a second for the panel to change. A hook runs after that redraw.
+See [Code That Runs After an Action](state/batching.md#event-hooks).
 
-Middleware runs in the order passed to `setup_middleware`, which matters when middleware depends on each other:
+## Middleware Order { #middleware-order }
+
+Middleware runs in the order passed to `setup_middleware`, and each one sees the action as the middleware before
+it passed it on.
 
 ```python
-from cascadeui.persistence import SQLiteBackend
-
-# Good: logging sees every action (including those blocked by rate limiting).
 await setup_middleware(
-    LoggingMiddleware(),
+    LoggingMiddleware(),  # (1)!
+    one_vote_a_second,
     UndoMiddleware(),
     PersistenceMiddleware(backend=SQLiteBackend("data.db"), bot=self),
 )
 ```
 
-Function-style middleware (plain `async def my_middleware(action, state, next_fn)` callables) bypasses the class-based install path. A class-based middleware is the right choice whenever the behavior is more than a one-off filter: the class gives `setup_middleware` a handle for duplicate-install detection, and an optional `initialize(store)` method lets the middleware own its async startup.
+1. First, so it logs the votes `one_vote_a_second` stops as well.
+
+- A `LoggingMiddleware` placed first logs every action, those a later middleware stops included, and logs a
+  changed action as it was dispatched. Placed last, it logs what reaches the reducer, as it reaches it.
+- `UndoMiddleware` and `PersistenceMiddleware` record what the reducer commits, so their place in the chain
+  changes nothing they record.
+
+## Related
+
+- [Store, Actions, and Reducers](state/store.md): what a dispatch does
+- [Batching, Hooks, and Computed Values](state/batching.md): code that runs after an action
+- [Undo and Redo](state/undo.md): the history `UndoMiddleware` records
+- [Setup and Shutdown](persistence/setup.md): installing `PersistenceMiddleware`

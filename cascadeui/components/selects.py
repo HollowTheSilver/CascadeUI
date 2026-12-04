@@ -7,7 +7,8 @@ import discord
 from discord import SelectOption
 
 from ..utils.coercion import coerce_snowflake_id
-from .base import StatefulComponent, StatefulSelect
+from ..utils.guards import _check_select_values, _refuse_misspelled_keys
+from .base import StatefulComponent, StatefulSelect, _require_bool, _select_owner
 
 # // ========================================( Default Value Helpers )======================================== // #
 
@@ -89,6 +90,10 @@ def _wrap_mentionable_defaults(
 # // ========================================( Classes )======================================== // #
 
 
+# The keys Dropdown reads from an option dict.
+_OPTION_KEYS = ("label", "value", "description", "emoji", "default")
+
+
 class Dropdown(StatefulSelect):
     """A dropdown select menu with state management."""
 
@@ -110,6 +115,9 @@ class Dropdown(StatefulSelect):
         processed_options = []
         for index, opt in enumerate(options):
             if isinstance(opt, dict):
+                # A key a letter off one read here ("valeu") would be dropped,
+                # and the label would stand in for the value.
+                _refuse_misspelled_keys(f"Dropdown options[{index}]", opt, _OPTION_KEYS)
                 processed_options.append(
                     SelectOption(
                         label=opt.get("label", "Option"),
@@ -147,14 +155,21 @@ class _TypedDefaultsSelect:
         placeholder: Optional[str] = None,
         callback: Optional[Callable] = None,
         default_values: Optional[Sequence[Any]] = None,
+        owner_only: bool = False,
         **kwargs,
     ):
+        _require_bool(type(self).__name__, "owner_only", owner_only)
+        _check_select_values(
+            _select_owner(self, kwargs), kwargs.get("min_values", 1), kwargs.get("max_values", 1)
+        )
         if default_values is not None:
             kwargs["default_values"] = _wrap_default_values(
                 default_values, self._DEFAULT_VALUE_TYPE
             )
         super().__init__(placeholder=placeholder, **kwargs)
 
+        # Read by the per-component gate on every click (see StatefulButton).
+        self._button_owner_only = owner_only
         self.original_callback = callback
         if callback:
             self.callback = self.create_stateful_callback(self, callback)
@@ -251,12 +266,18 @@ class MentionableSelect(discord.ui.MentionableSelect, StatefulComponent):
         placeholder: Optional[str] = None,
         callback: Optional[Callable] = None,
         default_values: Optional[Sequence[Any]] = None,
+        owner_only: bool = False,
         **kwargs,
     ):
+        _require_bool(type(self).__name__, "owner_only", owner_only)
+        _check_select_values(
+            _select_owner(self, kwargs), kwargs.get("min_values", 1), kwargs.get("max_values", 1)
+        )
         if default_values is not None:
             kwargs["default_values"] = _wrap_mentionable_defaults(default_values)
         super().__init__(placeholder=placeholder, **kwargs)
 
+        self._button_owner_only = owner_only
         self.original_callback = callback
         if callback:
             self.callback = self.create_stateful_callback(self, callback)

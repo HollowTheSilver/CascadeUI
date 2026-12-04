@@ -74,7 +74,7 @@ def _construct(view_cls):
     """
     kwargs = {"interaction": _make_interaction()}
     if view_cls in (MenuView, MenuLayoutView):
-        return view_cls(categories=[], **kwargs)
+        return view_cls(categories=[{"label": "Home", "view": view_cls}], **kwargs)
     if view_cls in (FormView, FormLayoutView):
         return view_cls(fields=[FormField(id="a", label="A")], **kwargs)
     if view_cls in (PaginatedView, PaginatedLayoutView):

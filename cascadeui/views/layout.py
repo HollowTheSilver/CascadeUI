@@ -2,25 +2,66 @@
 
 
 import logging
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 import discord
-from discord.ui import ActionRow, Item, LayoutView, TextDisplay
+from discord.ui import ActionRow, Container, Item, LayoutView, Section, Separator, TextDisplay
 from discord.ui.view import BaseView
 
 from ..components.base import StatefulButton
-from ..components.types import EmojiInput
+from ..components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
+from ..utils.guards import _any_of
+from ._common import _extras_source, _no_room
 from .base import _StatefulMixin
 
 logger = logging.getLogger(__name__)
 
+_FEWER_ROWS = (
+    "use fewer rows of buttons or selects (a row costs one component plus one per item in it)"
+)
+
 # // ========================================( Helpers )======================================== // #
 
 
-# The phrase that marks an over-capacity rejection. A pattern that wants to
-# restate the overflow in its own vocabulary matches on this rather than on a
-# copy of the sentence, so a reworded message cannot silently stop matching.
-_OVER_CAPACITY_MARKER = "40-component limit"
+def _trims_in(top: list, adding: Optional[Item] = None) -> list:
+    """The ways to shrink a tree whose top-level items are ``top``, each one it has.
+
+    Fewer rows is offered for a tree of more than one row, first when
+    ``adding``, the item that did not fit, is a row itself (a grid).
+    """
+    nodes = []
+    for node in top:
+        nodes.append(node)
+        nodes.extend(getattr(node, "walk_children", lambda: ())())
+    groups = [top, *(n.children for n in nodes if isinstance(n, (Container, Section)))]
+    fixes = []
+    many_rows = sum(isinstance(n, ActionRow) for n in nodes) > 1
+    if many_rows and isinstance(adding, ActionRow):
+        fixes.append(_FEWER_ROWS)
+        many_rows = False
+    if any(
+        isinstance(a, TextDisplay) and isinstance(b, TextDisplay)
+        for group in groups
+        for a, b in zip(group, group[1:])
+    ):
+        fixes.append("fold adjacent TextDisplays into one")
+    if any(isinstance(n, Separator) for n in nodes):
+        fixes.append("remove a divider")
+    if any(isinstance(n, Section) for n in nodes):
+        fixes.append("show a Section's text without its accessory")
+    if any(
+        isinstance(n, discord.ui.Button)
+        and (n.custom_id or "").startswith("region_")
+        and n.custom_id.endswith("_first")
+        for n in nodes
+    ):
+        fixes.append(
+            "compact the pager to prev / go-to / next with "
+            "PaginatedRegion.control_buttons(view, compact=True)"
+        )
+    if many_rows:
+        fixes.append(_FEWER_ROWS)
+    return fixes
 
 
 def count_components(item: Item) -> int:
@@ -62,6 +103,46 @@ def count_components(item: Item) -> int:
     if walk is None:
         return 1
     return 1 + sum(1 for _ in walk())
+
+
+def _fits_first(sizes: Iterable[int], beside: Tuple[int, int]) -> int:
+    """The index of the first layout size that fits the message, or -1 when none does.
+
+    ``sizes`` are candidate layouts in the order the pattern prefers them,
+    read lazily so a caller can build each one only when it is asked for.
+    ``beside`` is what the rest of the tree takes without and with the auto
+    Back button. A layout that fits beside Back wins; failing that, the first
+    that fits without it, since the Back button is left off a tree with no
+    room for it (``_place_back_item``).
+    """
+    without_back, with_back = beside
+    seen: list = []
+    for index, size in enumerate(sizes):
+        if size + with_back <= MAX_MESSAGE_COMPONENTS:
+            return index
+        seen.append(size)
+    for index, size in enumerate(seen):
+        if size + without_back <= MAX_MESSAGE_COMPONENTS:
+            return index
+    return -1
+
+
+def _components_in(parts: Iterable[Any]) -> int:
+    """What ``parts`` take, counting anything that is no component as one.
+
+    A layout is sized before it is built, and the build's ``add_item`` is
+    what refuses a part that is no component, naming its type.
+    """
+    return sum(count_components(part) if isinstance(part, Item) else 1 for part in parts)
+
+
+def _room_beside(view, extras: Iterable[Item]) -> Tuple[int, int]:
+    """What ``extras`` take, without and then with the auto Back button ``view`` places, for :func:`_fits_first`."""
+    taken = sum(count_components(item) for item in extras)
+    back = getattr(view, "_auto_back_item", None)
+    if back is not None and view.auto_back_button:
+        return taken, taken + count_components(back)
+    return taken, taken
 
 
 def count_characters(item: Item) -> int:
@@ -168,7 +249,9 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
                 the ``allowed_mentions`` class attribute; when both are
                 ``None`` the bot's client-level rules apply.
             ephemeral: Whether the message should be ephemeral
-                (interaction-context only).
+                (interaction-context only). From a command invoked by
+                prefix, discord.py posts the panel publicly, and the view
+                is a public panel.
 
         Returns:
             The sent ``discord.Message`` on success, or ``None`` when a
@@ -224,7 +307,7 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         except ValueError as exc:
             if "maximum number of children exceeded" not in str(exc):
                 raise
-            raise ValueError(self._over_capacity_message(item)) from exc
+            raise _no_room(self._over_capacity_message(item), item) from exc
 
     def _over_capacity_message(self, item: Item) -> str:
         """Explain a 40-component rejection in terms of the two counts.
@@ -236,20 +319,36 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         """
         held = self.total_components
         incoming = count_components(item)
+        fixes = [*self._capacity_fixes(item), "split the content across more than one message"]
+        fix = _any_of(fixes)
         return (
             f"Invalid V2 layout: this LayoutView would exceed Discord's "
-            f"{_OVER_CAPACITY_MARKER} for a single message. It holds {held} "
+            f"{MAX_MESSAGE_COMPONENTS}-component limit for a single message. It holds {held} "
             f"component(s) and {type(item).__name__} adds {incoming} more "
-            f"({held + incoming} > 40), counted recursively across every "
+            f"({held + incoming} > {MAX_MESSAGE_COMPONENTS}), counted recursively across every "
             f"Container, Section, ActionRow, button, and text node "
             f"(a Section's accessory counts too).\n"
-            f"  Fix: trim the tree -- drop or merge content nodes (fold "
-            f"adjacent TextDisplays, remove a divider or Section "
-            f"accessory), compact the pager to prev / go-to / next + Back "
-            f"+ Exit in one ActionRow via "
-            f"PaginatedRegion.control_buttons(view, compact=True), or "
-            f"split the content across multiple messages."
+            f"  Fix: {fix}."
         )
+
+    def _extras_no_room_message(self, item: Item, beside: str, held: int, extras, fix: str) -> str:
+        """Name ``build_extra_items()`` when its items pass 40 components beside the pattern's own."""
+        if extras is None:
+            # The hook stopped at the item that did not fit, so its whole share is unknown.
+            added = self.total_components - held + count_components(item)
+            need = f"at least {added}"
+        else:
+            need = str(sum(count_components(item) for item in extras))
+        return (
+            f"{type(self).__name__} has no room beside {beside} ({held} of Discord's "
+            f"{MAX_MESSAGE_COMPONENTS} components) for the items from "
+            f"{_extras_source(extras)}, which need {need} more.\n"
+            f"  Fix: move items out of build_extra_items(), or {fix}."
+        )
+
+    def _capacity_fixes(self, item: Item) -> list:
+        """The trims this tree and ``item`` offer, so the message names none it lacks."""
+        return _trims_in([*self.children, item], adding=item)
 
     def _install_refresh_button(self, button: StatefulButton) -> None:
         """V2 wraps the refresh button in an ActionRow before adding it."""
@@ -264,7 +363,7 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         # call ``clear_items()`` can restore the navigation back button
         # after recomposing their own component tree.
         self._auto_back_item = action_row
-        self.add_item(action_row)
+        self._place_back_item(action_row)
 
     def make_nav_row(
         self,
@@ -369,10 +468,8 @@ class DisplayLayoutView(StatefulLayoutView):
     through the normal pipeline -- this class trades per-instance state
     for the ability to instantiate directly.
 
-    Defaults differ from ``StatefulLayoutView`` to match the common
-    one-shot use case:
-        * ``owner_only = False`` -- display cards are typically public.
-        * ``state_scope = None`` -- no per-scope state slice.
+    One default differs from ``StatefulLayoutView``: ``owner_only`` is
+    ``False``, since a display card is usually public.
 
     Example:
         body = card(
@@ -383,7 +480,6 @@ class DisplayLayoutView(StatefulLayoutView):
     """
 
     owner_only = False
-    state_scope = None
 
     def __init__(self, *args, container: Item, **kwargs) -> None:
         super().__init__(*args, **kwargs)

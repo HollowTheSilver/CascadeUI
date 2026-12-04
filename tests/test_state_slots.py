@@ -36,6 +36,19 @@ class TestAccessSlotHelper:
         keyed = access_slot(state, "battleship", 999, default_factory=lambda: {"phase": "setup"})
         assert keyed == {"phase": "setup"}
 
+    def test_a_key_of_none_raises_before_anything_is_written(self):
+        """A guild_id read in a DM is None; it wrote at the slot's root."""
+        state = {"application": {"poll": {"111": {"votes": 2}}}}
+        with pytest.raises(TypeError, match=r"access_slot\(state, 'poll', key\): key is None"):
+            access_slot(state, "poll", None, default_factory=lambda: {"votes": 0})
+        assert state == {"application": {"poll": {"111": {"votes": 2}}}}
+        with pytest.raises(TypeError, match="key is None"):
+            access_slot({}, "fresh", None, persistent=True)
+
+    def test_leaving_the_key_out_still_returns_the_slot(self):
+        state = {"application": {"poll": {"111": {}}}}
+        assert access_slot(state, "poll") is state["application"]["poll"]
+
     def test_default_factory_only_runs_on_first_access(self):
         state = {}
         calls = []
@@ -67,6 +80,30 @@ class TestAccessSlotHelper:
         state = {}
         keyed = access_slot(state, "feature", "k")
         assert keyed == {}
+
+    def test_a_default_factory_that_cannot_be_called_is_refused_at_every_call(self):
+        """It was accepted while the key existed and failed only once a key
+        was missing, with Python's "'coroutine' object is not callable"."""
+
+        async def make():
+            return {}
+
+        state = {"application": {"feature": {"k": 1}}}
+        with pytest.raises(
+            TypeError,
+            match=r"access_slot\('feature'\): default_factory must be callable, got coroutine"
+            r"\n  Fix: pass make without the \(\)",
+        ):
+            access_slot(state, "feature", "k", default_factory=make())
+        assert state == {"application": {"feature": {"k": 1}}}
+
+    @pytest.mark.parametrize("held", [5, [1, 2], "text"])
+    def test_a_keyed_access_on_a_slot_that_is_not_a_dict_names_the_slot(self, held):
+        """It raised from inside the helper, naming neither the slot nor the fix."""
+        state = {"application": {"total": held}}
+        with pytest.raises(TypeError, match=r"access_slot\('total', 'x'\): the slot is not a dict"):
+            access_slot(state, "total", "x")
+        assert access_slot(state, "total") == held
 
 
 class TestSlotProperty:
@@ -454,6 +491,16 @@ class TestSlotPropertyMisuse:
         with pytest.raises(TypeError, match=r"lambda self: self\.user_id"):
             slot_property("setup", slot="prefs", key=42)
 
+    def test_a_key_that_cannot_take_the_instance_is_refused_where_it_is_declared(self):
+        """It raised on every read, and the property read its default for good."""
+        with pytest.raises(TypeError, match=r"key= cannot be called with the instance"):
+            slot_property("setup", slot="prefs", key=lambda: 7)
+
+    def test_keys_that_take_the_instance_are_accepted(self):
+        slot_property("setup", slot="prefs", key=lambda self: self.user_id)
+        slot_property("setup", slot="prefs", key=lambda *args: args[0])
+        slot_property("setup", slot="prefs", key=str)
+
     def test_raising_key_reads_the_default_and_reports(self, caplog):
         host = self._host(
             broken=slot_property(
@@ -501,6 +548,19 @@ class TestSlotPropertyMisuse:
 
         assert not [r for r in caplog.records if "slot_property" in r.message]
 
+    def test_assigning_one_raises_and_it_goes_on_reading_the_store(self):
+        """An assignment sat in front of the store's value, which the view then
+        never read again; a read-only @property refuses it the same way."""
+        store = get_store()
+        store.state.setdefault("application", {})["prefs"] = {7: {"setup": "done"}}
+        host = self._host(usr_id=7, ok=slot_property("setup", slot="prefs", key=lambda s: s.usr_id))
+
+        with pytest.raises(AttributeError, match=r"Host\.ok reads .*cannot be assigned"):
+            host.ok = "stale"
+        store.state["application"]["prefs"][7]["setup"] = "changed"
+
+        assert host.ok == "changed"
+
 
 class TestStateSelectorMustBeSynchronous:
     """A view's ``state_selector`` override is refused if it is async.
@@ -547,3 +607,47 @@ class TestStateSelectorMustBeSynchronous:
             pass
 
         assert _Plain.state_selector is StatefulLayoutView.state_selector
+
+
+class TestStateSelectorTakesTheState:
+    """A view calls ``self.state_selector(state)``. An override that cannot
+    take it raised inside every dispatch, was logged once as a failed
+    selector, and the view was then notified on every action."""
+
+    def test_an_override_that_cannot_take_the_state_is_refused(self):
+        from cascadeui.views.layout import StatefulLayoutView
+
+        with pytest.raises(
+            TypeError, match=r"_NoState\.state_selector cannot be called with \(state\)"
+        ):
+
+            class _NoState(StatefulLayoutView):
+                def state_selector(self):
+                    return 1
+
+        class _Missing:
+            def state_selector(self):
+                return 1
+
+        with pytest.raises(TypeError, match=r"_FromMixin\.state_selector cannot be called"):
+            type("_FromMixin", (_Missing, StatefulLayoutView), {})
+
+    def test_static_and_class_method_overrides_are_read_as_lookup_binds_them(self):
+        from cascadeui.views.layout import StatefulLayoutView
+
+        class _Static(StatefulLayoutView):
+            @staticmethod
+            def state_selector(state):
+                return state.get("views")
+
+        class _Class(StatefulLayoutView):
+            @classmethod
+            def state_selector(cls, state):
+                return state.get("views")
+
+        with pytest.raises(TypeError, match=r"cannot be called with \(state\)"):
+
+            class _StaticWithSelf(StatefulLayoutView):
+                @staticmethod
+                def state_selector(self, state):
+                    return state

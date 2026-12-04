@@ -1,11 +1,28 @@
 # // ========================================( Modules )======================================== // #
 
 
+import functools
 import inspect
 import logging
+import sys
+import types
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# // ========================================( Constants )======================================== // #
+
+
+# From 3.14 an annotation is evaluated when it is read, and one naming something
+# imported only for type checking raises NameError. Every reader here counts
+# parameters and never reads an annotation, so one that names nothing reads as a
+# reference. Before 3.14 an annotation was already evaluated at definition, or kept as text.
+if sys.version_info >= (3, 14):
+    import annotationlib
+
+    _SIGNATURE_OPTIONS = {"annotation_format": annotationlib.Format.FORWARDREF}
+else:
+    _SIGNATURE_OPTIONS = {}
 
 # // ========================================( Functions )======================================== // #
 
@@ -91,7 +108,7 @@ def accepts_second_positional(fn: Any) -> bool:
     if fn is None:
         return False
     try:
-        sig = inspect.signature(fn)
+        sig = _read_signature(fn)
     except (ValueError, TypeError):
         return False
     positional = [
@@ -102,6 +119,40 @@ def accepts_second_positional(fn: Any) -> bool:
     # The declaration above is the advertisement; this is whether the
     # callable that actually runs can honor it.
     return can_accept_positional(fn, 2) is not False
+
+
+def _read_signature(fn: Any, *, follow_wrapped: bool = True) -> inspect.Signature:
+    """``inspect.signature(fn)``, read without calling a callable object's own ``__eq__``.
+
+    On Python 3.12 and earlier, ``inspect.signature()`` asks
+    ``obj in (type, object)`` of the object it reads, which calls a callable
+    object's ``__eq__`` with ``type``, and one that reads an attribute of the
+    other side raises from inside the library. The object is reached the way
+    ``inspect`` reaches it (through ``__wrapped__`` chains, and inside a
+    ``functools.partial``), and read through its ``__call__``, which is what
+    ``inspect`` reads once the comparison passes.
+    """
+    if follow_wrapped:
+        fn = inspect.unwrap(
+            fn,
+            stop=lambda f: hasattr(f, "__signature__") or isinstance(f, types.MethodType),
+        )
+    return inspect.signature(_readable(fn), follow_wrapped=follow_wrapped, **_SIGNATURE_OPTIONS)
+
+
+def _readable(fn: Any) -> Any:
+    """``fn``, with any callable object in it replaced by its bound ``__call__``."""
+    if isinstance(fn, functools.partial):
+        inner = _readable(fn.func)
+        return fn if inner is fn.func else functools.partial(inner, *fn.args, **fn.keywords)
+    if (
+        not inspect.isroutine(fn)
+        and not isinstance(fn, type)
+        and getattr(fn, "__signature__", None) is None
+        and inspect.isfunction(getattr(type(fn), "__call__", None))
+    ):
+        return fn.__call__
+    return fn
 
 
 def can_accept_positional(fn: Any, count: int) -> Optional[bool]:
@@ -126,8 +177,12 @@ def can_accept_positional(fn: Any, count: int) -> Optional[bool]:
     """
     if fn is None:
         return None
+    # A staticmethod read inside a class body is the descriptor itself, whose
+    # signature cannot be read and which calls its function unchanged.
+    if isinstance(fn, staticmethod):
+        fn = fn.__func__
     try:
-        sig = inspect.signature(fn, follow_wrapped=False)
+        sig = _read_signature(fn, follow_wrapped=False)
     except (ValueError, TypeError):
         return None
     try:
@@ -166,3 +221,44 @@ async def call_hook_safe(
         name = getattr(hook, "__name__", repr(hook))
         where = f" in {owner}" if owner else ""
         (log or logger).warning(f"{name} raised{where}: {exc}")
+
+
+def _check_hook_override(cls: type, name: str, value: Any, params: str) -> None:
+    """Refuse an override of a hook the library goes on past that cannot take its arguments.
+
+    The hook runs where the library logs what it raises and goes on
+    (:func:`call_hook_safe`, a state notification, the cleanup of a deleted
+    message), so an override that cannot take the arguments would raise
+    ``TypeError`` there on every event and never run, with a log line as the
+    only trace. Python would raise at the call; the class definition is the
+    earlier point where the same mistake is known.
+
+    ``value`` is checked as attribute lookup binds it (a function takes the
+    instance, a ``staticmethod`` passes as it is). A property, a value that is
+    not callable, and a signature that cannot be read are left alone.
+
+    Args:
+        cls: The class that declares the override.
+        name: The hook's name.
+        value: What the class declares under it.
+        params: The arguments the library passes, comma separated, empty for
+            none.
+    """
+    if isinstance(value, property):
+        return
+    bound = value
+    if hasattr(type(value), "__get__"):
+        try:
+            bound = value.__get__(object(), cls)
+        except Exception:
+            return
+    if not callable(bound):
+        return
+    count = len([p for p in params.split(",") if p.strip()])
+    if can_accept_positional(bound, count) is not False:
+        return
+    call = f"({params})" if count else "no arguments"
+    raise TypeError(
+        f"{cls.__name__}.{name}() cannot be called with {call}, which the library passes it.\n"
+        f"  Fix: async def {name}(self{', ' + params if count else ''})"
+    )

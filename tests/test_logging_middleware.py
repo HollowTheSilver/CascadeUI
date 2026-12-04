@@ -14,6 +14,7 @@ from logging.handlers import QueueHandler
 import pytest
 
 import cascadeui.utils.logging as log_mod
+from cascadeui.setup import setup_middleware
 from cascadeui.state.middleware import LoggingMiddleware
 from cascadeui.state.singleton import get_store
 from cascadeui.utils.logging import setup_logging
@@ -98,6 +99,24 @@ class TestActionEmissionLevel:
         assert result == "result"
         assert seen["action"] is _ACTION
 
+    async def test_a_dict_payload_is_logged_by_its_keys(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="cascadeui.actions"):
+            await LoggingMiddleware()(_ACTION, {}, _passthrough)
+        assert "payload_keys=['a']" in caplog.records[-1].getMessage()
+
+    @pytest.mark.parametrize("payload", [5, 0, [], "secret"])
+    async def test_a_payload_that_is_not_a_dict_is_logged_by_its_type(self, caplog, payload):
+        """It raised AttributeError from inside the chain, which stopped the
+        dispatch."""
+        action = {"type": "FOO", "source": "src", "payload": payload}
+        with caplog.at_level(logging.DEBUG, logger="cascadeui.actions"):
+            result = await LoggingMiddleware()(action, {"s": 1}, _passthrough)
+
+        assert result == {"s": 1}
+        message = caplog.records[-1].getMessage()
+        assert f"payload={type(payload).__name__}" in message
+        assert "secret" not in message
+
 
 class TestSetupLoggingActionLevel:
     """setup_logging's ``actions`` knob passes the emission level through."""
@@ -141,6 +160,60 @@ class TestSetupLoggingActionLevel:
             setup_logging(file=False, stream=False, actions=False)
             assert self._installed() == []
         finally:
+            self._cleanup(saved)
+
+    def test_a_later_call_changes_or_removes_the_action_log_an_earlier_one_installed(self):
+        """A second call kept the first call's action log, at its level, even with actions=False."""
+        saved = logging.getLogger("cascadeui").level
+        self._cleanup(saved)
+        try:
+            setup_logging(file=False, stream=False)
+            setup_logging(file=False, stream=False, actions="DEBUG")
+            assert [m._level for m in self._installed()] == [logging.DEBUG]
+            setup_logging(file=False, stream=False, actions=False)
+            assert self._installed() == []
+        finally:
+            self._cleanup(saved)
+
+    async def test_an_action_log_the_bot_installed_is_left_alone(self):
+        saved = logging.getLogger("cascadeui").level
+        self._cleanup(saved)
+        try:
+            setup_logging(file=False, stream=False)
+            bots = LoggingMiddleware(level="WARNING")
+            await setup_middleware(bots)
+            assert self._installed() == [bots]
+            setup_logging(file=False, stream=False, actions="DEBUG")
+            assert self._installed() == [bots]
+            setup_logging(file=False, stream=False, actions=False)
+            assert self._installed() == [bots]
+        finally:
+            self._cleanup(saved)
+
+    def test_removing_the_action_log_leaves_a_middleware_that_calls_everything_equal(self):
+        """The store found the middleware to remove with ``==``, which asks each one's ``__eq__``."""
+
+        class Permissive:
+            async def __call__(self, action, state, next_fn):
+                return await next_fn(action, state)
+
+            def __eq__(self, other):
+                return True
+
+            __hash__ = object.__hash__
+
+        saved = logging.getLogger("cascadeui").level
+        self._cleanup(saved)
+        store = get_store()
+        permissive = Permissive()
+        store._add_middleware(permissive)
+        try:
+            setup_logging(file=False, stream=False)
+            setup_logging(file=False, stream=False, actions=False)
+            assert any(m is permissive for m in store._middleware)
+            assert self._installed() == []
+        finally:
+            store._remove_middleware(permissive)
             self._cleanup(saved)
 
 
@@ -389,3 +462,71 @@ class TestLevelNames:
         with _isolated_root() as lg:
             setup_logging(level=15, file=False, stream=False, actions=False)
             assert lg.level == 15
+
+
+class TestPresetNames:
+    """A misspelled colour or template preset raises, as a misspelled level does.
+
+    Both fell back to the default with nothing said, and on a console that shows
+    no colour the colours were never even looked up.
+    """
+
+    @pytest.mark.parametrize("color", [True, False], ids=["color", "plain"])
+    def test_an_unknown_colour_preset_raises_and_keeps_the_previous_setup(self, color):
+        with _isolated_root() as lg:
+            setup_logging(level="DEBUG", file=False, actions=False)
+            before = lg.handlers[:]
+            with pytest.raises(ValueError, match="colors 'oceann' is not a preset") as raised:
+                setup_logging(colors="oceann", color=color, file=False, actions=False)
+            assert "'ocean'" in str(raised.value) and "ColorScheme" in str(raised.value)
+            assert lg.handlers == before and lg.level == logging.DEBUG
+
+    def test_an_unknown_template_preset_raises_with_no_console(self):
+        """The file sink reads the template too, so the check is not the console's."""
+        with _isolated_root():
+            with pytest.raises(ValueError, match="template 'minimall' is not a preset"):
+                setup_logging(template="minimall", stream=False, file=False, actions=False)
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({"colors": 5}, "colors must be a ColorScheme or a preset name, got int"),
+            (
+                {"template": ["minimal"]},
+                "template must be a FormatTemplate or a preset name, got list",
+            ),
+        ],
+        ids=["colors-int", "template-list"],
+    )
+    def test_a_preset_of_the_wrong_type_raises(self, kwargs, message):
+        with _isolated_root():
+            with pytest.raises(TypeError, match=message):
+                setup_logging(file=False, actions=False, **kwargs)
+
+    @pytest.mark.parametrize("value", ["10", None, 2.5, True], ids=["str", "none", "float", "bool"])
+    def test_a_max_files_that_is_not_an_int_raises_and_keeps_the_previous_setup(
+        self, value, tmp_path
+    ):
+        """It raised Python's own TypeError once the earlier sinks were gone, leaving no logging."""
+        with _isolated_root() as lg:
+            setup_logging(level="DEBUG", file=False, actions=False)
+            before = lg.handlers[:]
+            with pytest.raises(TypeError, match=r"max_files must be a whole number of files"):
+                setup_logging(path=str(tmp_path), max_files=value, actions=False)
+            assert lg.handlers == before and lg.level == logging.DEBUG
+
+    @pytest.mark.parametrize("name", sorted(log_mod.COLOR_SCHEMES))
+    def test_every_colour_preset_still_works(self, name):
+        with _isolated_root():
+            setup_logging(colors=name, color=True, file=False, actions=False)
+
+    @pytest.mark.parametrize("name", sorted(log_mod.FORMAT_TEMPLATES))
+    def test_every_template_preset_still_works(self, name):
+        with _isolated_root():
+            setup_logging(template=name, file=False, actions=False)
+
+    def test_the_formatters_refuse_an_unknown_name_too(self):
+        with pytest.raises(ValueError, match=r"ColoredStreamFormatter\(\) colors 'oceann'"):
+            log_mod.ColoredStreamFormatter(colors="oceann")
+        with pytest.raises(ValueError, match=r"FileFormatter\(\) template 'minimall'"):
+            log_mod.FileFormatter(template="minimall")

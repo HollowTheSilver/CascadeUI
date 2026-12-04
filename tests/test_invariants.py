@@ -6,11 +6,9 @@ cannot reappear at a seam nobody thought to review. The export walk in
 ``test_public_api.py`` is the precedent: one test retires a whole class of
 recurring changelog entry.
 
-The bar is deliberately high: an invariant that cannot tell a legitimate
-site from a violation trains its reader to skip failures, which costs more
-than it catches. Each one below names the family it closes and the rule
-that makes a site legitimate, so a future exception is judged on the rule
-rather than added to a list that rots.
+The bar is deliberately high: an invariant fails only on a violation, never
+on a legitimate site. Each one below names the family it closes and the rule
+that makes a site legitimate, and an exception is judged against that rule.
 """
 
 import ast
@@ -396,6 +394,81 @@ class TestTheLibraryBoundsWithoutWaitFor:
         assert found == [7, 8, 9, 10, 11, 12]
 
 
+# // ========================================( Signature reads )======================================== // #
+
+
+def _signature_calls(source: str) -> list:
+    """``(function, line)`` for each call to ``inspect.signature`` in ``source``, however imported."""
+    tree = ast.parse(source)
+    modules, functions = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.asname or a.name for a in node.names if a.name == "inspect")
+        elif isinstance(node, ast.ImportFrom) and node.module == "inspect":
+            functions.update(a.asname or a.name for a in node.names if a.name == "signature")
+    found = []
+
+    def visit(node, owner):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.name)
+                continue
+            if isinstance(child, ast.Call):
+                func = child.func
+                if (isinstance(func, ast.Name) and func.id in functions) or (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "signature"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in modules
+                ):
+                    found.append((owner, child.lineno))
+            visit(child, owner)
+
+    visit(tree, None)
+    return found
+
+
+class TestSignaturesAreReadThroughTheHelper:
+    """``inspect.signature()`` on Python 3.12 and earlier compares the object it
+    reads with ``type``, which calls a callable object's own ``__eq__``; one that
+    reads an attribute of the other side raised from inside the library. A
+    user's callable is read through ``utils.hooks._read_signature`` instead.
+    ``testing._refuse_as_discord_does`` reads discord.py's own methods."""
+
+    _ALLOWED = {
+        ("cascadeui/utils/hooks.py", "_read_signature"),
+        ("cascadeui/testing.py", "_refuse_as_discord_does"),
+    }
+
+    def test_no_other_library_function_calls_inspect_signature(self):
+        offenders = [
+            f"{_rel(path)}:{line} in {owner}"
+            for path in _python_sources()
+            for owner, line in _signature_calls(path.read_text(encoding="utf-8"))
+            if (_rel(path), owner) not in self._ALLOWED
+        ]
+
+        assert not offenders, (
+            "These call inspect.signature() directly, which calls a callable object's "
+            f"__eq__ on Python 3.12 and earlier. Use utils.hooks._read_signature: {offenders}"
+        )
+
+    def test_the_check_resolves_imports(self):
+        found = _signature_calls(
+            "import inspect\n"
+            "import inspect as i\n"
+            "from inspect import signature as sig\n"
+            "def f(fn, item):\n"
+            "    inspect.signature(fn)\n"
+            "    i.signature(fn)\n"
+            "    sig(fn)\n"
+            "    item.signature(fn)\n"
+            "    item_signature(fn)\n"
+        )
+
+        assert found == [("f", 5), ("f", 6), ("f", 7)]
+
+
 # // ========================================( Renamed methods )======================================== // #
 
 
@@ -412,13 +485,14 @@ class TestTheLibraryUsesNoDeprecatedName:
     """A library call to a renamed method's old name has two costs: the
     warning names the user's code, since it is attributed to the first frame
     outside the library, and the call bypasses an override of the new name.
-    The old names come from the same table the class-definition mapping
-    reads, so a rename added there is covered here."""
+    A removed name raises AttributeError on a path no test may reach. The old
+    names come from the tables the class-definition checks read, so a rename
+    or removal added there is covered here."""
 
     def test_no_library_module_reads_an_old_name(self):
-        from cascadeui.views.base import _RENAMED_METHODS
+        from cascadeui.views.base import _REMOVED_METHODS, _RENAMED_METHODS
 
-        old_names = {old for old, _ in _RENAMED_METHODS}
+        old_names = {old for old, *_ in (*_RENAMED_METHODS, *_REMOVED_METHODS)}
         offenders = [
             f"{_rel(path)}:{line}"
             for path in _python_sources()
@@ -439,3 +513,528 @@ class TestTheLibraryUsesNoDeprecatedName:
         )
 
         assert found == [5, 6]
+
+
+# // ========================================( Identity )======================================== // #
+
+# Lists holding objects a user's class can define ``__eq__`` on.
+_HELD_BY_IDENTITY = {"_attached_children", "_perf_edit_stack", "_extra_items"}
+
+
+def _equality_uses(source: str) -> list:
+    """Lines removing from, or testing membership in, a watched list by ``==``."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("remove", "index", "count")
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr in _HELD_BY_IDENTITY
+        ):
+            found.append(node.lineno)
+        elif isinstance(node, ast.Compare) and any(
+            isinstance(op, (ast.In, ast.NotIn))
+            and isinstance(right, ast.Attribute)
+            and right.attr in _HELD_BY_IDENTITY
+            for op, right in zip(node.ops, node.comparators)
+        ):
+            found.append(node.lineno)
+    return sorted(found)
+
+
+class TestUserObjectsAreMatchedByIdentity:
+    """``list.remove`` and ``in`` call ``__eq__``, which a view class may define
+    to call two different views equal, and a perf counter is a list equal to
+    any other with the same count. The library matches these lists' members
+    by identity, through ``utils.identity``."""
+
+    def test_holds_and_drop_match_by_identity(self):
+        from cascadeui.utils.identity import _drop, _holds
+
+        class Same:
+            def __eq__(self, other):
+                return True
+
+            __hash__ = object.__hash__
+
+        first, second = Same(), Same()
+        items = [first, second]
+        assert _holds(items, second) and not _holds([first], second)
+        _drop(items, second)
+        assert items == [first] and items[0] is first
+        _drop(items, second)
+        assert len(items) == 1
+
+    def test_no_library_module_compares_them_by_equality(self):
+        offenders = [
+            f"{_rel(path)}:{line}"
+            for path in _python_sources()
+            for line in _equality_uses(path.read_text(encoding="utf-8"))
+        ]
+
+        assert not offenders, f"These match a view or counter by ==: {offenders}"
+
+    def test_the_check_finds_remove_and_in_and_skips_iteration(self):
+        found = _equality_uses(
+            "def f(self, view, child):\n"
+            "    for c in self._attached_children:\n"
+            "        pass\n"
+            "    kept = [c for c in self._attached_children if c is not view]\n"
+            "    if view in self._attached_children:\n"
+            "        self._attached_children.remove(view)\n"
+            "    if child not in parent._extra_items:\n"
+            "        self._perf_edit_stack.remove(child)\n"
+            "    self._others.remove(view)\n",
+        )
+
+        assert found == [5, 6, 7, 8]
+
+
+# // ========================================( Destroyed coroutines )======================================== // #
+
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _own_nodes(func) -> list:
+    """Nodes in ``func``'s body, leaving out the functions and classes it defines."""
+    found, stack = [], list(ast.iter_child_nodes(func))
+    while stack:
+        node = stack.pop()
+        found.append(node)
+        if not isinstance(node, _NESTED_SCOPES):
+            stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _passes_generator_exit(handler: ast.ExceptHandler) -> bool:
+    return (
+        {_tail(name) for name in _handler_names(handler)} == {"GeneratorExit"}
+        and len(handler.body) == 1
+        and isinstance(handler.body[0], ast.Raise)
+        and handler.body[0].exc is None
+    )
+
+
+def _skips_when_destroyed(finalbody: list) -> bool:
+    """Whether a ``finally`` opens with ``if _destroyed(): raise``."""
+    first = finalbody[0]
+    return (
+        isinstance(first, ast.If)
+        and not first.orelse
+        and isinstance(first.test, ast.Call)
+        and _tail(ast.unparse(first.test.func)) == "_destroyed"
+        and not first.test.args
+        and len(first.body) == 1
+        and isinstance(first.body[0], ast.Raise)
+        and first.body[0].exc is None
+    )
+
+
+def _is_sync_context_manager(func) -> bool:
+    return isinstance(func, ast.FunctionDef) and any(
+        _tail(ast.unparse(d)) == "contextmanager" for d in func.decorator_list
+    )
+
+
+def _cleanup_a_destroyed_coroutine_runs(source: str) -> list:
+    """Lines of catch-all handlers and ``finally`` bodies a ``GeneratorExit`` reaches.
+
+    A synchronous context manager entered across an await gets the
+    coroutine's ``GeneratorExit`` too, at its ``yield``; only its catch-all
+    handlers count, since its ``finally`` undoes what it set up, which is
+    owed whenever the block ends.
+    """
+    found = []
+    for func in ast.walk(ast.parse(source)):
+        manager = _is_sync_context_manager(func)
+        if not (isinstance(func, ast.AsyncFunctionDef) or manager):
+            continue
+        body = _own_nodes(func)
+        if not manager and any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in body):
+            continue
+        for node in body:
+            if not isinstance(node, ast.Try):
+                continue
+            for index, handler in enumerate(node.handlers):
+                catches_all = handler.type is None or "BaseException" in {
+                    _tail(name) for name in _handler_names(handler)
+                }
+                if catches_all and not any(map(_passes_generator_exit, node.handlers[:index])):
+                    found.append(handler.lineno)
+            if node.finalbody and not manager and not _skips_when_destroyed(node.finalbody):
+                found.append(node.finalbody[0].lineno)
+    return sorted(found)
+
+
+class TestDestroyedCoroutinesRunNoCleanup:
+    """A coroutine destroyed unfinished (its loop closed without cancelling
+    its task) is closed with ``GeneratorExit``, often with no loop running and
+    from another context. Cleanup there raises out of ``close()``: an
+    ``await`` as "coroutine ignored GeneratorExit", ``asyncio.current_task()``
+    as "no running event loop", a context variable's reset as "created in a
+    different Context", a cancel or a lock release as "Event loop is closed".
+    A cut-off close's handler showed it at a program end. So every catch-all
+    in a coroutine lets ``GeneratorExit`` through a clause above it, and every
+    ``finally`` opens with ``if _destroyed(): raise``. Whether cleanup reaches
+    the loop cannot be read from its body (that close reached it through a
+    helper), so the rule covers all of it. A synchronous context manager
+    entered across an await gets the same ``GeneratorExit`` at its ``yield``,
+    so its catch-all handlers follow the rule too.
+
+    Async generators are left out: one closed early on a live loop gets
+    ``GeneratorExit`` too, and its cleanup is meant to run. For the same
+    reason an ``async with`` exit in a destroyed coroutine still runs."""
+
+    def test_every_handler_and_finally_in_a_coroutine_skips_a_destroyed_run(self):
+        offenders = [
+            f"{_rel(path)}:{line}"
+            for path in _python_sources()
+            for line in _cleanup_a_destroyed_coroutine_runs(path.read_text(encoding="utf-8"))
+        ]
+
+        assert not offenders, (
+            "These run when their coroutine is destroyed, with its loop gone. Put "
+            "'except GeneratorExit: raise' above a catch-all handler, and open a finally "
+            f"with 'if _destroyed(): raise' (cascadeui.utils.tasks): {offenders}"
+        )
+
+    def test_the_check_reads_coroutines_only(self):
+        found = _cleanup_a_destroyed_coroutine_runs(
+            "async def f():\n"
+            "    try:\n"
+            "        await g()\n"
+            "    except BaseException:\n"
+            "        raise\n"
+            "    finally:\n"
+            "        cleanup()\n"
+            "    try:\n"
+            "        await g()\n"
+            "    except GeneratorExit:\n"
+            "        raise\n"
+            "    except BaseException:\n"
+            "        raise\n"
+            "    finally:\n"
+            "        if _destroyed():\n"
+            "            raise\n"
+            "        cleanup()\n"
+            "    try:\n"
+            "        await g()\n"
+            "    except GeneratorExit:\n"
+            "        pass\n"
+            "    except:\n"
+            "        raise\n"
+            "    finally:\n"
+            "        cleanup()\n"
+            "        if _destroyed():\n"
+            "            raise\n"
+            "    def h():\n"
+            "        try:\n"
+            "            pass\n"
+            "        finally:\n"
+            "            cleanup()\n"
+            "async def rows():\n"
+            "    try:\n"
+            "        yield\n"
+            "    finally:\n"
+            "        await cleanup()\n"
+        )
+
+        assert found == [4, 7, 22, 25]
+
+    def test_the_check_reads_the_handlers_of_a_synchronous_context_manager(self):
+        """A build guard entered across an await put the tree back while its
+        coroutine was destroyed, and the import inside ``clear_items()``
+        raised at interpreter shutdown."""
+        found = _cleanup_a_destroyed_coroutine_runs(
+            "@contextlib.contextmanager\n"
+            "def kept(self):\n"
+            "    try:\n"
+            "        yield\n"
+            "    except BaseException:\n"
+            "        restore()\n"
+            "        raise\n"
+            "    finally:\n"
+            "        reset()\n"
+            "@contextmanager\n"
+            "def passed(self):\n"
+            "    try:\n"
+            "        yield\n"
+            "    except GeneratorExit:\n"
+            "        raise\n"
+            "    except BaseException:\n"
+            "        restore()\n"
+            "        raise\n"
+            "def plain():\n"
+            "    try:\n"
+            "        yield\n"
+            "    except BaseException:\n"
+            "        raise\n"
+        )
+
+        assert found == [5]
+
+
+def _resets_in_context_managers(source: str) -> list:
+    """Lines where a context manager calls ``.reset()`` itself.
+
+    A context manager here is a function decorated ``contextmanager`` or
+    ``asynccontextmanager``, or an ``__exit__`` or ``__aexit__`` method.
+    """
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        decorators = {
+            d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", None)
+            for d in node.decorator_list
+        }
+        if not (
+            decorators & {"contextmanager", "asynccontextmanager"}
+            or node.name in ("__exit__", "__aexit__")
+        ):
+            continue
+        for inner in ast.walk(node):
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "reset"
+            ):
+                found.append(inner.lineno)
+    return found
+
+
+class TestContextManagersResetThroughTheHelper:
+    """A context manager's exit runs in the context of whatever closes the
+    coroutine using it. A coroutine destroyed with its loop is closed from
+    another context, where a context variable's reset raises ``ValueError``,
+    which replaced the ``GeneratorExit`` every ``if _destroyed(): raise``
+    further out reads: a destroyed click ran its whole cleanup and called the
+    view's ``on_error`` with "Event loop is closed". ``_reset_var`` leaves the
+    variable alone there, where the set was never visible."""
+
+    def test_every_context_manager_resets_through_the_helper(self):
+        offenders = [
+            f"{_rel(path)}:{line}"
+            for path in _python_sources()
+            for line in _resets_in_context_managers(path.read_text(encoding="utf-8"))
+        ]
+
+        assert not offenders, (
+            "Reset a context variable from a context manager with "
+            f"cascadeui.utils.tasks._reset_var(var, token): {offenders}"
+        )
+
+    def test_the_check_reads_context_managers_only(self):
+        found = _resets_in_context_managers(
+            "@contextlib.contextmanager\n"
+            "def scope():\n"
+            "    token = VAR.set(1)\n"
+            "    try:\n"
+            "        yield\n"
+            "    finally:\n"
+            "        VAR.reset(token)\n"
+            "@contextmanager\n"
+            "def other():\n"
+            "    token = VAR.set(1)\n"
+            "    try:\n"
+            "        yield\n"
+            "    finally:\n"
+            "        _reset_var(VAR, token)\n"
+            "async def coro():\n"
+            "    token = VAR.set(1)\n"
+            "    VAR.reset(token)\n"
+            "@contextlib.asynccontextmanager\n"
+            "async def ascope():\n"
+            "    token = VAR.set(1)\n"
+            "    try:\n"
+            "        yield\n"
+            "    finally:\n"
+            "        VAR.reset(token)\n"
+            "class Scope:\n"
+            "    async def __aexit__(self, *exc):\n"
+            "        VAR.reset(self._token)\n"
+            "    def __exit__(self, *exc):\n"
+            "        VAR.reset(self._token)\n"
+        )
+
+        assert sorted(found) == [7, 24, 27, 29]
+
+
+# // ========================================( Exception types )======================================== // #
+
+
+_TYPE_PREDICATES = {"isinstance", "issubclass", "callable"}
+
+# The placement validator judges a whole tree against Discord's rules and
+# raises ValueError for every tree Discord would refuse, a node's id of the
+# wrong type included; its callers catch that one class.
+_TREE_VALIDATORS = {"cascadeui/views/_placement.py"}
+
+
+def _is_type_predicate(node) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _TYPE_PREDICATES
+    )
+
+
+def _negates_a_type_predicate(test) -> bool:
+    return any(
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.Not)
+        and _is_type_predicate(node.operand)
+        for node in ast.walk(test)
+    )
+
+
+def _raises_value_error(node) -> bool:
+    exc = node.exc
+    if isinstance(exc, ast.Call):
+        exc = exc.func
+    return isinstance(exc, ast.Name) and exc.id == "ValueError"
+
+
+def _own_raises(statements) -> list:
+    """``raise ValueError`` nodes in ``statements``, not counting a nested ``if`` or scope."""
+    found, stack = [], list(statements)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.If,) + _NESTED_SCOPES):
+            continue
+        if isinstance(node, ast.Raise) and _raises_value_error(node):
+            found.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _value_errors_on_a_type_check(source: str) -> list:
+    """Line numbers of a ``raise ValueError`` that refuses a value for its type.
+
+    The raise is in the body of an ``if`` whose test negates a type predicate
+    (``not isinstance(...)``, ``not callable(...)``), or in the ``else`` of an
+    ``if`` that is a type predicate alone. A predicate used to narrow before
+    a range or length check (``isinstance(x, str) and len(x) > n``) is not a
+    refusal of the type, so it is left alone.
+    """
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.If):
+            continue
+        if _negates_a_type_predicate(node.test):
+            lines.extend(raise_.lineno for raise_ in _own_raises(node.body))
+        if _is_type_predicate(node.test):
+            lines.extend(raise_.lineno for raise_ in _own_raises(node.orelse))
+    return sorted(lines)
+
+
+class TestAWrongTypeRaisesTypeError:
+    """A value of the wrong kind raises ``TypeError`` and one of the right kind
+    outside its range ``ValueError``, as Python's own built-ins do. The class
+    attribute table raised ``ValueError`` for ``owner_only = 1`` while
+    ``StatefulButton(owner_only=1)`` raised ``TypeError``, and a check testing
+    type and range in one condition gave ``"5"`` and ``-5`` the same class. A
+    check of both kinds splits into a type refusal and a range refusal."""
+
+    def test_no_library_module_refuses_a_type_with_value_error(self):
+        offenders = [
+            f"{_rel(path)}:{line}"
+            for path in _python_sources()
+            if _rel(path) not in _TREE_VALIDATORS
+            for line in _value_errors_on_a_type_check(path.read_text(encoding="utf-8"))
+        ]
+
+        assert not offenders, (
+            "These raise ValueError for a value of the wrong type. Raise TypeError "
+            f"for the type and ValueError only for a value of the right type: {offenders}"
+        )
+
+    def test_the_check_reads_type_refusals_only(self):
+        found = _value_errors_on_a_type_check(
+            "def f(x, y):\n"
+            "    if not isinstance(x, int) or isinstance(x, bool):\n"
+            "        raise ValueError('type')\n"
+            "    if x <= 0:\n"
+            "        raise ValueError('range')\n"
+            "    if not callable(y) or not y:\n"
+            "        raise ValueError('mixed')\n"
+            "    if isinstance(x, str) and len(x) > 4:\n"
+            "        raise ValueError('narrowed length')\n"
+            "    if not isinstance(x, int):\n"
+            "        raise TypeError('type')\n"
+            "    if isinstance(y, dict):\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise ValueError('else of a type test')\n"
+            "    if not isinstance(x, int):\n"
+            "        for item in y:\n"
+            "            raise ValueError('in a loop')\n"
+            "        if x:\n"
+            "            raise ValueError('nested if, judged on its own test')\n"
+        )
+
+        assert found == [3, 7, 15, 18]
+
+
+# // ========================================( Render context )======================================== // #
+
+
+def _theme_contexts_without_view(source: str) -> list:
+    """Lines of ``source`` that enter ``theme_context`` without writing ``view=``, however imported."""
+    tree = ast.parse(source)
+    names = {"theme_context"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names.update(a.asname for a in node.names if a.name == "theme_context" and a.asname)
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id in names)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "theme_context")
+        )
+        and not any(k.arg == "view" for k in node.keywords)
+    ]
+
+
+class TestEveryRenderSeamNamesItsView:
+    """A ``Collapsible`` or ``PaginatedRegion`` made during a render finds the view whose
+    state it takes through ``theme_context(..., view=)``. A library render seam that left
+    ``view`` out would build composites that come back in their first state on every
+    redraw, the defect the argument exists to close. ``view=None`` is legitimate where no
+    view renders (a ``from_data`` formatter); either way the argument is written, since
+    its default serves code outside the library."""
+
+    def test_every_library_theme_context_names_its_view(self):
+        offenders = [
+            f"{_rel(path)}:{line}"
+            for path in _python_sources()
+            for line in _theme_contexts_without_view(path.read_text(encoding="utf-8"))
+        ]
+
+        assert not offenders, (
+            "These enter theme_context without view=, so a composite made inside starts in "
+            f"its first state on every render. Pass view=self, or view=None where no view "
+            f"renders: {offenders}"
+        )
+
+    def test_the_check_resolves_imports(self):
+        found = _theme_contexts_without_view(
+            "from cascadeui.theming.context import theme_context\n"
+            "from cascadeui.theming.context import theme_context as tc\n"
+            "from cascadeui.theming import context\n"
+            "with theme_context(t):\n"
+            "    pass\n"
+            "with tc(t):\n"
+            "    pass\n"
+            "with context.theme_context(t):\n"
+            "    pass\n"
+            "with theme_context(t, view=v):\n"
+            "    pass\n"
+            "with theme_context(t, view=None):\n"
+            "    pass\n"
+        )
+
+        assert found == [4, 6, 8]

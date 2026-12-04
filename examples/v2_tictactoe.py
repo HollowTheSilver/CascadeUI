@@ -44,7 +44,6 @@ Usage:
 # // ========================================( Modules )======================================== // #
 
 
-import logging
 from datetime import timedelta
 
 import discord
@@ -73,9 +72,6 @@ from cascadeui import (
     render_progress,
     stats_card,
 )
-
-logger = logging.getLogger(__name__)
-
 
 # // ========================================( Constants )======================================== // #
 
@@ -314,7 +310,7 @@ class TicTacToeView(StatefulLayoutView):
     subscribed_actions = set()
     # Two checks, two domains: allowed_users decides who may click,
     # participant_limit caps how many players occupy the board. See
-    # "Combining allowed_users and participant_limit" in docs/guide/views.md.
+    # "Choosing a Shape" in docs/guide/views/access.md.
     participant_limit = 2
     auto_register_participants = True
     # Close freezes the finished board in place as a record, matching the
@@ -392,8 +388,8 @@ class TicTacToeView(StatefulLayoutView):
         card_items.append(divider())
 
         # Build the NxN button grid via the library helper -- one call
-        # packs N ActionRows of N buttons each, applying the Discord 5x5
-        # component limit automatically.
+        # packs N ActionRows of N buttons each, refusing a grid past
+        # Discord's per-row and per-message component caps.
         card_items.extend(button_grid(self.size, self.size, self._make_cell_button))
 
         self.add_item(card(*card_items, color=color))
@@ -560,23 +556,21 @@ class TicTacToeView(StatefulLayoutView):
         ``state_scope``, and ``user_id=`` because the default is the
         view's owner, which is only one of the two players.
         """
-        existing = self.state_store.get_scoped(
-            "user_guild",
-            slot_name="tictactoe_stats",
-            user_id=player_id,
-            guild_id=self.guild_id,
-        )
-        new_stats = {
-            "games": existing.get("games", 0) + 1,
-            "wins": existing.get("wins", 0) + (1 if outcome == "win" else 0),
-            "losses": existing.get("losses", 0) + (1 if outcome == "loss" else 0),
-            "draws": existing.get("draws", 0) + (1 if outcome == "draw" else 0),
-            "forfeits": existing.get("forfeits", 0) + (1 if forfeit else 0),
-        }
-        # SCOPED_UPDATE shallow-merges ``data`` into this player's entry in
-        # the view's ``scoped_slot`` bucket.
+
+        def bump(stats):
+            return {
+                "games": stats.get("games", 0) + 1,
+                "wins": stats.get("wins", 0) + (1 if outcome == "win" else 0),
+                "losses": stats.get("losses", 0) + (1 if outcome == "loss" else 0),
+                "draws": stats.get("draws", 0) + (1 if outcome == "draw" else 0),
+                "forfeits": stats.get("forfeits", 0) + (1 if forfeit else 0),
+            }
+
+        # Runs inside the reducer on this player's current totals in the
+        # view's ``scoped_slot`` bucket, so it adds to what is stored when the
+        # write lands.
         await self.dispatch_scoped(
-            new_stats,
+            bump,
             scope="user_guild",
             user_id=player_id,
             guild_id=self.guild_id,
@@ -650,6 +644,7 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         name="tictactoe",
         description="Play TicTacToe and view per-player stats.",
     )
+    @commands.guild_only()
     async def tictactoe(self, context: Context) -> None:
         """Parent group for /tictactoe subcommands."""
         # Subcommands do the work; the group itself is a routing stub.
@@ -663,6 +658,7 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         size="Board size from 3 to 5 (default 3)",
         win="How many in a row to win (3 to size, default = size)",
     )
+    @commands.guild_only()
     async def tictactoe_play(
         self,
         context: Context,
@@ -676,10 +672,6 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         Both players interact with the same message. The challenger
         plays as X, the opponent as O. Players swap sides on rematch.
         """
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         if opponent.id == context.author.id:
             await context.send("You can't play against yourself!", ephemeral=True)
             return
@@ -727,16 +719,13 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         description="Show a player's lifetime TicTacToe record.",
     )
     @app_commands.describe(user="The player to look up (defaults to you)")
+    @commands.guild_only()
     async def tictactoe_stats(
         self,
         context: Context,
         user: discord.Member = None,
     ) -> None:
         """Display one player's lifetime W/L/D record in this guild."""
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         target = user or context.author
         store = get_store()
         stats = store.get_scoped(
@@ -777,12 +766,9 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         name="leaderboard",
         description="Show this server's TicTacToe leaderboard.",
     )
+    @commands.guild_only()
     async def tictactoe_leaderboard(self, context: Context) -> None:
         """Display server-wide totals and the top 10 players by wins."""
-        if not context.guild:
-            await context.send("This command can only be used in a server.", ephemeral=True)
-            return
-
         store = get_store()
         entries = store.computed["tictactoe_leaderboards"].get(context.guild.id, [])
 
@@ -842,7 +828,8 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
 async def setup(bot) -> None:
     # persistent_slots = ("tictactoe_stats",) requires PersistenceMiddleware.
     # Without it, stats accumulate during a session and are lost on restart.
-    # Install it from your bot's setup_hook before loading this cog::
+    # Install it from your bot's setup_hook after loading the cogs, so the
+    # restore knows every persistent panel class::
     #
     #     from cascadeui import PersistenceMiddleware, SQLiteBackend, setup_middleware
     #     await setup_middleware(

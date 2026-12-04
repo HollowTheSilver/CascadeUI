@@ -1,11 +1,16 @@
 """Tests for scoped state across all four scope values."""
 
+import asyncio
 from unittest.mock import MagicMock
 
 import pytest
+from helpers import RenderableLayoutView
 from helpers import make_interaction as _make_interaction
+from helpers import real_member
 
 from cascadeui import StateStore
+from cascadeui.setup import setup_middleware
+from cascadeui.state.actions import ActionCreators
 from cascadeui.state.singleton import get_store
 from cascadeui.state.slots import read_slot
 from cascadeui.views.layout import StatefulLayoutView
@@ -182,19 +187,115 @@ class TestScopeEdgeCasesAndValidation:
         store.set_scoped("user", {"direct": True}, user_id=42)
         assert store.get_scoped("user", user_id=42) == {"direct": True}
 
-    async def test_malformed_payload_is_noop(self):
-        """Reducer returns state unchanged when scope is missing or invalid."""
+    def test_a_member_stands_for_its_id(self):
+        """The key was built from the object's text, so a Member read and wrote
+        a slice no int id reached. A digit string keeps working as it did."""
+        store = get_store()
+        member, guild = real_member(42, guild_id=7, name="alice")
+
+        store.set_scoped("user_guild", {"x": 1}, user_id=member, guild_id=guild)
+
+        assert store.get_scoped("user_guild", user_id=42, guild_id=7) == {"x": 1}
+        assert store.get_scoped("user_guild", user_id=member, guild_id=guild) == {"x": 1}
+        assert StateStore.scope_key("user", user_id=member) == "user:42"
+        assert StateStore.scope_key("guild", guild_id=guild) == "guild:7"
+        assert StateStore.scope_key("user", user_id="42") == "user:42"
+
+    def test_a_scoped_update_payload_carries_ids(self):
+        """A reducer reading the payload's identifiers got the Member and the
+        Guild themselves, and an action history held live objects."""
+        member, guild = real_member(42, guild_id=7, name="alice")
+
+        payload = ActionCreators.scoped_update(
+            "user_guild", {"user_id": member, "guild_id": guild}, {"x": 1}
+        )
+
+        assert payload["identifiers"] == {"user_id": 42, "guild_id": 7}
+        assert type(payload["identifiers"]["user_id"]) is int
+
+    async def test_a_malformed_payload_writes_nothing_and_is_logged(self, caplog):
+        """The reducer returned the state unchanged with nothing said, so a
+        hand-built payload with a typo wrote nowhere, silently."""
         store = get_store()
         before = read_slot(store.state, "scoped").copy()
 
-        # Missing scope
-        await store.dispatch("SCOPED_UPDATE", {"identifiers": {"user_id": 1}, "data": {"x": 1}})
-        # Bad identifiers for the declared scope
-        await store.dispatch(
-            "SCOPED_UPDATE", {"scope": "user", "identifiers": {}, "data": {"x": 1}}
-        )
+        with caplog.at_level("ERROR", logger="cascadeui"):
+            await store.dispatch("SCOPED_UPDATE", {"identifiers": {"user_id": 1}, "data": {"x": 1}})
+            await store.dispatch(
+                "SCOPED_UPDATE", {"scope": "usr", "identifiers": {"user_id": 1}, "data": {"x": 1}}
+            )
+            await store.dispatch(
+                "SCOPED_UPDATE", {"scope": "user", "identifiers": {}, "data": {"x": 1}}
+            )
 
         assert read_slot(store.state, "scoped") == before
+        errors = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and r.levelname == "ERROR"
+        ]
+        assert [("Unknown scope: None" in e) for e in errors] == [True, False, False]
+        assert "Unknown scope: 'usr'" in errors[1]
+        assert "user_id is required" in errors[2]
+
+    @pytest.mark.parametrize("bad", ["Kael", True, 42.0, ("member", "guild"), "-5"])
+    def test_an_id_that_is_no_discord_id_raises(self, bad):
+        """Each built a key nothing else reached: 'user:Kael', 'user:True', and
+        'user:42.0' beside 'user:42'."""
+        store = get_store()
+        with pytest.raises(TypeError, match="user_id must be a Discord id"):
+            StateStore.scope_key("user", user_id=bad)
+        with pytest.raises(TypeError, match="user_id must be a Discord id"):
+            store.get_scoped("user", user_id=bad)
+        with pytest.raises(TypeError, match="user_id must be a Discord id"):
+            store.set_scoped("user", {"x": 1}, user_id=bad)
+        assert "scoped" not in store.state.get("application", {})
+
+    def test_a_guild_that_is_no_discord_id_raises_naming_guild_id(self):
+        with pytest.raises(TypeError, match="guild_id must be a Discord id"):
+            StateStore.scope_key("guild", guild_id="Home")
+
+    def test_check_instance_available_refuses_an_id_that_is_no_discord_id(self):
+        """It answered True, so a limit could never be judged full for that id."""
+
+        class Limited(StatefulLayoutView):
+            instance_limit = 1
+            instance_scope = "user"
+
+        with pytest.raises(TypeError, match="user_id must be a Discord id"):
+            Limited.check_instance_available(user_id="Kael")
+        assert Limited.check_instance_available(user_id="42") is True
+
+    @pytest.mark.parametrize("bad", [5, ["x"], "text", None])
+    def test_set_scoped_refuses_data_that_is_no_dict(self, bad):
+        """It stored the value, and every dispatch_scoped() to the key then failed
+        in the reducer."""
+        store = get_store()
+        with pytest.raises(TypeError, match="set_scoped\\(\\) data must be a dict"):
+            store.set_scoped("user", bad, user_id=1)
+        assert store.get_scoped("user", user_id=1) == {}
+
+    def test_set_scoped_keeps_a_copy(self):
+        """It kept the caller's dict, so a change made to it afterwards showed in
+        the store with no write."""
+        store = get_store()
+        data = {"items": ["a"]}
+        store.set_scoped("user", data, user_id=1)
+        data["items"].append("b")
+        data["later"] = True
+
+        assert store.get_scoped("user", user_id=1) == {"items": ["a"]}
+
+    def test_set_scoped_replaces_the_slot_object(self):
+        """Persistence finds a changed slot by its identity, so an edit in place
+        was never saved."""
+        store = get_store()
+        store.set_scoped("user", {"a": 1}, user_id=1)
+        before = store.state["application"]["scoped"]
+        store.set_scoped("user", {"b": 2}, user_id=2)
+
+        assert store.state["application"]["scoped"] is not before
+        assert before == {"user:1": {"a": 1}}
 
 
 # // ========================================( get_scoped_from staticmethod )======================================== // #
@@ -269,6 +370,14 @@ class TestIterScoped:
     Unsupplied identifiers act as wildcards, so a leaderboard can pass only
     ``guild_id=`` and discover every participating ``user_id``.
     """
+
+    @pytest.mark.parametrize("scope", ["user", "guild", "user_guild", "global"])
+    def test_a_key_that_is_not_text_is_skipped(self, scope):
+        """A slot a reducer keyed by guild id ints raised AttributeError from
+        the key loop, where the docstring promises keys that don't parse are
+        skipped."""
+        state = {"application": {"poll": {123: {"n": 2}, ("a", 1): {"n": 3}}}}
+        assert list(StateStore.iter_scoped(state, scope, slot_name="poll")) == []
 
     def test_iterates_user_scope(self):
 
@@ -369,6 +478,52 @@ class TestIterScoped:
             ({"user_id": 1, "guild_id": 999}, {"wins": 7}),
         ]
 
+    @pytest.mark.parametrize("given", ["member", "digit_string"])
+    def test_a_filter_finds_the_keys_get_scoped_finds(self, given):
+        """A filter compared with the key's text, so a Member matched nothing
+        while get_scoped() read the same slice through its id."""
+        member, guild = real_member(1, guild_id=500, name="alice")
+        filters = (
+            {"user_id": member, "guild_id": guild}
+            if given == "member"
+            else {"user_id": "1", "guild_id": "500"}
+        )
+        state = {
+            "application": {
+                "scoped": {
+                    "user_guild:1:500": {"wins": 3},
+                    "user_guild:2:500": {"wins": 1},
+                    "user:1": {"credits": 4},
+                    "guild:500": {"prefix": "?"},
+                }
+            }
+        }
+
+        assert list(StateStore.iter_scoped(state, "user_guild", **filters)) == [
+            ({"user_id": 1, "guild_id": 500}, {"wins": 3})
+        ]
+        assert list(StateStore.iter_scoped(state, "user", user_id=filters["user_id"])) == [
+            ({"user_id": 1}, {"credits": 4})
+        ]
+        assert list(StateStore.iter_scoped(state, "guild", guild_id=filters["guild_id"])) == [
+            ({"guild_id": 500}, {"prefix": "?"})
+        ]
+
+    def test_a_zero_padded_id_reads_the_slice_its_number_reads(self):
+        """A digit string was kept as given, so "042" built "user:042" beside
+        "user:42" and iter_scoped(user_id=42) never found what it wrote."""
+        assert StateStore.scope_key("user", user_id="042") == "user:42"
+        assert StateStore.scope_key("user_guild", user_id="042", guild_id="0500") == (
+            "user_guild:42:500"
+        )
+        state = {"application": {"scoped": {}}}
+        StateStore.merge_scoped(state, "user", {"wins": 1}, user_id="042")
+
+        assert StateStore.get_scoped_from(state, "user", user_id=42) == {"wins": 1}
+        assert list(StateStore.iter_scoped(state, "user", user_id="0042")) == [
+            ({"user_id": 42}, {"wins": 1})
+        ]
+
     def test_user_guild_full_filter_returns_single_entry(self):
 
         state = {
@@ -459,6 +614,31 @@ class TestIterScoped:
 
         with pytest.raises(ValueError, match="Unknown scope"):
             list(StateStore.iter_scoped({}, "channel"))
+
+    def test_an_unknown_scope_raises_at_the_call(self):
+        """It returned a generator that raised only once looped over."""
+        with pytest.raises(ValueError, match="Unknown scope: 'channel'"):
+            StateStore.iter_scoped({}, "channel")
+
+    @pytest.mark.parametrize(
+        ("scope", "filters", "match"),
+        [
+            ("user", {"guild_id": 22}, r"iter_scoped\('user'\) filters by user_id, got guild_id"),
+            ("user_guild", {"guild": 22}, r"filters by user_id and guild_id, got guild"),
+            ("global", {"user_id": 1}, r"filters by nothing, got user_id"),
+        ],
+        ids=["user", "user_guild", "global"],
+    )
+    def test_a_filter_the_scope_does_not_hold_raises(self, scope, filters, match):
+        """It was ignored, so a typo or a filter on the wrong scope yielded
+        every entry."""
+        with pytest.raises(TypeError, match=match):
+            StateStore.iter_scoped({}, scope, **filters)
+
+    def test_a_filter_that_is_no_discord_id_raises(self):
+        """It matched nothing and yielded nothing, with nothing said."""
+        with pytest.raises(TypeError, match="user_id must be a Discord id"):
+            StateStore.iter_scoped({}, "user", user_id="Kael")
 
 
 # // ========================================( scoped_state_for helper )======================================== // #
@@ -609,23 +789,8 @@ class TestScopedStateFor:
 # // ========================================( Session Data )======================================== // #
 
 
-class _SessionStubView:
-    """Stand-in for testing ``shared_data`` and ``update_session``.
-
-    Needs ``session_id``, ``id``, ``state_store``, and ``dispatch`` in
-    addition to the methods under test.
-    """
-
-    def __init__(self, session_id, view_id="stub-view"):
-        self.session_id = session_id
-        self.id = view_id
-        self.state_store = get_store()
-
-    from cascadeui.views.base import _StatefulMixin
-
-    shared_data = _StatefulMixin.shared_data
-    update_session = _StatefulMixin.update_session
-    dispatch = _StatefulMixin.dispatch
+class _SessionView(RenderableLayoutView):
+    pass
 
 
 class TestSharedData:
@@ -642,35 +807,90 @@ class TestSharedData:
         )
 
     async def test_shared_data_returns_empty_for_missing_session(self):
-        view = _SessionStubView(session_id="nonexistent")
+        view = _SessionView(session_id="nonexistent")
         assert view.shared_data == {}
 
     async def test_shared_data_reads_existing(self):
         await self._seed_session("sd-1", {"lang": "en"})
-        view = _SessionStubView(session_id="sd-1")
+        view = _SessionView(session_id="sd-1")
         assert view.shared_data == {"lang": "en"}
 
     async def test_update_session_merges_data(self):
         await self._seed_session("sd-2", {"lang": "en"})
-        view = _SessionStubView(session_id="sd-2")
+        view = _SessionView(session_id="sd-2")
         await view.update_session(theme="dark")
         assert view.shared_data == {"lang": "en", "theme": "dark"}
 
     async def test_update_session_overwrites_key(self):
         await self._seed_session("sd-3", {"lang": "en"})
-        view = _SessionStubView(session_id="sd-3")
+        view = _SessionView(session_id="sd-3")
         await view.update_session(lang="fr")
         assert view.shared_data["lang"] == "fr"
 
     async def test_update_session_multiple_keys(self):
         await self._seed_session("sd-4")
-        view = _SessionStubView(session_id="sd-4")
+        view = _SessionView(session_id="sd-4")
         await view.update_session(a=1, b=2, c=3)
         assert view.shared_data == {"a": 1, "b": 2, "c": 3}
 
     async def test_shared_data_empty_without_updates(self):
         await self._seed_session("sd-5")
-        view = _SessionStubView(session_id="sd-5")
+        view = _SessionView(session_id="sd-5")
+        assert view.shared_data == {}
+
+    async def test_a_write_before_the_send_opens_the_session_with_it(self):
+        """The session opens at the send, so a write before it reached no
+        session and was dropped with nothing said."""
+        view = _SessionView(interaction=_make_interaction())
+        await view.update_session(lang="fr")
+        assert view.shared_data == {"lang": "fr"}
+        assert view.session_id not in get_store().state["sessions"]
+
+        await view.send()
+
+        assert get_store().state["sessions"][view.session_id]["shared_data"] == {"lang": "fr"}
+        assert view.shared_data == {"lang": "fr"}
+
+    async def test_a_write_in_the_first_on_load_is_kept(self):
+        class _Seeds(RenderableLayoutView):
+            async def on_load(self):
+                await self.update_session(lang="fr")
+
+        view = _Seeds(interaction=_make_interaction())
+        await view.send()
+        assert view.shared_data == {"lang": "fr"}
+
+    async def test_writes_made_before_a_push_reach_the_chain(self):
+        """An instance's held writes merge into the session it joins."""
+        root = _SessionView(interaction=_make_interaction())
+        await root.send()
+        await root.update_session(theme="dark")
+        child = _SessionView(interaction=_make_interaction())
+        await child.update_session(lang="fr")
+
+        pushed = await root.push(child)
+
+        assert pushed.session_id == root.session_id
+        assert pushed.shared_data == {"theme": "dark", "lang": "fr"}
+
+    async def test_a_key_named_session_id_is_stored(self):
+        """The key collided with the payload builder's own parameter and raised
+        a TypeError naming ActionCreators.session_updated()."""
+        view = _SessionView(interaction=_make_interaction())
+        await view.send()
+        await view.update_session(session_id="game-7")
+        assert view.shared_data == {"session_id": "game-7"}
+
+    async def test_a_write_after_the_session_ended_changes_nothing(self):
+        view = _SessionView(interaction=_make_interaction())
+        await view.send()
+        await view.update_session(lang="fr")
+        assert view.shared_data == {"lang": "fr"}
+        await view.exit()
+
+        await view.update_session(lang="de")
+
+        assert view.session_id not in get_store().state["sessions"]
         assert view.shared_data == {}
 
 
@@ -698,6 +918,7 @@ class _DispatchStubView:
     dispatch = _StatefulMixin.dispatch
     dispatch_scoped = _StatefulMixin.dispatch_scoped
     dispatch_scoped_as = _StatefulMixin.dispatch_scoped_as
+    _check_scoped_data = _StatefulMixin.__dict__["_check_scoped_data"]
     _resolve_scoped_identifiers = _StatefulMixin._resolve_scoped_identifiers
     _resolve_scope_target = _StatefulMixin._resolve_scope_target
     scoped_state = _StatefulMixin.scoped_state
@@ -716,6 +937,20 @@ class TestDispatchScopedOverrides:
         await view.dispatch_scoped({"theme": "dark"})
 
         assert store.get_scoped("user", user_id=404) == {"theme": "dark"}
+
+    async def test_a_member_override_reaches_the_payload_as_its_id(self):
+        """A reducer reading the payload's identifiers got the Member itself."""
+        store = get_store()
+        seen = []
+        store.on(
+            "scoped_update", lambda action, state: seen.append(action["payload"]["identifiers"])
+        )
+        view = _DispatchStubView(state_scope="user", user_id=404)
+
+        await view.dispatch_scoped({"theme": "dark"}, user_id=MagicMock(id=505))
+
+        assert seen == [{"user_id": 505}]
+        assert store.get_scoped("user", user_id=505) == {"theme": "dark"}
 
     async def test_scope_kwarg_overrides_view_scope(self):
         store = get_store()
@@ -774,6 +1009,114 @@ class TestDispatchScopedOverrides:
         with pytest.raises(ValueError, match="Unknown scope"):
             view._resolve_scoped_identifiers("channel", {})
 
+    async def test_a_scope_that_is_not_a_string_raises_type_error(self):
+        view = _DispatchStubView()
+
+        with pytest.raises(TypeError, match="scope must be 'user', 'guild'"):
+            await view.dispatch_scoped({"x": 1}, scope=["user"])
+
+    @pytest.mark.parametrize("bad", [[("a", 1)], "text", None, 5])
+    async def test_data_that_is_no_dict_raises_at_the_call(self, bad):
+        """It returned normally; the reducer logged an ERROR naming neither the
+        call nor the argument, and nothing was written."""
+        store = get_store()
+        heard = []
+        store.on("SCOPED_UPDATE", lambda action, state: heard.append(action))
+        view = _DispatchStubView(state_scope="user", user_id=1)
+
+        with pytest.raises(TypeError, match=r"dispatch_scoped\(\) takes a dict"):
+            await view.dispatch_scoped(bad)
+        assert heard == []
+
+    async def test_an_async_function_is_refused(self):
+        view = _DispatchStubView(state_scope="user", user_id=1)
+
+        async def bump(current):
+            return {"count": 1}
+
+        with pytest.raises(TypeError, match="cannot await"):
+            await view.dispatch_scoped(bump)
+
+    async def test_a_function_that_cannot_take_the_value_is_refused(self):
+        view = _DispatchStubView(state_scope="user", user_id=1)
+        with pytest.raises(TypeError, match="calls its function with one argument"):
+            await view.dispatch_scoped(lambda: {"count": 1})
+
+    async def test_an_override_id_that_is_no_discord_id_raises_before_dispatch(self):
+        """The reducer raised on it, so the store only logged it."""
+        store = get_store()
+        heard = []
+        store.on("SCOPED_UPDATE", lambda action, state: heard.append(action))
+        view = _DispatchStubView(state_scope="user", user_id=1)
+
+        with pytest.raises(TypeError, match="user_id must be a Discord id"):
+            await view.dispatch_scoped({"x": 1}, user_id="Kael")
+        assert heard == []
+
+    async def test_a_function_counts_every_write_before_it(self):
+        """Two panels that read the count, awaited, then wrote count + 1 ended at
+        1. A function of the current value runs inside the reducer."""
+        store = get_store()
+
+        async def slow(action, state, next_fn):
+            await asyncio.sleep(0)
+            return await next_fn(action, state)
+
+        await setup_middleware(slow)
+        first = _DispatchStubView(state_scope="guild", user_id=1, guild_id=22, view_id="a")
+        second = _DispatchStubView(state_scope="guild", user_id=2, guild_id=22, view_id="b")
+
+        def bump(current):
+            return {"count": current.get("count", 0) + 1}
+
+        await asyncio.gather(first.dispatch_scoped(bump), second.dispatch_scoped(bump))
+
+        assert store.get_scoped("guild", guild_id=22) == {"count": 2}
+
+    async def test_a_function_that_returns_no_dict_raises_at_the_await(self, caplog):
+        store = get_store()
+        heard = []
+        store.on("SCOPED_UPDATE", lambda action, state: heard.append(action))
+        view = _DispatchStubView(state_scope="user", user_id=1)
+
+        with caplog.at_level("ERROR", logger="cascadeui"):
+            with pytest.raises(TypeError, match="must return a dict of the keys to change"):
+                await view.dispatch_scoped(lambda current: ["count"])
+
+        assert store.get_scoped("user", user_id=1) == {}
+        assert heard == []
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+
+    async def test_what_the_function_raises_comes_out_of_the_await(self):
+        """A KeyError inside the function was logged as a reducer error, and the
+        write was announced as if it had happened: a counter that never counted."""
+        store = get_store()
+        heard = []
+        store.on("SCOPED_UPDATE", lambda action, state: heard.append(action))
+        view = _DispatchStubView(state_scope="user", user_id=1)
+
+        with pytest.raises(KeyError, match="'n'"):
+            await view.dispatch_scoped(lambda current: {"n": current["n"] + 1})
+
+        assert store.get_scoped("user", user_id=1) == {}
+        assert heard == []
+        await view.dispatch_scoped(lambda current: {"n": current.get("n", 0) + 1})
+        assert store.get_scoped("user", user_id=1) == {"n": 1}
+        assert len(heard) == 1
+
+    async def test_the_error_keeps_the_cause_the_function_gave_it(self):
+        view = _DispatchStubView(state_scope="user", user_id=1)
+
+        def update(current):
+            try:
+                return {"n": current["n"] + 1}
+            except KeyError as missing:
+                raise ValueError("no count yet") from missing
+
+        with pytest.raises(ValueError, match="no count yet") as raised:
+            await view.dispatch_scoped(update)
+        assert isinstance(raised.value.__cause__, KeyError)
+
 
 class TestDispatchScopedAs:
     """``dispatch_scoped_as`` emits the canonical
@@ -804,6 +1147,37 @@ class TestDispatchScopedAs:
             "data": {"level": 5},
             "slot_name": "scoped",
         }
+
+    async def test_a_function_that_raises_comes_out_of_the_await(self):
+        """The function is the caller's own code, as with ``dispatch_scoped()``:
+        its error was logged as a reducer error and the action announced."""
+        store = get_store()
+        heard = []
+
+        async def merging(action, state):
+            return StateStore.merge_scoped(
+                state,
+                action["payload"]["scope"],
+                action["payload"]["data"],
+                **action["payload"]["identifiers"],
+            )
+
+        store._register_reducer("VOTE_CAST", merging)
+        store.on("VOTE_CAST", lambda action, state: heard.append(action))
+        view = _DispatchStubView(state_scope="user", user_id=1)
+        try:
+            with pytest.raises(KeyError, match="'n'"):
+                await view.dispatch_scoped_as("VOTE_CAST", lambda current: {"n": current["n"] + 1})
+        finally:
+            store._custom_reducers.pop("VOTE_CAST", None)
+
+        assert store.get_scoped("user", user_id=1) == {}
+        assert heard == []
+
+    def test_merge_scoped_outside_a_dispatch_raises_the_functions_own_error(self):
+        state = {"application": {}}
+        with pytest.raises(KeyError, match="'n'"):
+            StateStore.merge_scoped(state, "user", lambda current: {"n": current["n"]}, user_id=1)
 
     async def test_custom_reducer_can_decode_via_build_scope_key(self):
 
@@ -954,9 +1328,10 @@ class TestScopedSlotValidation:
         assert _Ok.scoped_slot == "achievements"
 
     def test_empty_string_rejected(self):
+        """A string of the wrong value, so ValueError; it raised TypeError."""
         from cascadeui.views.view import StatefulView
 
-        with pytest.raises(TypeError, match="scoped_slot"):
+        with pytest.raises(ValueError, match="scoped_slot"):
 
             class _Bad(StatefulView):
                 scoped_slot = ""
@@ -1061,9 +1436,8 @@ class TestMergeScoped:
     """``merge_scoped(state, scope, data, *, slot_name, subkey, **identifiers)``
     is the reducer-side writer paired with ``get_scoped_from`` / ``iter_scoped``.
     It decodes the canonical payload shape and merges ``data`` into the scope
-    bucket without callers reaching the private ``_build_scope_key``. Falsy
-    scope and invalid identifier combos return ``state`` untouched, mirroring
-    how the built-in ``SCOPED_UPDATE`` reducer degrades.
+    bucket without callers reaching the private ``_build_scope_key``. A scope
+    or id that ``get_scoped`` refuses is refused here too.
     """
 
     def test_merges_into_scope_root_without_subkey(self):
@@ -1088,19 +1462,56 @@ class TestMergeScoped:
             "language": "en",
         }
 
-    def test_falsy_scope_returns_state_untouched(self):
+    @pytest.mark.parametrize("scope", [None, "", "usr"])
+    def test_no_scope_or_an_unknown_one_raises(self, scope):
+        """It returned the state untouched, so a typo in a reducer wrote nothing,
+        silently, where get_scoped() raised for the same scope."""
         state = {"application": {"scoped": {"user:1": {"credits": 10}}}}
-        result = StateStore.merge_scoped(state, None, {"credits": 20}, user_id=1)
-        assert result is state
+        with pytest.raises(ValueError, match="Unknown scope"):
+            StateStore.merge_scoped(state, scope, {"credits": 20}, user_id=1)
         assert state["application"]["scoped"]["user:1"] == {"credits": 10}
 
-    def test_missing_identifier_returns_state_untouched(self):
+    def test_a_missing_identifier_raises(self):
         state = {"application": {}}
-        # "user" scope requires user_id; omitting it triggers ValueError inside
-        # _build_scope_key, which merge_scoped swallows.
-        result = StateStore.merge_scoped(state, "user", {"credits": 10})
-        assert result is state
+        with pytest.raises(ValueError, match="user_id is required"):
+            StateStore.merge_scoped(state, "user", {"credits": 10})
         assert "scoped" not in state["application"]
+
+    def test_a_function_gets_a_copy_of_the_current_value(self):
+        state = {"application": {"scoped": {"user:1": {"count": 2, "log": ["a"]}}}}
+        seen = []
+
+        def bump(current):
+            seen.append(current)
+            current["log"].append("changed in place")
+            return {"count": current["count"] + 1}
+
+        StateStore.merge_scoped(state, "user", bump, user_id=1)
+
+        assert state["application"]["scoped"]["user:1"] == {"count": 3, "log": ["a"]}
+        assert seen[0] is not state["application"]["scoped"]["user:1"]
+
+    def test_a_function_gets_the_subkey_it_merges_into(self):
+        state = {"application": {"scoped": {"user:1": {"stats": {"wins": 4}}}}}
+        StateStore.merge_scoped(
+            state,
+            "user",
+            lambda stats: {"wins": stats.get("wins", 0) + 1},
+            user_id=1,
+            subkey="stats",
+        )
+        assert state["application"]["scoped"]["user:1"]["stats"] == {"wins": 5}
+
+    def test_a_function_that_returns_no_dict_raises(self):
+        state = {"application": {}}
+        with pytest.raises(TypeError, match="must return a dict of the keys to change"):
+            StateStore.merge_scoped(state, "user", lambda current: 5, user_id=1)
+
+    def test_a_subkey_that_holds_no_dict_raises_naming_it(self):
+        """It raised AttributeError: 'str' object has no attribute 'update'."""
+        state = {"application": {"scoped": {"user:1": {"settings": "dark"}}}}
+        with pytest.raises(TypeError, match=r"scoped\['user:1'\]\['settings'\]: it holds a str"):
+            StateStore.merge_scoped(state, "user", {"x": 1}, user_id=1, subkey="settings")
 
     def test_guild_scope(self):
         state = {"application": {}}

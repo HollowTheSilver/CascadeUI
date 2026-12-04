@@ -2,7 +2,7 @@
 
 
 import pytest
-from discord import SelectOption, UnfurledMediaItem
+from discord import Object, SelectOption, UnfurledMediaItem
 from discord.ui import (
     ActionRow,
     Button,
@@ -24,11 +24,12 @@ from discord.ui import (
     UserSelect,
     View,
 )
-from helpers import make_interaction
+from helpers import RenderableLayoutView, make_interaction
 
 from cascadeui import (
     StatefulButton,
     StatefulLayoutView,
+    StatefulSelect,
     StatefulView,
     action_section,
     alert,
@@ -48,9 +49,13 @@ from cascadeui import (
     toggle_section,
 )
 from cascadeui.views._placement import (
+    validate_button_faces,
     validate_placement,
+    validate_select_bounds,
+    validate_text_caps,
     validate_unique_custom_ids,
     validate_unique_ids,
+    validate_unique_option_values,
 )
 
 
@@ -432,6 +437,19 @@ class TestCustomIdLengthCap:
         with pytest.raises(ValueError, match="over Discord's 100-character cap"):
             validate_unique_custom_ids(view)
 
+    async def test_a_v2_view_names_the_path_to_an_oversized_custom_id(self):
+        """The uniqueness walk ran first and refused the id without its path, so
+        the structural walk's message could never be seen."""
+        from cascadeui import StatefulLayoutView
+
+        view = StatefulLayoutView(interaction=make_interaction())
+        view.add_item(Container(ActionRow(Button(label="go", custom_id="x" * 101))))
+        with pytest.raises(
+            ValueError,
+            match=r"(?s)custom_id is 101 characters.*Path: StatefulLayoutView -> Container\[0\]",
+        ):
+            view._check_placement()
+
     def test_exactly_at_cap_passes_both_walks(self):
         v = _view_with(ActionRow(Button(label="go", custom_id="x" * 100)))
         validate_placement(v)
@@ -701,6 +719,23 @@ class TestMediaDescriptionSize:
         g = MediaGallery(MediaGalleryItem("https://e.com/a.png", description="d" * 1024))
         validate_placement(_view_with(Container(s), g))
 
+    def test_the_cap_is_public_as_the_number_the_check_refuses_past(self):
+        """The cap was private, and discord.py's docstrings give 256, so a caller
+        cutting descriptions to fit had no public number to cut to."""
+        from discord.components import MediaGalleryItem
+
+        import cascadeui
+        from cascadeui.components import MAX_MEDIA_DESCRIPTION_CHARACTERS as from_components
+
+        cap = cascadeui.MAX_MEDIA_DESCRIPTION_CHARACTERS
+        assert cap == from_components
+        validate_placement(
+            _view_with(MediaGallery(MediaGalleryItem("https://e.com/a.png", description="d" * cap)))
+        )
+        over = MediaGallery(MediaGalleryItem("https://e.com/a.png", description="d" * (cap + 1)))
+        with pytest.raises(ValueError, match=rf"over Discord's {cap}-character cap"):
+            validate_placement(_view_with(over))
+
 
 # // ========================================( Container Size Bounds )======================================== // #
 
@@ -847,7 +882,7 @@ class TestValidatePlacementAttribute:
     def test_non_bool_value_rejected_at_class_definition(self):
         from cascadeui import StatefulLayoutView
 
-        with pytest.raises(ValueError, match="validate_placement must be a bool"):
+        with pytest.raises(TypeError, match="validate_placement must be a bool"):
 
             class _Bad(StatefulLayoutView):
                 validate_placement = "yes"  # type: ignore[assignment]
@@ -926,6 +961,22 @@ class TestUniqueCustomIds:
         with pytest.raises(ValueError, match="Duplicate component custom_id"):
             validate_unique_custom_ids(_view_with(row1, row2))
 
+    @pytest.mark.parametrize(
+        "component",
+        [
+            lambda: Button(label="a", custom_id=""),
+            lambda: Select(custom_id="", options=[SelectOption(label="a")]),
+        ],
+        ids=["button", "select"],
+    )
+    def test_an_empty_custom_id_raises(self, component):
+        """discord.py keeps ``""`` (only ``None`` gets a generated id), leaves it
+        out of a button's payload, and sends it on a select; Discord refuses both."""
+        v = View()
+        v.add_item(component())
+        with pytest.raises(ValueError, match=r"custom_id is empty.*1 to 100 characters"):
+            validate_unique_custom_ids(v)
+
 
 class TestUniqueComponentIds:
     """validate_unique_ids rejects a duplicate or malformed component ``id``.
@@ -977,6 +1028,231 @@ class TestUniqueComponentIds:
         validate_unique_ids(v)
 
 
+class TestUniqueOptionValues:
+    """validate_unique_option_values rejects a select whose options repeat a value.
+
+    Discord answers 50035 ("the specified option value is already used"), a
+    rule its component reference does not state; discord.py builds the select
+    either way. ``StatefulSelect`` refuses at construction, so these drive the
+    shapes that bypass it.
+    """
+
+    @staticmethod
+    def _select(*values, custom_id="pick"):
+        options = [SelectOption(label=f"o{i}", value=v) for i, v in enumerate(values)]
+        return Select(custom_id=custom_id, options=options)
+
+    def test_a_raw_select_repeating_a_value_raises(self):
+        v = _view_with(ActionRow(self._select("a", "b", "a")))
+        with pytest.raises(ValueError, match="Duplicate select option value: 'a'"):
+            validate_unique_option_values(v)
+
+    def test_the_error_names_the_two_options_and_the_select(self):
+        # A value built from data (a hash) is opaque; the labels name the records.
+        v = _view_with(ActionRow(self._select("a", "a", custom_id="photos")))
+        with pytest.raises(ValueError, match="options 'o0' and 'o1' in the select 'photos'"):
+            validate_unique_option_values(v)
+
+    def test_distinct_values_pass_and_two_selects_are_checked_apart(self):
+        # Per select, as Discord's error points at one select's options.
+        v = _view_with(
+            ActionRow(self._select("a", "b", custom_id="one")),
+            ActionRow(self._select("a", "b", custom_id="two")),
+        )
+        validate_unique_option_values(v)
+
+    def test_a_v1_view_repeating_a_value_raises(self):
+        v = View()
+        v.add_item(self._select("a", "a"))
+        with pytest.raises(ValueError, match="Duplicate select option value"):
+            validate_unique_option_values(v)
+
+    def test_an_option_added_after_construction_raises(self):
+        sel = StatefulSelect(options=[SelectOption(label="A", value="a")], custom_id="later")
+        sel.append_option(SelectOption(label="B", value="a"))
+        with pytest.raises(ValueError, match="Duplicate select option value: 'a'"):
+            validate_unique_option_values(_view_with(ActionRow(sel)))
+
+    def test_a_select_inside_a_dynamic_item_is_checked(self):
+        from discord.ui import DynamicItem
+
+        class _DynSelect(DynamicItem[Select], template=r"dsel:(?P<x>\d+)"):
+            def __init__(self, x: int):
+                options = [SelectOption(label="A", value="v"), SelectOption(label="B", value="v")]
+                super().__init__(Select(custom_id=f"dsel:{x}", options=options))
+
+        with pytest.raises(ValueError, match="Duplicate select option value: 'v'"):
+            validate_unique_option_values(_view_with(ActionRow(_DynSelect(1))))
+
+
+class TestSelectBounds:
+    """validate_select_bounds rejects a select no pick can satisfy.
+
+    discord.py stores ``min_values`` and ``max_values`` unchecked, so a
+    minimum above the maximum, or above the options a string select offers,
+    constructs cleanly.
+    """
+
+    @staticmethod
+    def _select(count, *, min_values=1, max_values=1, custom_id="pick"):
+        options = [SelectOption(label=f"o{i}", value=f"v{i}") for i in range(count)]
+        return Select(
+            custom_id=custom_id, options=options, min_values=min_values, max_values=max_values
+        )
+
+    def test_a_minimum_above_the_maximum_raises(self):
+        v = _view_with(ActionRow(self._select(4, min_values=3, max_values=2)))
+        with pytest.raises(ValueError, match=r"min_values=3 above max_values=2"):
+            validate_select_bounds(v)
+
+    def test_a_minimum_above_the_option_count_raises(self):
+        v = _view_with(ActionRow(self._select(2, min_values=3, max_values=3)))
+        with pytest.raises(ValueError, match=r"min_values=3 and only 2 option"):
+            validate_select_bounds(v)
+
+    def test_an_entity_select_is_checked_for_its_bounds(self):
+        # A user select has no options to count; only the pair is checked.
+        v = _view_with(ActionRow(UserSelect(custom_id="who", min_values=3, max_values=2)))
+        with pytest.raises(ValueError, match=r"the select 'who'.*min_values=3 above"):
+            validate_select_bounds(v)
+
+    def test_a_minimum_equal_to_the_maximum_and_the_options_passes(self):
+        v = _view_with(
+            ActionRow(self._select(3, min_values=3, max_values=3, custom_id="all")),
+            ActionRow(self._select(2, min_values=0, max_values=2, custom_id="any")),
+            ActionRow(UserSelect(custom_id="who", min_values=2, max_values=2)),
+        )
+        validate_select_bounds(v)
+
+    def test_a_v1_view_is_checked(self):
+        v = View()
+        v.add_item(self._select(1, min_values=2, max_values=2))
+        with pytest.raises(ValueError, match="no pick can reach the minimum"):
+            validate_select_bounds(v)
+
+    @pytest.mark.parametrize(
+        "min_values, max_values, refusal",
+        [
+            (0, 26, r"max_values=26; Discord takes 1 to 25"),
+            (0, 0, r"max_values=0; Discord takes 1 to 25"),
+            (-1, 1, r"min_values=-1; Discord takes 0 to 25"),
+        ],
+    )
+    def test_a_bound_outside_discords_range_raises(self, min_values, max_values, refusal):
+        """A raw select's bounds reached Discord unchecked; the constructors
+        that check them are CascadeUI's, so the walk covers the rest."""
+        v = _view_with(ActionRow(self._select(4, min_values=min_values, max_values=max_values)))
+        with pytest.raises(ValueError, match=refusal):
+            validate_select_bounds(v)
+
+    @pytest.mark.parametrize("bound", ["2", None, True])
+    def test_a_bound_that_is_not_an_int_is_left_for_discord(self, bound):
+        """The walk compared ``"2" > 3`` and raised its own TypeError from the
+        send, naming no select."""
+        v = _view_with(ActionRow(self._select(4, min_values=bound, max_values=3)))
+        validate_select_bounds(v)
+
+    def test_a_string_select_with_no_options_raises(self):
+        v = _view_with(ActionRow(Select(custom_id="empty", options=[])))
+        with pytest.raises(ValueError, match=r"the select 'empty'.*has no options"):
+            validate_select_bounds(v)
+
+    def test_a_raw_select_given_more_than_25_options_raises(self):
+        """discord.py refuses a 26th option only through ``add_option()``; an
+        ``options=`` list of 26 builds and reached Discord, which takes 25."""
+        v = _view_with(ActionRow(self._select(26, custom_id="long")))
+        with pytest.raises(ValueError, match=r"the select 'long'.*26 options.*at most 25"):
+            validate_select_bounds(v)
+
+    def test_a_v1_select_with_more_than_25_options_raises_at_validate(self):
+        v = View()
+        v.add_item(self._select(26, custom_id="long"))
+        with pytest.raises(ValueError, match=r"26 options"):
+            validate_select_bounds(v)
+
+    def test_a_select_with_25_options_passes(self):
+        validate_select_bounds(_view_with(ActionRow(self._select(25))))
+
+    @pytest.mark.parametrize(
+        "min_values, max_values, defaults, refusal",
+        [
+            (0, 1, 2, r"starts with 2 default value\(s\).*min_values=0 to max_values=1"),
+            (2, 3, 1, r"starts with 1 default value\(s\).*min_values=2 to max_values=3"),
+        ],
+        ids=["above-the-maximum", "below-the-minimum"],
+    )
+    def test_default_values_outside_the_bounds_raise(
+        self, min_values, max_values, defaults, refusal
+    ):
+        who = UserSelect(
+            custom_id="who",
+            min_values=min_values,
+            max_values=max_values,
+            default_values=[Object(id=i + 1) for i in range(defaults)],
+        )
+        with pytest.raises(ValueError, match=refusal):
+            validate_select_bounds(_view_with(ActionRow(who)))
+
+    def test_default_values_within_the_bounds_and_none_pass(self):
+        v = _view_with(
+            ActionRow(
+                UserSelect(
+                    custom_id="one",
+                    min_values=0,
+                    max_values=2,
+                    default_values=[Object(id=1)],
+                )
+            ),
+            ActionRow(UserSelect(custom_id="none", min_values=2, max_values=3)),
+        )
+        validate_select_bounds(v)
+
+
+class TestButtonFaces:
+    """validate_button_faces rejects a button that shows neither a label nor an emoji.
+
+    Discord answers one with HTTP 400 ("label: This field is required", seen
+    live); discord.py builds it without complaint and leaves out an empty label.
+    """
+
+    def test_a_button_with_neither_raises_naming_it(self):
+        v = _view_with(ActionRow(Button(custom_id="blank")))
+        with pytest.raises(ValueError, match=r"the button 'blank'.*neither a label nor an emoji"):
+            validate_button_faces(v)
+
+    def test_an_empty_label_counts_as_none(self):
+        v = _view_with(ActionRow(Button(label="", custom_id="blank")))
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            validate_button_faces(v)
+
+    def test_an_empty_emoji_counts_as_none(self):
+        """discord.py turns emoji="" into a PartialEmoji with no name, which is
+        truthy, so the walk passed what button_row refuses."""
+        v = _view_with(ActionRow(Button(emoji="", custom_id="blank")))
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            validate_button_faces(v)
+        ok = _view_with(ActionRow(Button(emoji="\N{THUMBS UP SIGN}", custom_id="thumb")))
+        validate_button_faces(ok)
+
+    def test_a_section_accessory_is_checked(self):
+        v = _view_with(Section(TextDisplay("x"), accessory=Button(custom_id="acc")))
+        with pytest.raises(ValueError, match="the button 'acc'"):
+            validate_button_faces(v)
+
+    def test_a_label_or_an_emoji_alone_passes(self):
+        v = _view_with(
+            ActionRow(
+                Button(label="Go", custom_id="a"),
+                Button(emoji="\N{BLACK STAR}", custom_id="b"),
+            )
+        )
+        validate_button_faces(v)
+
+    def test_premium_and_link_buttons_pass(self):
+        v = _view_with(ActionRow(Button(sku_id=1234), Button(url="https://example.com")))
+        validate_button_faces(v)
+
+
 # // ========================================( custom_id Wiring )======================================== // #
 
 
@@ -1007,6 +1283,78 @@ class TestCheckPlacementUniqueIdsWiring:
             await view.send()
         assert view.id not in store.subscribers
 
+    async def test_v1_blank_button_blocked_by_check_placement(self):
+        view = StatefulView(interaction=make_interaction())
+        view.add_item(Button(custom_id="blank"))
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            view._check_placement()
+
+    async def test_a_send_with_a_blank_button_posts_nothing(self):
+        view = RenderableLayoutView(interaction=make_interaction())
+        view.add_item(ActionRow(Button(custom_id="blank")))
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            await view.send()
+        view.interaction.response.send_message.assert_not_called()
+
+    async def test_v1_repeated_option_value_blocked_by_check_placement(self):
+        view = StatefulView(interaction=make_interaction())
+        sel = StatefulSelect(options=[SelectOption(label="A", value="a")], custom_id="s")
+        sel.append_option(SelectOption(label="B", value="a"))
+        view.add_item(sel)
+        with pytest.raises(ValueError, match="Duplicate select option value"):
+            view._check_placement()
+
+    async def test_a_send_with_a_repeated_value_posts_nothing(self):
+        interaction = make_interaction()
+        view = RenderableLayoutView(interaction=interaction)
+        options = [SelectOption(label="A", value="a"), SelectOption(label="B", value="a")]
+        view.add_item(ActionRow(Select(custom_id="s", options=options)))
+        with pytest.raises(ValueError, match="Duplicate select option value"):
+            await view.send()
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_a_render_with_a_repeated_value_edits_nothing(self):
+        """A reload rebuilt a screen with a repeated value, and Discord refused
+        the edit after the click had already done its work. The refusal now
+        comes before any request."""
+        view = RenderableLayoutView(interaction=make_interaction())
+        await view.send()
+        edit = view._message.edit
+        edit.reset_mock()
+        options = [SelectOption(label="A", value="a"), SelectOption(label="B", value="a")]
+        view.add_item(ActionRow(Select(custom_id="s", options=options)))
+        with pytest.raises(ValueError, match="Duplicate select option value"):
+            await view.refresh()
+        edit.assert_not_awaited()
+
+    def test_select_bounds_are_checked_with_placement_validation_off(self):
+        class _Unchecked(RenderableLayoutView):
+            validate_placement = False
+
+        view = _Unchecked(interaction=make_interaction())
+        options = [SelectOption(label="A", value="a"), SelectOption(label="B", value="b")]
+        view.add_item(ActionRow(Select(custom_id="s", options=options, min_values=3, max_values=3)))
+        with pytest.raises(ValueError, match="Invalid select bounds"):
+            view._check_placement()
+
+    async def test_a_v1_send_with_an_unsatisfiable_select_posts_nothing(self):
+        # A raw Select: StatefulSelect refuses these bounds when it is built.
+        interaction = make_interaction()
+        view = StatefulView(interaction=interaction)
+        options = [SelectOption(label="A", value="a"), SelectOption(label="B", value="b")]
+        view.add_item(Select(options=options, custom_id="s", min_values=2, max_values=1))
+        with pytest.raises(ValueError, match="Invalid select bounds"):
+            await view.send()
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_an_empty_value_is_reported_as_empty_first(self):
+        # The V2 walk's message names the real fault, so it runs first.
+        view = RenderableLayoutView(interaction=make_interaction())
+        options = [SelectOption(label="A", value=""), SelectOption(label="B", value="")]
+        view.add_item(ActionRow(Select(custom_id="s", options=options)))
+        with pytest.raises(ValueError, match="SelectOption value is empty"):
+            view._check_placement()
+
 
 class TestEmptyTextDisplay:
     """An empty TextDisplay fails the whole message, so it is caught pre-flight.
@@ -1021,9 +1369,14 @@ class TestEmptyTextDisplay:
         with pytest.raises(ValueError, match="TextDisplay content is empty"):
             validate_placement(v)
 
-    def test_whitespace_content_allowed(self):
-        """Only truly empty content is rejected; Discord accepts whitespace."""
-        validate_placement(_view_with(Container(TextDisplay(" "))))
+    def test_whitespace_content_refused(self):
+        """Discord refuses a text display of spaces alone as it does an empty one."""
+        with pytest.raises(ValueError, match="empty or only whitespace"):
+            validate_placement(_view_with(Container(TextDisplay("     "))))
+
+    def test_a_zero_width_space_is_content(self):
+        """U+200B is no whitespace to str.strip(), and a common spacer, so it passes."""
+        validate_placement(_view_with(Container(TextDisplay("​"))))
 
     def test_error_names_the_path(self):
         v = _view_with(Container(TextDisplay("fine"), TextDisplay("")))
@@ -1117,6 +1470,18 @@ class TestEmptyMediaUrl:
         with pytest.raises(ValueError, match="File media URL is empty"):
             validate_placement(v)
 
+    def test_file_media_naming_a_web_address_rejected_at_top_level(self):
+        """Discord's File component shows only a file uploaded with the message,
+        and discord.py stored a web address unchecked until the send failed."""
+        v = _view_with(File(media="https://example.com/report.pdf"))
+        with pytest.raises(ValueError, match="File media URL is 'https://example.com/report.pdf'"):
+            validate_placement(v)
+
+    def test_file_media_naming_a_web_address_rejected_in_container(self):
+        v = _view_with(Container(TextDisplay("t"), File(media="https://example.com/report.pdf")))
+        with pytest.raises(ValueError, match=r"Container\[0\] -> File\[1\]"):
+            validate_placement(v)
+
     def test_mutated_thumbnail_media_rejected(self):
         """A ``media = ""`` mutation lands past every builder guard.
 
@@ -1183,7 +1548,7 @@ class TestValidationTableMroUnion:
         import cascadeui
 
         cls = getattr(cascadeui, cls_name)
-        with pytest.raises(ValueError, match="validate_placement must be a bool"):
+        with pytest.raises(TypeError, match="validate_placement must be a bool"):
             type("_Bad", (cls,), {"validate_placement": "yes"})
 
     def test_falsy_value_cannot_silently_disable_the_validator(self):
@@ -1192,7 +1557,7 @@ class TestValidationTableMroUnion:
         """
         from cascadeui import LeaderboardLayoutView
 
-        with pytest.raises(ValueError, match="validate_placement must be a bool"):
+        with pytest.raises(TypeError, match="validate_placement must be a bool"):
             type("_Off", (LeaderboardLayoutView,), {"validate_placement": 0})
 
     def test_effective_table_unions_tuple_declarations(self):
@@ -1281,3 +1646,247 @@ class TestPublicValidate:
         view._check_placement = lambda: calls.append(1)
         view.validate()
         assert calls == [1]
+
+
+# // ========================================( Text caps on every tree )======================================== // #
+
+
+class TestTextCapsOnEveryTree:
+    """Button and select text over Discord's caps is refused on a V1 view too.
+
+    Only the V2 placement walk checked these caps, so a V1 view, or a V2 view
+    with ``validate_placement = False``, sent the text and Discord refused it
+    with an HTTP 400 that named no component.
+    """
+
+    @staticmethod
+    def _v1(*items):
+        from cascadeui import StatefulView
+
+        view = StatefulView(interaction=make_interaction())
+        for item in items:
+            view.add_item(item)
+        return view
+
+    async def test_a_v1_button_label_over_80_is_refused_at_send(self):
+        import discord
+
+        view = self._v1(discord.ui.Button(label="x" * 81, custom_id="long"))
+        with pytest.raises(ValueError, match="Invalid component: Button label is 81 characters"):
+            await view.send()
+
+    async def test_a_v1_button_label_of_80_is_sent(self):
+        import discord
+
+        view = self._v1(discord.ui.Button(label="x" * 80, custom_id="long"))
+        assert await view.send() is not None
+
+    async def test_a_v1_select_placeholder_over_150_is_refused(self):
+        import discord
+
+        select = discord.ui.Select(
+            placeholder="p" * 151, options=[SelectOption(label="a")], custom_id="s"
+        )
+        view = self._v1(select)
+        with pytest.raises(ValueError, match="Select placeholder is 151 characters"):
+            await view.send()
+
+    async def test_a_v1_option_label_over_100_is_refused(self):
+        import discord
+
+        select = discord.ui.Select(options=[SelectOption(label="a" * 101)], custom_id="s")
+        view = self._v1(select)
+        with pytest.raises(ValueError, match="SelectOption label is 101 characters"):
+            await view.send()
+
+    async def test_a_v2_view_without_the_placement_walk_is_still_checked(self):
+        class Unchecked(RenderableLayoutView):
+            validate_placement = False
+
+        view = Unchecked(interaction=make_interaction())
+        view.add_item(ActionRow(Button(label="x" * 81, custom_id="long")))
+        with pytest.raises(ValueError, match="Invalid component: Button label is 81 characters"):
+            await view.send()
+
+    async def test_a_v2_view_keeps_its_placement_message(self):
+        view = RenderableLayoutView(interaction=make_interaction())
+        view.add_item(ActionRow(Button(label="x" * 81, custom_id="long")))
+        with pytest.raises(ValueError, match="Invalid V2 placement: Button label is 81"):
+            await view.send()
+
+
+_GEAR = "\N{GEAR}"
+_FULL_ID = "<:fire:1234567890123456789>"
+
+
+def _v1_with(*items):
+    """Build a bare V1 View holding the given items."""
+    v = View()
+    for item in items:
+        v.add_item(item)
+    return v
+
+
+class TestAnEmojiDiscordRefuses:
+    """Discord answers 400 "emoji.name: Invalid emoji" for an empty emoji, a plain word, and a
+    custom emoji whose id discord.py cannot read (under 13 digits, sent whole as a name). Each is
+    refused where it was written; a real emoji, a well-formed custom id, and a symbol pass."""
+
+    @pytest.mark.parametrize("emoji", ["fire", ":fire:", "<:fire:12345>", "", "   "])
+    def test_a_library_button_refuses_it_when_built(self, emoji):
+        with pytest.raises(ValueError, match="Discord refuses the component"):
+            StatefulButton(label="Go", emoji=emoji, callback=_noop)
+
+    @pytest.mark.parametrize("emoji", [_GEAR, _GEAR + "️", _FULL_ID, "↻", "1"])
+    def test_a_library_button_takes_what_discord_may_accept(self, emoji):
+        StatefulButton(label="Go", emoji=emoji, callback=_noop)
+
+    def test_a_short_custom_id_is_named_as_written_wrong(self):
+        """discord.py sends the whole string as a name; the message says why, not "a word"."""
+        with pytest.raises(ValueError, match="custom emoji written wrong"):
+            StatefulButton(label="Go", emoji="<:fire:12345>", callback=_noop)
+
+    def test_the_message_shows_what_was_written(self):
+        """discord.py prints an empty PartialEmoji as "_"; the message shows the empty text."""
+        with pytest.raises(ValueError, match="emoji '' is empty"):
+            StatefulButton(label="Go", emoji="", callback=_noop)
+
+    def test_a_select_option_refuses_it_when_built(self):
+        with pytest.raises(ValueError, match="option 'Red': emoji 'fire' is a word"):
+            StatefulSelect(options=[SelectOption(label="Red", value="r", emoji="fire")])
+
+    def test_button_row_names_the_entry(self):
+        with pytest.raises(ValueError, match="button_row: the button at position 0: emoji 'fire'"):
+            button_row([("Go", _noop)], emoji="fire")
+
+    def test_link_button_refuses_it(self):
+        from cascadeui import LinkButton
+
+        with pytest.raises(ValueError, match="LinkButton 'Docs': emoji 'fire'"):
+            LinkButton("Docs", "https://x.y", emoji="fire")
+
+    def test_link_section_refuses_it(self):
+        with pytest.raises(ValueError, match="link_section 'Docs': emoji 'fire'"):
+            link_section("Read the docs", label="Docs", url="https://x.y", emoji="fire")
+
+    def test_the_walk_refuses_it_on_a_raw_button(self):
+        """A raw discord.py button is built nowhere the library sees, so the send walk refuses it."""
+        view = _view_with(ActionRow(Button(label="Gear", emoji="", custom_id="g")))
+        with pytest.raises(ValueError, match="the button 'g' of LayoutView: emoji '' is empty"):
+            validate_button_faces(view)
+
+    def test_the_walk_refuses_it_on_a_link_button(self):
+        view = _v1_with(Button(label="Docs", emoji="fire", url="https://x.y"))
+        with pytest.raises(ValueError, match="the button 'Docs' of View: emoji 'fire'"):
+            validate_button_faces(view)
+
+    def test_a_button_with_neither_face_keeps_its_message(self):
+        """The faceless refusal runs first, so an empty emoji alone is named as no face."""
+        view = _view_with(ActionRow(Button(emoji="", custom_id="g")))
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            validate_button_faces(view)
+
+    def test_the_walk_refuses_it_on_a_raw_option(self):
+        select = Select(custom_id="s", options=[SelectOption(label="Red", value="r", emoji="fire")])
+        with pytest.raises(ValueError, match="emoji 'fire' is a word"):
+            validate_text_caps(_v1_with(select))
+
+    def test_the_walk_takes_a_raw_button_discord_may_accept(self):
+        view = _view_with(ActionRow(Button(label="Go", emoji=_FULL_ID, custom_id="g")))
+        validate_button_faces(view)
+
+    def test_a_class_emoji_attribute_is_refused_at_definition(self):
+        from cascadeui import PaginatedLayoutView
+
+        with pytest.raises(ValueError, match="Bad.next_button_emoji: emoji 'fire'"):
+
+            class Bad(PaginatedLayoutView):
+                next_button_emoji = "fire"
+
+    def test_collapsible_refuses_it_when_built(self):
+        from cascadeui import Collapsible
+
+        with pytest.raises(ValueError, match="expanded_emoji: emoji 'fire'"):
+            Collapsible(label="More", reveal=lambda: "text", expanded_emoji="fire")
+
+    def test_with_loading_state_refuses_it_when_wrapped(self):
+        from cascadeui import with_loading_state
+
+        button = StatefulButton(label="Save", callback=_noop)
+        with pytest.raises(ValueError, match="loading_emoji: emoji 'fire'"):
+            with_loading_state(button, loading_emoji="fire")
+
+
+class TestTextOfSpacesAloneIsEmpty:
+    """Discord refused a text display of spaces alone, a button label of spaces alone, and an
+    option label of spaces alone, as it refuses empty text. A zero-width space is content."""
+
+    @pytest.mark.parametrize("text", ["\t", "\n", " \r\n "], ids=["tab", "newline", "mixed"])
+    def test_tabs_and_line_breaks_count_as_empty_too(self, text):
+        """Every trim removes ASCII whitespace, so the one Discord refused spaces with does."""
+        with pytest.raises(ValueError, match="empty or only whitespace"):
+            card(text)
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            button_row({text: _noop})
+        with pytest.raises(ValueError, match="emoji .* is empty"):
+            StatefulButton(label="Go", emoji=text, callback=_noop)
+
+    @pytest.mark.parametrize(
+        "text", [" ", " ", "　", "​"], ids=["nbsp", "em", "ideographic", "zwsp"]
+    )
+    def test_wider_spaces_are_left_to_discord(self, text):
+        """Trims disagree on the no-break, em, and ideographic spaces, so the library sends them
+        and Discord decides, as plain discord.py does."""
+        card(text)
+        button_row({text: _noop})
+        select = Select(custom_id="s", options=[SelectOption(label=text, value="v")])
+        validate_placement(_view_with(ActionRow(select)))
+        StatefulButton(label="Go", emoji=text, callback=_noop)
+
+    def test_card_refuses_a_line_of_spaces(self):
+        with pytest.raises(ValueError, match="empty or only whitespace"):
+            card("   ")
+
+    def test_a_raw_button_label_of_spaces_has_no_face(self):
+        for view in (
+            _view_with(ActionRow(Button(label="   ", custom_id="b"))),
+            _v1_with(Button(label="   ", custom_id="b")),
+        ):
+            with pytest.raises(ValueError, match="neither a label nor an emoji"):
+                validate_button_faces(view)
+
+    def test_a_label_of_spaces_beside_an_emoji_passes(self):
+        """The emoji is the button's face, so a blank label beside it is left to Discord."""
+        validate_button_faces(_v1_with(Button(label="   ", emoji=_GEAR, custom_id="b")))
+
+    def test_button_row_refuses_a_label_of_spaces(self):
+        with pytest.raises(ValueError, match="neither a label nor an emoji"):
+            button_row({"   ": _noop})
+
+    @pytest.mark.parametrize("v2", [True, False])
+    def test_an_option_label_of_spaces_is_refused(self, v2):
+        select = Select(custom_id="s", options=[SelectOption(label="   ", value="v")])
+        view = _view_with(ActionRow(select)) if v2 else _v1_with(select)
+        check = validate_placement if v2 else validate_text_caps
+        with pytest.raises(ValueError, match="label is empty or only whitespace"):
+            check(view)
+
+
+class TestAStringSelectsMarkedDefaults:
+    """A string select marks its defaults on its options. Discord refused two marked defaults
+    on a select of max_values 1, and took a select of min_values 3 with one."""
+
+    @staticmethod
+    def _select(marked, **bounds):
+        options = [SelectOption(label=c, value=c, default=c in marked) for c in "ABCDE"]
+        return Select(custom_id="s", options=options, **bounds)
+
+    def test_more_defaults_than_max_values_is_refused(self):
+        with pytest.raises(ValueError, match="2 options marked default and max_values=1"):
+            validate_select_bounds(_v1_with(self._select("AB")))
+
+    def test_defaults_up_to_max_values_pass(self):
+        validate_select_bounds(_v1_with(self._select("AB", max_values=2)))
+
+    def test_fewer_defaults_than_min_values_pass(self):
+        validate_select_bounds(_v1_with(self._select("A", min_values=3, max_values=3)))

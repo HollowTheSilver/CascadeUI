@@ -2,7 +2,10 @@
 
 
 import asyncio
+import functools
 import logging
+import math
+import re
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,6 +32,9 @@ from cascadeui import (
     StatefulButton,
     StatefulLayoutView,
     StatefulSelect,
+    TabLayoutView,
+    TabView,
+    Theme,
     action_section,
     alert,
     button_row,
@@ -215,6 +221,10 @@ class TestActionSection:
         assert isinstance(result.accessory, StatefulButton)
         assert result.accessory.label == "Go"
 
+    def test_a_non_bool_allow_double_click_names_the_builder(self):
+        with pytest.raises(TypeError, match="^action_section: allow_double_click must be a bool"):
+            action_section("text", label="Go", callback=self._noop, allow_double_click=1)
+
     def test_custom_style(self):
         result = action_section(
             "text",
@@ -356,12 +366,33 @@ class TestImageSection:
         result = image_section("text", url="https://example.com/img.png", spoiler=True)
         assert result.accessory.spoiler is True
 
+    def test_spoiler_default_false(self):
+        result = image_section("text", url="https://example.com/img.png")
+        assert result.accessory.spoiler is False
+
     def test_accepts_discord_file(self):
         """``url=`` accepts a ``discord.File`` and resolves through ``.uri``."""
         photo = discord.File(BytesIO(b"fake bytes"), filename="avatar.png")
         result = image_section("text", url=photo)
         assert isinstance(result.accessory, Thumbnail)
         assert result.accessory.media.url == "attachment://avatar.png"
+
+    def test_a_file_gives_its_own_description_and_spoiler(self):
+        """Both were dropped: the thumbnail had no alt text and showed unblurred."""
+        photo = discord.File(
+            BytesIO(b"x"), filename="avatar.png", description="Kael's avatar", spoiler=True
+        )
+        thumb = image_section("text", url=photo).accessory
+        assert (thumb.media.url, thumb.description, thumb.spoiler) == (
+            "attachment://SPOILER_avatar.png",
+            "Kael's avatar",
+            True,
+        )
+
+    def test_an_argument_given_wins_over_the_files_own(self):
+        photo = discord.File(BytesIO(b"x"), filename="avatar.png", description="own", spoiler=True)
+        thumb = image_section("text", url=photo, description="given", spoiler=False).accessory
+        assert (thumb.description, thumb.spoiler) == ("given", False)
 
     def test_unfurled_media_item_passes_through_unchanged(self):
         item = discord.UnfurledMediaItem("https://example.com/img.png")
@@ -418,6 +449,11 @@ class TestKeyValue:
 
 class TestAlert:
     """alert() creates a colored Container with status-themed accent."""
+
+    def test_a_level_that_is_not_a_string_raises_type_error(self):
+        """A list failed inside the style lookup with Python's own message."""
+        with pytest.raises(TypeError, match=r"alert: level must be one of"):
+            alert("message", level=["info"])
 
     def test_returns_container(self):
         result = alert("message")
@@ -548,6 +584,30 @@ class TestGallery:
         assert result.items[0].description == "Remote"
         assert result.items[1].description == "Local"
 
+    def test_a_file_gives_its_own_description_and_spoiler(self):
+        """Both were dropped: the item had no alt text and showed unblurred."""
+        photo = discord.File(BytesIO(b"x"), filename="a.png", description="Cover", spoiler=True)
+        item = gallery(photo).items[0]
+        assert (item.media.url, item.description, item.spoiler) == (
+            "attachment://SPOILER_a.png",
+            "Cover",
+            True,
+        )
+
+    def test_an_argument_given_wins_over_the_files_own(self):
+        photo = discord.File(BytesIO(b"x"), filename="a.png", description="own", spoiler=True)
+        item = gallery(photo, descriptions=["given"], spoilers=[False]).items[0]
+        assert (item.description, item.spoiler) == ("given", False)
+
+    def test_a_none_entry_takes_the_files_own(self):
+        cover = discord.File(BytesIO(b"x"), filename="a.png", description="Cover", spoiler=True)
+        plain = discord.File(BytesIO(b"x"), filename="b.png")
+        result = gallery(cover, plain, descriptions=[None, "Map"], spoilers=[None, None])
+        assert [(i.description, i.spoiler) for i in result.items] == [
+            ("Cover", True),
+            ("Map", False),
+        ]
+
     def test_zero_items_raises(self):
         """Empty gallery() rejected at construction (Discord requires 1-10)."""
         with pytest.raises(ValueError, match="at least one media reference"):
@@ -577,9 +637,24 @@ class TestFileAttachment:
         # File stores media as an UnfurledMediaItem with the original URL.
         assert result.media.url == "attachment://report.pdf"
 
-    def test_remote_url_accepted(self):
-        result = file_attachment("https://example.com/report.pdf")
-        assert result.media.url == "https://example.com/report.pdf"
+    def test_a_web_address_is_refused(self):
+        """Discord's File component shows only a file uploaded with the message;
+        a web address built cleanly and was refused at send."""
+        with pytest.raises(
+            ValueError, match="file_attachment: url is 'https://example.com/report.pdf'"
+        ):
+            file_attachment("https://example.com/report.pdf")
+
+    def test_an_object_with_a_web_url_is_refused(self):
+        class Asset:
+            url = "https://cdn.example.com/report.pdf"
+
+        with pytest.raises(ValueError, match="Discord's File component"):
+            file_attachment(Asset())
+
+    def test_an_unfurled_attachment_reference_is_accepted(self):
+        result = file_attachment(discord.UnfurledMediaItem("attachment://report.pdf"))
+        assert result.media.url == "attachment://report.pdf"
 
     def test_spoiler_default_false(self):
         result = file_attachment("attachment://report.pdf")
@@ -588,6 +663,16 @@ class TestFileAttachment:
     def test_spoiler_flag(self):
         result = file_attachment("attachment://report.pdf", spoiler=True)
         assert result.spoiler is True
+
+    def test_a_file_gives_its_own_spoiler(self):
+        """The spoiler was dropped and the card showed unblurred."""
+        report = discord.File(BytesIO(b"pdf"), filename="report.pdf", spoiler=True)
+        result = file_attachment(report)
+        assert (result.media.url, result.spoiler) == ("attachment://SPOILER_report.pdf", True)
+
+    def test_spoiler_false_given_wins_over_the_files_own(self):
+        report = discord.File(BytesIO(b"pdf"), filename="report.pdf", spoiler=True)
+        assert file_attachment(report, spoiler=False).spoiler is False
 
     def test_composes_into_card(self):
         """file_attachment integrates with card() the same way gallery does."""
@@ -697,6 +782,28 @@ class TestButtonRow:
         labels = [b.label for b in result.children]
         assert labels == ["A", "B", "C"]
 
+    def test_a_non_bool_allow_double_click_names_the_builder(self):
+        with pytest.raises(TypeError, match="^button_row: allow_double_click must be a bool"):
+            button_row({"A": _noop}, allow_double_click="yes")
+
+    def test_an_entry_with_neither_a_label_nor_an_emoji_raises(self):
+        """Discord refuses such a button at send (400, "label: This field
+        is required", seen live), naming no builder."""
+        from cascadeui import RowButton
+
+        with pytest.raises(ValueError, match=r"^button_row: the button at position 1 has neither"):
+            button_row([RowButton("Go", _noop), RowButton(None, _noop)])
+        with pytest.raises(ValueError, match=r"the button key 'blank' has neither"):
+            button_row([RowButton("", _noop, key="blank")], custom_id="row")
+
+    def test_an_emoji_alone_passes_its_own_or_the_rows(self):
+        from cascadeui import RowButton
+
+        own = button_row([RowButton(None, _noop, emoji="\N{GEAR}")])
+        row = button_row([RowButton(None, _noop)], emoji="\N{GEAR}")
+        assert [b.label for b in own.children] == [None]
+        assert str(list(row.children)[0].emoji) == "\N{GEAR}"
+
     def test_shared_style(self):
         result = button_row({"Go": _noop, "Stop": _noop}, style=discord.ButtonStyle.primary)
         for b in result.children:
@@ -714,9 +821,137 @@ class TestButtonRow:
         with pytest.raises(TypeError, match=r"cannot be called with \(interaction\)"):
             button_row({"Save": _noop_with_value})
 
+    def test_row_buttons_set_their_own_emoji_style_and_disabled(self):
+        """Every button in a row took the row's one emoji and style, so a row
+        of differently decorated buttons had to be built by hand."""
+        from cascadeui import RowButton
+
+        row = button_row(
+            [
+                RowButton("Wins", _noop, emoji="\N{MONEY BAG}"),
+                RowButton("Near Miss", _noop, style=discord.ButtonStyle.danger, disabled=True),
+                ("Full Record", _noop),
+            ],
+            style=discord.ButtonStyle.primary,
+            emoji="\N{CLIPBOARD}",
+        )
+
+        wins, near, full = row.children
+        assert (str(wins.emoji), wins.style, wins.disabled) == (
+            "\N{MONEY BAG}",
+            discord.ButtonStyle.primary,
+            False,
+        )
+        assert (str(near.emoji), near.style, near.disabled) == (
+            "\N{CLIPBOARD}",
+            discord.ButtonStyle.danger,
+            True,
+        )
+        assert (full.label, str(full.emoji), full.style) == (
+            "Full Record",
+            "\N{CLIPBOARD}",
+            discord.ButtonStyle.primary,
+        )
+
+    def test_a_keyed_id_stays_with_its_button_when_one_before_it_goes(self):
+        """In a feed row, removing one button (Biggest Hits) moved the next
+        (Near Miss) onto its id, so a press on a copy of the message drawn
+        before the change opened the wrong screen."""
+        from cascadeui import RowButton
+
+        def ids(labels):
+            entries = [
+                RowButton(label, _noop, key=label.lower().replace(" ", "_")) for label in labels
+            ]
+            return {b.label: b.custom_id for b in button_row(entries, custom_id="panel").children}
+
+        before = ids(["Wins", "Biggest Hits", "Near Miss"])
+        after = ids(["Wins", "Near Miss"])
+
+        assert after == {"Wins": "panel_wins", "Near Miss": "panel_near_miss"}
+        assert after["Near Miss"] == before["Near Miss"]
+
+    def test_entries_without_a_key_keep_numbering_by_position(self):
+        from cascadeui import RowButton
+
+        row = button_row([RowButton("A", _noop), RowButton("B", _noop, key="b")], custom_id="r")
+
+        assert [b.custom_id for b in row.children] == ["r_0", "r_b"]
+
+    def test_one_row_button_is_a_row_of_one(self):
+        from cascadeui import RowButton
+
+        row = button_row(RowButton("Go", _noop))
+
+        assert [b.label for b in row.children] == ["Go"]
+
+    def test_pairs_that_share_a_label_stay_two_buttons(self):
+        """Pairs were folded into a dict, which kept the second button and
+        dropped the first, callback and all, unseen."""
+
+        async def first(interaction):
+            pass
+
+        async def second(interaction):
+            pass
+
+        row = button_row([("Open", first), ("Open", second)])
+
+        assert [b.original_callback for b in row.children] == [first, second]
+
+    def test_a_value_that_is_not_a_sequence_names_button_row(self):
+        with pytest.raises(TypeError, match=r"^button_row buttons must be a mapping"):
+            button_row(5)
+
+    @pytest.mark.parametrize(
+        "entries, error, message",
+        [
+            (
+                [("A", "k"), ("B", "k")],
+                ValueError,
+                r"^button_row: buttons would share the custom_id suffix 'k'",
+            ),
+            ([("A", None), ("B", "0")], ValueError, r"share the custom_id suffix '0'"),
+            ([("A", "")], ValueError, r"^button_row: key must not be empty \(button 'A'\)"),
+            ([("A", 7)], TypeError, r"^button_row: key must be a string, got int: 7"),
+        ],
+    )
+    def test_keys_that_cannot_make_distinct_ids_are_refused(self, entries, error, message):
+        from cascadeui import RowButton
+
+        row = [RowButton(label, _noop, key=key) for label, key in entries]
+        with pytest.raises(error, match=message):
+            button_row(row, custom_id="r")
+
+    def test_repeated_keys_without_a_custom_id_compose_nothing(self):
+        from cascadeui import RowButton
+
+        row = button_row([RowButton("A", _noop, key="k"), RowButton("B", _noop, key="k")])
+
+        assert len(row.children) == 2
+
+    @pytest.mark.parametrize(
+        "entry, error, message",
+        [
+            (dict(disabled=1), TypeError, r"^button_row: disabled must be a bool"),
+            (dict(style="danger"), TypeError, r"^button_row: style must be a discord.ButtonStyle"),
+        ],
+    )
+    def test_a_wrong_type_on_an_entry_names_the_builder(self, entry, error, message):
+        from cascadeui import RowButton
+
+        with pytest.raises(error, match=message):
+            button_row([RowButton("A", _noop, **entry)])
+
+    def test_an_entry_that_is_neither_a_pair_nor_a_row_button_is_refused(self):
+        from cascadeui import RowButton
+
+        with pytest.raises(TypeError, match=r"^button_row: buttons must be a mapping"):
+            button_row([RowButton("A", _noop), ("B", _noop, "extra")])
+
 
 class TestCycleButton:
-    """first stateful v2 helper; index tracked on instance."""
+    """The index is tracked on the button instance."""
 
     def test_returns_stateful_button(self):
         btn = cycle_button(values=["Low", "Med", "High"], on_change=_noop_with_value)
@@ -755,6 +990,103 @@ class TestCycleButton:
         ):
             cycle_button(values=[1, 2], on_change=_noop)
 
+    @pytest.mark.parametrize("values", ["abc", 5], ids=["str", "int"])
+    def test_values_that_are_not_a_list_of_values_are_refused(self, values):
+        """A str cycled its characters; an int raised from a label comprehension."""
+        with pytest.raises(
+            TypeError, match="cycle_button: values must be a list or other iterable"
+        ):
+            cycle_button(values=values, on_change=_noop_with_value)
+
+    @pytest.mark.parametrize("labels", ["ab", 5], ids=["str", "int"])
+    def test_labels_that_are_not_a_list_of_labels_are_refused(self, labels):
+        """A str labelled each value with one character; an int raised Python's
+        own iteration error naming neither the parameter nor the builder."""
+        with pytest.raises(TypeError, match="cycle_button: labels must be a list of labels"):
+            cycle_button(values=[1, 2], labels=labels, on_change=_noop_with_value)
+
+    def test_a_generator_of_values_is_read_once(self):
+        """The labels read it, and the length check then met an exhausted generator."""
+        btn = cycle_button(values=(v for v in ("Low", "High")), on_change=_noop_with_value)
+        assert btn._cycle_values == ["Low", "High"]
+        assert btn.label == "Low"
+
+    def test_a_start_that_is_not_an_int_is_refused(self):
+        with pytest.raises(TypeError, match="cycle_button: start must be an int"):
+            cycle_button(values=[1, 2], on_change=_noop_with_value, start="1")
+
+    def test_selected_shows_the_value_the_view_holds(self):
+        btn = cycle_button(
+            values=["Daily", "Weekly", "Monthly"], selected="Weekly", on_change=_noop_with_value
+        )
+        assert btn.label == "Weekly"
+        assert btn._cycle_index == 1
+
+    def test_selected_none_is_a_value_like_any_other(self):
+        btn = cycle_button(
+            values=["Any", None], labels=["Any", "None"], selected=None, on_change=_noop_with_value
+        )
+        assert btn.label == "None"
+
+    def test_selected_takes_an_unhashable_value(self):
+        btn = cycle_button(
+            values=[[1], {"a": 1}],
+            labels=["one", "map"],
+            selected={"a": 1},
+            on_change=_noop_with_value,
+        )
+        assert btn.label == "map"
+
+    def test_a_selected_value_not_among_the_values_is_refused(self):
+        with pytest.raises(
+            ValueError, match=r"cycle_button: selected='Yearly' is not one of the values"
+        ):
+            cycle_button(values=["Daily", "Weekly"], selected="Yearly", on_change=_noop_with_value)
+
+    def test_selected_and_a_start_together_are_refused(self):
+        with pytest.raises(TypeError, match=r"got both selected='Weekly' and start=1"):
+            cycle_button(
+                values=["Daily", "Weekly"], selected="Weekly", start=1, on_change=_noop_with_value
+            )
+
+    async def test_a_redraw_from_selected_keeps_the_value_a_click_stored(self):
+        """Built from a position, a redraw needed the caller to turn the value it
+        stored back into one; without it the button showed the first value again."""
+
+        class Report(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.range = "Daily"
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    ActionRow(
+                        cycle_button(
+                            values=["Daily", "Weekly", "Monthly"],
+                            selected=self.range,
+                            on_change=self.set_range,
+                        )
+                    )
+                )
+
+            async def set_range(self, interaction, value):
+                self.range = value
+                self.build_ui()
+                await self.refresh()
+
+        view = Report(interaction=make_interaction())
+        await view.send()
+        button = next(i for i in view.walk_children() if isinstance(i, discord.ui.Button))
+        click = make_interaction(message=view._message)
+        click.type = discord.InteractionType.component
+        click.data = {"component_type": 2, "custom_id": button.custom_id}
+        await view._scheduled_task(button, click)
+        shown = next(i for i in view.walk_children() if isinstance(i, discord.ui.Button))
+        assert view.range == "Weekly"
+        assert shown.label == "Weekly"
+
 
 class TestToggleButton:
     """standalone boolean toggle, distinct from toggle_section."""
@@ -781,25 +1113,44 @@ class TestToggleButton:
         ):
             toggle_button(active=True, on_toggle=_noop)
 
+    def test_a_missing_callback_is_refused_when_built(self):
+        """Both built, then flipped their label on the click and raised
+        "'NoneType' object is not callable"."""
+        with pytest.raises(TypeError, match=r"toggle_button: on_toggle callback must be callable"):
+            toggle_button(active=True, on_toggle=None)
+        with pytest.raises(TypeError, match=r"cycle_button: on_change callback must be callable"):
+            cycle_button(values=["a", "b"], on_change=None)
+
+    def test_a_control_whose_callback_is_optional_still_takes_none(self):
+        from cascadeui import Modal, PaginationControls, TextInput, ToggleGroup
+
+        Modal(title="Form", inputs=[TextInput(label="Name")], callback=None)
+        PaginationControls(page_count=2, on_page_change=None)
+        ToggleGroup(options=["a", "b"], on_select=None)
+
 
 class TestDoubleClickOnAStatefulControl:
-    """Both clicks of a double-click come from one render and ask for the
-    same state, so the second must not flip the toggle back.
+    """Two clicks from one render ask for the same state, so the second must
+    not flip the toggle back.
 
     Each click is numbered as it reaches the view, before the lock; one that
     arrived before the same control's previous click finished repeats it.
+    The view drops one user's double-click on its own, so the tests of the
+    control's rule send the two clicks from two users.
     """
 
     @staticmethod
     def _host():
         view = RenderableLayoutView(interaction=make_interaction())
+        view.owner_only = False
         return view
 
     @staticmethod
     async def _double(view, button):
+        """Two clicks on ``button`` from one render, sent by two users."""
         await asyncio.gather(
-            view._scheduled_task(button, make_interaction()),
-            view._scheduled_task(button, make_interaction()),
+            view._scheduled_task(button, make_interaction(user_id=100)),
+            view._scheduled_task(button, make_interaction(user_id=101)),
         )
 
     async def test_toggle_section_with_a_one_parameter_callback(self, caplog):
@@ -815,7 +1166,11 @@ class TestDoubleClickOnAStatefulControl:
         section = toggle_section("Alerts", active=False, callback=flip)
         view.add_item(section)
 
-        await self._double(view, section.accessory)
+        # One user's double-click, which the per-user rule names.
+        await asyncio.gather(
+            view._scheduled_task(section.accessory, make_interaction()),
+            view._scheduled_task(section.accessory, make_interaction()),
+        )
 
         assert state["on"] is True
         assert any(
@@ -825,10 +1180,79 @@ class TestDoubleClickOnAStatefulControl:
             if r.name.startswith("cascadeui")
         )
 
+    async def test_another_users_click_is_dropped_by_the_controls_own_rule(self, caplog):
+        """A toggle holds one state for everyone, so a second user's click from
+        the same render asks to flip what the first click flipped. The
+        per-user rule lets it through; the control's own rule drops it, and its
+        log line says so rather than borrowing the double-click wording."""
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = self._host()
+        state = {"on": False}
+
+        async def flip(interaction):
+            state["on"] = not state["on"]
+            await asyncio.sleep(0)
+
+        section = toggle_section("Alerts", active=False, callback=flip)
+        view.add_item(section)
+
+        await self._double(view, section.accessory)
+
+        assert state["on"] is True
+        messages = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert any(
+            "the control's previous click had not finished when it was sent" in m for m in messages
+        )
+        assert not any("the second click of a double-click" in m for m in messages)
+
+    async def test_a_toggle_that_allows_double_clicks_runs_both(self):
+        """``allow_double_click`` is read on any button; ToggleButton stored it
+        and kept dropping the second click through its own rule."""
+        from cascadeui import ToggleButton
+
+        view = self._host()
+
+        async def slow(interaction):
+            await asyncio.sleep(0)
+
+        toggle = ToggleButton(
+            label="Alerts", custom_id="alerts", allow_double_click=True, callback=slow
+        )
+        view.add_item(ActionRow(toggle))
+
+        await self._double(view, toggle)
+
+        assert toggle.is_toggled is False, "both clicks flipped it, back to where it started"
+
+    async def test_a_dropped_click_names_the_id_it_carried(self, caplog):
+        """A rebuild can give the clicked control another id while the click
+        waits; the log names the one the person clicked."""
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = self._host()
+
+        async def slow(interaction):
+            await asyncio.sleep(0)
+
+        section = toggle_section("Alerts", active=False, callback=slow, custom_id="alerts")
+        view.add_item(section)
+        second = make_interaction(user_id=101)
+        second.data = {"custom_id": "alerts_as_clicked", "component_type": 2}
+
+        await asyncio.gather(
+            view._scheduled_task(section.accessory, make_interaction(user_id=100)),
+            view._scheduled_task(section.accessory, second),
+        )
+
+        assert any(
+            "('alerts_as_clicked')" in r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and "Dropped a click" in r.getMessage()
+        )
+
     @pytest.mark.parametrize("half", [0, 1], ids=["confirm", "cancel"])
-    async def test_confirm_section_runs_a_double_clicked_answer_once(self, half):
-        """A confirm is one decision; the second click of a double-click made
-        it again, so a delete or a payment ran twice."""
+    async def test_confirm_section_answer_clicked_twice_at_once_runs_once(self, half):
+        """A confirm is one decision; a second click sent while the first ran
+        made it again, so a delete or a payment ran twice."""
         view = self._host()
         calls = []
 
@@ -880,31 +1304,69 @@ class TestDoubleClickOnAStatefulControl:
         second = 1 - first
 
         await asyncio.gather(
-            view._scheduled_task(row.children[first], make_interaction()),
-            view._scheduled_task(row.children[second], make_interaction()),
+            view._scheduled_task(row.children[first], make_interaction(user_id=100)),
+            view._scheduled_task(row.children[second], make_interaction(user_id=101)),
         )
 
         assert calls == [["confirm", "cancel"][first]]
+
+    @pytest.mark.parametrize("control", ["toggle", "confirm"])
+    async def test_a_dropped_click_records_no_component_interaction(self, control):
+        """The second user's click is dropped and changes nothing, so the store
+        records only the click that ran. The dropped one was recorded too: a
+        toggle press by the second user, or a Cancel that never ran."""
+        view = self._host()
+        recorded = []
+
+        async def answer(interaction):
+            await asyncio.sleep(0)
+
+        async def hook(action, state):
+            recorded.append(action["payload"]["user_id"])
+
+        if control == "toggle":
+            section = toggle_section("Alerts", active=False, callback=answer)
+            view.add_item(section)
+            first = second = section.accessory
+        else:
+            _, row = confirm_section("Sure?", on_confirm=answer, on_cancel=answer)
+            view.add_item(row)
+            first, second = row.children
+        view.state_store.on("COMPONENT_INTERACTION", hook)
+        try:
+            await asyncio.gather(
+                view._scheduled_task(first, make_interaction(user_id=100)),
+                view._scheduled_task(second, make_interaction(user_id=101)),
+            )
+        finally:
+            view.state_store.off("COMPONENT_INTERACTION", hook)
+
+        assert recorded == [100]
 
     async def test_a_dropped_answer_is_acknowledged(self):
         """The dropped click runs none of the caller's code, so with
         ``auto_defer`` off nothing else answers it."""
         view = self._host()
         view.auto_defer = False
+        cancels = []
 
         async def confirm(interaction):
             await interaction.response.defer()
             await asyncio.sleep(0)
 
-        _, row = confirm_section("Sure?", on_confirm=confirm, on_cancel=_noop)
+        async def cancel(interaction):
+            cancels.append(interaction)
+
+        _, row = confirm_section("Sure?", on_confirm=confirm, on_cancel=cancel)
         view.add_item(row)
-        dropped = make_interaction()
+        dropped = make_interaction(user_id=101)
 
         await asyncio.gather(
-            view._scheduled_task(row.children[0], make_interaction()),
+            view._scheduled_task(row.children[0], make_interaction(user_id=100)),
             view._scheduled_task(row.children[1], dropped),
         )
 
+        assert cancels == []
         dropped.response.defer.assert_awaited_once()
 
     async def test_confirm_section_cooldowns_are_per_answer(self):
@@ -960,7 +1422,7 @@ class TestDoubleClickOnAStatefulControl:
 
         button = toggle_button(active=False, on_toggle=on_toggle)
         view.add_item(ActionRow(button))
-        first, second = make_interaction(), make_interaction()
+        first, second = make_interaction(user_id=100), make_interaction(user_id=101)
 
         await asyncio.gather(
             view._scheduled_task(button, first),
@@ -1064,11 +1526,11 @@ class TestDoubleClickOnAStatefulControl:
         view.clear_items()
         view.add_item(build([]))
         old = view.children[0].children[0]
-        first = asyncio.create_task(view._scheduled_task(old, make_interaction()))
-        await rebuilt.wait()
+        first = asyncio.create_task(view._scheduled_task(old, make_interaction(user_id=100)))
+        await asyncio.wait_for(rebuilt.wait(), 5)
         new = view.children[0].children[0]
         assert new is not old and new.custom_id == old.custom_id
-        second = asyncio.create_task(view._scheduled_task(new, make_interaction()))
+        second = asyncio.create_task(view._scheduled_task(new, make_interaction(user_id=101)))
         await asyncio.sleep(0)
         release.set()
         await asyncio.gather(first, second)
@@ -1096,11 +1558,11 @@ class TestDoubleClickOnAStatefulControl:
 
         old = build(False)
         view.add_item(ActionRow(old))
-        first = asyncio.create_task(view._scheduled_task(old, make_interaction()))
-        await rebuilt.wait()
+        first = asyncio.create_task(view._scheduled_task(old, make_interaction(user_id=100)))
+        await asyncio.wait_for(rebuilt.wait(), 5)
         new = view.children[0].children[0]
         assert new is not old and new.custom_id == old.custom_id
-        second = asyncio.create_task(view._scheduled_task(new, make_interaction()))
+        second = asyncio.create_task(view._scheduled_task(new, make_interaction(user_id=101)))
         await asyncio.sleep(0)
         release.set()
         await asyncio.gather(first, second)
@@ -1167,9 +1629,66 @@ class TestRenderProgress:
         with pytest.raises(ValueError, match="render_progress: max_value must be positive"):
             render_progress(1, 0)
 
+    @pytest.mark.parametrize("glyph", ["filled", "empty"])
+    def test_a_glyph_that_is_not_a_str_is_refused(self, glyph):
+        """One int glyph raised Python's operand error; two drew the bar as a number."""
+        with pytest.raises(TypeError, match=rf"render_progress: {glyph} must be a str"):
+            render_progress(5, 10, **{glyph: 5})
+
+    def test_two_int_glyphs_are_refused_rather_than_drawn_as_a_number(self):
+        with pytest.raises(TypeError, match="filled must be a str"):
+            render_progress(5, 10, filled=1, empty=1)
+
+    @pytest.mark.parametrize(
+        "value, total, cells, percent",
+        [
+            (5, 8, 5, 63),
+            (11, 16, 6, 69),
+            (13, 16, 7, 81),
+            (57, 200, 2, 29),
+            (199, 200, 7, 99),
+            (8, 8, 8, 100),
+        ],
+        ids=["half-percent", "half-cell-even", "half-cell-odd", "exact-half", "nearly", "done"],
+    )
+    def test_halves_round_up_and_only_a_finished_bar_is_full(self, value, total, cells, percent):
+        """Rounded half to even, 5 of 8 read 62%, 13 of 16 drew the same bar as 11
+        of 16, and 199 of 200 drew a full bar at 100%. 57 of 200 is an exact half
+        that the float product (28.499999999999996) reads as below one."""
+        assert render_progress(value, total, width=8) == (
+            f"[{'█' * cells}{'░' * (8 - cells)}] {percent}%"
+        )
+
+    @pytest.mark.parametrize(
+        "value, total, cells, percent",
+        [(0.285, 1, 2, 29), (0.3, 0.8, 3, 38), (0.9, 1.6, 5, 56)],
+        ids=["half-percent", "half-percent-of-float", "half-cell"],
+    )
+    def test_a_float_rounds_as_it_reads(self, value, total, cells, percent):
+        """Rounded on the binary value, 0.285 of 1 read 28%: the float 0.285 sits
+        a hair under 57/200, and 0.9 of 1.6 (4.5 cells) drew four."""
+        assert render_progress(value, total, width=8) == (
+            f"[{'█' * cells}{'░' * (8 - cells)}] {percent}%"
+        )
+
+    def test_an_infinite_max_draws_an_empty_bar(self):
+        assert render_progress(5, math.inf, width=4) == "[░░░░] 0%"
+
 
 class TestProgressBar:
     """text-based progress bar as TextDisplay."""
+
+    @pytest.mark.parametrize("args", [(5, math.nan), (math.nan, 10)], ids=["max", "value"])
+    def test_nan_is_refused(self, args):
+        """NaN passed every comparison and drew a full bar at 100%."""
+        with pytest.raises(ValueError, match="must be a number, got nan"):
+            progress_bar(*args)
+
+    @pytest.mark.parametrize("width", [2.5, math.nan, "5"], ids=["float", "nan", "str"])
+    def test_a_width_that_is_not_an_int_is_refused(self, width):
+        """A float width reached the glyph multiplication with Python's own message."""
+        with pytest.raises(TypeError, match="width must be an int"):
+            progress_bar(5, 10, width=width)
 
     def test_returns_text_display(self):
         result = progress_bar(5, 10)
@@ -1207,6 +1726,12 @@ class TestTabNav:
         result = tab_nav({"A": _noop, "B": _noop})
         assert isinstance(result, ActionRow)
 
+    def test_a_tab_with_neither_a_label_nor_an_emoji_raises(self):
+        from cascadeui import RowButton
+
+        with pytest.raises(ValueError, match=r"^tab_nav: the tab key 'home' has neither"):
+            tab_nav([RowButton("A", _noop), RowButton(None, _noop, key="home")])
+
     def test_first_tab_active_by_default(self):
         result = tab_nav({"A": _noop, "B": _noop})
         buttons = list(result.children)
@@ -1221,7 +1746,7 @@ class TestTabNav:
         assert buttons[2].style == discord.ButtonStyle.secondary
 
     def test_unknown_active_raises(self):
-        with pytest.raises(ValueError, match="not a key"):
+        with pytest.raises(ValueError, match=r"active='X' names no tab \(labels: \['A'\]\)"):
             tab_nav({"A": _noop}, active="X")
 
     def test_empty_raises(self):
@@ -1235,6 +1760,127 @@ class TestTabNav:
     def test_two_param_callback_refused(self):
         with pytest.raises(TypeError, match=r"cannot be called with \(interaction\)"):
             tab_nav({"Stats": _noop_with_value})
+
+    def test_tabs_set_their_own_emoji_and_disabled(self):
+        from cascadeui import RowButton
+
+        row = tab_nav(
+            [
+                RowButton("Stats", _noop, emoji="\N{BAR CHART}"),
+                RowButton("Admin", _noop, disabled=True),
+            ],
+            active="Admin",
+        )
+
+        stats, admin = row.children
+        assert (str(stats.emoji), stats.disabled, stats.style) == (
+            "\N{BAR CHART}",
+            False,
+            discord.ButtonStyle.secondary,
+        )
+        assert (admin.emoji, admin.disabled, admin.style) == (
+            None,
+            True,
+            discord.ButtonStyle.primary,
+        )
+
+    def test_a_keyed_id_stays_with_its_tab_when_one_before_it_goes(self):
+        """Tab ids named positions, so removing a tab moved the next one onto
+        its id, and a press on a copy of the message drawn before the change
+        opened the wrong tab."""
+        from cascadeui import RowButton
+
+        def ids(labels):
+            entries = [RowButton(label, _noop, key=label.lower()) for label in labels]
+            return {b.label: b.custom_id for b in tab_nav(entries, custom_id="tabs").children}
+
+        before = ids(["Stats", "History", "Help"])
+        after = ids(["Stats", "Help"])
+
+        assert after == {"Stats": "tabs_stats", "Help": "tabs_help"}
+        assert after["Help"] == before["Help"]
+
+    def test_a_tab_that_sets_its_own_style_is_refused(self):
+        """Tabs take their style from which one is active; a per-tab style
+        would be accepted and never shown."""
+        from cascadeui import RowButton
+
+        with pytest.raises(ValueError, match=r"^tab_nav: tab 'A' sets a style"):
+            tab_nav([RowButton("A", _noop, style=discord.ButtonStyle.danger)])
+
+    @pytest.mark.parametrize("form", ["pairs", "entries"])
+    def test_tabs_that_share_a_label_are_kept(self, form):
+        """Pairs were folded into a dict, which kept the second tab and dropped
+        the first unseen."""
+        from cascadeui import RowButton
+
+        tabs = (
+            [("A", _noop), ("A", _noop)]
+            if form == "pairs"
+            else [RowButton("A", _noop, key="a1"), RowButton("A", _noop, key="a2")]
+        )
+        row = tab_nav(tabs)
+
+        assert [b.label for b in row.children] == ["A", "A"]
+        assert [b.style for b in row.children] == [
+            discord.ButtonStyle.primary,
+            discord.ButtonStyle.secondary,
+        ]
+
+    def test_an_active_naming_two_tabs_is_refused(self):
+        with pytest.raises(ValueError, match=r"^tab_nav: active='A' names 2 tabs; a tab is named"):
+            tab_nav([("A", _noop), ("A", _noop)], active="A")
+
+    def test_active_names_a_tab_by_its_key(self):
+        from cascadeui import RowButton
+
+        row = tab_nav(
+            [RowButton("A", _noop, key="first"), RowButton("A", _noop, key="second")],
+            active="second",
+        )
+
+        assert [b.style for b in row.children] == [
+            discord.ButtonStyle.secondary,
+            discord.ButtonStyle.primary,
+        ]
+
+    def test_icon_only_tabs_mark_one_tab_active_and_are_named_by_key(self):
+        """``active`` defaulted to the first tab's label, which every unlabelled
+        tab shares, so all of them would have drawn active."""
+        from cascadeui import RowButton
+
+        tabs = [
+            RowButton(None, _noop, emoji="\N{HOUSE BUILDING}", key="home"),
+            RowButton(None, _noop, emoji="\N{GEAR}", key="settings"),
+        ]
+
+        assert [b.style for b in tab_nav(tabs).children] == [
+            discord.ButtonStyle.primary,
+            discord.ButtonStyle.secondary,
+        ]
+        assert [b.style for b in tab_nav(tabs, active="settings").children] == [
+            discord.ButtonStyle.secondary,
+            discord.ButtonStyle.primary,
+        ]
+
+    def test_an_unknown_active_lists_the_keys_too(self):
+        from cascadeui import RowButton
+
+        with pytest.raises(ValueError, match=r"names no tab \(labels: \['A'\]; keys: \['a'\]\)"):
+            tab_nav([RowButton("A", _noop, key="a")], active="X")
+
+    @pytest.mark.parametrize(
+        "entry, error, message",
+        [
+            (dict(key="0"), ValueError, r"^tab_nav: tabs would share the custom_id suffix '0'"),
+            (dict(disabled=1), TypeError, r"^tab_nav: disabled must be a bool"),
+        ],
+    )
+    def test_a_bad_entry_names_tab_nav(self, entry, error, message):
+        from cascadeui import RowButton
+
+        with pytest.raises(error, match=message):
+            tab_nav([("A", _noop), RowButton("B", _noop, **entry)], custom_id="t")
 
 
 # // ========================================( Paginated Region )======================================== // #
@@ -1352,19 +1998,19 @@ class TestPaginatedRegionConstruction:
 
     def test_per_page_bool_raises(self):
         # bool is an int subclass; True must not slip through as per_page=1.
-        with pytest.raises(ValueError, match="per_page must be a positive int"):
+        with pytest.raises(TypeError, match="per_page must be a positive int"):
             PaginatedRegion(per_page=True)
 
     def test_jump_threshold_zero_raises(self):
         # jump_threshold is a class attribute (mirrors PaginatedLayoutView);
         # a bad override fails at class-definition time, not construction.
-        with pytest.raises(ValueError, match="jump_threshold must be a positive int"):
+        with pytest.raises(ValueError, match="jump_threshold must be a positive int or None"):
 
             class _R(PaginatedRegion):
                 jump_threshold = 0
 
     def test_jump_threshold_bool_raises(self):
-        with pytest.raises(ValueError, match="jump_threshold must be a positive int"):
+        with pytest.raises(TypeError, match="jump_threshold must be a positive int or None"):
 
             class _R(PaginatedRegion):
                 jump_threshold = True
@@ -1390,9 +2036,63 @@ class TestPaginatedRegionConstruction:
             class _R(PaginatedRegion):
                 next_button_emoji = 123
 
+    def test_an_emoji_stands_in_for_the_default_arrow(self):
+        """An arrow given an emoji showed its default glyph beside it."""
+
+        class _R(PaginatedRegion):
+            prev_button_emoji = "\N{LEFTWARDS BLACK ARROW}"
+
+        region = _R(items=list(range(10)), per_page=1)
+        buttons = region.control_buttons(RenderableLayoutView(interaction=make_interaction()))
+        prev = next(b for b in buttons if b.custom_id.endswith("_prev"))
+        after = next(b for b in buttons if b.custom_id.endswith("_next"))
+
+        assert (prev.label, str(prev.emoji)) == (None, "\N{LEFTWARDS BLACK ARROW}")
+        assert (after.label, after.emoji) == ("▶", None)
+
     def test_empty_key_raises(self):
         with pytest.raises(ValueError, match="key must be a non-empty str"):
             PaginatedRegion(key="")
+
+    @pytest.mark.parametrize("items", ["abc", 5], ids=["str", "int"])
+    def test_items_that_are_not_a_list_of_items_are_refused(self, items):
+        """A str paged one character at a time, through the constructor and the setter."""
+        with pytest.raises(TypeError, match="PaginatedRegion: items must be a list"):
+            PaginatedRegion(items=items)
+        region = PaginatedRegion(items=[1, 2])
+        with pytest.raises(TypeError, match="PaginatedRegion: items must be a list"):
+            region.items = items
+        assert region.items == [1, 2]
+
+    @pytest.mark.parametrize("index", [1.5, "1", True], ids=["float", "str", "bool"])
+    async def test_a_page_index_that_is_not_an_int_is_refused(self, index):
+        """A float was stored as the page; show_page then fired its hook with it."""
+        calls = []
+
+        class _R(PaginatedRegion):
+            async def on_page_changed(self, page):
+                calls.append(page)
+
+        region = _R(items=list(range(30)), per_page=5)
+        with pytest.raises(TypeError, match="PaginatedRegion: a page index must be an int"):
+            region.set_page(index)
+        assert region.page == 0
+
+        region._view = MagicMock()
+        with pytest.raises(TypeError, match="PaginatedRegion: a page index must be an int"):
+            await region.show_page(index)
+        assert calls == []
+        assert region.page == 0
+
+    def test_a_threshold_of_none_never_shows_the_jump_buttons(self):
+        class _R(PaginatedRegion):
+            jump_threshold = None
+
+        region = _R(items=list(range(100)), per_page=1)
+        ids = {b.custom_id for row in region.controls(MagicMock()) for b in row.children}
+
+        assert {"region_page_prev", "region_page_next"} <= ids
+        assert not ids & {"region_page_first", "region_page_last", "region_page_goto"}
 
     def test_defaults(self):
         region = PaginatedRegion()
@@ -1776,6 +2476,11 @@ class TestCompositeHostAccessor:
 
 class TestPaginatedRegionLabels:
     """Indicator and goto labels follow PaginatedLayoutView's conventions."""
+
+    def test_a_label_past_eighty_characters_is_refused_at_definition(self):
+        """It reached Discord's limit only at the send, naming the button's path."""
+        with pytest.raises(ValueError, match=r"_Long\.prev_button_label is 81 characters"):
+            type("_Long", (PaginatedRegion,), {"prev_button_label": "x" * 81})
 
     def test_indicator_label_default(self):
         region = PaginatedRegion(per_page=2, items=list(range(6)))
@@ -2313,6 +3018,7 @@ class TestPaginatedRegionNavigation:
                 super().__init__(**kwargs)
                 self.region = PaginatedRegion(items=list(range(9)), per_page=3, key="r")
                 self.building = self.most = self.renders = 0
+                self.spawning = False
                 self.spawned = None
                 self._fill()
 
@@ -2327,7 +3033,7 @@ class TestPaginatedRegionNavigation:
                 self.most = max(self.most, self.building)
                 try:
                     self.clear_items()
-                    if self.spawned is not None and not parked.is_set():
+                    if self.spawning and not parked.is_set():
                         parked.set()
                         await release.wait()
                     self._fill()
@@ -2336,7 +3042,10 @@ class TestPaginatedRegionNavigation:
 
             async def on_state_changed(self, state):
                 self.renders += 1
-                if self.spawned is None:
+                if not self.spawning:
+                    # Set first: an eager task factory runs the page turn
+                    # inside create_task.
+                    self.spawning = True
                     self.spawned = asyncio.create_task(self.region.show_page(1))
                     await asyncio.wait_for(parked.wait(), 2)
                     return
@@ -2634,6 +3343,49 @@ class TestPaginatedRegionNavigation:
         await region._make_step(1)(make_interaction())
         assert seen == [1]
 
+    async def test_a_jump_to_the_page_shown_rerenders_without_the_hook(self):
+        seen = []
+
+        class _Tracked(PaginatedRegion):
+            async def on_page_changed(self, page):
+                seen.append(page)
+
+        region = _Tracked(per_page=2, items=list(range(6)))
+        host = _FakeHost()
+        region.controls(host)
+        await region.show_page(0)
+        await region._make_jump(lambda: 0)(make_interaction())
+        assert seen == []
+        assert host.refresh_calls == 2
+        await region._make_step(1)(make_interaction())
+        assert seen == [1]
+
+    async def test_a_seek_to_the_last_page_that_moves_only_after_the_reload_is_announced(self):
+        """The host's reload grows the list, so the last page is one further on than when asked."""
+        seen = []
+
+        class _Tracked(PaginatedRegion):
+            async def on_page_changed(self, page):
+                seen.append(page)
+
+        region = _Tracked(per_page=2, items=list(range(6)))
+
+        class _Growing(_FakeHost):
+            def build_ui(self):
+                super().build_ui()
+                if self.build_calls == 2:  # the reload the seek runs brings two more rows
+                    region.items = list(range(8))
+
+        host = _Growing()
+        region.controls(host)
+        await region.show_page(2)
+        seen.clear()
+        await region.show_page(-1)
+        assert region.page == 3
+        assert seen == [3]
+        await region.show_page(-1)
+        assert seen == [3]
+
     async def test_rerender_skips_finished_view(self):
         region = PaginatedRegion(per_page=2, items=list(range(6)))
         host = _FakeHost(finished=True)
@@ -2836,11 +3588,11 @@ class TestChoiceRowConstruction:
             choice_row({"a": 1}, on_select=_noop_select, button_threshold=9)
 
     def test_threshold_bool_raises(self):
-        with pytest.raises(ValueError, match="button_threshold"):
+        with pytest.raises(TypeError, match="button_threshold"):
             choice_row({"a": 1}, on_select=_noop_select, button_threshold=True)
 
     def test_on_select_not_callable_raises(self):
-        with pytest.raises(TypeError, match="on_select must be callable"):
+        with pytest.raises(TypeError, match="on_select callback must be callable"):
             choice_row({"a": 1}, on_select=None)
 
     def test_one_param_on_select_refused(self):
@@ -2974,7 +3726,7 @@ class TestChoiceRowDisabled:
 
 
 class TestChoiceRowMultiButtons:
-    """Multi-select buttons are toggles, never disabled."""
+    """Multi-select buttons are toggles; with no minimum, none is disabled."""
 
     def test_active_set_highlighted_none_disabled(self):
         row = choice_row(
@@ -3005,6 +3757,380 @@ class TestChoiceRowMultiButtons:
         row = choice_row({"A": 1, "B": 2, "C": 3}, selected={1, 3}, on_select=on_sel, multi=True)
         await list(row.children)[1].original_callback(make_interaction())  # click B (inactive)
         assert seen["v"] == [1, 2, 3]
+
+    def test_ids_hold_across_renders_whatever_the_selection(self):
+        """Each option's callback held its button through a dict, which the id
+        derivation compares by the button inside it, so every render gave every
+        option a new id and a toggle sent across an unrelated render was
+        dropped as a click on a control the view no longer has. The render's
+        snapshot of the selection sat in the same closure, so a changed
+        selection did the same."""
+        view = RenderableLayoutView(interaction=make_interaction())
+
+        def ids(selected):
+            view.clear_items()
+            row = choice_row(
+                {"A": 1, "B": 2}, selected=selected, on_select=_noop_select, multi=True
+            )
+            view.add_item(row)
+            view._stabilize_custom_ids()
+            return [b.custom_id for b in row.children]
+
+        first = ids({1})
+        assert ids({1}) == first
+        assert ids({1, 2}) == first
+        assert ids(set()) == first
+
+
+class _ToggleHost(StatefulLayoutView):
+    """Stores the selection on_select reports and rebuilds, as the guide teaches.
+
+    ``rows`` maps a row's name to its options, one multi-select
+    ``choice_row`` each; a row's selection lives in ``picked[name]``.
+    """
+
+    def __init__(self, *args, rows=None, picked=None, lambda_select=False, min_values=0, **kwargs):
+        self.rows = rows or {"main": {"one": 1, "two": 2, "three": 3, "four": 4}}
+        self.picked = {name: list(v) for name, v in (picked or {"main": [1]}).items()}
+        self.lambda_select = lambda_select
+        self.min_values = min_values
+        self.selects = []
+        super().__init__(*args, **kwargs)
+        self.build_ui()
+
+    async def _pick(self, name, interaction, values):
+        self.selects.append(sorted(values))
+        self.picked[name] = list(values)
+        self.build_ui()
+        await self.refresh()
+
+    def _on_select(self, name):
+        if self.lambda_select:
+            return lambda interaction, values: self._pick(name, interaction, values)
+        return functools.partial(self._pick, name)
+
+    def build_ui(self):
+        self.clear_items()
+        for name, options in self.rows.items():
+            row = choice_row(
+                options,
+                selected=self.picked[name],
+                multi=True,
+                min_values=self.min_values,
+                on_select=self._on_select(name),
+            )
+            self.add_item(card(f"## {name}", row))
+
+
+def _labelled_button(root, label):
+    """The button labelled ``label`` anywhere under ``root``, a view or a container."""
+    return next(
+        item
+        for item in root.walk_children()
+        if isinstance(item, discord.ui.Button) and item.label == label
+    )
+
+
+async def _press(view, item):
+    """Click ``item`` on ``view``'s message through the view's own dispatch."""
+    interaction = make_interaction(message=view._message)
+    interaction.data = {"component_type": 2, "custom_id": item.custom_id}
+    await view._scheduled_task(item, interaction)
+    return interaction
+
+
+class TestChoiceRowMultiToggleQueued:
+    """A toggle queued behind another runs on the button of the render the
+    other replaced; it keeps the other toggle's result."""
+
+    @staticmethod
+    def _button(view, label, row=0):
+        rows = [c for c in view.children if isinstance(c, Container)]
+        return _labelled_button(rows[row], label)
+
+    async def _host(self, **kwargs):
+        view = _ToggleHost(interaction=make_interaction(), **kwargs)
+        await view.send()
+        return view
+
+    async def test_a_toggle_queued_behind_another_keeps_it(self):
+        """The queued button's snapshot was the selection before the other
+        toggle, so it handed on_select a selection without it."""
+        view = await self._host()
+        two_then = self._button(view, "two")
+
+        await _press(view, self._button(view, "three"))
+        await _press(view, two_then)
+
+        assert sorted(view.picked["main"]) == [1, 2, 3]
+
+    async def test_three_toggles_across_two_renders_all_count(self):
+        """A selection held by each render alone loses the toggle a later
+        render's button never saw."""
+        view = await self._host()
+        three_then = self._button(view, "three")
+        await _press(view, self._button(view, "two"))
+        four_next = self._button(view, "four")
+
+        await _press(view, three_then)
+        await _press(view, four_next)
+
+        assert sorted(view.picked["main"]) == [1, 2, 3, 4]
+
+    async def test_a_toggle_off_and_a_toggle_on_both_count(self):
+        view = await self._host(picked={"main": [1, 3]})
+        two_then = self._button(view, "two")
+
+        await _press(view, self._button(view, "three"))
+        await _press(view, two_then)
+
+        assert sorted(view.picked["main"]) == [1, 2]
+
+    async def test_two_controls_in_one_view_keep_to_their_own_renders(self):
+        """Both rows use the default custom_id and the same options; only
+        their callbacks tell them apart. Read as one control, the two rows'
+        renders give no single answer, and the queued toggle loses the one
+        before it."""
+        options = {"one": 1, "two": 2, "three": 3}
+        view = await self._host(
+            rows={"toppings": options, "sides": options},
+            picked={"toppings": [1], "sides": [1]},
+        )
+        sides_three_then = self._button(view, "three", row=1)
+
+        await _press(view, self._button(view, "two", row=1))
+        await _press(view, sides_three_then)
+
+        assert sorted(view.picked["sides"]) == [1, 2, 3]
+        assert view.picked["toppings"] == [1]
+
+    async def test_a_callback_rebuilt_each_render_still_finds_its_newest_render(self):
+        view = await self._host(lambda_select=True)
+        two_then = self._button(view, "two")
+
+        await _press(view, self._button(view, "three"))
+        await _press(view, two_then)
+
+        assert sorted(view.picked["main"]) == [1, 2, 3]
+
+    async def test_two_copies_of_one_control_keep_the_render_clicked(self):
+        """Two renders of one control on a tree give no single newest
+        selection, so a queued toggle keeps what its own render showed rather
+        than reading the copy drawn first."""
+        options = {"one": 1, "two": 2, "three": 3}
+        view = await self._host(
+            rows={"shown": options, "main": options}, picked={"shown": [], "main": [1]}
+        )
+        # One callback for both rows, so the two are one control twice over.
+        view._on_select = lambda name: functools.partial(view._pick, "main")
+        view.build_ui()
+        await view.refresh()
+        two_then = self._button(view, "two", row=1)
+
+        await _press(view, self._button(view, "three", row=1))
+        await _press(view, two_then)
+
+        assert sorted(view.picked["main"]) == [1, 2]
+
+
+class TestChoiceRowMultiToggleLate:
+    """A toggle sent from a screen that had not yet updated, reaching the bot
+    after the previous toggle's edit landed. Every option took a new id when
+    the selection changed, so outside a persistent view discord.py found no
+    control for it and the toggle was dropped: the user's second option never
+    reached on_select."""
+
+    async def test_a_toggle_sent_from_an_older_render_reaches_the_newest_one(self):
+        from discord.ui.view import ViewStore
+
+        picks = []
+
+        class Host(StatefulLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, *args, **kwargs):
+                self.chosen = []
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            async def pick(self, interaction, values):
+                picks.append(list(values))
+                self.chosen = list(values)
+                self.build_ui()
+                await self.refresh()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(Container(TextDisplay("Toppings")))
+                self.add_item(
+                    choice_row(
+                        {"A": "a", "B": "b", "C": "c"},
+                        selected=self.chosen,
+                        multi=True,
+                        on_select=self.pick,
+                    )
+                )
+
+        def clicked(view, custom_id):
+            interaction = make_interaction(message=view._message)
+            interaction.data = {"component_type": 2, "custom_id": custom_id}
+            return interaction
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        bot = MagicMock()
+        store = ViewStore(MagicMock())
+        bot._connection._view_store = store
+        view.state_store._wrap_view_store(bot)
+        store.add_view(view, view._message.id)
+        b_on_screen = _labelled_button(view, "B").custom_id
+
+        a = _labelled_button(view, "A")
+        await view._scheduled_task(a, clicked(view, a.custom_id))
+        # The edit for the first toggle landed, which registers its render.
+        store.add_view(view, view._message.id)
+        assert _labelled_button(view, "B").custom_id == b_on_screen
+
+        store.dispatch_view(2, b_on_screen, clicked(view, b_on_screen))
+        await until(lambda: len(picks) == 2)
+
+        assert picks == [["a"], ["a", "b"]]
+
+
+class TestChoiceRowCallableSelection:
+    """A host rendering through state commits each toggle to the store, but
+    while another task holds the view's reload turn the render waits, and the
+    merge read the selection off a tree the earlier toggle had not reached:
+    clicking A then B handed on_select ["b"], and A was lost."""
+
+    @staticmethod
+    def _host(as_callable, gate):
+        from cascadeui import cascade_reducer
+        from cascadeui.state.slots import read_slot
+
+        @cascade_reducer("CALLABLE_SELECTION_SET")
+        async def _set(action, state):
+            state["application"]["callable_selection"] = list(action["payload"])
+            return state
+
+        class Host(StatefulLayoutView):
+            subscribed_actions = {"CALLABLE_SELECTION_SET"}
+            loading = False
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            async def on_load(self):
+                if self.loading:
+                    await gate.wait()
+
+            def chosen(self):
+                return read_slot(self.state_store.state, "callable_selection", default=[])
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(Container(TextDisplay("Toppings")))
+                self.add_item(
+                    choice_row(
+                        {"A": "a", "B": "b", "C": "c"},
+                        selected=self.chosen if as_callable else self.chosen(),
+                        multi=True,
+                        on_select=self.pick,
+                    )
+                )
+
+            async def pick(self, interaction, values):
+                await self.dispatch("CALLABLE_SELECTION_SET", values)
+
+        return Host
+
+    @pytest.mark.parametrize("as_callable", [True, False], ids=["callable", "list"])
+    async def test_a_toggle_behind_a_waiting_render_merges_into_the_hosts_selection(
+        self, as_callable
+    ):
+        gate = asyncio.Event()
+        view = self._host(as_callable, gate)(interaction=make_interaction())
+        await view.send()
+        a, b = _labelled_button(view, "A"), _labelled_button(view, "B")
+        ids = (a.custom_id, b.custom_id)
+        view.loading = True
+        reload = asyncio.create_task(view.reload())
+        try:
+            await until(lambda: view._reload_task is not None)
+            await asyncio.gather(
+                view._scheduled_task(a, make_interaction(message=view._message)),
+                view._scheduled_task(b, make_interaction(message=view._message)),
+            )
+            chosen = view.chosen()
+        finally:
+            gate.set()
+            await reload
+
+        # The list form keeps the earlier merge, which loses A here.
+        assert chosen == (["a", "b"] if as_callable else ["b"])
+        assert (_labelled_button(view, "A").custom_id, _labelled_button(view, "B").custom_id) == ids
+
+    def test_the_callable_draws_the_active_options_at_build(self):
+        row = choice_row(
+            {"A": "a", "B": "b"}, selected=lambda: ["b"], multi=True, on_select=_noop_select
+        )
+        styles = {button.label: button.style for button in row.children}
+        assert styles == {"A": discord.ButtonStyle.secondary, "B": discord.ButtonStyle.primary}
+
+    def test_an_async_callable_is_refused(self):
+        async def chosen():
+            return ["a"]
+
+        with pytest.raises(TypeError, match=r"^choice_row: selected must be a plain callable"):
+            choice_row({"A": "a"}, selected=chosen, multi=True, on_select=_noop_select)
+
+    def test_a_single_select_callable_naming_no_option_is_refused(self):
+        with pytest.raises(TypeError, match=r"read only with multi=True"):
+            choice_row({"A": "a"}, selected=lambda: "a", on_select=_noop_select)
+
+    def test_a_single_select_value_that_is_a_class_still_selects(self):
+        class Easy:
+            pass
+
+        class Hard:
+            pass
+
+        row = choice_row({"Easy": Easy, "Hard": Hard}, selected=Hard, on_select=_noop_select)
+        styles = {button.label: button.style for button in row.children}
+        assert styles["Hard"] == discord.ButtonStyle.primary
+
+    def test_a_multi_select_enum_class_stands_for_its_members(self):
+        """An Enum class is callable, so the reader rule called it, and the
+        build raised a TypeError naming neither ``selected`` nor
+        ``choice_row``; it stands for its members, as before the rule."""
+        import enum
+
+        class Color(enum.Enum):
+            RED = 1
+            BLUE = 2
+
+        row = choice_row(
+            {"Red": Color.RED, "Blue": Color.BLUE, "Other": "other"},
+            selected=Color,
+            multi=True,
+            on_select=_noop_select,
+        )
+
+        styles = {button.label: button.style for button in row.children}
+        assert styles == {
+            "Red": discord.ButtonStyle.primary,
+            "Blue": discord.ButtonStyle.primary,
+            "Other": discord.ButtonStyle.secondary,
+        }
+
+    def test_a_single_select_class_naming_no_option_selects_nothing(self):
+        class Unlisted:
+            pass
+
+        row = choice_row({"A": "a", "B": "b"}, selected=Unlisted, on_select=_noop_select)
+
+        assert {button.style for button in row.children} == {discord.ButtonStyle.secondary}
 
 
 class TestChoiceRowDropdown:
@@ -3060,6 +4186,57 @@ class TestChoiceRowDropdown:
         await select.original_callback(make_interaction(), [])
         assert seen["v"] is None
 
+    async def test_a_re_pick_of_the_active_option_records_no_component_interaction(self):
+        """It runs nothing, as the button form's disabled active option runs
+        nothing, but it was recorded as a click that applied."""
+        picks, recorded = [], []
+
+        class Host(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                self.chosen = 2
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    choice_row(
+                        {"A": 1, "B": 2, "C": 3},
+                        selected=self.chosen,
+                        on_select=self.pick,
+                        button_threshold=0,
+                    )
+                )
+
+            async def pick(self, interaction, value):
+                picks.append(value)
+                self.chosen = value
+
+        async def hook(action, state):
+            recorded.append(action["payload"]["component_id"])
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        select = next(i for i in view.walk_children() if isinstance(i, discord.ui.Select))
+        active = next(o.value for o in select.options if o.default)
+        view.state_store.on("COMPONENT_INTERACTION", hook)
+        try:
+            # B (option "1") is active; A (option "0") applies.
+            for value in (active, "0"):
+                interaction = make_interaction(message=view._message)
+                interaction.data = {
+                    "component_type": 3,
+                    "custom_id": select.custom_id,
+                    "values": [value],
+                }
+                await view._scheduled_task(select, interaction)
+        finally:
+            view.state_store.off("COMPONENT_INTERACTION", hook)
+
+        assert active == "1"
+        assert picks == [1]
+        assert recorded == [select.custom_id]
+
     def test_select_callback_is_two_param(self):
         # The dropdown callback must accept (interaction, values) so
         # StatefulSelect's create_stateful_callback passes component.values
@@ -3090,9 +4267,48 @@ class TestChoiceRowDropdown:
         select = list(row.children)[0]
         assert select.options[0].description == "desc 0"
 
+    def test_one_of_two_options_sharing_the_active_value_is_the_default(self):
+        """A single select holds one pick; marking both options that carry
+        the active value sent a select with two defaults."""
+        choices = [Choice(f"C{i}", i) for i in range(5)] + [Choice("A", "x"), Choice("B", "x")]
+        row = choice_row(choices, selected="x", on_select=_noop_select)
+
+        assert [o.label for o in row.children[0].options if o.default] == ["A"]
+
+    def test_a_dropdown_refuses_a_custom_id_over_100_characters(self):
+        """The button form refused one at the builder; the dropdown passed it
+        on, and only a persistent view refused it, at send, naming the id."""
+        with pytest.raises(ValueError, match="choice_row: custom_id '.*' is 101 characters"):
+            choice_row({f"O{i}": i for i in range(8)}, on_select=_noop_select, custom_id="c" * 101)
+
 
 class TestChoiceRowMultiDropdown:
     """Multi-select dropdowns set max_values and round-trip a value list."""
+
+    def test_every_option_carrying_a_chosen_value_is_a_default(self):
+        choices = [Choice(f"C{i}", i) for i in range(5)] + [Choice("A", "x"), Choice("B", "x")]
+        row = choice_row(choices, selected={"x"}, on_select=_noop_select, multi=True)
+
+        assert [o.label for o in row.children[0].options if o.default] == ["A", "B"]
+
+    async def test_options_sharing_a_value_give_it_once(self):
+        """``on_select`` received the shared value twice, and a pick of the two
+        met a minimum of 2 that the buttons, counting values, held unmet."""
+        seen = []
+
+        async def on_sel(interaction, values):
+            seen.append(values)
+
+        choices = [Choice(f"C{i}", i) for i in range(4)] + [Choice("A", "x"), Choice("B", "x")]
+        row = choice_row(choices, on_select=on_sel, multi=True, min_values=2, button_threshold=0)
+        select = row.children[0]
+        a, b = (o.value for o in select.options if o.label in ("A", "B"))
+
+        assert select._cascadeui_pick_refusal([a, b]) == (
+            "the pick holds 1, fewer than the control's minimum of 2"
+        )
+        await select.original_callback(make_interaction(), [a, b, "0"])
+        assert seen == [["x", 0]]
 
     def test_min_max_values(self):
         row = choice_row(
@@ -3120,6 +4336,423 @@ class TestChoiceRowMultiDropdown:
         select = list(row.children)[0]
         await select.original_callback(make_interaction(), ["2", "5"])
         assert seen["v"] == [2, 5]
+
+
+class TestChoiceRowMinimum:
+    """``min_values`` makes a multi-select require that many picks. Without
+    it the dropdown let the person clear every pick and the buttons let the
+    last one be turned off, so a control that needed one pick could not say
+    so and stayed hand-built."""
+
+    ROUNDS = {"one": 1, "two": 2, "three": 3}
+
+    @staticmethod
+    async def _pick(view, select, values):
+        interaction = make_interaction(message=getattr(view, "_message", None))
+        interaction.data = {"component_type": 3, "custom_id": select.custom_id, "values": values}
+        await view._scheduled_task(select, interaction)
+        return interaction
+
+    def test_the_dropdown_takes_the_minimum(self):
+        row = choice_row(
+            self.ROUNDS, on_select=_noop_select, multi=True, min_values=2, button_threshold=0
+        )
+
+        assert row.children[0].min_values == 2
+
+    async def test_a_single_select_takes_a_minimum_of_one(self):
+        """One pick is the whole of a single-select, so 1 says what it already does."""
+        seen = []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        row = choice_row(self.ROUNDS, on_select=on_sel, min_values=1, button_threshold=0)
+        select = row.children[0]
+
+        assert (select.min_values, select.max_values) == (1, 1)
+        assert select._cascadeui_pick_refusal(["1"]) is None
+        await select.original_callback(make_interaction(), ["1"])
+        assert seen == [2]
+
+    def test_a_single_select_asked_for_several_picks_is_refused(self):
+        """It built and did nothing: a minimum above one can only mean multi=True was left off."""
+        with pytest.raises(
+            ValueError, match=r"(?s)min_values=2 asks for several picks.*multi=True"
+        ):
+            choice_row(self.ROUNDS, on_select=_noop_select, min_values=2)
+
+    def test_two_options_sharing_a_value_count_once(self):
+        """Both options light for the one value; counted as two, they stayed
+        enabled while every click on either was refused."""
+        row = choice_row(
+            {"A": 1, "B": 1, "C": 2}, selected=[1], on_select=_noop_select, multi=True, min_values=1
+        )
+
+        assert [b.disabled for b in row.children] == [True, True, False]
+
+    @pytest.mark.parametrize("threshold", [5, 0], ids=["buttons", "dropdown"])
+    def test_a_minimum_more_than_the_distinct_values_is_refused(self, threshold):
+        """Two options holding one value can never make two values: the
+        dropdown refused every pick and the buttons locked at the floor."""
+        with pytest.raises(
+            ValueError, match=r"(?s)min_values=2 is more than the 1 distinct values.*min_values=1"
+        ):
+            choice_row(
+                {"A": 1, "B": 1},
+                on_select=_noop_select,
+                multi=True,
+                min_values=2,
+                button_threshold=threshold,
+            )
+
+    @staticmethod
+    def _stable_ids(build):
+        view = RenderableLayoutView(interaction=make_interaction())
+
+        def ids(*args):
+            view.clear_items()
+            row = build(*args)
+            view.add_item(row)
+            view._stabilize_custom_ids()
+            return [item.custom_id for item in row.children]
+
+        return ids
+
+    def test_a_toggle_keeps_its_id_when_another_option_or_the_minimum_changes(self):
+        """The option values and the minimum sat in every toggle's closure,
+        which ids are derived from, so changing one option gave every option
+        a new id and a click from the previous screen reached none."""
+        ids = self._stable_ids(
+            lambda options, least: choice_row(
+                options, selected=[1], on_select=_noop_select, multi=True, min_values=least
+            )
+        )
+
+        first = ids({"one": 1, "two": 2, "three": 3}, 1)
+        second = ids({"one": 1, "two": 2, "three": 33}, 0)
+
+        assert second[:2] == first[:2]
+
+    @pytest.mark.parametrize("multi", [False, True], ids=["single", "multi"])
+    def test_a_dropdown_keeps_its_id_when_the_selection_changes(self, multi):
+        """The selection shown sat in the dropdown's callback closure, so each
+        pick gave it a new id and a second pick made before the first one's
+        render landed reached nothing, as the buttons did before."""
+        ids = self._stable_ids(
+            lambda selected: choice_row(
+                self.ROUNDS,
+                selected=selected,
+                on_select=_noop_select,
+                multi=multi,
+                button_threshold=0,
+            )
+        )
+
+        assert ids([1] if multi else 1) == ids([1, 2] if multi else 2)
+
+    @pytest.mark.parametrize(
+        "value, error, says",
+        [
+            ("1", TypeError, r"^choice_row: min_values must be a non-negative int, got '1'"),
+            (True, TypeError, r"^choice_row: min_values must be a non-negative int"),
+            (1.0, TypeError, r"^choice_row: min_values must be a non-negative int"),
+            (-1, ValueError, r"^choice_row: min_values must be a non-negative int, got -1"),
+            (4, ValueError, r"^choice_row: min_values=4 is more than the 3 distinct values"),
+        ],
+    )
+    def test_a_minimum_that_is_not_an_option_count_is_refused(self, value, error, says):
+        with pytest.raises(error, match=says):
+            choice_row(self.ROUNDS, on_select=_noop_select, multi=True, min_values=value)
+
+    @pytest.mark.parametrize(
+        "selected, disabled",
+        [
+            ([1], [True, False, False]),
+            ([1, 2], [False, False, False]),
+            ([], [False, False, False]),
+        ],
+        ids=["at_the_minimum", "above_it", "below_it"],
+    )
+    def test_buttons_at_the_minimum_cannot_be_turned_off(self, selected, disabled):
+        row = choice_row(
+            self.ROUNDS, selected=selected, on_select=_noop_select, multi=True, min_values=1
+        )
+
+        assert [b.disabled for b in row.children] == disabled
+
+    def test_a_value_no_option_holds_does_not_count_toward_the_minimum(self):
+        """The host may still hold a value for an option it removed; counted,
+        it would let the last option shown be turned off and leave none."""
+        row = choice_row(
+            self.ROUNDS, selected=[1, 99], on_select=_noop_select, multi=True, min_values=1
+        )
+
+        assert [b.disabled for b in row.children] == [True, False, False]
+
+    async def test_a_toggle_queued_onto_an_option_the_minimum_disabled_is_dropped_and_answered(
+        self, caplog
+    ):
+        """Both toggles came from a render above the minimum. The second
+        reaches the option the view holds now, which the first toggle's render
+        disabled at the minimum, so it is dropped as a click on a disabled
+        control, answered with that render, and reaches no ``on_select``."""
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        view = _ToggleHost(
+            interaction=make_interaction(),
+            rows={"main": self.ROUNDS},
+            picked={"main": [1, 2]},
+            min_values=1,
+        )
+        await view.send()
+        two_then = _labelled_button(view, "two")
+
+        await _press(view, _labelled_button(view, "one"))
+        answered = await _press(view, two_then)
+
+        assert view.selects == [[2]]
+        assert view.picked["main"] == [2]
+        assert _labelled_button(view, "two").disabled is True
+        answered.response.edit_message.assert_awaited_once()
+        assert any(
+            "disabled in the view's current render" in r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("cascadeui")
+        )
+
+    async def test_a_refused_toggle_is_answered_with_the_current_render(self):
+        """The host changed its selection in code and has not drawn it, so the
+        screen still offers both options. The toggle reads the host's
+        selection, finds it at the minimum, and is answered with the view's
+        render; a button has no other answer, where a dropdown pick left
+        unanswered gets one after the callback."""
+        options = self.ROUNDS
+        reported = []
+
+        class Host(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                self.rounds = [1, 2]
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    choice_row(
+                        options,
+                        selected=lambda: self.rounds,
+                        multi=True,
+                        min_values=1,
+                        on_select=self.pick,
+                    )
+                )
+
+            async def pick(self, interaction, values):
+                reported.append(values)
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        view.rounds = [2]
+        two = _labelled_button(view, "two")
+        assert two.disabled is False
+
+        answered = await _press(view, two)
+
+        assert reported == []
+        answered.response.edit_message.assert_awaited_once()
+
+    async def test_a_refused_toggle_records_no_component_interaction(self):
+        """A toggle the minimum refuses applied nothing, so the store records
+        no click for it, as for a dropdown pick the minimum refuses; the next
+        toggle, which applies, is recorded."""
+        options = self.ROUNDS
+        recorded = []
+
+        class Host(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                self.rounds = [1, 2]
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    choice_row(
+                        options,
+                        selected=lambda: self.rounds,
+                        multi=True,
+                        min_values=1,
+                        on_select=self.pick,
+                    )
+                )
+
+            async def pick(self, interaction, values):
+                self.rounds = list(values)
+
+        async def hook(action, state):
+            recorded.append(action["payload"]["component_id"])
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        view.rounds = [2]
+        two, three = _labelled_button(view, "two"), _labelled_button(view, "three")
+        view.state_store.on("COMPONENT_INTERACTION", hook)
+        try:
+            await _press(view, two)
+            await _press(view, three)
+        finally:
+            view.state_store.off("COMPONENT_INTERACTION", hook)
+
+        assert view.rounds == [2, 3]
+        assert recorded == [three.custom_id]
+
+    async def test_a_toggle_behind_a_waiting_render_is_refused_at_the_minimum(self):
+        """While another task holds the reload turn, both toggles run on the
+        render drawn above the minimum, where neither option is disabled. The
+        second reads the host's selection, which the first already brought to
+        the minimum, and would leave none."""
+        from cascadeui import cascade_reducer
+
+        @cascade_reducer("MINIMUM_SELECTION_SET")
+        async def _set(action, state):
+            state["application"]["minimum_selection"] = list(action["payload"])
+            return state
+
+        gate = asyncio.Event()
+        reported = []
+
+        class Host(StatefulLayoutView):
+            subscribed_actions = {"MINIMUM_SELECTION_SET"}
+            loading = False
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.build_ui()
+
+            async def on_load(self):
+                if self.loading:
+                    await gate.wait()
+
+            def chosen(self):
+                application = self.state_store.state.get("application", {})
+                return application.get("minimum_selection", ["a", "b"])
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(Container(TextDisplay("Rounds")))
+                self.add_item(
+                    choice_row(
+                        {"A": "a", "B": "b", "C": "c"},
+                        selected=self.chosen,
+                        multi=True,
+                        min_values=1,
+                        on_select=self.pick,
+                    )
+                )
+
+            async def pick(self, interaction, values):
+                reported.append(list(values))
+                await self.dispatch("MINIMUM_SELECTION_SET", values)
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        a, b = _labelled_button(view, "A"), _labelled_button(view, "B")
+        assert (a.disabled, b.disabled) == (False, False)
+        view.loading = True
+        reload = asyncio.create_task(view.reload())
+        try:
+            await until(lambda: view._reload_task is not None)
+            await view._scheduled_task(a, make_interaction(message=view._message))
+            await view._scheduled_task(b, make_interaction(message=view._message))
+        finally:
+            gate.set()
+            await reload
+
+        assert reported == [["b"]]
+        assert view.chosen() == ["b"]
+
+    async def test_a_selection_below_the_minimum_can_grow_to_it(self):
+        view = _ToggleHost(
+            interaction=make_interaction(),
+            rows={"main": self.ROUNDS},
+            picked={"main": []},
+            min_values=2,
+        )
+        await view.send()
+
+        await _press(view, _labelled_button(view, "one"))
+
+        assert view.picked["main"] == [1]
+
+    async def test_a_toggle_below_the_minimum_on_a_plain_discord_view_is_acknowledged(self):
+        """No callback runs to answer it, so the interaction would fail."""
+        seen = []
+
+        async def on_sel(interaction, values):
+            seen.append(values)
+
+        view = discord.ui.LayoutView()
+        row = choice_row(self.ROUNDS, selected=[1], on_select=on_sel, multi=True, min_values=1)
+        view.add_item(row)
+        interaction = make_interaction()
+
+        await row.children[0].callback(interaction)
+
+        assert seen == []
+        interaction.response.defer.assert_awaited_once()
+
+    async def test_a_dropdown_pick_below_the_minimum_is_dropped_whole(self, caplog):
+        """A message drawn before the minimum was raised keeps the old one,
+        and Discord submits what that message allows. Nothing of the pick
+        runs: not ``on_select``, and not the ``COMPONENT_INTERACTION`` record."""
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        seen, recorded = [], []
+
+        async def on_sel(interaction, values):
+            seen.append(values)
+
+        async def hook(action, state):
+            recorded.append(action["payload"]["value"])
+
+        view = RenderableLayoutView(interaction=make_interaction())
+        await view.send()
+        row = choice_row(
+            self.ROUNDS, on_select=on_sel, multi=True, min_values=2, button_threshold=0
+        )
+        view.add_item(row)
+        select = row.children[0]
+        view.state_store.on("COMPONENT_INTERACTION", hook)
+        try:
+            answered = await self._pick(view, select, ["0"])
+            assert (seen, recorded) == ([], [])
+            assert any(
+                "the pick holds 1, fewer than the control's minimum of 2" in r.getMessage()
+                for r in caplog.records
+                if r.name.startswith("cascadeui")
+            )
+            answered.response.edit_message.assert_awaited_once()
+
+            await self._pick(view, select, ["0", "2"])
+        finally:
+            view.state_store.off("COMPONENT_INTERACTION", hook)
+
+        assert seen == [[1, 3]]
+        assert recorded == [["0", "2"]]
+
+    async def test_the_dropdown_callback_refuses_a_short_pick_on_its_own(self):
+        """A call that skipped the component wrapper runs nothing either."""
+        seen = []
+
+        async def on_sel(interaction, values):
+            seen.append(values)
+
+        row = choice_row(
+            self.ROUNDS, on_select=on_sel, multi=True, min_values=2, button_threshold=0
+        )
+
+        await row.children[0].original_callback(make_interaction(), ["0"])
+
+        assert seen == []
 
 
 class TestChoiceRowReselect:
@@ -3210,6 +4843,251 @@ class TestChoiceRowReselect:
         select = list(row.children)[0]
         await select.original_callback(make_interaction(), ["3"])
         assert seen["v"] == 3  # re-pick now fires
+
+
+class TestChoiceRowKeys:
+    """A ``Choice.key`` stands for its option in button ids and dropdown values."""
+
+    @staticmethod
+    def _keyed(labels):
+        return [Choice(label, label.lower(), key=label.lower()) for label in labels]
+
+    @staticmethod
+    def _maps(count):
+        return [f"Map{i}" for i in range(count)]
+
+    def test_keyed_buttons_carry_their_key(self):
+        row = choice_row(self._keyed(["Easy", "Hard"]), on_select=_noop_select, custom_id="level")
+
+        assert [b.custom_id for b in row.children] == ["level_easy", "level_hard"]
+
+    def test_keyed_dropdown_options_carry_their_key(self):
+        row = choice_row(self._keyed(self._maps(7)), selected="map3", on_select=_noop_select)
+        select = row.children[0]
+
+        assert [o.value for o in select.options] == [m.lower() for m in self._maps(7)]
+        assert [o.value for o in select.options if o.default] == ["map3"]
+
+    def test_entries_without_a_key_keep_their_position(self):
+        row = choice_row(
+            [Choice("A", 1), Choice("B", 2, key="b")], on_select=_noop_select, custom_id="c"
+        )
+
+        assert [b.custom_id for b in row.children] == ["c_0", "c_b"]
+
+    @pytest.mark.parametrize("count", [3, 7], ids=["buttons", "dropdown"])
+    def test_without_a_custom_id_options_sharing_a_key_are_refused_in_either_form(self, count):
+        """The dropdown carries each key as an option value, and a row that
+        grows into a dropdown takes the same keys, so the rule holds without a
+        custom_id too. The dropdown's refusal named Choice.value, which the
+        caller never set."""
+        choices = [Choice(f"Opt {i}", i, key="dup" if i < 2 else None) for i in range(count)]
+
+        with pytest.raises(ValueError, match=r"^choice_row: options would share the key 'dup'"):
+            choice_row(choices, on_select=_noop_select, custom_id=None)
+
+    def test_without_a_custom_id_a_key_too_long_for_an_option_value_is_refused(self):
+        """The placement validator refused it at send, naming the option's value."""
+        choices = [Choice(f"Opt {i}", i, key="k" * 101 if i == 0 else None) for i in range(7)]
+
+        with pytest.raises(
+            ValueError,
+            match=r"^choice_row: key 'k+' \(option 'Opt 0'\) is 101 characters, too long for "
+            r"the dropdown option value",
+        ):
+            choice_row(choices, on_select=_noop_select, custom_id=None)
+
+    async def test_a_keyed_pick_reaches_its_option_after_one_before_it_goes(self):
+        """Dropdown option values named positions, so once an option was
+        removed a pick on a copy of the message drawn before the change
+        reported the option after the one picked."""
+        seen = []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        maps = self._maps(8)
+        row = choice_row(self._keyed(maps[:2] + maps[3:]), on_select=on_sel)
+
+        await row.children[0].original_callback(make_interaction(), ["map5"])
+
+        assert seen == ["map5"]
+
+    @staticmethod
+    async def _pick(view, select, values):
+        interaction = make_interaction(message=getattr(view, "_message", None))
+        interaction.data = {"component_type": 3, "custom_id": select.custom_id, "values": values}
+        await view._scheduled_task(select, interaction)
+        return interaction
+
+    @pytest.mark.parametrize("multi", [False, True], ids=["single", "multi"])
+    async def test_a_pick_naming_a_removed_option_is_dropped_whole(self, multi, caplog):
+        """Resolving the rest of a multi pick would deselect what the person
+        saw selected, so nothing of it runs: not ``on_select``, and not the
+        ``COMPONENT_INTERACTION`` record, which the store kept with the
+        unknown value while the callback ran nothing."""
+        caplog.set_level(logging.DEBUG, logger="cascadeui")
+        seen, recorded = [], []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        async def hook(action, state):
+            recorded.append(action["payload"]["value"])
+
+        view = RenderableLayoutView(interaction=make_interaction())
+        await view.send()
+        row = choice_row(self._keyed(self._maps(7)), on_select=on_sel, multi=multi, custom_id="map")
+        view.add_item(row)
+        select = row.children[0]
+        view.state_store.on("COMPONENT_INTERACTION", hook)
+        try:
+            await self._pick(view, select, ["map1", "map9"] if multi else ["map9"])
+            assert (seen, recorded) == ([], [])
+            assert any(
+                "the pick names options the control no longer has (map9)" in r.getMessage()
+                for r in caplog.records
+                if r.name.startswith("cascadeui")
+            )
+
+            await self._pick(view, select, ["map1"])
+        finally:
+            view.state_store.off("COMPONENT_INTERACTION", hook)
+
+        assert seen == ([["map1"]] if multi else ["map1"])
+        assert recorded == [["map1"]]
+
+    async def test_a_dropped_pick_on_a_plain_discord_view_is_acknowledged(self):
+        """No callback runs to answer it, so nothing else would: the
+        interaction failed in the user's client."""
+        seen = []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        view = discord.ui.LayoutView()
+        row = choice_row(self._keyed(self._maps(7)), on_select=on_sel, custom_id="map")
+        view.add_item(row)
+        select = row.children[0]
+
+        interaction = await self._pick(view, select, ["map9"])
+
+        assert seen == []
+        interaction.response.defer.assert_awaited_once()
+
+        await self._pick(view, select, ["map3"])
+        assert seen == ["map3"]
+
+    async def test_a_dropdown_without_a_base_id_builds_and_picks(self):
+        """The buttons took ``custom_id=None``; the dropdown handed it to
+        discord.py, which refused it."""
+        seen = []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        row = choice_row(self._keyed(self._maps(7)), on_select=on_sel, custom_id=None)
+        select = row.children[0]
+
+        assert isinstance(select.custom_id, str) and select.custom_id
+        await select.original_callback(make_interaction(), ["map4"])
+        assert seen == ["map4"]
+
+    async def test_a_positional_pick_past_the_end_is_dropped_not_raised(self):
+        """A persistent dropdown keeps its id when its options shrink, and a
+        pick of an option past the new end raised IndexError from the
+        builder's own callback."""
+        seen = []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        row = choice_row({f"O{i}": i for i in range(6)}, on_select=on_sel)
+
+        await row.children[0].original_callback(make_interaction(), ["7"])
+
+        assert seen == []
+
+    async def test_a_dropped_pick_is_answered_with_the_current_render(self):
+        """The pick came from a screen the view no longer shows, so the reply
+        puts the current one back, as for a click on a disabled control."""
+        seen, recorded = [], []
+
+        async def on_sel(interaction, value):
+            seen.append(value)
+
+        async def hook(action, state):
+            recorded.append(action)
+
+        view = RenderableLayoutView(interaction=make_interaction())
+        await view.send()
+        row = choice_row(self._keyed(self._maps(7)), on_select=on_sel, custom_id="map")
+        view.add_item(row)
+        select = row.children[0]
+        interaction = make_interaction(message=view._message)
+        interaction.data = {"component_type": 3, "custom_id": select.custom_id, "values": ["map9"]}
+        view.state_store.on("COMPONENT_INTERACTION", hook)
+        try:
+            await view._scheduled_task(select, interaction)
+        finally:
+            view.state_store.off("COMPONENT_INTERACTION", hook)
+
+        # Dropped by the wrapper, before the record a pick it lets through gets.
+        assert (seen, recorded) == ([], [])
+        interaction.response.edit_message.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "entries, error, message",
+        [
+            (
+                [("A", "k"), ("B", "k")],
+                ValueError,
+                r"^choice_row: options would share the custom_id suffix 'k'",
+            ),
+            ([("A", None), ("B", "0")], ValueError, r"share the custom_id suffix '0'"),
+            ([("A", "")], ValueError, r"^choice_row: key must not be empty \(option 'A'\)"),
+            ([("A", 7)], TypeError, r"^choice_row: key must be a string, got int: 7"),
+        ],
+    )
+    def test_keys_that_cannot_make_distinct_ids_are_refused(self, entries, error, message):
+        """``custom_id`` defaults to ``"choice"``, so the check runs without one."""
+        options = [Choice(label, i, key=key) for i, (label, key) in enumerate(entries)]
+
+        with pytest.raises(error, match=message):
+            choice_row(options, on_select=_noop_select)
+
+    @staticmethod
+    def _build_keyed(builder, key, custom_id):
+        from cascadeui import RowButton
+
+        if builder == "choice_row":
+            return choice_row(
+                [Choice("A", 1, key=key)], on_select=_noop_select, custom_id=custom_id
+            )
+        build = button_row if builder == "button_row" else tab_nav
+        return build([RowButton("A", _noop, key=key)], custom_id=custom_id)
+
+    @pytest.mark.parametrize("builder", ["button_row", "tab_nav", "choice_row"])
+    def test_a_key_too_long_for_its_id_is_refused_naming_the_room_left(self, builder):
+        """The length check ran on ``{custom_id}_{key}`` and said to shorten
+        ``custom_id``, while the key was what had grown."""
+        noun = {"button_row": "button", "tab_nav": "tab", "choice_row": "option"}[builder]
+        base = "x" * 90
+
+        row = self._build_keyed(builder, "k" * 9, base)
+        assert len(row.children[0].custom_id) == 100
+
+        with pytest.raises(ValueError, match=rf"^{builder}: key 'k{{10}}' \({noun} 'A'\)") as e:
+            self._build_keyed(builder, "k" * 10, base)
+        assert "Fix: shorten the key to at most 9 characters, or custom_id." in str(e.value)
+
+        with pytest.raises(ValueError, match="Fix: shorten custom_id, which leaves no room"):
+            self._build_keyed(builder, "k", "x" * 99)
+
+    @pytest.mark.parametrize("builder", ["button_row", "tab_nav"])
+    def test_without_a_base_id_a_key_names_no_id_and_any_length_passes(self, builder):
+        row = self._build_keyed(builder, "k" * 150, None)
+        assert "k" * 150 not in row.children[0].custom_id
 
 
 # // ========================================( Collapsible )======================================== // #
@@ -3339,6 +5217,45 @@ class TestCollapsibleRender:
         items = c.render(_FakeHost())
         assert len(items) == 3  # trigger + two revealed components
 
+    @pytest.mark.parametrize(
+        "reveal",
+        [
+            lambda: (TextDisplay("a"), TextDisplay("b")),
+            lambda: (TextDisplay(text) for text in ("a", "b")),
+        ],
+        ids=["tuple", "generator"],
+    )
+    def test_reveal_iterable_flattened(self, reveal):
+        items = Collapsible(label="Edit", reveal=reveal, expanded=True).render(_FakeHost())
+        assert [type(item) for item in items] == [ActionRow, TextDisplay, TextDisplay]
+        # The host adds each entry as an item, as a card does.
+        card("## Filters", *items)
+
+    def test_reveal_none_shows_only_the_trigger(self):
+        items = Collapsible(label="Edit", reveal=lambda: None, expanded=True).render(_FakeHost())
+        assert len(items) == 1
+        assert isinstance(items[0], ActionRow)
+
+    def test_reveal_text_shows_as_one_text_display(self):
+        items = Collapsible(label="Edit", reveal=lambda: "Region: EU", expanded=True).render(
+            _FakeHost()
+        )
+        assert [type(item) for item in items] == [ActionRow, TextDisplay]
+        assert items[1].content == "Region: EU"
+        # A card takes the TextDisplay as it is.
+        assert card(*items).children[1].content == "Region: EU"
+
+    @pytest.mark.parametrize(
+        "reveal",
+        [lambda: {"Region": "EU"}, lambda: 42, lambda: [TextDisplay("a"), 7]],
+        ids=["dict", "number", "list-holding-a-number"],
+    )
+    def test_reveal_that_is_no_component_raises_naming_reveal(self, reveal):
+        # A dict was iterated and its keys shown as text; it is refused like any other value.
+        c = Collapsible(label="Edit", reveal=reveal, expanded=True)
+        with pytest.raises(TypeError, match=r"Collapsible\.reveal\(\) must return V2 components"):
+            c.render(_FakeHost())
+
     def test_trigger_first_false_puts_trigger_last(self):
         c = Collapsible(label="Edit", reveal=_reveal_one, expanded=True, trigger_first=False)
         items = c.render(_FakeHost())
@@ -3446,14 +5363,16 @@ class TestCollapsibleSummary:
         assert trigger.children[0].content == "Advanced options"
 
     def test_summary_neither_text_nor_callable_raises(self):
-        with pytest.raises(TypeError, match="summary must be a str, a callable, or None"):
+        with pytest.raises(
+            TypeError, match="^Collapsible: summary must be a str, a callable, or None"
+        ):
             Collapsible(label="Edit", reveal=_reveal_one, summary=5)
 
     def test_async_summary_raises(self):
         async def _async_summary():
             return "x"
 
-        with pytest.raises(TypeError, match="summary must be synchronous"):
+        with pytest.raises(TypeError, match="^Collapsible: summary must be synchronous"):
             Collapsible(label="Edit", reveal=_reveal_one, summary=_async_summary)
 
 
@@ -3594,6 +5513,59 @@ class TestPairSequenceAcceptance:
         assert [b.label for b in button_row([("Save", self._cb)]).children] == ["Save"]
         assert key_value([("k", "v")]).content == "**k:** v"
 
+    def test_choice_row_pairs_that_share_a_label_stay_two_options(self):
+        row = choice_row([("A", 1), ("A", 2)], on_select=self._cb2)
+        assert [b.label for b in row.children] == ["A", "A"]
+
+    def test_key_value_pairs_that_share_a_label_stay_two_lines(self):
+        """Labels often come from data (two players with one display name),
+        and a mapping kept only the last of them."""
+        assert key_value([("Alex", 3), ("Alex", 5)]).content == "**Alex:** 3\n**Alex:** 5"
+
+    def test_key_value_refuses_what_is_not_pairs_naming_itself(self):
+        with pytest.raises(TypeError, match=r"^key_value data must be a mapping"):
+            key_value([("a", 1, 2)])
+
+    def test_stats_card_names_itself_for_what_key_value_refuses(self):
+        """stats_card() hands stats to key_value(), whose refusals named key_value's data."""
+        with pytest.raises(TypeError, match=r"^stats_card stats must be a mapping"):
+            stats_card("Stats", 5)
+        with pytest.raises(ValueError, match=r"^stats_card: stats is empty"):
+            stats_card("Stats", {})
+        assert stats_card("Stats", [("Wins", 1), ("Wins", 2)]).children[2].content == (
+            "**Wins:** 1\n**Wins:** 2"
+        )
+
+    def test_pairs_with_an_unhashable_key_are_refused_naming_the_owner(self):
+        with pytest.raises(TypeError, match=r"^Theme 't' styles must be a mapping"):
+            Theme("t", [(["primary_color"], 1)])
+
+    @pytest.mark.parametrize(
+        "build, owner",
+        [
+            (lambda pairs: Theme("t", pairs), "Theme 't' styles"),
+            (
+                lambda pairs: TabLayoutView(
+                    interaction=make_interaction(), tabs=[(k, lambda: []) for k, _ in pairs]
+                ),
+                "TabLayoutView tabs",
+            ),
+            (
+                lambda pairs: TabView(
+                    interaction=make_interaction(), tabs=[(k, lambda: None) for k, _ in pairs]
+                ),
+                "TabView tabs",
+            ),
+        ],
+        ids=["Theme", "TabLayoutView", "TabView"],
+    )
+    def test_pairs_that_repeat_a_key_are_refused_where_a_mapping_is_built(self, build, owner):
+        """A dict built from them kept the last pair and dropped the first unseen."""
+        build([("A", 1), ("B", 2)])
+
+        with pytest.raises(ValueError, match=rf"^{owner} repeats the key 'A'; as a mapping"):
+            build([("A", 1), ("B", 2), ("A", 3)])
+
 
 class TestCompositeCursorRewindsWhenTheEditNeverLanded:
     """The V2 composites hold their own cursor and repaint through the host.
@@ -3676,3 +5648,1020 @@ class TestCompositeCursorRewindsWhenTheEditNeverLanded:
 
         assert collapsible.expanded is False, "the trigger on screen never opened"
         message.edit.assert_not_awaited()
+
+
+class TestACompositeBuiltEachRenderKeepsItsState:
+    """A composite the view builds anew in each render takes the state of the one it replaces.
+
+    Built inside ``build_ui()`` (or ``on_load()``, or a tab builder), each redraw made a
+    new one in its first state, so a click opened or paged only the old one and the
+    screen never changed, with nothing logged above DEBUG.
+    """
+
+    @staticmethod
+    def _labels(view):
+        return [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
+
+    @staticmethod
+    def _texts(view):
+        return [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
+
+    @staticmethod
+    def _queue(made=None):
+        queue = Collapsible(label="Up Next", expanded_label="Hide", reveal=lambda: "queued")
+        if made is not None:
+            made.append(queue)
+        return queue
+
+    async def test_a_collapsible_built_in_build_ui_opens_stays_open_and_closes(self):
+        class Player(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                )
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert self._labels(view) == ["Hide"]
+        assert "queued" in self._texts(view)
+
+        # A redraw for something else (a timer, a state change) keeps it open.
+        view.build_ui()
+        await view.refresh()
+        assert self._labels(view) == ["Hide"]
+
+        await _press(view, _labelled_button(view, "Hide"))
+        assert self._labels(view) == ["Up Next"]
+        assert "queued" not in self._texts(view)
+
+    async def test_a_view_built_while_another_draws_keeps_its_own_composites(self):
+        # A view constructed in another's on_load() or build_ui() is no part of that
+        # render: its composites, made in its own __init__ under the same default keys,
+        # start in their own first state, not the open state and page the other shows.
+        made = []
+
+        class Detail(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                self.queue = Collapsible(label="Detail", reveal=lambda: "detail")
+                self.pager = PaginatedRegion(items=list(range(9)), per_page=3)
+                super().__init__(*args, **kwargs)
+
+        class Player(StatefulLayoutView):
+            async def on_load(self):
+                made.append(Detail(interaction=make_interaction()))
+
+            def build_ui(self):
+                made.append(Detail(interaction=make_interaction()))
+                queue = TestACompositeBuiltEachRenderKeepsItsState._queue()
+                pager = PaginatedRegion(items=list(range(9)), per_page=3)
+                self.clear_items()
+                self.add_item(card("player", *queue.render(self), *pager.controls(self)))
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "Up Next"))
+        await _press(view, _labelled_button(view, "▶"))
+        assert self._labels(view)[:2] == ["Hide", "◀"]
+
+        made.clear()
+        await view.reload()
+        view.build_ui()
+        assert len(made) == 2
+        assert [(d.queue.expanded, d.pager.page) for d in made] == [(False, 0), (False, 0)]
+
+    async def test_a_region_built_in_build_ui_pages_before_its_rows_are_read(self):
+        class Tasks(StatefulLayoutView):
+            def build_ui(self):
+                pager = PaginatedRegion(items=[f"task {n}" for n in range(9)], per_page=3)
+                rows = [TextDisplay(task) for task in pager.page_items]
+                self.clear_items()
+                self.add_item(card("## Tasks", *rows, *pager.controls(self)))
+
+        view = Tasks(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "▶"))
+        assert self._texts(view)[1:] == ["task 3", "task 4", "task 5"]
+        assert "Page 2/3" in self._labels(view)
+
+        view.build_ui()
+        await view.refresh()
+        assert self._texts(view)[1:] == ["task 3", "task 4", "task 5"]
+
+    async def test_a_collapsible_built_in_a_tab_builder_opens(self):
+        class Tabs(TabLayoutView):
+            def __init__(self, **kw):
+                super().__init__(tabs={"Queue": self._queue_tab, "Other": lambda: "other"}, **kw)
+
+            def _queue_tab(self):
+                return [
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                ]
+
+        view = Tabs(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert "Hide" in self._labels(view)
+        assert "queued" in self._texts(view)
+
+    async def test_a_collapsible_built_in_on_load_opens(self):
+        class Loaded(StatefulLayoutView):
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                )
+
+        view = Loaded(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert self._labels(view) == ["Hide"]
+
+    async def test_a_collapsible_built_in_an_async_build_ui_opens(self):
+        class Player(StatefulLayoutView):
+            async def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                )
+
+        view = Player(interaction=make_interaction())
+        await view.build_ui()
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert self._labels(view) == ["Hide"]
+
+    async def test_a_collapsible_built_in_a_build_ui_returning_a_coroutine_opens(self):
+        class Player(StatefulLayoutView):
+            def build_ui(self):
+                return self._build()
+
+            async def _build(self):
+                self.clear_items()
+                self.add_item(
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                )
+
+        view = Player(interaction=make_interaction())
+        await view.build_ui()
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert self._labels(view) == ["Hide"]
+
+    async def test_a_collapsible_built_in_a_wizard_step_opens(self):
+        from cascadeui import WizardLayoutView
+
+        class Setup(WizardLayoutView):
+            def __init__(self, **kw):
+                super().__init__(steps=[{"name": "Queue", "builder": self._step}], **kw)
+
+            def _step(self):
+                return [
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                ]
+
+        view = Setup(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert "Hide" in self._labels(view)
+        assert "queued" in self._texts(view)
+
+    async def test_a_collapse_on_the_one_last_shown_reaches_the_next_render(self):
+        """Code that kept the newest one and changed it is heard, as a click is."""
+
+        class Player(StatefulLayoutView):
+            def build_ui(self):
+                self.queue = TestACompositeBuiltEachRenderKeepsItsState._queue()
+                self.clear_items()
+                self.add_item(card("player", *self.queue.render(self)))
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+
+        view.queue.expand()
+        view.build_ui()
+        assert self._labels(view) == ["Hide"]
+
+    @pytest.mark.parametrize("unwrapped", [False, True], ids=["controls", "control_buttons"])
+    async def test_a_set_page_on_the_region_last_shown_reaches_the_next_render(self, unwrapped):
+        class Tasks(StatefulLayoutView):
+            def build_ui(self):
+                self.pager = PaginatedRegion(items=[f"task {n}" for n in range(9)], per_page=3)
+                rows = [TextDisplay(task) for task in self.pager.page_items]
+                nav = (
+                    [ActionRow(*self.pager.control_buttons(self))]
+                    if unwrapped
+                    else self.pager.controls(self)
+                )
+                self.clear_items()
+                self.add_item(card("## Tasks", *rows, *nav))
+
+        view = Tasks(interaction=make_interaction())
+        await view.send()
+
+        view.pager.set_page(-1)
+        view.build_ui()
+        assert self._texts(view)[1:] == ["task 6", "task 7", "task 8"]
+
+    async def test_a_given_expanded_is_the_views_to_set_on_every_render(self):
+        """``expanded=self.open`` keeps working as it did: the view's value wins over the carry."""
+
+        class Player(StatefulLayoutView):
+            open = False
+
+            def build_ui(self):
+                queue = Collapsible(
+                    label="Up Next",
+                    expanded_label="Hide",
+                    reveal=lambda: "queued",
+                    expanded=self.open,
+                )
+                self.clear_items()
+                self.add_item(card("player", *queue.render(self)))
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+
+        view.open = True  # an "Expand all" elsewhere on the panel
+        view.build_ui()
+        assert self._labels(view) == ["Hide"]
+
+        view.open = False
+        view.build_ui()
+        assert self._labels(view) == ["Up Next"]
+
+    @pytest.fixture
+    def warned(self, monkeypatch, caplog):
+        from cascadeui.components.patterns import v2
+
+        monkeypatch.setattr(v2, "_UNDONE_WARNED", set())
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        return lambda: [
+            r
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and "the redraw built" in r.message
+        ]
+
+    async def test_a_click_the_build_undoes_warns_once(self, warned):
+        class Player(StatefulLayoutView):
+            def build_ui(self):
+                queue = Collapsible(
+                    label="Up Next", expanded_label="Hide", reveal=lambda: "queued", expanded=False
+                )
+                self.clear_items()
+                self.add_item(card("player", *queue.render(self)))
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        await _press(view, _labelled_button(view, "Up Next"))
+
+        assert self._labels(view) == ["Up Next"]
+        assert len(warned()) == 1
+        assert "Player" in warned()[0].message and "on_toggle()" in warned()[0].message
+
+    async def test_a_page_the_build_sets_back_warns(self, warned):
+        class Tasks(StatefulLayoutView):
+            def build_ui(self):
+                pager = PaginatedRegion(items=[f"task {n}" for n in range(9)], per_page=3)
+                pager.set_page(0)
+                rows = [TextDisplay(task) for task in pager.page_items]
+                self.clear_items()
+                self.add_item(card("## Tasks", *rows, *pager.controls(self)))
+
+        view = Tasks(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "▶"))
+
+        assert self._texts(view)[1:] == ["task 0", "task 1", "task 2"]
+        assert len(warned()) == 1 and "on_page_changed()" in warned()[0].message
+
+    async def test_a_list_that_shrank_under_the_click_does_not_warn(self, warned):
+        class Tasks(StatefulLayoutView):
+            tasks = [f"task {n}" for n in range(9)]
+
+            def build_ui(self):
+                pager = PaginatedRegion(items=self.tasks, per_page=3)
+                rows = [TextDisplay(task) for task in pager.page_items]
+                self.clear_items()
+                self.add_item(card("## Tasks", *rows, *pager.controls(self)))
+
+        view = Tasks(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "▶"))
+        view.tasks = view.tasks[:4]  # two pages now, while page 3 is asked for
+
+        await _press(view, _labelled_button(view, "▶"))
+
+        assert self._texts(view)[1:] == ["task 3"]
+        assert warned() == []
+
+    async def test_two_made_up_front_keep_their_own_state_under_one_key(self):
+        class Modes(StatefulLayoutView):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.first = Collapsible(label="A", reveal=lambda: "a body", expanded=True)
+                self.second = Collapsible(label="B", reveal=lambda: "b body")
+                self.showing = self.first
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card("modes", *self.showing.render(self)))
+
+        view = Modes(interaction=make_interaction())
+        await view.send()
+        assert "a body" in self._texts(view)
+
+        view.showing = view.second
+        view.build_ui()
+        assert view.second.expanded is False
+        assert "b body" not in self._texts(view)
+
+    async def test_a_collapse_in_the_build_wins_over_the_state_it_took(self):
+        class Player(StatefulLayoutView):
+            done = False
+
+            def build_ui(self):
+                queue = TestACompositeBuiltEachRenderKeepsItsState._queue()
+                if self.done:
+                    queue.collapse()
+                self.clear_items()
+                self.add_item(card("player", *queue.render(self)))
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert self._labels(view) == ["Hide"]
+
+        view.done = True
+        view.build_ui()
+        assert self._labels(view) == ["Up Next"]
+
+    async def test_a_click_from_the_screen_before_a_redraw_still_opens(self):
+        """The click reaches the collapsible it was drawn with, which a redraw since replaced."""
+
+        class Player(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    card(
+                        "player", *TestACompositeBuiltEachRenderKeepsItsState._queue().render(self)
+                    )
+                )
+
+        view = Player(interaction=make_interaction())
+        await view.send()
+        drawn = _labelled_button(view, "Up Next")
+        view.build_ui()
+
+        await _press(view, drawn)
+        assert self._labels(view) == ["Hide"]
+
+    async def test_a_page_turn_from_the_screen_before_a_redraw_still_pages(self):
+        class Tasks(StatefulLayoutView):
+            def build_ui(self):
+                pager = PaginatedRegion(items=[f"task {n}" for n in range(9)], per_page=3)
+                rows = [TextDisplay(task) for task in pager.page_items]
+                self.clear_items()
+                self.add_item(card("## Tasks", *rows, *pager.controls(self)))
+
+        view = Tasks(interaction=make_interaction())
+        await view.send()
+        drawn = _labelled_button(view, "▶")
+        view.build_ui()
+
+        await _press(view, drawn)
+        assert self._texts(view)[1:] == ["task 3", "task 4", "task 5"]
+
+    async def test_a_build_that_opens_it_by_its_own_flag_can_close_it(self):
+        # The host keeps the open state itself and opens the picker only while its
+        # flag is set, so a pick that clears the flag closes it, as it did when each
+        # new collapsible started closed.
+        class Picker(Collapsible):
+            async def on_toggle(self, expanded):
+                self.host.showing = expanded
+
+        class Host(StatefulLayoutView):
+            showing = False
+
+            def build_ui(self):
+                picker = Picker(label="Choose", expanded_label="Close", reveal=self._options)
+                if self.showing:
+                    picker.expand()
+                self.clear_items()
+                self.add_item(card("host", *picker.render(self)))
+
+            def _options(self):
+                return ActionRow(StatefulButton(label="Red", callback=self._pick))
+
+            async def _pick(self, interaction):
+                self.showing = False
+                self.build_ui()
+                await self.refresh()
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "Choose"))
+        assert self._labels(view) == ["Close", "Red"]
+
+        await _press(view, _labelled_button(view, "Red"))
+        assert self._labels(view) == ["Choose"]
+
+    async def test_a_build_that_sets_the_page_by_its_own_flag_can_go_back_to_the_first(self):
+        class Pager(PaginatedRegion):
+            async def on_page_changed(self, page):
+                self.host.page_shown = page
+
+        class Tasks(StatefulLayoutView):
+            page_shown = 0
+
+            def build_ui(self):
+                pager = Pager(items=[f"task {n}" for n in range(9)], per_page=3)
+                if self.page_shown:
+                    pager.set_page(self.page_shown)
+                rows = [TextDisplay(task) for task in pager.page_items]
+                reset = ActionRow(StatefulButton(label="Reset", callback=self._reset))
+                self.clear_items()
+                self.add_item(card("## Tasks", *rows, *pager.controls(self), reset))
+
+            async def _reset(self, interaction):
+                self.page_shown = 0
+                self.build_ui()
+                await self.refresh()
+
+        view = Tasks(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "▶"))
+        assert self._texts(view)[1:] == ["task 3", "task 4", "task 5"]
+
+        await _press(view, _labelled_button(view, "Reset"))
+        assert self._texts(view)[1:] == ["task 0", "task 1", "task 2"]
+
+    async def test_each_tab_keeps_its_own_collapsible_under_one_key(self):
+        class Tabs(TabLayoutView):
+            def __init__(self, **kw):
+                super().__init__(tabs={"Alpha": self._alpha, "Beta": self._beta}, **kw)
+
+            def _alpha(self):
+                return Collapsible(label="Alpha details", reveal=lambda: "alpha body").render(self)
+
+            def _beta(self):
+                return Collapsible(label="Beta details", reveal=lambda: "beta body").render(self)
+
+        view = Tabs(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "Alpha details"))
+        assert "alpha body" in self._texts(view)
+
+        await view.switch_tab("Beta")
+        assert "Beta details" in self._labels(view)
+        assert "beta body" not in self._texts(view)
+
+        await view.switch_tab("Alpha")
+        assert "alpha body" in self._texts(view)
+
+    async def test_each_tab_keeps_its_own_region_page_under_one_key(self):
+        class Tabs(TabLayoutView):
+            def __init__(self, **kw):
+                super().__init__(tabs={"Alpha": self._alpha, "Beta": self._beta}, **kw)
+
+            def _rows(self, name):
+                pager = PaginatedRegion(items=[f"{name} {n}" for n in range(9)], per_page=3)
+                return [*(TextDisplay(row) for row in pager.page_items), *pager.controls(self)]
+
+            def _alpha(self):
+                return self._rows("alpha")
+
+            def _beta(self):
+                return self._rows("beta")
+
+        view = Tabs(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "▶"))
+        assert "alpha 3" in self._texts(view)
+
+        await view.switch_tab("Beta")
+        assert "beta 0" in self._texts(view)
+
+        await view.switch_tab("Alpha")
+        assert "alpha 3" in self._texts(view)
+
+    async def test_each_step_keeps_its_own_collapsible_under_one_key(self):
+        from cascadeui import WizardLayoutView
+
+        class Setup(WizardLayoutView):
+            def __init__(self, **kw):
+                steps = [
+                    {"name": "One", "builder": self._one},
+                    {"name": "Two", "builder": self._two},
+                ]
+                super().__init__(steps=steps, **kw)
+
+            def _one(self):
+                return Collapsible(label="One details", reveal=lambda: "one body").render(self)
+
+            def _two(self):
+                return Collapsible(label="Two details", reveal=lambda: "two body").render(self)
+
+        view = Setup(interaction=make_interaction())
+        await view.send()
+        await _press(view, _labelled_button(view, "One details"))
+        assert "one body" in self._texts(view)
+
+        forward = next(
+            item
+            for item in view.walk_children()
+            if str(getattr(item, "custom_id", "")).startswith("wizard_next")
+        )
+        await _press(view, forward)
+        assert "Two details" in self._labels(view)
+        assert "two body" not in self._texts(view)
+
+    async def test_a_toggle_whose_edit_never_landed_is_not_taken_by_the_next_render(self):
+        made = []
+
+        class Player(RenderableLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(
+                    card(
+                        "player",
+                        *TestACompositeBuiltEachRenderKeepsItsState._queue(made).render(self),
+                    )
+                )
+
+        view = Player(interaction=make_interaction(), user_id=1, guild_id=2)
+        view.build_ui()
+        message = MagicMock()
+        message.id = 999
+        message.edit = AsyncMock(side_effect=aiohttp.ClientOSError(104, "reset"))
+        view._message = message
+
+        await made[-1]._toggle(make_interaction())
+        assert view.refresh_degraded
+
+        view.build_ui()
+        assert made[-1].expanded is False, "the trigger on screen never opened"
+        assert self._labels(view) == ["Up Next"]
+
+    async def test_a_page_whose_edit_never_landed_is_not_taken_by_the_next_render(self):
+        made = []
+
+        class Tasks(RenderableLayoutView):
+            def build_ui(self):
+                pager = PaginatedRegion(items=list(range(30)), per_page=5)
+                made.append(pager)
+                self.clear_items()
+                self.add_item(card("tasks", *pager.controls(self)))
+
+        view = Tasks(interaction=make_interaction(), user_id=1, guild_id=2)
+        view.build_ui()
+        message = MagicMock()
+        message.id = 999
+        message.edit = AsyncMock(side_effect=aiohttp.ClientOSError(104, "reset"))
+        view._message = message
+
+        await made[-1]._make_step(1)(make_interaction())
+
+        view.build_ui()
+        assert made[-1].page == 0, "the region must stay on the slice still shown"
+
+
+class TestACompositeInAPatternHookRedrawsOnItsClick:
+    """A composite a pattern's own hook drew is drawn again by its click.
+
+    The patterns keep ``build_extra_items()``'s items from ``__init__``, build a
+    leaderboard's header and footer into its pages, and compose a page only when
+    what it is built from changes, so a collapsible placed there answered its
+    click and the panel never changed, built once or anew, with nothing logged.
+    """
+
+    KINDS = [
+        "paginator extras",
+        "tabs extras",
+        "wizard extras",
+        "form extras",
+        "board header",
+        "board footer",
+        "paginator page",
+    ]
+
+    @staticmethod
+    def _host(kind, each):
+        from cascadeui import (
+            FormLayoutView,
+            LeaderboardLayoutView,
+            PaginatedLayoutView,
+            WizardLayoutView,
+        )
+
+        class Queue:
+            def drawn(self):
+                if each or not hasattr(self, "_queue"):
+                    self._queue = Collapsible(
+                        label="Up Next", expanded_label="Hide", reveal=lambda: "queued"
+                    )
+                return [card("queue", *self._queue.render(self))]
+
+        class Extras(Queue):
+            def build_extra_items(self):
+                for item in self.drawn():
+                    self.add_item(item)
+
+        class Pager(Extras, PaginatedLayoutView):
+            pass
+
+        class Tabs(Extras, TabLayoutView):
+            pass
+
+        class Setup(Extras, WizardLayoutView):
+            pass
+
+        class Signup(Extras, FormLayoutView):
+            pass
+
+        class BoardHeader(Queue, LeaderboardLayoutView):
+            def build_header(self, page):
+                return self.drawn()
+
+        class BoardFooter(Queue, LeaderboardLayoutView):
+            def build_footer(self, page):
+                return self.drawn()
+
+        class PagedQueue(Queue, PaginatedLayoutView):
+            def __init__(self, **kw):
+                super().__init__(pages=[self.drawn, lambda: "two"], **kw)
+
+        made = {
+            "paginator extras": lambda i: Pager(interaction=i, pages=["one", "two"]),
+            "tabs extras": lambda i: Tabs(interaction=i, tabs={"A": lambda: "a", "B": lambda: "b"}),
+            "wizard extras": lambda i: Setup(
+                interaction=i, steps=[{"name": "A", "builder": lambda: ["a"]}]
+            ),
+            "form extras": lambda i: Signup(
+                interaction=i, fields=[{"id": "name", "label": "Name", "type": "text"}]
+            ),
+            "board header": lambda i: BoardHeader(interaction=i, entries=[(1, {"wins": 3})]),
+            "board footer": lambda i: BoardFooter(interaction=i, entries=[(1, {"wins": 3})]),
+            "paginator page": lambda i: PagedQueue(interaction=i),
+        }
+        return made[kind](make_interaction())
+
+    @staticmethod
+    def _labels(view):
+        return [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
+
+    @pytest.fixture
+    def undrawn(self, monkeypatch, caplog):
+        from cascadeui.components.patterns import v2
+
+        monkeypatch.setattr(v2, "_UNDRAWN_WARNED", set())
+        caplog.set_level(logging.WARNING, logger="cascadeui")
+        return lambda: [
+            r
+            for r in caplog.records
+            if r.name.startswith("cascadeui") and "did not draw it again" in r.message
+        ]
+
+    @pytest.mark.parametrize("each", [False, True], ids=["built once", "built each time"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_the_click_opens_and_closes_it(self, kind, each, undrawn):
+        view = self._host(kind, each)
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert "Hide" in self._labels(view)
+        assert "queued" in [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
+
+        await _press(view, _labelled_button(view, "Hide"))
+        assert "Up Next" in self._labels(view) and "Hide" not in self._labels(view)
+        assert undrawn() == []
+
+    async def test_an_opened_extra_stays_open_through_a_page_turn(self, undrawn):
+        view = self._host("paginator extras", each=False)
+        await view.send()
+        await _press(view, _labelled_button(view, "Up Next"))
+
+        await _press(view, _labelled_button(view, "▶"))
+
+        assert "Hide" in self._labels(view) and "Page 2/2" in self._labels(view)
+
+    async def test_a_click_a_cooldown_postpones_does_not_warn(self, undrawn):
+        """A reload inside a cooldown window waits for its end: no acting click waives it."""
+        from helpers import still_clock
+
+        view = self._host("paginator extras", each=False)
+        view.set_class_attribute("refresh_cooldown_ms", 60_000)
+        await view.send()
+        with still_clock():
+            # A background edit (a ticker's) lands and opens the window.
+            view.add_item(TextDisplay("ticker"))
+            await view.refresh()
+
+            await _press(view, _labelled_button(view, "Up Next"))
+
+            assert view._reload_pending is True, "the click's reload waits for the window"
+            assert view._queue.expanded is True
+            assert undrawn() == []
+        await view.exit()
+
+    async def test_a_view_that_never_draws_it_again_warns_once(self, undrawn):
+        class Once(StatefulLayoutView):
+            async def on_load(self):
+                if not self.children:
+                    self.queue = Collapsible(
+                        label="Up Next", expanded_label="Hide", reveal=lambda: "queued"
+                    )
+                    self.add_item(card("queue", *self.queue.render(self)))
+
+        view = Once(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        await _press(view, _labelled_button(view, "Up Next"))
+
+        assert self._labels(view) == ["Up Next"]
+        assert len(undrawn()) == 1
+        assert "Once" in undrawn()[0].message and "build_ui()" in undrawn()[0].message
+
+    async def test_a_render_that_takes_it_away_does_not_warn(self, undrawn):
+        class Picker(StatefulLayoutView):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                host = self
+
+                class Closing(Collapsible):
+                    async def on_toggle(self, expanded):
+                        host.done = expanded
+
+                self.done = False
+                self.queue = Closing(label="Up Next", reveal=lambda: "queued")
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card("picker", *([] if self.done else self.queue.render(self))))
+
+        view = Picker(interaction=make_interaction())
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+
+        assert "Up Next" not in self._labels(view)
+        assert undrawn() == []
+
+
+def _style_seams():
+    """Each place a button style reaches the library, as (name, build(style), owner text)."""
+    from cascadeui import (
+        PaginatedLayoutView,
+        PaginatedRegion,
+        RoleCategory,
+        RolesLayoutView,
+        RowButton,
+        StatefulButton,
+    )
+    from cascadeui.components.patterns.v1 import ConfirmationButtons
+    from cascadeui.components.wrappers import with_confirmation
+
+    def host():
+        return StatefulLayoutView(interaction=make_interaction())
+
+    def class_attribute(style):
+        type("Pager", (PaginatedLayoutView,), {"next_button_style": style})
+
+    def instance_override(style):
+        pager = PaginatedLayoutView(
+            interaction=make_interaction(),
+            pages=[[TextDisplay("a")], [TextDisplay("b")]],
+        )
+        pager.set_class_attribute("prev_button_style", style)
+
+    def region(style):
+        cls = type("Region", (PaginatedRegion,), {"next_button_style": style})
+        cls(items=list(range(12)), per_page=2).controls(host())
+
+    def role_hook(style):
+        class Panel(RolesLayoutView):
+            categories = [RoleCategory(name="Hues", roles={"Red": 1})]
+
+            @classmethod
+            def format_button_style(cls, role_name, role_id, category):
+                return style
+
+        Panel.build_category_card(Panel.categories[0])
+
+    return [
+        ("button_row", lambda s: button_row({"A": _noop}, style=s), "button_row: style"),
+        (
+            "RowButton.style",
+            lambda s: button_row([RowButton("A", _noop, style=s)]),
+            "button_row: style",
+        ),
+        (
+            "action_section",
+            lambda s: action_section("t", label="A", callback=_noop, style=s),
+            "action_section: style",
+        ),
+        (
+            "confirm_section",
+            lambda s: confirm_section("t", on_confirm=_noop, on_cancel=_noop, confirm_style=s),
+            "confirm_section: confirm_style",
+        ),
+        (
+            "cycle_button",
+            lambda s: cycle_button(values=["a", "b"], on_change=_noop_with_value, style=s),
+            "cycle_button: style",
+        ),
+        (
+            "choice_row",
+            lambda s: choice_row({"a": 1}, on_select=_noop_with_value, active_style=s),
+            "choice_row: active_style",
+        ),
+        ("tab_nav", lambda s: tab_nav({"A": _noop}, inactive_style=s), "tab_nav: inactive_style"),
+        (
+            "Collapsible",
+            lambda s: Collapsible(label="C", reveal=lambda: [], expanded_style=s),
+            "Collapsible: expanded_style",
+        ),
+        ("PaginatedRegion class attribute", region, "Region: next_button_style"),
+        ("view class attribute", class_attribute, "Pager: next_button_style"),
+        ("set_class_attribute", instance_override, "PaginatedLayoutView: prev_button_style"),
+        (
+            "StatefulButton",
+            lambda s: StatefulButton(label="Go", style=s, callback=_noop),
+            "StatefulButton 'Go': style",
+        ),
+        (
+            "make_exit_button",
+            lambda s: host().make_exit_button(style=s),
+            "StatefulButton 'Exit': style",
+        ),
+        (
+            "V1 ConfirmationButtons",
+            lambda s: ConfirmationButtons(on_confirm=_noop, on_cancel=_noop, cancel_style=s),
+            "StatefulButton 'No': style",
+        ),
+        (
+            "with_confirmation",
+            lambda s: with_confirmation(StatefulButton(label="x", callback=_noop), cancel_style=s),
+            "with_confirmation: cancel_style",
+        ),
+        (
+            "RoleCategory",
+            lambda s: RoleCategory(name="Hues", roles={"Red": 1}, button_style=s),
+            "RoleCategory 'Hues': button_style",
+        ),
+        ("format_button_style()", role_hook, "Panel: format_button_style()"),
+    ]
+
+
+class TestAStyleThatSendsNoClickIsRefused:
+    """A link or premium style on a button the library gives a custom_id built,
+    and the send was refused by Discord with an HTTP 400 naming no builder:
+    those buttons take a url or a sku_id instead, and send no click. Every
+    place a style enters refuses it, naming itself; the same places refuse a
+    style that is not a ButtonStyle, which built and failed at send."""
+
+    @pytest.mark.parametrize("style", [discord.ButtonStyle.link, discord.ButtonStyle.premium])
+    @pytest.mark.parametrize("seam", _style_seams(), ids=lambda seam: seam[0])
+    def test_a_link_or_premium_style_is_refused_naming_where_it_was_given(self, seam, style):
+        _name, build, owner = seam
+
+        with pytest.raises(ValueError, match=rf"^{re.escape(owner)} is {style}, which Discord"):
+            build(style)
+
+    @pytest.mark.parametrize("seam", _style_seams(), ids=lambda seam: seam[0])
+    def test_a_style_that_is_not_a_button_style_is_refused(self, seam):
+        name, build, owner = seam
+        # The view's class-attribute table words its refusal Cls.attr.
+        if name in ("view class attribute", "set_class_attribute"):
+            owner = owner.replace(": ", ".")
+
+        with pytest.raises(TypeError, match=rf"^{re.escape(owner)} must be a discord\.ButtonStyle"):
+            build("danger")
+
+    def test_a_button_that_carries_its_own_url_or_sku_is_left_alone(self):
+        from cascadeui import LinkButton, StatefulButton
+
+        assert LinkButton("Docs", "https://example.com").url == "https://example.com"
+        assert link_section("t", label="Docs", url="https://example.com").accessory.url
+        linked = StatefulButton(label="Docs", url="https://example.com")
+        assert linked.style is discord.ButtonStyle.link
+        premium = discord.ui.Button(sku_id=123)
+        assert premium.style is discord.ButtonStyle.premium
+
+
+class TestACompositeKeyTooLongForItsIds:
+    """A composite builds its ids from its caller's key. discord.py stores an
+    id unchecked, so a V1 view sent one past Discord's cap and the send was
+    refused with HTTP 400 naming no component, and a V2 view's placement check
+    refused it at send, naming the id rather than the key."""
+
+    @pytest.mark.parametrize(
+        "build, longest, fix",
+        [
+            (
+                lambda key: PaginatedRegion(items=[1, 2], key=key),
+                83,
+                "shorten key to at most 83 characters",
+            ),
+            (
+                lambda key: Collapsible(label="More", reveal=lambda: [], key=key),
+                92,
+                "shorten key to at most 92 characters",
+            ),
+            (
+                lambda key: _toggle_group(["A"], key=key),
+                98,
+                "shorten key, or the option label",
+            ),
+        ],
+        ids=["PaginatedRegion", "Collapsible", "ToggleGroup"],
+    )
+    def test_the_longest_key_that_fits_builds_and_one_more_is_refused(self, build, longest, fix):
+        build("k" * longest)
+
+        with pytest.raises(ValueError, match=rf"is 101 characters.*\n  Fix: {re.escape(fix)}"):
+            build("k" * (longest + 1))
+
+    def test_a_toggle_group_option_label_counts_toward_its_id(self):
+        with pytest.raises(ValueError, match=r"^ToggleGroup: custom_id 'toggle_o+'"):
+            _toggle_group(["O" * 95])
+
+
+def _toggle_group(options, **kwargs):
+    from cascadeui.components.patterns.v1 import ToggleGroup
+
+    async def picked(interaction, value):
+        pass
+
+    return ToggleGroup(options, on_select=picked, **kwargs)
+
+
+# // ========================================( Labels shown after a click )======================================== // #
+
+
+async def _any_callback(*args):
+    pass
+
+
+_AFTER_CLICK = [
+    (
+        lambda label: cycle_button(values=["a", label], on_change=_any_callback),
+        r"cycle_button: the label for values\[1\]",
+    ),
+    (
+        lambda label: cycle_button(values=["a", "b"], labels=["a", label], on_change=_any_callback),
+        r"cycle_button: the label for values\[1\]",
+    ),
+    (
+        lambda label: toggle_button(active=True, on_toggle=_any_callback, labels=("on", label)),
+        r"toggle_button: labels\[1\]",
+    ),
+    (
+        lambda label: toggle_section(
+            "t", active=False, callback=_any_callback, labels=(label, "off")
+        ),
+        r"toggle_section: labels\[0\]",
+    ),
+    (
+        lambda label: Collapsible(label="a", reveal=lambda: "x", expanded_label=label),
+        r"Collapsible expanded_label",
+    ),
+]
+
+
+class TestALabelShownAfterAClickIsChecked:
+    """A label a control shows only once clicked reached Discord unchecked,
+    so the click that showed it was refused and the control stopped answering."""
+
+    @pytest.mark.parametrize("make, where", _AFTER_CLICK, ids=lambda case: "")
+    def test_past_the_cap_is_refused_when_built(self, make, where):
+        with pytest.raises(ValueError, match=rf"{where} is 81 characters, over the 80"):
+            make("x" * 81)
+
+    @pytest.mark.parametrize("make, where", _AFTER_CLICK, ids=lambda case: "")
+    def test_at_the_cap_is_built(self, make, where):
+        make("x" * 80)
