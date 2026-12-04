@@ -3580,14 +3580,16 @@ class TestRenderSeamsHoldTheReloadTurn:
         await view.send()
         view.k = 1
         view.build_ui()
-        await view.refresh()
-        view.k = 2
-        view.build_ui()
-        assert await view.refresh() is RenderOutcome.DEFERRED
+        with still_clock() as now:
+            await view.refresh()
+            view.k = 2
+            view.build_ui()
+            assert await view.refresh() is RenderOutcome.DEFERRED
+            now[0] += 0.06  # the window closes; the render comes due during the load
 
-        view.slow = True
-        await asyncio.wait_for(view.load(), timeout=2)
-        await asyncio.wait_for(view.task_manager.wait_tasks(view.id), timeout=2)
+            view.slow = True
+            await asyncio.wait_for(view.load(), timeout=2)
+            await asyncio.wait_for(view.task_manager.wait_tasks(view.id), timeout=2)
 
         assert rendered_while == ["idle"]
 
@@ -8944,14 +8946,15 @@ class TestRefreshThrottling:
         view = self._make_view(self._build_simple, refresh_cooldown_ms=500)
         self._prime(view)
 
-        await view.refresh()  # first edit
-        assert view._message.edit.await_count == 1
+        with still_clock():
+            await view.refresh()  # first edit
+            assert view._message.edit.await_count == 1
 
-        # Force the digest to differ so short-circuit can't hide the skip.
-        view._last_tree_digest = 0
-        await view.refresh()  # should defer, not edit
-        assert view._message.edit.await_count == 1
-        assert view._deferred_refresh_task is not None
+            # Force the digest to differ so short-circuit can't hide the skip.
+            view._last_tree_digest = 0
+            await view.refresh()  # should defer, not edit
+            assert view._message.edit.await_count == 1
+            assert view._deferred_refresh_task is not None
 
         # Cancel the deferred task to avoid leaking into the test runner.
         # Let the event loop pick up the task so its coroutine enters
@@ -8968,14 +8971,16 @@ class TestRefreshThrottling:
         view = self._make_view(self._build_simple, refresh_cooldown_ms=500)
         self._prime(view)
 
-        await view.refresh()  # enters cooldown
-        view._last_tree_digest = 0  # force subsequent calls past short-circuit
+        with still_clock():
+            await view.refresh()  # enters cooldown
+            view._last_tree_digest = 0  # force subsequent calls past short-circuit
 
-        await view.refresh()
-        first_task = view._deferred_refresh_task
-        await view.refresh()
-        await view.refresh()
+            await view.refresh()
+            first_task = view._deferred_refresh_task
+            await view.refresh()
+            await view.refresh()
         # Same task instance across all four deferred refreshes.
+        assert first_task is not None
         assert view._deferred_refresh_task is first_task
 
         await asyncio.sleep(0)
@@ -9072,67 +9077,74 @@ class TestRefreshThrottling:
         view._message.edit = AsyncMock()
         view._last_tree_digest = None
 
-        await view.refresh()  # arms the cooldown window
-        armed_at = view._cooldown_not_before
-        assert armed_at > 0
+        with still_clock() as now:
+            await view.refresh()  # arms the cooldown window
+            armed_at = view._cooldown_not_before
+            assert armed_at > 0
 
-        # A click on a manual-refresh button: reload() takes no acting waiver,
-        # so it defers -- and the task is created with the interaction bound.
-        interaction = _make_interaction()
-        interaction.type = discord.InteractionType.component
-        interaction.message = MagicMock()
-        interaction.message.id = 555
-        interaction.response.is_done.return_value = False  # slot never acked
-        interaction.response.edit_message = AsyncMock()
+            # A click on a manual-refresh button: reload() takes no acting waiver,
+            # so it defers, and the task is created with the interaction bound.
+            interaction = _make_interaction()
+            interaction.type = discord.InteractionType.component
+            interaction.message = MagicMock()
+            interaction.message.id = 555
+            interaction.response.is_done.return_value = False  # slot never acked
+            interaction.response.edit_message = AsyncMock()
 
-        token = _CURRENT_INTERACTION.set(interaction)
-        try:
-            await view.reload()
-        finally:
-            _CURRENT_INTERACTION.reset(token)
-        assert view._reload_pending is True
+            token = _CURRENT_INTERACTION.set(interaction)
+            try:
+                await view.reload()
+            finally:
+                _CURRENT_INTERACTION.reset(token)
+            assert view._reload_pending is True
 
-        await asyncio.sleep(0.45)  # let the boundary task run
+            now[0] += 0.25  # the window closes
+            # Let the boundary task run to the end.
+            await asyncio.wait_for(view.task_manager.wait_tasks(view.id), timeout=5)
 
-        assert loads == [1]  # the coalesced reload did fetch
-        # The boundary render is background work: it stamps the window it owes.
-        assert view._cooldown_not_before > armed_at
-        # ...and it never touches the spent response slot.
-        interaction.response.edit_message.assert_not_awaited()
-        assert view._message.edit.await_count == 2
+            assert loads == [1]  # the coalesced reload did fetch
+            # The boundary render is background work: it stamps the window it owes.
+            assert view._cooldown_not_before > armed_at
+            # ...and it never touches the spent response slot.
+            interaction.response.edit_message.assert_not_awaited()
+            assert view._message.edit.await_count == 2
 
     async def test_deferred_refresh_survives_a_window_extended_mid_sleep(self):
         """A window that grows while the task sleeps must not lose the edit.
 
-        The task wakes, finds the window still active, and re-enters
-        ``refresh()``. The gate sees this very task registered as the pending
-        retry and declines to schedule a replacement; the task's ``finally``
-        then clears the last reference to it. Nothing remains to ship the
-        edit, and nothing reports the loss -- so the deferred sleep re-checks
-        the window instead of trusting the wait it was handed.
+        Two guards keep it: the deferred sleep re-checks the window instead
+        of trusting the wait it was handed, and the gate lets the running
+        task schedule its own successor. With both gone, the task re-enters
+        ``refresh()`` inside the window, the gate finds it registered as the
+        pending retry and declines, and the task's ``finally`` clears the
+        last reference to it, so nothing ships the edit.
         """
         view = self._make_view(self._build_simple, refresh_cooldown_ms=200)
         self._prime(view)
 
-        await view.refresh()  # ships, stamps a 200ms window
-        assert view._message.edit.await_count == 1
+        with still_clock() as now:
+            await view.refresh()  # ships, stamps a 200ms window
+            assert view._message.edit.await_count == 1
 
-        view._last_tree_digest = 0  # force the next edit past the digest skip
-        await view.refresh()  # inside the window -> deferred
-        assert view._message.edit.await_count == 1
-        assert view._deferred_refresh_task is not None
+            view._last_tree_digest = 0  # force the next edit past the digest skip
+            await view.refresh()  # inside the window -> deferred
+            assert view._message.edit.await_count == 1
+            assert view._deferred_refresh_task is not None
 
-        # Extend the window while the task sleeps.
-        await asyncio.sleep(0.1)
-        view._ratelimit_not_before = time.monotonic() + 0.3
+            # Extend the window while the task sleeps, and move past the
+            # ORIGINAL boundary only.
+            view._ratelimit_not_before = now[0] + 0.3
+            now[0] += 0.25
 
-        # Past the ORIGINAL boundary, the task must still be waiting.
-        await asyncio.sleep(0.2)
-        assert view._message.edit.await_count == 1
-        assert view._deferred_refresh_task is not None
+            # The task wakes from its 200ms sleep inside the extended window
+            # and must still be waiting.
+            await asyncio.sleep(0.4)
+            assert view._message.edit.await_count == 1
+            assert view._deferred_refresh_task is not None
 
-        # Past the EXTENDED boundary, the edit finally ships.
-        await until(lambda: view._message.edit.await_count == 2)
+            # Past the EXTENDED boundary, the edit finally ships.
+            now[0] += 0.1
+            await until(lambda: view._message.edit.await_count == 2)
 
     async def test_deferred_refresh_ships_edit_without_build_ui(self):
         """A view that composes its tree outside ``build_ui`` still ships a
@@ -9154,17 +9166,18 @@ class TestRefreshThrottling:
         view._message.edit = AsyncMock()
         view._last_tree_digest = None
 
-        await view.refresh()
-        assert view._message.edit.await_count == 1
+        with still_clock() as now:
+            await view.refresh()
+            assert view._message.edit.await_count == 1
 
-        # Recompose the way a tab switch does, then refresh inside the window.
-        view.clear_items()
-        view.add_item(ActionRow(StatefulButton(label="After", custom_id="b")))
-        await view.refresh()
-        assert view._message.edit.await_count == 1
+            # Recompose the way a tab switch does, then refresh inside the window.
+            view.clear_items()
+            view.add_item(ActionRow(StatefulButton(label="After", custom_id="b")))
+            await view.refresh()
+            assert view._message.edit.await_count == 1
 
-        await asyncio.sleep(0.12)
-        assert view._message.edit.await_count == 2
+            now[0] += 0.06  # the window closes
+            await until(lambda: view._message.edit.await_count == 2)
 
     async def test_reactive_429_stamps_backoff_window(self):
         """429 raised by ``message.edit`` → ``_ratelimit_not_before`` set
@@ -9238,13 +9251,14 @@ class TestRefreshThrottling:
         self._prime(view)
         # First call: 429.
         view._message.edit = AsyncMock(side_effect=_FakeRateLimit(retry_after=0.5))
-        await view.refresh()
-        first_count = view._message.edit.await_count
+        with still_clock():
+            await view.refresh()
+            first_count = view._message.edit.await_count
 
-        # Second call: still inside backoff window → no edit attempted.
-        view._last_tree_digest = 0
-        await view.refresh()
-        assert view._message.edit.await_count == first_count
+            # Second call: still inside backoff window → no edit attempted.
+            view._last_tree_digest = 0
+            await view.refresh()
+            assert view._message.edit.await_count == first_count
 
         if view._deferred_refresh_task is not None:
             await asyncio.sleep(0)
@@ -13011,7 +13025,9 @@ class TestRateLimitSchedulesARetry:
         )
 
         await view.refresh()
-        await asyncio.sleep(0.5)
+        await until(
+            lambda: view._message.edit.await_count == 3 and view._deferred_refresh_task is None
+        )
 
         assert view._message.edit.await_count == 3  # failed, failed, landed
         assert view._deferred_refresh_task is None  # settled, nothing left pending
@@ -13039,10 +13055,12 @@ class TestRateLimitSchedulesARetry:
         await view.exit(delete_message=False)
         self._final_card(view)
         view._message.edit = AsyncMock()
-        view._ratelimit_not_before = time.monotonic() + 0.15
 
-        assert await view.refresh() is RenderOutcome.DEFERRED
-        await until(lambda: view._message.edit.await_count == 1)
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.15
+            assert await view.refresh() is RenderOutcome.DEFERRED
+            now[0] += 0.2  # the window ends
+            await until(lambda: view._message.edit.await_count == 1)
 
         assert self._shipped(view._message.edit) == (["Final score"], [True])
 
@@ -13065,13 +13083,15 @@ class TestRateLimitSchedulesARetry:
     async def test_a_closed_view_renders_when_its_cooldown_ends(self):
         view = self._make_view(cooldown=150)
         view._message.edit = AsyncMock()
-        await view.refresh()  # stamps the cooldown window
-        await view.exit(delete_message=False)
-        self._final_card(view)
-        view._message.edit = AsyncMock()
+        with still_clock() as now:
+            await view.refresh()  # stamps the cooldown window
+            await view.exit(delete_message=False)
+            self._final_card(view)
+            view._message.edit = AsyncMock()
 
-        assert await view.refresh() is RenderOutcome.DEFERRED
-        await until(lambda: view._message.edit.await_count == 1)
+            assert await view.refresh() is RenderOutcome.DEFERRED
+            now[0] += 0.2  # the window ends
+            await until(lambda: view._message.edit.await_count == 1)
 
         assert self._shipped(view._message.edit) == (["Final score"], [True])
 
