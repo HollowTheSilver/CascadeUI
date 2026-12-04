@@ -356,7 +356,9 @@ class SQLiteBackend:
             try:
                 yield db
             except BaseException:
-                if db.in_transaction:
+                # A close that cut this read off has shut the connection, and
+                # asking it anything would raise over the read's own error.
+                if self._conn is db and db.in_transaction:
                     await _roll_back(db)
                 raise
             if db.in_transaction:
