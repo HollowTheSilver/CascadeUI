@@ -13,7 +13,7 @@ import pytest
 from discord.ui import ActionRow
 from helpers import RenderableLayoutView, arm, form_body_refusal, lazy_tasks
 from helpers import make_interaction as _make_interaction
-from helpers import owe_redraw, refused_by_closed_session, until
+from helpers import owe_redraw, refused_by_closed_session, still_clock, until
 
 from cascadeui.components.base import StatefulButton
 from cascadeui.state.actions import ActionCreators
@@ -7347,19 +7347,21 @@ class TestSourceAcrossNavigation:
 
         source = await self._live(_Throttled)
         source._message.edit = AsyncMock()
-        source.add_item(ActionRow(StatefulButton(label="one", custom_id="one")))
-        assert await source.refresh() is RenderOutcome.RENDERED
-        source.add_item(ActionRow(StatefulButton(label="two", custom_id="two")))
-        assert await source.refresh() is RenderOutcome.DEFERRED
+        with still_clock() as now:
+            source.add_item(ActionRow(StatefulButton(label="one", custom_id="one")))
+            assert await source.refresh() is RenderOutcome.RENDERED
+            source.add_item(ActionRow(StatefulButton(label="two", custom_id="two")))
+            assert await source.refresh() is RenderOutcome.DEFERRED
+            now[0] += 0.06  # the window closes
 
-        gate = asyncio.Event()
-        nav, landed = self._failing_nav(source, _Sub, gate)
-        push = asyncio.create_task(source.push(_Sub, interaction=nav))
-        await asyncio.sleep(0.1)  # the deferred render comes due while away
-        assert landed == []
-        gate.set()
-        await push
-        await source.task_manager.wait_tasks(source.id)
+            gate = asyncio.Event()
+            nav, landed = self._failing_nav(source, _Sub, gate)
+            push = asyncio.create_task(source.push(_Sub, interaction=nav))
+            await asyncio.sleep(0.1)  # the deferred render comes due while away
+            assert landed == []
+            gate.set()
+            await push
+            await source.task_manager.wait_tasks(source.id)
 
         assert landed == [source]
 
