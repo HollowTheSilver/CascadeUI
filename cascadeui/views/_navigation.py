@@ -10,7 +10,6 @@ import discord
 
 from ..components.base import StatefulButton
 from ..state.actions import ActionCreators
-from ..state.store import _CURRENT_INTERACTION
 from ..utils.hooks import await_maybe
 from ..utils.identity import _holds
 from ..utils.responses import (
@@ -406,6 +405,7 @@ class _NavigationMixin:
             # A task this view owns that replaced it carries on as the
             # destination's, so the view it built can still be sent from it.
             self.task_manager._transfer(asyncio.current_task(), self.id, new_view.id)
+            self._carry_keyed_task(new_view)
         return new_view
 
     async def push(self, view_or_class, interaction=None, *, rebuild=None, **kwargs):
@@ -1340,6 +1340,7 @@ class _NavigationMixin:
         self._end_navigation()
         self.state_store._unsubscribe(self.id)
         self.task_manager._transfer(asyncio.current_task(), self.id, new_view.id)
+        self._carry_keyed_task(new_view)
         self.task_manager._cancel_for_teardown(self.id)
         self.stop()
         # Stopping removed this view's custom_ids from the message's routing,
@@ -1503,7 +1504,6 @@ class _NavigationMixin:
         again once the view is live. A teardown that leaves the message as it
         is, or deletes it, runs neither.
         """
-        _CURRENT_INTERACTION.set(None)
         armed = self._refresh_armed
         rendered = False
         if render and not armed:
@@ -1553,8 +1553,8 @@ class _NavigationMixin:
         try:
             # Numbered as the navigation began, so refresh() leaves out content
             # a newer render set, including one that landed while the hook ran.
-            # The cooldown is waived because its deferred re-render would ship
-            # without this content.
+            # The cooldown is waived: the message shows the discarded view
+            # until this lands.
             await self._render_late(
                 self._redraw_from_state() if from_state else self.refresh(**kwargs),
                 self._reclaim_began,

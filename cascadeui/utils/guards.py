@@ -163,6 +163,161 @@ def coerce_colour(value: Any, *, owner: str, param: str) -> Optional[discord.Col
     )
 
 
+def _checked_permissions(owner: str, value: Any) -> None:
+    """Refuse a ``required_permissions`` that is not ``None`` or a non-empty ``discord.Permissions``.
+
+    A name such as ``"manage_guild"`` would fail only at the first click, comparing
+    ``Permissions`` with a str, and an empty ``Permissions()`` is held by
+    everyone, so it would read as a rule while admitting every click.
+    """
+    if value is None:
+        return
+    if not isinstance(value, discord.Permissions):
+        raise TypeError(
+            f"{owner} must be a discord.Permissions or None, got {type(value).__name__} {value!r}\n"
+            f"  Fix: required_permissions = discord.Permissions(manage_guild=True)"
+        )
+    if not value.value:
+        raise ValueError(
+            f"{owner} names no permission, so every click would pass it\n"
+            f"  Fix: name one, discord.Permissions(manage_guild=True), or use None for no rule."
+        )
+
+
+def _holds_permissions(interaction: Any, required: Any) -> bool:
+    """Whether the person behind ``interaction`` holds every permission in ``required``.
+
+    Reads ``interaction.permissions``, what Discord resolved for them in that
+    channel, as discord.py's ``has_permissions`` does: empty in a direct
+    message, and right where a user installed the bot and the server's roles
+    are not cached (``Member.guild_permissions`` misses them there).
+    """
+    held = getattr(interaction, "permissions", None)
+    return isinstance(held, discord.Permissions) and required <= held
+
+
+def _missing_permissions(interaction: Any, required: Any) -> Any:
+    """The permissions in ``required`` the person behind ``interaction`` does not hold."""
+    held = getattr(interaction, "permissions", None)
+    held_value = held.value if isinstance(held, discord.Permissions) else 0
+    return discord.Permissions(required.value & ~held_value)
+
+
+# Each permission as Discord's role settings name it, the name a member looks for
+# there: discord.py's attribute names differ for many ("moderate_members" is
+# "Timeout Members"). Read from the settings screen, 2026-12-06.
+_PERMISSION_LABELS = {
+    # General Server Permissions
+    "read_messages": "View Channels",
+    "manage_channels": "Manage Channels",
+    "manage_roles": "Manage Roles",
+    "create_expressions": "Create Expressions",
+    "manage_expressions": "Manage Expressions",
+    "view_audit_log": "View Audit Log",
+    "view_guild_insights": "View Server Insights",
+    "manage_webhooks": "Manage Webhooks",
+    "manage_guild": "Manage Server",
+    # Membership Permissions
+    "create_instant_invite": "Create Invite",
+    "change_nickname": "Change Nickname",
+    "manage_nicknames": "Manage Nicknames",
+    "kick_members": "Kick, Approve, and Reject Members",
+    "ban_members": "Ban Members",
+    "moderate_members": "Timeout Members",
+    # Text Channel Permissions
+    "send_messages": "Send Messages and Create Posts",
+    "send_messages_in_threads": "Send Messages in Threads and Posts",
+    "create_public_threads": "Create Public Threads",
+    "create_private_threads": "Create Private Threads",
+    "embed_links": "Embed Links",
+    "attach_files": "Attach Files",
+    "add_reactions": "Add Reactions",
+    "external_emojis": "Use External Emoji",
+    "external_stickers": "Use External Stickers",
+    "mention_everyone": "Mention @everyone, @here, and All Roles",
+    "manage_messages": "Manage Messages",
+    "pin_messages": "Pin Messages",
+    "bypass_slowmode": "Bypass Slowmode",
+    "manage_threads": "Manage Threads and Posts",
+    "read_message_history": "Read Message History",
+    "send_tts_messages": "Send Text-to-Speech Messages",
+    "send_voice_messages": "Send Voice Messages",
+    "send_polls": "Create Polls",
+    # Voice Channel Permissions
+    "connect": "Connect",
+    "speak": "Speak",
+    "stream": "Video",
+    "use_soundboard": "Use Soundboard",
+    "use_external_sounds": "Use External Sounds",
+    "use_voice_activation": "Use Voice Activity",
+    "priority_speaker": "Priority Speaker",
+    "mute_members": "Mute Members",
+    "deafen_members": "Deafen Members",
+    "move_members": "Move Members",
+    "set_voice_channel_status": "Set Voice Channel Status",
+    # Apps Permissions
+    "use_application_commands": "Use Application Commands",
+    "use_embedded_activities": "Use Activities",
+    "use_external_apps": "Use External Apps",
+    # Stage Channel Permissions
+    "request_to_speak": "Request to Speak",
+    # Events Permissions
+    "create_events": "Create Events",
+    "manage_events": "Manage Events",
+    # Advanced Permissions
+    "administrator": "Administrator",
+}
+
+
+def _permission_phrase(missing: Any) -> str:
+    """Name ``missing`` for a person, as Discord's role settings name each permission.
+
+    ``"the **Timeout Members** permission"``, ``"the **Ban Members** and
+    **Manage Server** permissions"``: each name in bold, so one with commas of
+    its own ("Kick, Approve, and Reject Members") reads as one name. A
+    permission the settings do not list is named from discord.py's attribute,
+    ``guild`` read as ``server``, and a bit discord.py has no attribute for
+    (a permission Discord added before discord.py named it) by its position.
+    """
+    names = [
+        _PERMISSION_LABELS.get(name) or name.replace("_", " ").replace("guild", "server").title()
+        for name, held in missing
+        if held
+    ]
+    unnamed = missing.value & ~discord.Permissions.all().value
+    names += [
+        f"Unnamed Permission (bit {bit})"
+        for bit in range(unnamed.bit_length())
+        if unnamed >> bit & 1
+    ]
+    names = [f"**{name}**" for name in names]
+    if len(names) == 1:
+        return f"the {names[0]} permission"
+    return f"the {', '.join(names[:-1])} and {names[-1]} permissions"
+
+
+def _check_format_template(where: str, value: Any, sample: dict) -> None:
+    """Refuse a ``str.format`` template that would fail when rendered with ``sample``'s names.
+
+    Checked where the template is declared rather than inside a click, where
+    a typo'd placeholder raises a bare ``KeyError`` naming neither the
+    attribute nor the fix. ``str.format`` reports four exception types for
+    the four ways a template can be wrong, so the catch is broad on purpose.
+    """
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise TypeError(f"{where} must be a str or None, got {type(value).__name__}")
+    try:
+        value.format(**sample)
+    except Exception as exc:
+        allowed = ", ".join("{" + key + "}" for key in sample)
+        raise ValueError(
+            f"{where} is not a valid format template ({type(exc).__name__}: {exc}). "
+            f"Valid placeholders: {allowed}."
+        ) from exc
+
+
 def _checked_timeout(owner: Any, value: Any, *, subject: Optional[str] = None) -> Any:
     """Return ``value`` as a timeout for ``owner``, or raise naming it.
 
@@ -312,8 +467,20 @@ def _require_custom_id(custom_id: Any, owner: str) -> None:
         )
 
 
-# Stands for an argument left out where None is a value a caller can pass.
-_UNSET: Any = object()
+class _Unset:
+    """Stands for an argument left out where None is a value a caller can pass.
+
+    Prints as ``...`` (discord.py's ``MISSING`` does too), so ``help()`` and a
+    signature show ``selected: Any = ...`` as the API reference writes it.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "..."
+
+
+_UNSET: Any = _Unset()
 
 
 # Discord's limits that more than one module checks, each written once.
@@ -605,8 +772,9 @@ def _as_frame_items(value: Any, owner: str, hook: str) -> list:
     of them. A builder's text alone is a ``card()`` before it reaches here
     (``components.patterns.v2._builder_items``). A mapping is refused rather than iterated, since iterating it
     yields its keys. Bare strings wrap in ``TextDisplay``, matching
-    ``card()``'s forgiveness. Anything else raises ``TypeError`` naming the
-    hook.
+    ``card()``'s forgiveness, and blank text (:func:`_is_blank`), which
+    Discord refuses to show, is nothing, as ``None`` is. Anything else raises
+    ``TypeError`` naming the hook.
     """
     if value is None:
         return []
@@ -616,7 +784,11 @@ def _as_frame_items(value: Any, owner: str, hook: str) -> list:
         items = list(value)
     else:
         items = [value]
-    resolved = [discord.ui.TextDisplay(item) if isinstance(item, str) else item for item in items]
+    resolved = [
+        discord.ui.TextDisplay(item) if isinstance(item, str) else item
+        for item in items
+        if not _is_blank(item)
+    ]
     for item in resolved:
         if not isinstance(item, discord.ui.Item):
             raise TypeError(

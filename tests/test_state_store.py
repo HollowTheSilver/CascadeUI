@@ -2051,6 +2051,132 @@ class TestCascadeReducerCollision:
         store._unregister_reducer("VIEW_UPDATED")
 
 
+class TestAReducerRegisteredAgain:
+    """A cog reload defines the same function again: quiet. Two different reducers for one type warn,
+    including two a factory makes, which share a module and qualified name."""
+
+    _SOURCE = (
+        "from cascadeui.utils import cascade_reducer\n"
+        "@cascade_reducer({action!r})\n"
+        "def handler(action, state):\n    return state\n"
+    )
+
+    @staticmethod
+    def _in_module(module_name, source):
+        """Run ``source`` as the body of a module named ``module_name``, as a cog file is run."""
+        import types
+
+        module = types.ModuleType(module_name)
+        exec(source, module.__dict__)
+        return module
+
+    @staticmethod
+    def _made():
+        # One code object for every function, under one module and qualified
+        # name: a factory's reducers, which are different functions.
+        async def handler(action, state):
+            return state
+
+        return handler
+
+    @staticmethod
+    def _overwrites(caplog, action):
+        message = f"Overwriting existing reducer for action type: {action}"
+        return [r for r in caplog.records if message in r.getMessage()]
+
+    def test_the_same_function_defined_again_replaces_itself_quietly(self, caplog):
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                for _ in range(2):
+                    self._in_module(
+                        "cog_reloaded", self._SOURCE.format(action="RELOADED_REDUCER_TEST")
+                    )
+            assert [r for r in caplog.records if r.name.startswith("cascadeui")] == []
+        finally:
+            get_store()._unregister_reducer("RELOADED_REDUCER_TEST")
+
+    @pytest.mark.parametrize("shape", ["function", "partial"])
+    def test_one_function_registered_twice_replaces_itself_quietly(self, caplog, shape):
+        import functools
+
+        from cascadeui.utils import cascade_reducer
+
+        def reduce(tag, action, state):
+            return state
+
+        handler = self._made() if shape == "function" else functools.partial(reduce, "a")
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                cascade_reducer("TWICE_REDUCER_TEST")(handler)
+                cascade_reducer("TWICE_REDUCER_TEST")(handler)
+            assert self._overwrites(caplog, "TWICE_REDUCER_TEST") == []
+        finally:
+            get_store()._unregister_reducer("TWICE_REDUCER_TEST")
+
+    def test_a_different_reducer_for_the_type_warns(self, caplog):
+        from cascadeui.utils import cascade_reducer
+
+        async def other(action, state):
+            return state
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                cascade_reducer("CLASHING_REDUCER_TEST")(self._made())
+                cascade_reducer("CLASHING_REDUCER_TEST")(other)
+            assert self._overwrites(caplog, "CLASHING_REDUCER_TEST")
+        finally:
+            get_store()._unregister_reducer("CLASHING_REDUCER_TEST")
+
+    @staticmethod
+    def _made_for(slot):
+        # One code object, capturing ``slot``: a factory's reducers.
+        async def handler(action, state):
+            state.setdefault("application", {})[slot] = True
+            return state
+
+        return handler
+
+    def test_two_reducers_a_factory_made_warn(self, caplog):
+        from cascadeui.utils import cascade_reducer
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                cascade_reducer("FACTORY_REDUCER_TEST")(self._made_for("a"))
+                cascade_reducer("FACTORY_REDUCER_TEST")(self._made_for("b"))
+            assert self._overwrites(caplog, "FACTORY_REDUCER_TEST")
+        finally:
+            get_store()._unregister_reducer("FACTORY_REDUCER_TEST")
+
+    def test_a_factory_called_again_with_the_same_arguments_is_quiet(self, caplog):
+        """A cog reloaded calls a factory in a module it did not reload again,
+        capturing the same values: the same reducer, defined again."""
+        from cascadeui.utils import cascade_reducer
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                cascade_reducer("REFACTORED_REDUCER_TEST")(self._made_for("a"))
+                cascade_reducer("REFACTORED_REDUCER_TEST")(self._made_for("a"))
+            assert self._overwrites(caplog, "REFACTORED_REDUCER_TEST") == []
+        finally:
+            get_store()._unregister_reducer("REFACTORED_REDUCER_TEST")
+
+    def test_two_partials_warn(self, caplog):
+        import functools
+
+        from cascadeui.utils import cascade_reducer
+
+        def reduce(tag, action, state):
+            return state
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                cascade_reducer("PARTIAL_REDUCER_TEST")(functools.partial(reduce, "a"))
+                cascade_reducer("PARTIAL_REDUCER_TEST")(functools.partial(reduce, "b"))
+            assert self._overwrites(caplog, "PARTIAL_REDUCER_TEST")
+        finally:
+            get_store()._unregister_reducer("PARTIAL_REDUCER_TEST")
+
+
 class TestCascadeReducerAcceptsSyncFunctions:
     """A reducer written with a plain ``def`` runs.
 

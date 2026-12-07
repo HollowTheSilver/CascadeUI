@@ -14,6 +14,8 @@ from ..utils.guards import (
     _called_too_soon,
     _check_button_label,
     _check_emoji,
+    _check_format_template,
+    _checked_permissions,
     _class_declarations,
     _require_int,
     _require_nonempty_str,
@@ -81,7 +83,9 @@ class _AttributesMixin:
     _EMOJI_ATTRS: ClassVar[tuple] = ("refresh_button_emoji",)
     # ``str.format`` templates, mapped to test kwargs of the render-time
     # types: a spec can suit one type and not another (``{n:.2f}``).
-    _FORMAT_ATTRS: ClassVar[dict] = {}
+    _FORMAT_ATTRS: ClassVar[dict] = {
+        "missing_permissions_message": {"permissions": "the **Manage Messages** permission"},
+    }
     # Snowflake-domain instance data, coerced by its own setters and by
     # register_participant, never settable through set_class_attribute (each
     # lives as instance state, not class-level policy).
@@ -229,6 +233,9 @@ class _AttributesMixin:
                 )
             _check_button_styles(cls.__name__, **{name: value})
             return
+        if name == "required_permissions":
+            _checked_permissions(f"{cls.__name__}.required_permissions", value)
+            return
         if name == "subscribed_actions":
             if value is None:
                 return
@@ -340,6 +347,8 @@ class _AttributesMixin:
                 )
         if "subscribed_actions" in own:
             cls._validate_attribute_value("subscribed_actions", own["subscribed_actions"])
+        if "required_permissions" in own:
+            cls._validate_attribute_value("required_permissions", own["required_permissions"])
         if "theme" in own:
             cls._validate_attribute_value("theme", own["theme"])
         if "allowed_mentions" in own:
@@ -405,28 +414,10 @@ class _AttributesMixin:
         """Reject a format template that cannot render at its call site.
 
         The template is rendered once against the keyword arguments the
-        render site supplies, so a typo'd or unbalanced placeholder fails
-        where the class is defined instead of inside a click callback,
-        where it surfaces as a bare ``KeyError`` naming neither the
-        attribute nor the fix. ``str.format`` reports four different
-        exception types for the four ways a template can be wrong, so the
-        catch is broad on purpose.
+        render site supplies, of the types it supplies them in.
         """
-        if value is None:
-            return
-        if not isinstance(value, str):
-            raise TypeError(
-                f"{cls.__name__}.{name} must be a str or None, got {type(value).__name__}"
-            )
-        test_kwargs = cls._effective_table("_FORMAT_ATTRS")[name] or {}
-        try:
-            value.format(**test_kwargs)
-        except Exception as exc:
-            allowed = ", ".join("{" + key + "}" for key in test_kwargs)
-            raise ValueError(
-                f"{cls.__name__}.{name} is not a valid format template "
-                f"({type(exc).__name__}: {exc}). Valid placeholders: {allowed}."
-            ) from exc
+        sample = cls._effective_table("_FORMAT_ATTRS")[name] or {}
+        _check_format_template(f"{cls.__name__}.{name}", value, sample)
 
     @classmethod
     def _validate_emoji(cls, name: str, value) -> None:

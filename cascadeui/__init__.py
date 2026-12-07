@@ -81,6 +81,7 @@ from .devtools import DevToolsCog, InspectorView
 
 # Then import other components that might need the store
 from .exceptions import (
+    CascadeUIDeprecationWarning,
     InstanceLimitError,
     PersistenceConfigError,
     PersistenceError,
@@ -188,7 +189,7 @@ if "PostgresBackend" in _persistence_all:
 # // ========================================( Script )======================================== // #
 
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 # Export public API
 __all__ = [
@@ -201,8 +202,9 @@ __all__ = [
     "PersistenceInitError",
     "PersistenceSchemaError",
     "PersistenceRehydrateError",
-    # Class definition warnings
+    # Class definition and deprecation warnings
     "PrivateNameWarning",
+    "CascadeUIDeprecationWarning",
     # V1 Views (continued)
     "FormView",
     "MenuView",

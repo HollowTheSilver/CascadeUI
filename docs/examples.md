@@ -172,6 +172,9 @@ Both halves of persistence. `/v2desk` posts a help desk on [`PersistentLayoutVie
 Its topic buttons are dynamic buttons, one class answering every topic, and [`on_restore()`](api/views.md#on_restore) redraws the panel once the
 bot is ready. Posting it again freezes the old panel, and `/v2desk_move` deletes the old one once the new one is up.
 
+A staff button pauses and reopens the desk for members with Manage Messages
+([`required_permissions`](guide/views/access.md#requiring-permissions)), and the pause is saved to disk.
+
 `/v2visits` keeps a count in a [`persistent_slots`](api/views.md#shared-class-attributes) slot, saved to disk. Pairs with
 [Panels That Survive Restarts](guide/persistence/panels.md),
 [Dynamic Persistent Buttons](guide/persistence/dynamic-buttons.md), and

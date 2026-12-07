@@ -36,6 +36,16 @@ def _rendering_part() -> Optional[tuple]:
     return rendering[1] if rendering else None
 
 
+def _leave_render_context() -> None:
+    """Clear the rendering view and theme in a task that copied another render's context.
+
+    Only for a coroutine that runs as a task of its own: awaited inline, it
+    would clear the caller's render as well.
+    """
+    _current_view.set(None)
+    _current_theme.set(None)
+
+
 def get_current_theme() -> Optional["Theme"]:
     """Return the theme active in the current execution context.
 

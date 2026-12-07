@@ -194,10 +194,10 @@ async def _close_to_the_end(manager: "PersistenceManager") -> None:
         try:
             await manager.close()
         except Exception as exc:
-            logger.error(f"Persistence did not close with the bot: {exc}", exc_info=True)
+            logger.error(f"Persistence did not close: {exc}", exc_info=True)
         raise
     except Exception as exc:
-        logger.error(f"Persistence did not close with the bot: {exc}", exc_info=True)
+        logger.error(f"Persistence did not close: {exc}", exc_info=True)
 
 
 # // ========================================( Per-namespace state )======================================== // #
@@ -486,6 +486,16 @@ class PersistenceMiddleware:
         self._bot_closes: set = set()
         # The tasks closing persistence after a bot's close, held until done.
         self._bot_close_tasks: set[asyncio.Task] = set()
+        # The event loop persistence is open on, and the generator that closes it
+        # when that loop ends (see _close_with_loop). Held: one nothing references
+        # is collected while the loop still runs, which closes persistence early.
+        self._loop_watch: Optional[tuple] = None
+        # When the loop's end closed persistence while it was open, the manager's
+        # count of close() calls then: the first change on a later loop reopens it
+        # there (_held_while_closed) unless a close was asked since (the bot's, or
+        # the caller's). None otherwise, or after a reopen that failed.
+        self._loop_end_closes: Optional[int] = None
+        self._loop_reopen: Optional[asyncio.Task] = None
 
     def _use_manager(self, manager: "PersistenceManager") -> None:
         """Run on a pre-built ``manager=``, from the constructor or from :meth:`_adopt`."""
@@ -592,6 +602,9 @@ class PersistenceMiddleware:
             # keeps the process from exiting. A retry builds a new manager.
             await manager._close_backends()
             raise
+        # Open from here: a program that ends without closing its bot (a cancelled
+        # bot.start(), no bot at all) closes it when its loop ends.
+        await self._close_with_loop()
 
         bot = cfg.get("bot")
         # Restored views skip send() so they never trigger the lazy
@@ -696,6 +709,8 @@ class PersistenceMiddleware:
             await self._end_after_sigterm(bot)
             return
         reopened = await self._open_again()
+        # A restart may run on a loop of its own (a second asyncio.run).
+        await self._close_with_loop()
         store.persistence_manager = self._manager
         self._manager._start_sweepers()
         self._close_on_sigterm()
@@ -713,6 +728,7 @@ class PersistenceMiddleware:
         if reopened or self._closed:
             reopened = True
             self._closed = False
+            self._loop_end_closes = None
             self._warned_while_closed = False
             for ns in (self._ns_registry, self._ns_application):
                 # Nothing holds it while closed, and a bot run twice
@@ -892,11 +908,11 @@ class PersistenceMiddleware:
             queued = self._route_registry(action, state_before, state_after)
             if queued and self._closed:
                 key = action["payload"].get("persistence_key")
-                self._warn_held(f"the {action_type} for {key!r}")
+                self._held_while_closed(f"the {action_type} for {key!r}")
         else:
             queued = self._route_application(state_before, state_after)
             if queued and self._closed:
-                self._warn_held(f"a change to {', '.join(repr(n) for n in sorted(queued))}")
+                self._held_while_closed(f"a change to {', '.join(repr(n) for n in sorted(queued))}")
 
     def _route_outside_dispatch(self, prior: Any, committed: StateData) -> None:
         """Queue the writes a change the store made outside a dispatch calls for.
@@ -963,6 +979,79 @@ class PersistenceMiddleware:
             if app_before.get(slot_name) is not app_after.get(slot_name)
         }
 
+    def _held_while_closed(self, what: str) -> None:
+        """Hold a change that reached a closed persistence, reopening it on a later loop.
+
+        A program that runs a second event loop (a second ``asyncio.run()``)
+        can keep using persistence it set up on the first. So when the loop
+        persistence was open on ended and closed it, the first change on
+        another loop reopens it there, and its rows write once it has. A close
+        of the bot or by the caller stays closed until ``setup_middleware()``
+        reopens it.
+        """
+        if self._loop_reopen is not None and not self._loop_reopen.done():
+            return
+        watch = self._loop_watch
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if (
+            self._manager._closes_asked == self._loop_end_closes
+            and loop is not None
+            and watch is not None
+            and watch[0] is not loop
+            and self._sigterm_close is None
+        ):
+            self._loop_reopen = self._spawn(self._reopen_on_this_loop())
+            self._manager._reopening = self._loop_reopen
+            return
+        self._warn_held(what)
+
+    async def _reopen_on_this_loop(self) -> None:
+        """Open persistence on the running loop and close it again when this loop ends.
+
+        The loop-end close is armed first. A change made while the loop is
+        already ending (a task's ``finally`` during ``asyncio.run``'s cancel
+        sweep) starts this after the sweep took its list of tasks, so nothing
+        waits for it; the loop's generators close after the sweep, and that
+        close waits for this to finish opening, writes the change, and closes
+        the backends, so no worker thread is left to keep the process alive.
+
+        A short run ends its loop while this is in flight, and ``asyncio.run``
+        cancels it then. The reopen finishes anyway, once, as a close does
+        (``_close_to_the_end``). A close asked meanwhile (the bot's, or the
+        caller's) waits for it, then writes the change and closes.
+        """
+        cancelled: Optional[BaseException] = None
+        for _ in range(2):
+            try:
+                await self._close_with_loop()
+                await self._open_again()
+                break
+            except asyncio.CancelledError as e:
+                if cancelled is not None:
+                    raise
+                cancelled = e
+                task = asyncio.current_task()
+                if task is not None and hasattr(task, "uncancel"):
+                    task.uncancel()
+            except Exception as e:
+                # Not tried again on every change: held until setup_middleware() reopens it.
+                self._loop_end_closes = None
+                logger.warning(
+                    f"Persistence could not reopen on this event loop: {type(e).__name__}: "
+                    f"{e}. Changes are held in memory until setup_middleware() reopens it, "
+                    f"and are lost if the process exits first."
+                )
+                return
+        if cancelled is not None:
+            # The loop is ending: no sweeper starts, and its end writes what is held.
+            raise cancelled
+        self._manager._start_sweepers()
+        self._close_on_sigterm()
+        logger.debug("Persistence reopened on a new event loop")
+
     def _warn_held(self, what: str) -> None:
         """Say once per closure that a change reached a closed persistence."""
         if self._warned_while_closed:
@@ -970,8 +1059,9 @@ class PersistenceMiddleware:
         self._warned_while_closed = True
         logger.warning(
             f"Persistence is closed, so {what} is held in memory until setup_middleware() "
-            "reopens it, and is lost if the process exits first. Persistence closes when "
-            "the bot closes or when persistence_manager.close() runs."
+            "reopens it, and is lost if the process exits first. It was closed with the "
+            "bot or by persistence_manager.close(). (When an event loop's end closes it, "
+            "the next loop reopens it by itself.)"
         )
 
     def _first_key_note(self, note: str) -> bool:
@@ -1412,7 +1502,8 @@ class PersistenceMiddleware:
         Called by :meth:`~cascadeui.persistence.manager.PersistenceManager.flush_all`
         and, through :meth:`_flush_for_close`, by
         :meth:`~cascadeui.persistence.manager.PersistenceManager.close`, which
-        runs when the bot closes or when the caller closes persistence. Each
+        runs when the bot closes, when the event loop persistence opened on
+        ends, or when the caller closes persistence. Each
         namespace flushes under its write lock so no partial writes slip past
         the close.
 
@@ -1450,6 +1541,46 @@ class PersistenceMiddleware:
         """Stop scheduling writes, hold new changes for a reopen, and write what is batched."""
         self._closed = True
         await self._flush_all(closing=True)
+
+    async def _close_with_loop(self) -> None:
+        """Close persistence when the event loop it is open on ends.
+
+        A program that ends without closing its bot (``await bot.start()``
+        stopped by Ctrl+C, a bot never started, no bot at all) would otherwise
+        lose the application writes still batched, silently, and a SQLite
+        backend's worker thread would keep the process from exiting. ``asyncio.run()`` closes
+        every async generator still open after cancelling its tasks and before
+        closing the loop, so the one started here gets a last turn on a live
+        loop. A loop closed without ``shutdown_asyncgens()`` gives it none.
+
+        Armed once per loop: a restart on a loop of its own (a second
+        ``asyncio.run``) arms again when ``setup_middleware()`` reopens persistence.
+        """
+        loop = asyncio.get_running_loop()
+        if self._loop_watch is not None and self._loop_watch[0] is loop:
+            return
+        watch = self._until_loop_ends()
+        await watch.__anext__()
+        self._loop_watch = (loop, watch)
+
+    async def _until_loop_ends(self):
+        """Suspend until the loop closes its async generators, then close persistence."""
+        try:
+            yield
+        finally:
+            reopening = self._loop_reopen
+            if (
+                reopening is not None
+                and not reopening.done()
+                and reopening is not asyncio.current_task()
+            ):
+                # A reopen started as the loop ended: let it open, then close what it opened.
+                await asyncio.wait([reopening])
+            manager = self._manager
+            # Already closed with the bot, by SIGTERM, or by the caller: nothing to do.
+            if manager is not None and not manager._closed:
+                await _close_to_the_end(manager)
+                self._loop_end_closes = manager._closes_asked
 
     def _close_with_bot(self) -> None:
         """Close persistence when the bot closes.

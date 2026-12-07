@@ -129,6 +129,50 @@ def coerce_snowflake_id_set(values: Optional[Iterable]) -> Set[int]:
     return result
 
 
+def _coerce_user_id(value, where: str) -> Optional[int]:
+    """:func:`coerce_snowflake_id` for a user, refusing a role, server, channel, interaction, or message.
+
+    Those carry an ``int`` ``.id`` too, so they would coerce silently, and a
+    user id compared with any of them never matches: a role in
+    ``allowed_users`` would let nobody click, a member holding it included.
+    """
+    import discord
+
+    if isinstance(value, discord.Role):
+        raise TypeError(
+            f"{where} names users, got the role {value.name!r} (id {value.id}).\n"
+            f"  Fix: pass the members' ids, or check the role in interaction_check(): "
+            f"isinstance(interaction.user, discord.Member) and "
+            f"interaction.user.get_role({value.id}) is not None."
+        )
+    for kind, article, person in (
+        (discord.Interaction, "an", "user"),
+        (discord.Message, "a", "author"),
+    ):
+        if isinstance(value, kind):
+            # Its own id is not the person's: the user it carries is.
+            raise TypeError(
+                f"{where} names users, got {article} {kind.__name__} (id {value.id}).\n"
+                f"  Fix: pass its {person}: {kind.__name__.lower()}.{person}."
+            )
+    places = (discord.Guild, discord.abc.GuildChannel, discord.abc.PrivateChannel, discord.Thread)
+    if isinstance(value, places):
+        raise TypeError(
+            f"{where} names users, got a {type(value).__name__} (id {value.id}).\n"
+            f"  Fix: pass a member, a user, or a user id."
+        )
+    return coerce_snowflake_id(value)
+
+
+def _coerce_user_ids(values: Optional[Iterable], where: str) -> FrozenSet[int]:
+    """:func:`coerce_snowflake_id_set` for users, refusing as :func:`_coerce_user_id` does."""
+    items = list(values) if values else []
+    for item in items:
+        if item is not None:
+            _coerce_user_id(item, where)
+    return frozenset(coerce_snowflake_id_set(items))
+
+
 def coerce_snowflake_match(
     match_dict: Dict[str, Any],
     snowflake_keys: FrozenSet[str],

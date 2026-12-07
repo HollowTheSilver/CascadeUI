@@ -92,6 +92,14 @@ path a NAT or load balancer dropped without a reset still reads as open, so the
 check runs a query and treats no answer as a drop."""
 
 
+_DDL_LOCK_KEY: int = 0x43415343_41444555
+"""The advisory lock a start holds while it creates the library's objects. One key
+for every deployment in a database; a start takes it only when an object is
+missing, so starts with nothing to create never wait for it."""
+
+_DDL_WAIT_WARN_SECONDS: float = 30.0
+"""How long creating the library's objects waits before a WARNING names the wait."""
+
 _RELATION_IN_CREATION_SCHEMA: str = "SELECT to_regclass(quote_ident(current_schema()) || '.' || $1)"
 """Finds a table or index named ``$1``, spelled as the DDL spells it, in the
 schema an unqualified ``CREATE`` uses. ``NULL`` when there is none."""
@@ -373,9 +381,11 @@ class PostgresBackend:
         self._pool = await asyncpg.create_pool(self._dsn, **self._pool_kwargs)
         try:
             async with self._pool.acquire() as conn:
-                for name, stmt in DDL_OBJECTS_PG:
-                    await self._create_if_missing(conn, name, stmt)
+                # First, so a server that cannot run a transaction is refused by name
+                # before the transaction below meets it.
                 await self._check_transactions(conn)
+                if await self._objects_missing(conn):
+                    await self._create_objects(conn)
 
             # Listener connection is separate from the pool. add_listener
             # auto-issues LISTEN and commits.
@@ -421,6 +431,55 @@ class PostgresBackend:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    async def _objects_missing(self, conn: asyncpg.Connection) -> bool:
+        """Whether any of the library's tables or indexes is missing from the schema.
+
+        Read before the lock, so a start with nothing to create waits for no
+        other start: ``to_regclass`` sees only committed objects, and only
+        starts that create can race.
+        """
+        for name, _ in DDL_OBJECTS_PG:
+            name = apply_table_prefix(name, self.table_prefix)
+            if await conn.fetchval(_RELATION_IN_CREATION_SCHEMA, name) is None:
+                return True
+        return False
+
+    async def _create_objects(self, conn: asyncpg.Connection) -> None:
+        """Create the missing objects, one start at a time, saying so when that waits.
+
+        Without the advisory lock, two processes starting on an empty database
+        would both find a table missing, and PostgreSQL would fail the second
+        CREATE with a unique violation. The
+        lock is held to the commit, so a start behind it finds every object
+        made. Waiting for it (another start creating) or for a table lock a
+        CREATE INDEX needs (an open transaction, a migration) has no bound, so
+        a WARNING names it at ``_DDL_WAIT_WARN_SECONDS``.
+        """
+        warning = asyncio.get_running_loop().call_later(
+            _DDL_WAIT_WARN_SECONDS, self._warn_creation_waits
+        )
+        try:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1)", _DDL_LOCK_KEY)
+                for name, stmt in DDL_OBJECTS_PG:
+                    await self._create_if_missing(conn, name, stmt)
+        finally:
+            if _destroyed():
+                raise
+            warning.cancel()
+
+    def _warn_creation_waits(self) -> None:
+        hi, lo = divmod(_DDL_LOCK_KEY, 1 << 32)
+        logger.warning(
+            f"PostgresBackend has waited {_DDL_WAIT_WARN_SECONDS:g}s to create its tables; "
+            f"the bot does not start until it can. Another start may be creating them, "
+            f"holding the advisory lock, or a transaction holds a lock on one of them."
+            f"\n  Fix: find the session with SELECT pid, state, query FROM pg_stat_activity "
+            f"WHERE pid IN (SELECT pid FROM pg_locks WHERE granted AND (locktype = 'advisory' "
+            f"AND classid = {hi} AND objid = {lo} OR relation::regclass::text LIKE "
+            f"'%cascadeui_%')), and let it finish or end it."
+        )
 
     async def _create_if_missing(self, conn: asyncpg.Connection, name: str, ddl: str) -> None:
         """Run ``ddl`` unless ``name`` is already a relation in the schema it would create in."""

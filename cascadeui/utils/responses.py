@@ -9,7 +9,7 @@ import logging
 import time
 import weakref
 from contextvars import ContextVar
-from typing import Any, Collection, List, Optional
+from typing import Any, Collection, List, Optional, Tuple
 
 import aiohttp
 import discord
@@ -39,7 +39,8 @@ ACK_DEADLINE_SECONDS = 3.0
 # _collect_replies() block, or None outside one: a reply, a followup, or an
 # edit answering the click. A followup or an edit after the ack leaves the
 # response type at the defer, so this is the only record its user saw one.
-_REPLIES: ContextVar[Optional[set]] = ContextVar("cascadeui_replies", default=None)
+# Every open block's set, outermost first, so a reply counts in each at once.
+_REPLIES: ContextVar[Tuple[set, ...]] = ContextVar("cascadeui_replies", default=())
 
 # A one-item list while a component's callback runs, or None outside one. A
 # drop the library makes inside the callback sets it: the click applied
@@ -132,10 +133,15 @@ def validate_ack_delay(owner: str, name: str, value) -> None:
 
 @contextlib.contextmanager
 def _collect_replies(replied: Optional[set] = None):
-    """Yield a set (``replied`` when given) gathering ``id()`` of each interaction answered in the block."""
+    """Yield a set (``replied`` when given) gathering ``id()`` of each interaction answered in the block.
+
+    A reply made inside a block inside another's counts in both as it is
+    sent, so a hook's reply counts for the click it runs in while the hook
+    is still running (a second click arriving then reads it).
+    """
     if replied is None:
         replied = set()
-    token = _REPLIES.set(replied)
+    token = _REPLIES.set((*_REPLIES.get(), replied))
     try:
         yield replied
     finally:
@@ -143,8 +149,7 @@ def _collect_replies(replied: Optional[set] = None):
 
 
 def _note_reply(interaction: discord.Interaction) -> None:
-    replied = _REPLIES.get()
-    if replied is not None:
+    for replied in _REPLIES.get():
         replied.add(id(interaction))
 
 
@@ -176,6 +181,26 @@ def _answered_on_screen(interaction: discord.Interaction, replied: Collection[in
     return (
         id(interaction) in replied or getattr(interaction.response, "type", None) in _SHOWN_ANSWERS
     )
+
+
+def _answered_too_late(
+    failure: BaseException, interaction: discord.Interaction, replied: Collection[int] = ()
+) -> bool:
+    """Whether a hook's answer through ``interaction.response`` failed only because the click was acknowledged.
+
+    The library's acknowledgement (a click's timer, ``ack_first``, a defer
+    earlier in the click) takes the response slot, so a hook answering through
+    ``interaction.response`` afterwards gets ``InteractionResponded``, or
+    Discord's 40060 while that acknowledgement is still on the wire. When
+    nothing reached the person, the library answers in the hook's place.
+    """
+    if isinstance(failure, discord.InteractionResponded):
+        late = True
+    elif isinstance(failure, discord.HTTPException):
+        late = failure.code == 40060
+    else:
+        late = False
+    return late and not _answered_on_screen(interaction, replied)
 
 
 @contextlib.contextmanager

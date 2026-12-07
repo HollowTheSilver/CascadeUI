@@ -111,6 +111,34 @@ def _where(fn: Any) -> str:
     return f"{module}.{getattr(fn, '__qualname__', repr(fn))}"
 
 
+def _registered_again(before: Any, after: Any) -> bool:
+    """Whether ``after`` is ``before`` defined again, as a module reload does, not another function.
+
+    A reload compiles the function anew, so the same module and qualified
+    name with a new code object. A factory makes every function from one
+    code object, so the name alone does not tell its functions apart: they
+    are the same function only when what they capture (closure values,
+    defaults) is equal, as a cog reload calling a factory module it did not
+    reload again with the same arguments makes it. A partial or a callable
+    object has no code object to compare and counts as another function.
+    """
+    old, new = inspect.unwrap(before), inspect.unwrap(after)
+    if old is new:
+        return True
+    if _where(before) != _where(after):
+        return False
+    old_code = getattr(old, "__code__", None)
+    new_code = getattr(new, "__code__", None)
+    if old_code is None or new_code is None:
+        return False
+    if old_code is not new_code:
+        return True
+    from ..views._custom_ids import _signature_of
+
+    unused = object()
+    return _signature_of(old, unused, ()) == _signature_of(new, unused, ())
+
+
 def computed(selector: SelectorFn):
     """Decorator to register a computed value on the global store.
 
@@ -163,7 +191,9 @@ def computed(selector: SelectorFn):
                 "reducer), then compute from the selected value."
             )
         registered = _COMPUTED_REGISTRY.get(fn.__name__)
-        if registered is not None and _where(registered[1]) != _where(fn):
+        if registered is not None and not (
+            _registered_again(registered[1], fn) and _registered_again(registered[0], selector)
+        ):
             # The library's own registrations (the inspector's totals) keep
             # their names, so the fix names the other function.
             if _in_library(getattr(registered[1], "__module__", None) or ""):

@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 from discord import Interaction
 
 from ..exceptions import InstanceLimitError
-from ..utils.coercion import coerce_snowflake_id
+from ..utils.coercion import _coerce_user_id
 from ..utils.hooks import await_maybe
 from ..utils.identity import _drop, _holds
 from ..utils.tasks import _destroyed
@@ -163,7 +163,7 @@ class _SessionMixin:
             TypeError: If *user_id* is not an ``int`` or ``Snowflake``-shaped
                 object.
         """
-        user_id = coerce_snowflake_id(user_id)
+        user_id = _coerce_user_id(user_id, "register_participant()")
         if user_id == self.user_id:
             return True  # Owner is already tracked via register_view
 
@@ -245,7 +245,7 @@ class _SessionMixin:
             TypeError: If *user_id* is not an ``int`` or ``Snowflake``-shaped
                 object.
         """
-        user_id = coerce_snowflake_id(user_id)
+        user_id = _coerce_user_id(user_id, "unregister_participant()")
         self._participants.discard(user_id)
         self.state_store._unregister_participant(self, user_id)
 

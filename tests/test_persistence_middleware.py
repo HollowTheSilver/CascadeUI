@@ -4408,6 +4408,246 @@ class TestPersistenceClosesOnSigterm:
         assert await self._saved(db) == [{"k": {"value": 2}}]
 
 
+@pytest.mark.skipif(importlib.util.find_spec("aiosqlite") is None, reason="aiosqlite not installed")
+class TestPersistenceClosesWhenTheLoopEnds:
+    """A program that ended without closing its bot (``await bot.start()``
+    stopped by Ctrl+C, a bot never started, no bot) lost the writes still
+    batched, silently, and on SQLite never exited: the backend's worker thread
+    stayed alive. Persistence now closes when the event loop it opened on ends."""
+
+    _SCRIPT = (
+        "import asyncio, logging, os, sys, threading\n"
+        "logging.basicConfig(level=logging.WARNING)\n"
+        "import discord\n"
+        "from discord.ext import commands\n"
+        "from cascadeui import PersistenceMiddleware, SQLiteBackend, access_slot,"
+        " cascade_reducer, get_store, setup_middleware\n"
+        "@cascade_reducer('WRITE')\n"
+        "async def write(action, state):\n"
+        "    access_slot(state, 'probe', 'k', persistent=True)['value'] = action['payload']['v']\n"
+        "    return state\n"
+        # start() is login() then connect(): offline, login does nothing and
+        # connect sits until the bot closes, as the gateway would.
+        "class Bot(commands.Bot):\n"
+        "    async def login(self, token):\n"
+        "        pass\n"
+        "    async def connect(self, *, reconnect=True):\n"
+        "        while not self.is_closed():\n"
+        "            await asyncio.sleep(0.01)\n"
+        "db, shape = sys.argv[1], sys.argv[2]\n"
+        "bot = None if shape == 'no_bot' else Bot(command_prefix='!', intents=discord.Intents.none())\n"
+        "middleware = PersistenceMiddleware(backend=SQLiteBackend(db), bot=bot)\n"
+        "async def main(v, setup=True):\n"
+        "    if setup:\n"
+        "        await setup_middleware(middleware)\n"
+        "    await get_store().dispatch('WRITE', {'v': v})\n"
+        "    if shape == 'start_cancelled':\n"
+        "        task = asyncio.current_task()\n"
+        "        asyncio.get_running_loop().call_later(0.3, task.cancel)\n"
+        "        await bot.start('token')\n"
+        "def ended():\n"
+        "    # The hang is the failure to name: a non-daemon thread outliving the program.\n"
+        "    # A closed worker can still be leaving its loop as asyncio.run returns,\n"
+        "    # so each one gets a moment to end before it counts as a hang.\n"
+        "    others = [t for t in threading.enumerate()\n"
+        "              if t is not threading.main_thread() and not t.daemon]\n"
+        "    for t in others:\n"
+        "        t.join(10)\n"
+        "    alive = [t.name for t in others if t.is_alive()]\n"
+        "    if alive:\n"
+        "        print('still running:', alive, file=sys.stderr, flush=True)\n"
+        "        os._exit(3)\n"
+    )
+
+    def _run(self, db, shape, tail):
+        try:
+            return subprocess.run(
+                [sys.executable, "-c", self._SCRIPT + tail + "ended()\n", str(db), shape],
+                timeout=60,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.TimeoutExpired as hung:
+            # A hang inside asyncio.run never reaches ended(); show what it logged.
+            pytest.fail(f"the program did not end within 60 s; stderr:\n{hung.stderr}")
+
+    @pytest.mark.parametrize("shape", ["start_cancelled", "never_started", "no_bot"])
+    async def test_a_program_ending_with_persistence_open_keeps_its_writes_and_exits(
+        self, tmp_path, shape
+    ):
+        db = tmp_path / f"{shape}.db"
+        tail = (
+            "try:\n" "    asyncio.run(main(42))\n" "except asyncio.CancelledError:\n" "    pass\n"
+        )
+
+        result = self._run(db, shape, tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "Traceback" not in result.stderr, result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 42}}]
+
+    async def test_a_second_loop_set_up_again_keeps_its_writes(self, tmp_path):
+        db = tmp_path / "second_setup.db"
+        tail = "asyncio.run(main(1))\nasyncio.run(main(2))\n"
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 2}}]
+
+    @pytest.mark.parametrize("length", ["short", "long"])
+    async def test_a_second_loop_not_set_up_again_keeps_its_writes(self, tmp_path, length):
+        """A second asyncio.run() using persistence set up on the first wrote its
+        changes before the loop-end close; after it, they were held with a warning
+        and lost at exit. The first change on the new loop reopens persistence
+        there, and a run that ends at once still writes it."""
+        db = tmp_path / f"second_no_setup_{length}.db"
+        second = "main(2, setup=False)" if length == "short" else "long_run(2)"
+        tail = (
+            "async def long_run(v):\n"
+            "    await main(v, setup=False)\n"
+            "    await asyncio.sleep(2.5)\n"
+            f"asyncio.run(main(1))\nasyncio.run({second})\n"
+        )
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "Persistence is closed" not in result.stderr, result.stderr
+        assert "Traceback" not in result.stderr, result.stderr
+        assert "was destroyed" not in result.stderr, result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 2}}]
+
+    async def test_persistence_closed_on_purpose_stays_closed_on_a_second_loop(self, tmp_path):
+        """Only a close the loop's end made reopens by itself: one the caller made
+        holds the change, with the warning, until setup_middleware() reopens it."""
+        db = tmp_path / "second_after_close.db"
+        tail = (
+            "async def closing(v):\n"
+            "    await main(v)\n"
+            "    await get_store().persistence_manager.close()\n"
+            "asyncio.run(closing(1))\nasyncio.run(main(2, setup=False))\n"
+        )
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "Persistence is closed" in result.stderr and "setup_middleware()" in result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 1}}]
+
+    async def test_a_change_made_as_the_second_loop_ends_is_written_and_the_program_exits(
+        self, tmp_path
+    ):
+        """A change from a task's ``finally`` during asyncio.run's cancel sweep
+        started the reopen after the sweep listed its tasks: the loop closed with
+        it half done, the change was lost, and SQLite's worker thread kept the
+        process from exiting."""
+        db = tmp_path / "second_teardown.db"
+        tail = (
+            "async def teardown(v):\n"
+            "    async def waiter():\n"
+            "        try:\n"
+            "            await asyncio.sleep(3600)\n"
+            "        finally:\n"
+            "            await get_store().dispatch('WRITE', {'v': v})\n"
+            "    asyncio.get_running_loop().create_task(waiter())\n"
+            "    await asyncio.sleep(0)\n"
+            "asyncio.run(main(1))\nasyncio.run(teardown(2))\n"
+        )
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "Traceback" not in result.stderr, result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 2}}]
+
+    async def test_a_close_right_after_a_change_on_a_second_loop_writes_it_and_stays_closed(
+        self, tmp_path
+    ):
+        """The change's reopen was still waiting when the close returned at once
+        (persistence read as closed), and then opened persistence the caller had
+        just closed. The close waits for it, writes the change, and closes."""
+        db = tmp_path / "second_close_after_change.db"
+        tail = (
+            "async def change_then_close(v):\n"
+            "    await main(v, setup=False)\n"
+            "    manager = get_store().persistence_manager\n"
+            "    await manager.close()\n"
+            "    await asyncio.sleep(0.3)\n"
+            "    assert manager._closed, 'reopened after the close'\n"
+            "    await get_store().dispatch('WRITE', {'v': v + 1})\n"
+            "asyncio.run(main(1))\nasyncio.run(change_then_close(2))\n"
+        )
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "Traceback" not in result.stderr, result.stderr
+        assert "Persistence is closed" in result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 2}}]
+
+    async def test_a_close_on_a_second_loop_before_any_change_keeps_persistence_closed(
+        self, tmp_path
+    ):
+        """A close asked while persistence was already closed did nothing, so the
+        next change reopened what the caller closed."""
+        db = tmp_path / "second_close_first.db"
+        tail = (
+            "async def close_then_change(v):\n"
+            "    await get_store().persistence_manager.close()\n"
+            "    await main(v, setup=False)\n"
+            "    await asyncio.sleep(0.3)\n"
+            "asyncio.run(main(1))\nasyncio.run(close_then_change(2))\n"
+        )
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "Persistence is closed" in result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 1}}]
+
+    async def test_a_reopen_that_failed_is_not_tried_again_on_a_later_loop(self, tmp_path):
+        """A reopen that failed holds changes for setup_middleware(), as its warning
+        says: trying again on every later loop would repeat the failure, and its
+        warning, each run."""
+        db = tmp_path / "second_reopen_failed.db"
+        tail = (
+            "attempts = []\n"
+            "async def refusing(v):\n"
+            "    manager = get_store().persistence_manager\n"
+            "    async def refuse():\n"
+            "        attempts.append(v)\n"
+            "        raise OSError('the disk is gone')\n"
+            "    manager.initialize_backends = refuse\n"
+            "    await main(v, setup=False)\n"
+            "    await asyncio.sleep(0.3)\n"
+            "asyncio.run(main(1))\nasyncio.run(refusing(2))\nasyncio.run(refusing(3))\n"
+            "print('attempts:', attempts, file=sys.stderr)\n"
+        )
+
+        result = self._run(db, "never_started", tail)
+
+        assert result.returncode == 0, result.stderr
+        assert "could not reopen" in result.stderr
+        assert "attempts: [2]" in result.stderr, result.stderr
+        assert await TestPersistenceClosesOnSigterm._saved(db) == [{"k": {"value": 1}}]
+
+    def test_persistence_stays_open_through_a_collection_while_the_loop_runs(self):
+        """A loop-end hook nothing references is collected while the loop runs,
+        which closed persistence early."""
+        import gc
+
+        async def main():
+            middleware = PersistenceMiddleware(backend=InMemoryBackend())
+            await setup_middleware(middleware)
+            gc.collect()
+            # A collected hook's close is scheduled, and takes a few turns to land.
+            await asyncio.sleep(0.3)
+            return middleware._manager._closed
+
+        assert asyncio.run(main()) is False
+
+
 class TestPersistenceAndTheBotsConnect:
     """``connect()`` waits for a close another task started, so persistence
     has closed by the time the program moves on to ending, and it never

@@ -17,7 +17,16 @@ from ..state.singleton import get_store
 from ..state.store import _CURRENT_INTERACTION
 from ..utils.coercion import coerce_snowflake_match
 from ..utils.deprecation import refuse_removed
-from ..utils.guards import _check_emoji, _check_select_values, _require_callable
+from ..utils.guards import (
+    _check_emoji,
+    _check_format_template,
+    _check_select_values,
+    _checked_permissions,
+    _holds_permissions,
+    _missing_permissions,
+    _permission_phrase,
+    _require_callable,
+)
 from ..utils.hooks import (
     _read_signature,
     accepts_second_positional,
@@ -29,6 +38,7 @@ from ..utils.responses import (
     _DROPPED,
     DISCORD_CALL_ERRORS,
     _answered_on_screen,
+    _answered_too_late,
     _collect_replies,
     _collect_stalled_renders,
     ack_backstop,
@@ -237,6 +247,9 @@ async def _refused_by_component(component, interaction) -> bool:
             f"the control's owner_only refused user {interaction.user.id}",
             interaction,
         )
+        # The click's timer stays armed, and its trailing ack answers a refusal
+        # that sent nothing, whatever auto_defer says (_scheduled_task treats
+        # this click as one the library answers).
         await await_maybe(refuse(interaction))
         return True
 
@@ -913,6 +926,22 @@ def _check_template_groups(cls: type) -> None:
     )
 
 
+async def _any_click(self, interaction) -> bool:
+    """A check that admits every click, for a button whose rule is its permissions alone."""
+    return True
+
+
+def _run_check(check, item, interaction):
+    """Call ``check`` as ``item.interaction_check(interaction)`` would have run it.
+
+    ``check`` is the class attribute as declared: a function, a
+    ``staticmethod``, a ``partialmethod``, or a callable object, so it is
+    bound the way attribute lookup binds it.
+    """
+    bind = getattr(check, "__get__", None)
+    return (bind(item, type(item)) if bind is not None else check)(interaction)
+
+
 def _answering_refusal(check):
     """Wrap a subclass's ``interaction_check`` so a refused click is answered.
 
@@ -924,14 +953,27 @@ def _answering_refusal(check):
     @functools.wraps(check)
     async def interaction_check(self, interaction, /):
         if self.__dict__.get("_checking_access"):
-            return await await_maybe(check(self, interaction))
+            return await await_maybe(_run_check(check, self, interaction))
         self._checking_access = True
         self._ack_timer = asyncio.create_task(self._auto_defer_timer(interaction))
         replied: set = set()
         allowed = False
+        decided = False
+        missing = None
         try:
             with _collect_replies(replied):
-                allowed = await await_maybe(check(self, interaction))
+                # The button's own check first, as a view checks its owner first: a person
+                # it refuses is told that, not to get a permission that would not admit them.
+                allowed = await await_maybe(_run_check(check, self, interaction))
+                required = type(self).required_permissions
+                if (
+                    allowed
+                    and required is not None
+                    and not _holds_permissions(interaction, required)
+                ):
+                    missing = _missing_permissions(interaction, required)
+                    allowed = False
+            decided = True
         except Exception:
             self._ack_timer.cancel()
             logger.exception(
@@ -943,10 +985,22 @@ def _answering_refusal(check):
             if _destroyed():
                 raise
             self._checking_access = False
-            if not allowed:
+            if not allowed and not decided:
                 self._ack_timer.cancel()
         if not allowed:
-            await self._answer_refusal(interaction, replied)
+            # The timer stays armed while on_unauthorized() answers, which may wait on
+            # a lookup first: the 3 seconds count from the click.
+            try:
+                if missing is not None:
+                    await self._answer_refusal(
+                        interaction, replied, "on_missing_permissions", missing
+                    )
+                else:
+                    await self._answer_refusal(interaction, replied, "on_unauthorized")
+            finally:
+                if _destroyed():
+                    raise
+                self._ack_timer.cancel()
         return allowed
 
     interaction_check._cascadeui_answers_refusal = True
@@ -1100,6 +1154,14 @@ class DynamicPersistentButton(
     # None acknowledges the click with no reply.
     unauthorized_message: Optional[str] = "You cannot interact with this."
 
+    # Permissions every click must hold, read from interaction.permissions on
+    # each click (a staff button on a public panel); None sets no rule.
+    required_permissions: Optional[discord.Permissions] = None
+
+    # The ephemeral reply to a click that lacks required_permissions; {permissions}
+    # names only what it lacks, and None acknowledges the click with no reply.
+    missing_permissions_message: Optional[str] = "You need {permissions} to use this."
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         _check_dynamic_id(type(self), self.custom_id)
@@ -1156,9 +1218,24 @@ class DynamicPersistentButton(
             is DynamicPersistentButton.from_custom_id.__func__
         ):
             _check_template_groups(cls)
-        check = cls.__dict__.get("interaction_check")
-        if inspect.isfunction(check) and not getattr(check, "_cascadeui_answers_refusal", False):
-            cls.interaction_check = _answering_refusal(check)
+        _checked_permissions(f"{cls.__name__}.required_permissions", cls.required_permissions)
+        _check_format_template(
+            f"{cls.__name__}.missing_permissions_message",
+            cls.missing_permissions_message,
+            {"permissions": "the **Manage Messages** permission"},
+        )
+        # The check lookup finds, on the class or on a mixin listed before the
+        # button, in any shape (a staticmethod, a partialmethod): discord.py's own,
+        # on DynamicItem or Item, is no check of the user's.
+        owner = next(k for k in cls.__mro__ if "interaction_check" in k.__dict__)
+        check = owner.__dict__["interaction_check"]
+        if not getattr(check, "_cascadeui_answers_refusal", False):
+            if owner not in (discord.ui.DynamicItem, discord.ui.Item):
+                cls.interaction_check = _answering_refusal(check)
+            elif cls.required_permissions is not None:
+                # No check of its own: the permissions are the whole rule, answered
+                # as a refused check is.
+                cls.interaction_check = _answering_refusal(_any_click)
         _dynamic_button_classes[_class_key(cls)] = cls
 
     @classmethod
@@ -1294,14 +1371,31 @@ class DynamicPersistentButton(
         """
         return await open_modal_safe(interaction, modal, fallback_message=fallback_message)
 
-    async def _answer_refusal(self, interaction, replied) -> None:
-        """Answer a click the subclass's ``interaction_check`` refused, unless the check did."""
+    async def _answer_refusal(self, interaction, replied, hook_name, *extra) -> None:
+        """Answer a refused click through ``hook_name``, unless the check answered it."""
         if _answered_on_screen(interaction, replied):
             return
+        message_name = {
+            "on_unauthorized": "unauthorized_message",
+            "on_missing_permissions": "missing_permissions_message",
+        }[hook_name]
         try:
-            await await_maybe(self.on_unauthorized(interaction))
+            with _collect_replies(replied):
+                await await_maybe(getattr(self, hook_name)(interaction, *extra))
+        except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
+            if not _answered_too_late(failure, interaction, replied):
+                logger.exception(f"{hook_name}() of {type(self).__name__} raised")
+            else:
+                logger.warning(
+                    f"{hook_name}() of {type(self).__name__} answered through "
+                    f"interaction.response after the click was acknowledged "
+                    f"({describe_discord_error(failure)}), so the default {hook_name}() ran in its "
+                    f"place ({message_name}). Reply through respond(), which sends a followup once the "
+                    f"click is acknowledged, {self.auto_defer_delay}s after it arrives."
+                )
+                await getattr(DynamicPersistentButton, hook_name)(self, interaction, *extra)
         except Exception:
-            logger.exception(f"on_unauthorized() of {type(self).__name__} raised")
+            logger.exception(f"{hook_name}() of {type(self).__name__} raised")
         # Whatever the hook left unanswered is acknowledged, so the click does not fail.
         await trailing_ack(interaction, owner=type(self).__name__, log=logger)
 
@@ -1321,6 +1415,25 @@ class DynamicPersistentButton(
         except DISCORD_CALL_ERRORS as e:
             logger.debug(
                 f"Could not send unauthorized response in {type(self).__name__}: "
+                f"{describe_discord_error(e)}"
+            )
+
+    async def on_missing_permissions(self, interaction, missing: discord.Permissions) -> None:
+        """Called when the clicker lacks ``required_permissions``.
+
+        ``missing`` holds only the permissions they lack. The default sends
+        ``missing_permissions_message`` as an ephemeral reply, its
+        ``{permissions}`` naming them, or nothing when it is ``None``; the
+        click is acknowledged after it when the override sends nothing.
+        """
+        if self.missing_permissions_message is None:
+            return
+        text = self.missing_permissions_message.format(permissions=_permission_phrase(missing))
+        try:
+            await respond_safe(interaction, text, ephemeral=True)
+        except DISCORD_CALL_ERRORS as e:
+            logger.debug(
+                f"Could not send missing-permissions response in {type(self).__name__}: "
                 f"{describe_discord_error(e)}"
             )
 

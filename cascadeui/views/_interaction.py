@@ -22,6 +22,7 @@ from ..utils.responses import (
     DISCORD_CALL_ERRORS,
     _answer_with_tree,
     _answered_on_screen,
+    _answered_too_late,
     _collect_replies,
     _collect_skipped_answers,
     _collect_stalled_renders,
@@ -30,6 +31,7 @@ from ..utils.responses import (
     _owing_pick,
     _passed_over,
     _rebase_owed_pick,
+    _token_expiry,
     ack_backstop,
     answer_with_skipped_render,
     describe_discord_error,
@@ -38,7 +40,7 @@ from ..utils.responses import (
     ship_stalled_renders,
     trailing_ack,
 )
-from ..utils.tasks import _acquires_at_once, _bounded_wait, _destroyed
+from ..utils.tasks import _acquires_at_once, _bounded_wait, _destroyed, _reset_var
 from ._custom_ids import item_signature
 
 logger = logging.getLogger(__name__)
@@ -156,6 +158,104 @@ _DEFERRED_RESPONSES = frozenset(
 # it came to, so that view's teardown does not cancel the answer.
 _STALE_CLICK_TASK_OWNER = "view_stale_click"
 
+# The turn the running code belongs to: set by the click that took it and copied
+# into every task that click starts, so release_turn() tells such a task from a stranger.
+_TURN_LINEAGE: ContextVar[Optional["_InteractionTurn"]] = ContextVar(
+    "cascadeui_turn_lineage", default=None
+)
+# How long a click waits for its turn before a warning names the click holding it.
+_TURN_WAIT_WARN_SECONDS = 30.0
+_TURN_WAIT_WARNED: set = set()
+_TURN_KEPT_WARNED: set = set()
+
+
+def _warn_turn_waited(view) -> None:
+    """Name the click holding ``view``'s turn, once per class and control, past the wait bound."""
+    turn = view._active_turn
+    item = getattr(turn, "_control", None)
+    if item is not None:
+        label = getattr(item, "label", None)
+        control = repr(label) if label else repr(getattr(item, "custom_id", None))
+    else:
+        data = getattr(getattr(turn, "_holder", None), "data", None)
+        control = repr(data.get("custom_id")) if isinstance(data, dict) else None
+    holder = "another click" if control is None else f"the click on {control}"
+    marker = (type(view).__qualname__, control)
+    if marker in _TURN_WAIT_WARNED:
+        return
+    _TURN_WAIT_WARNED.add(marker)
+    logger.warning(
+        f"A click on {type(view).__name__} has waited {_TURN_WAIT_WARN_SECONDS:g}s for its "
+        f"turn: {holder} still holds it, and clicks on a view run one at a time."
+        f"\n  Fix: wrap that callback's long wait in `async with self.release_turn():`, "
+        f"or give the wait a timeout."
+    )
+
+
+class _TurnReleased:
+    """The click turn given up for the block of ``release_turn()``, and taken back at its end.
+
+    Given up only by the click's own task while it holds the turn. The turn is
+    taken back on any exit but a destroyed coroutine's, a cancel included, as
+    ``asyncio.Condition.wait()`` takes its lock back; a second cancel during
+    that wait ends it and leaves the turn with whichever click holds it.
+
+    A class, not an async generator, for the reason ``_InteractionTurn`` gives.
+    """
+
+    __slots__ = ("_view", "_method", "_turn", "_expired")
+
+    def __init__(self, view, method: str) -> None:
+        self._view = view
+        self._method = method
+        self._turn = None
+        self._expired = None
+
+    async def __aenter__(self) -> None:
+        view = self._view
+        turn = view._active_turn
+        if turn is None or turn._task is not asyncio.current_task():
+            # A task the click started may run beside the click's own code, which
+            # the turn keeps ordered, so it keeps the turn.
+            if turn is not None and turn._held and _TURN_LINEAGE.get() is turn:
+                marker = (type(view).__qualname__, self._method)
+                if marker not in _TURN_KEPT_WARNED:
+                    _TURN_KEPT_WARNED.add(marker)
+                    logger.warning(
+                        f"{type(view).__name__}: {self._method} was called in a task its "
+                        f"click started, so the click keeps its turn.\n  Fix: call it in the "
+                        f"click's own callback, with any timeout inside the block."
+                    )
+            return None
+        self._turn = turn
+        # Paused, not finished: an answer to a pick this click made still treats
+        # the click's code as running until the turn is back, until a modal it
+        # waits on is known closed (see _release_modal), or until the click's
+        # token runs out, past which it can answer nothing. A loop timer of its
+        # own: the view's timers are cancelled whenever a click re-times its Continue.
+        turn._let_go()
+        view._paused_turns.add(turn)
+        self._expired = asyncio.get_running_loop().call_later(
+            max(0.0, _token_expiry(turn._holder) - time.monotonic()),
+            view._paused_turns.discard,
+            turn,
+        )
+        return None
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        turn = self._turn
+        if turn is None:
+            return False
+        try:
+            if exc_type is not GeneratorExit:
+                await turn._take_back()
+        finally:
+            if _destroyed():
+                raise
+            self._expired.cancel()
+            self._view._paused_turns.discard(turn)
+        return False
+
 
 class _InteractionTurn:
     """A view's interaction lock, taken for an interaction.
@@ -165,29 +265,49 @@ class _InteractionTurn:
     replied, or waits on a raw modal it opened) from any other.
 
     The view's ``_active_turn`` names the turn holding the lock, with the task
-    that took it, so the library ``Modal.wait()`` can give up the turn of the
-    task waiting on it and take it back after (``_let_go`` / ``_take_back``).
-    ``_held`` says whether this turn holds the lock now: a wait cancelled
-    while given up leaves it False, and the exit then releases nothing,
-    since the lock may be another click's by then.
+    that took it, so ``release_turn()`` (and the library ``Modal.wait()`` built
+    on it) can give up the turn of the task waiting and take it back after
+    (``_let_go`` / ``_take_back``). ``_held`` says whether this turn holds the
+    lock now: a take-back cut off by a second cancel leaves it False, and the
+    exit then releases nothing, since the lock may be another click's by then.
+    A click that waits past ``_TURN_WAIT_WARN_SECONDS`` for the lock logs a
+    warning naming the click holding it.
 
     A class, not an async generator: closing a coroutine queued on the lock
     runs an async generator's cleanup on Python 3.14 and skips it on 3.10-3.12.
     """
 
-    __slots__ = ("_view", "_holder", "_task", "_held")
+    __slots__ = ("_view", "_holder", "_control", "_task", "_held", "_lineage")
 
-    def __init__(self, view, holder):
+    def __init__(self, view, holder, control=None):
         self._view = view
         self._holder = holder
+        self._control = control
         self._task = None
         self._held = False
+        self._lineage = None
 
     async def __aenter__(self) -> None:
-        await self._take_back()
+        view = self._view
+        watchdog = None
+        if not _acquires_at_once(view._interaction_lock):
+            watchdog = asyncio.get_running_loop().call_later(
+                _TURN_WAIT_WARN_SECONDS, _warn_turn_waited, view
+            )
+        try:
+            await self._take_back()
+        finally:
+            if _destroyed():
+                raise
+            if watchdog is not None:
+                watchdog.cancel()
         self._task = asyncio.current_task()
+        self._lineage = _TURN_LINEAGE.set(self)
 
     async def __aexit__(self, *exc_info) -> None:
+        if self._lineage is not None:
+            _reset_var(_TURN_LINEAGE, self._lineage)
+            self._lineage = None
         if self._held:
             self._let_go()
 
@@ -370,7 +490,14 @@ class _InteractionMixin:
                 # (``woke``; item 1 of the docstring).
                 defer_task = woke = None
                 disabled = getattr(item, "disabled", False) is True
-                library = _library_control(item)
+                # A click the control's own owner_only will refuse runs no user
+                # callback, so the library answers it, as it answers its own controls:
+                # the timer stays armed through a slow on_unauthorized().
+                library = _library_control(item) or (
+                    getattr(item, "_button_owner_only", False) is True
+                    and self.user_id is not None
+                    and interaction.user.id != self.user_id
+                )
                 if not interaction.response.is_done():
                     if not (self.auto_defer or library):
                         woke = [False]
@@ -391,6 +518,8 @@ class _InteractionMixin:
                             f"an interaction check refused user {interaction.user.id}",
                             interaction,
                         )
+                        # A refusal that sent nothing is still acknowledged.
+                        dropped = True
                         return
 
                     # A click on a view that navigated away or closed would act on
@@ -407,7 +536,7 @@ class _InteractionMixin:
                         self._BaseView__timeout_expiry = time.monotonic() + self.timeout  # type: ignore
 
                     if self.serialize_interactions:
-                        async with self._interaction_turn(interaction):
+                        async with self._interaction_turn(interaction, control=item):
                             # A send in flight is not waited out, so a button that
                             # opens a modal still opens it while the panel is re-sent.
                             await self._wait_out_navigation("A click")
@@ -474,7 +603,9 @@ class _InteractionMixin:
         custom_id: the key discord.py routes a click by. A control built
         since the last render has no settled id yet; it is the successor when
         the id it will get is ``item``'s, which is when its label and
-        :func:`item_signature` match.
+        :func:`item_signature` match. Of two such twins, which do the same
+        thing, the one a person can press is the successor: matching a
+        disabled twin first would drop a click on its enabled one.
         """
         successor = None
         unsettled = []
@@ -492,13 +623,13 @@ class _InteractionMixin:
         if successor is not None or not unsettled:
             return successor
         label, signature = getattr(item, "label", None), item_signature(item)
-        return next(
-            (
-                child
-                for child in unsettled
-                if getattr(child, "label", None) == label and item_signature(child) == signature
-            ),
-            None,
+        twins = [
+            child
+            for child in unsettled
+            if getattr(child, "label", None) == label and item_signature(child) == signature
+        ]
+        return next((c for c in twins if getattr(c, "disabled", None) is not True), None) or next(
+            iter(twins), None
         )
 
     def _control_to_run(self, item: Item, interaction: Interaction) -> Item:
@@ -848,9 +979,12 @@ class _InteractionMixin:
                     exc_info=True,
                 )
 
-    def _interaction_turn(self, holder=None) -> "_InteractionTurn":
-        """Hold the interaction lock, recording ``holder`` as the interaction it was taken for."""
-        return _InteractionTurn(self, holder)
+    def _interaction_turn(self, holder=None, *, control=None) -> "_InteractionTurn":
+        """Hold the interaction lock, recording ``holder`` as the interaction it was taken for.
+
+        ``control`` is the item a click runs on, which the long-wait warning names.
+        """
+        return _InteractionTurn(self, holder, control)
 
     async def _run_click_callback(
         self, item: Item, interaction: Interaction, run=None, *, reported: Optional[list] = None
@@ -1109,11 +1243,11 @@ class _InteractionMixin:
         return self._digest_or_none()
 
     def _turn_paused_for(self, holder) -> bool:
-        """Whether the click taken for ``holder`` gave up its turn to wait on a modal."""
+        """Whether the click taken for ``holder`` has given up its turn mid-callback."""
         return holder is not None and any(turn._holder is holder for turn in self._paused_turns)
 
     def _turn_paused_besides(self, holder) -> bool:
-        """Whether a click other than the one taken for ``holder`` waits on a modal mid-callback.
+        """Whether a click besides the one taken for ``holder`` has given up its turn mid-callback.
 
         Its turn is given up so other clicks run, but its code is not
         finished and may be part way through a rebuild, so an answer that
@@ -1300,6 +1434,42 @@ class _InteractionMixin:
             warn_on_expiry=True,
             woke=woke,
         )
+
+    def release_turn(self) -> "_TurnReleased":
+        """Give up this click's turn around a long wait, and take it back after.
+
+        Clicks on a view run one at a time. A callback that waits on something
+        Discord may never send (``bot.wait_for()`` for a message, another
+        view's ``wait()``) keeps every later click on the view waiting with
+        it. Inside this block they run, and the code after the block runs once
+        the turn is free again::
+
+            try:
+                async with self.release_turn():
+                    reply = await self.bot.wait_for("message", check=mine, timeout=120)
+            except asyncio.TimeoutError:
+                await self.respond(interaction, "No reply came in time.", ephemeral=True)
+                return
+            self.answer = reply.content
+            await self.refresh()
+
+        Other clicks render the view while the turn is given up, so leave it
+        whole before the block and change it after. Sending another view
+        inside it (a private screen of its own) is a wait like these, and
+        leaves this view as it is. The send answers a button's click; a
+        select's pick is answered first with this view's render, and the send
+        goes as a followup. The view can close or move
+        to another screen meanwhile: the block still ends normally, and
+        ``is_finished()`` and ``current_view`` say what happened. A timeout
+        belongs inside the block or on the awaited call. An exception or a
+        cancel inside the block leaves it holding the turn again.
+
+        Does nothing where the caller holds no turn: outside a click, inside
+        another ``release_turn()`` block, and with ``serialize_interactions``
+        off. Called in a task the click started, it keeps the turn and logs a
+        warning, since the click's own code may still be running.
+        """
+        return _TurnReleased(self, "release_turn()")
 
     async def respond(
         self,
@@ -1598,11 +1768,12 @@ class _InteractionMixin:
         warning naming ``respond()``. Any other failure propagates, as in
         discord.py, including a second answer the override made itself.
         """
+        replied: set = set()
         try:
-            await await_maybe(self.on_error(interaction, error, item))
-        except (discord.InteractionResponded, discord.HTTPException) as failure:
-            late = isinstance(failure, discord.InteractionResponded) or failure.code == 40060
-            if not late or _answered_on_screen(interaction):
+            with _collect_replies(replied):
+                await await_maybe(self.on_error(interaction, error, item))
+        except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
+            if not _answered_too_late(failure, interaction, replied):
                 raise
             logger.warning(
                 f"on_error() of {self.__class__.__name__} answered through "

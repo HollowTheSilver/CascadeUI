@@ -235,10 +235,37 @@ class TestErrorHandling:
             await asyncio.sleep(0)
 
         records = [r for r in caplog.records if r.name == "cascadeui.tasks"]
-        assert [r.message for r in records] == ["Task error for owner owner: kaboom"]
+        # Named by its coroutine: an owner is a view's id, which says nothing.
+        assert [r.message for r in records] == [
+            f"Task error in {boom.__qualname__} for owner owner: kaboom"
+        ]
         # Retrieving the error stops asyncio's own log, which carries the traceback.
         assert records[0].exc_info[1] is task.exception()
         assert tm.get_task_count("owner") == 0
+
+    async def test_a_task_a_factory_wraps_is_named_by_its_own_coroutine(self, caplog):
+        """With a task factory the task runs a wrapper around the coroutine, whose
+        name would say nothing about the failing code."""
+        tm = TaskManager()
+        loop = asyncio.get_running_loop()
+
+        async def ticker():
+            raise ValueError("kaboom")
+
+        loop.set_task_factory(lambda loop, coro, **kw: asyncio.Task(coro, loop=loop, **kw))
+        try:
+            with caplog.at_level(logging.ERROR, logger="cascadeui.tasks"):
+                task = tm.create_task("owner", ticker())
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0)
+        finally:
+            loop.set_task_factory(None)
+
+        records = [r for r in caplog.records if r.name == "cascadeui.tasks"]
+        assert [r.message for r in records] == [
+            f"Task error in {ticker.__qualname__} for owner owner: kaboom"
+        ]
+        assert tm._coro_names == {}
 
     async def test_cancelled_task_is_not_logged_as_error(self, caplog):
         tm = TaskManager()

@@ -26,7 +26,9 @@ itself. To change one for a single view, call [`set_class_attribute()`](views/cl
 |---|---|---|
 | [`owner_only`](views/access.md#who-may-click) | `True` | Only the person who sent the view may click |
 | [`allowed_users`](views/access.md#listing-who-may-click) | `None` | The people who may click, set on the view in `__init__`. While it is set, `owner_only` is not read |
+| [`required_permissions`](views/access.md#requiring-permissions) | `None` | Discord permissions a click must also hold, such as `discord.Permissions(manage_messages=True)` |
 | [`unauthorized_message`](views/access.md#changing-the-refusal) | `"You cannot interact with this."` | What a refused person is told, in a reply only they see |
+| [`missing_permissions_message`](views/access.md#requiring-permissions) | `"You need {permissions} to use this."` | What someone admitted but lacking `required_permissions` is told; `{permissions}` names what they lack |
 
 | Hook | What it does |
 |---|---|

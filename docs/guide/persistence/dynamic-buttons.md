@@ -110,30 +110,38 @@ nothing to acknowledge the click. Do slow work in `on_click`.
 ## Who Can Click { #who-can-click }
 
 A panel's access rules do not reach a dynamic button on it: with `owner_only = True` on the panel, anyone who can see
-the button can click it. To refuse someone, return `False` from [`interaction_check`](../../api/components.md#dynamic-interaction_check), and the button answers with its
-[`unauthorized_message`](../../api/views.md#shared-class-attributes):
+the button can click it. To keep it for staff, set the permissions a click must hold. The button answers anyone else
+with its [`missing_permissions_message`](../../api/components.md#dynamicpersistentbutton), by default "You need the
+**Manage Channels** permission to use this.", here replaced with words of its own:
 
 ```python
-    unauthorized_message = "Only staff can close tickets."
-
-    async def interaction_check(self, interaction):
-        return interaction.user.guild_permissions.manage_channels
+    required_permissions = discord.Permissions(manage_channels=True)
+    missing_permissions_message = "Only staff can close tickets."
 ```
 
-The default message is "You cannot interact with this.", as on views. `None` acknowledges the click with no reply, a
-check that replies itself gets no second one, and a check that raises is logged at ERROR and the click acknowledged.
+`required_permissions` is read on each click from what Discord resolved for that person, as on
+[views](../views/access.md#requiring-permissions). For a rule of your own, return `False` from
+[`interaction_check`](../../api/components.md#dynamic-interaction_check), which runs before the permissions are
+read, as a view checks its owner first. A click it refuses gets `unauthorized_message`,
+"You cannot interact with this." by default, as on views. Either message set to `None` acknowledges the click with
+no reply, a check that replies itself gets no second one, and a check that raises is logged at ERROR and the click
+acknowledged.
 
-For a reply that depends on who clicked, override [`on_unauthorized(interaction)`](../../api/components.md#dynamic-on_unauthorized), the button's form of the view
-hook of that name. Its default sends `unauthorized_message`:
+For a reply that depends on who clicked, override
+[`on_missing_permissions(interaction, missing)`](../../api/components.md#dynamic-on_missing_permissions) for a click
+without the permissions, or [`on_unauthorized(interaction)`](../../api/components.md#dynamic-on_unauthorized) for one
+your own `interaction_check` refuses; each is the button's form of the view hook of that name, and its default sends
+the matching message:
 
 ```python
-    async def on_unauthorized(self, interaction):
+    async def on_missing_permissions(self, interaction, missing):
         await self.respond(
             interaction, f"Only staff can close ticket {self.channel_id}.", ephemeral=True
         )
 ```
 
-An override that sends nothing, or raises (logged with its traceback), leaves the click acknowledged.
+`missing` holds only the permissions the person lacks. An override that sends nothing, or raises (logged with its
+traceback), leaves the click acknowledged.
 
 ## View or Button { #pattern-2-vs-pattern-3-which-to-reach-for }
 

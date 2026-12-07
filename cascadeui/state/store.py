@@ -919,8 +919,14 @@ class StateStore:
         Internal plumbing. The canonical user path is the
         :func:`~cascadeui.utils.decorators.cascade_reducer` decorator.
         """
-        if action_type in self._custom_reducers:
-            logger.warning(f"Overwriting existing reducer for action type: {action_type}")
+        before = self._custom_reducers.get(action_type)
+        if before is not None:
+            from .computed import _registered_again
+
+            # The same function defined again (a cog reload) replaces itself quietly,
+            # as @computed does; two different reducers for one type still warn.
+            if not _registered_again(before, reducer):
+                logger.warning(f"Overwriting existing reducer for action type: {action_type}")
         self._custom_reducers[action_type] = reducer
         self.reducers[action_type] = reducer
 
@@ -3040,10 +3046,6 @@ class StateStore:
         acting_id = action.get("source")
         acting_coro = None
 
-        # A task copies the current context, so background subscribers would
-        # inherit the acting callback's interaction. It is unset while they are
-        # scheduled and restored before the acting subscriber runs.
-        interaction_token = _CURRENT_INTERACTION.set(None)
         # Built once rather than per subscriber: the set is the same for every
         # one of them, and rebuilding it inside the loop made a batch commit
         # cost O(subscribers x actions) for a value that never varies.
@@ -3055,122 +3057,109 @@ class StateStore:
         history_views = {view_id for view_id, _ in undone}
         undone_types = frozenset().union(*(types for _, types in undone))
         skipped = 0
-        try:
-            for subscriber_id, (callback, action_filter, selector) in list(
-                self.subscribers.items()
-            ):
-                # For BATCH_COMPLETE, check subscriber's filter against any batched
-                # action. A batched UNDO/REDO is heard as an unbatched one is.
-                if action["type"] == "BATCH_COMPLETE":
-                    if action_filter is not None:
-                        if (
-                            not (action_filter & batched_types)
-                            and "BATCH_COMPLETE" not in action_filter
-                            and subscriber_id not in history_views
-                            and not (action_filter & undone_types)
-                        ):
-                            continue
-                else:
-                    # Normal action: skip if the subscriber has a filter and this
-                    # action isn't in it. An UNDO/REDO also reaches the view whose
-                    # history it is and the views that heard what it takes back.
+        for subscriber_id, (callback, action_filter, selector) in list(self.subscribers.items()):
+            # For BATCH_COMPLETE, check subscriber's filter against any batched
+            # action. A batched UNDO/REDO is heard as an unbatched one is.
+            if action["type"] == "BATCH_COMPLETE":
+                if action_filter is not None:
                     if (
-                        action_filter is not None
-                        and action["type"] not in action_filter
+                        not (action_filter & batched_types)
+                        and "BATCH_COMPLETE" not in action_filter
                         and subscriber_id not in history_views
                         and not (action_filter & undone_types)
                     ):
                         continue
-
-                # Skip if the subscriber has a selector and the selected value hasn't changed
-                if selector is not None:
-                    try:
-                        new_value = selector(self.state)
-                    except Exception as e:
-                        # Notify-always is the safe answer when a change cannot
-                        # be judged. Reported once, or a broken selector reads as
-                        # a subscriber that wants every action.
-                        if subscriber_id not in self._selector_failed:
-                            self._selector_failed.add(subscriber_id)
-                            logger.warning(
-                                f"Selector for subscriber {subscriber_id} raised "
-                                f"{type(e).__name__}: {e}. Notifying on every action "
-                                f"until it stops raising."
-                            )
-                        new_value = self._SENTINEL
-                    old_value = self._last_selected.get(subscriber_id, self._SENTINEL)
-                    # Identity first: dict and list equality walk every entry to
-                    # prove what ``is`` answers at once for a selector returning
-                    # the same object. A selector returning the same NaN object
-                    # is notified only for the first action.
-                    unchanged = False
-                    if new_value is not self._SENTINEL and old_value is not self._SENTINEL:
-                        try:
-                            unchanged = bool(new_value is old_value or new_value == old_value)
-                        except Exception as e:
-                            # An array-like value compares elementwise and
-                            # refuses bool(); notify, as for a raising selector.
-                            if subscriber_id not in self._selector_uncomparable:
-                                self._selector_uncomparable.add(subscriber_id)
-                                logger.warning(
-                                    f"Selector value for subscriber {subscriber_id} could not "
-                                    f"be compared ({type(e).__name__}: {e}). Notifying on every "
-                                    f"action until it can."
-                                )
-                    if unchanged:
-                        skipped += 1
-                        continue
-                    self._last_selected[subscriber_id] = new_value
-
-                logger.debug(f"Notifying subscriber {subscriber_id} about action {action['type']}")
-                # Bind the state snapshot at scheduling time so subscriber tasks
-                # see state-as-of-this-dispatch even if later dispatches have
-                # already reassigned ``self.state``. Safe under the shallow-spread
-                # reducer pattern because the reducer returns a new top-level dict.
-                state_snapshot = self.state
-
-                if subscriber_id == acting_id:
-                    # Acting view rides the interaction's own ack cycle. Hold the
-                    # coroutine until after the fan-out loop so every other
-                    # subscriber is already scheduled before this await yields.
-                    acting_coro = self._safe_notify(subscriber_id, callback, action, state_snapshot)
+            else:
+                # Normal action: skip if the subscriber has a filter and this
+                # action isn't in it. An UNDO/REDO also reaches the view whose
+                # history it is and the views that heard what it takes back.
+                if (
+                    action_filter is not None
+                    and action["type"] not in action_filter
+                    and subscriber_id not in history_views
+                    and not (action_filter & undone_types)
+                ):
                     continue
 
-                # The ticket is filed before the task exists: a task factory can
-                # start the notification inside create_task().
-                ticket = object()
-                queued = self._queued_notifications.setdefault(subscriber_id, {})
-                queued[ticket] = None
-                task = self.task_manager.create_task(
-                    "state_store_notify",
-                    self._safe_notify(subscriber_id, callback, action, state_snapshot, ticket),
-                )
-                if ticket in queued:
-                    queued[ticket] = task
-                    # A task cancelled before it starts never runs _safe_notify.
-                    task.add_done_callback(
-                        lambda _task, sid=subscriber_id, t=ticket: self._notification_started(
-                            sid, t
+            # Skip if the subscriber has a selector and the selected value hasn't changed
+            if selector is not None:
+                try:
+                    new_value = selector(self.state)
+                except Exception as e:
+                    # Notify-always is the safe answer when a change cannot
+                    # be judged. Reported once, or a broken selector reads as
+                    # a subscriber that wants every action.
+                    if subscriber_id not in self._selector_failed:
+                        self._selector_failed.add(subscriber_id)
+                        logger.warning(
+                            f"Selector for subscriber {subscriber_id} raised "
+                            f"{type(e).__name__}: {e}. Notifying on every action "
+                            f"until it stops raising."
                         )
-                    )
-                tasks.append(task)
+                    new_value = self._SENTINEL
+                old_value = self._last_selected.get(subscriber_id, self._SENTINEL)
+                # Identity first: dict and list equality walk every entry to
+                # prove what ``is`` answers at once for a selector returning
+                # the same object. A selector returning the same NaN object
+                # is notified only for the first action.
+                unchanged = False
+                if new_value is not self._SENTINEL and old_value is not self._SENTINEL:
+                    try:
+                        unchanged = bool(new_value is old_value or new_value == old_value)
+                    except Exception as e:
+                        # An array-like value compares elementwise and
+                        # refuses bool(); notify, as for a raising selector.
+                        if subscriber_id not in self._selector_uncomparable:
+                            self._selector_uncomparable.add(subscriber_id)
+                            logger.warning(
+                                f"Selector value for subscriber {subscriber_id} could not "
+                                f"be compared ({type(e).__name__}: {e}). Notifying on every "
+                                f"action until it can."
+                            )
+                if unchanged:
+                    skipped += 1
+                    continue
+                self._last_selected[subscriber_id] = new_value
 
-            # One line per dispatch: a line per skipped subscriber cost a call per
-            # listener on every action, and at DEBUG a record per listener.
-            notified = len(tasks) + (acting_coro is not None)
-            unchanged_note = f" ({skipped} skipped: selector unchanged)" if skipped else ""
-            logger.debug(
-                f"Notifying {notified}/{len(self.subscribers)} subscribers about action: "
-                f"{action['type']}{unchanged_note}"
+            logger.debug(f"Notifying subscriber {subscriber_id} about action {action['type']}")
+            # Bind the state snapshot at scheduling time so subscriber tasks
+            # see state-as-of-this-dispatch even if later dispatches have
+            # already reassigned ``self.state``. Safe under the shallow-spread
+            # reducer pattern because the reducer returns a new top-level dict.
+            state_snapshot = self.state
+
+            if subscriber_id == acting_id:
+                # Acting view rides the interaction's own ack cycle. Hold the
+                # coroutine until after the fan-out loop so every other
+                # subscriber is already scheduled before this await yields.
+                acting_coro = self._safe_notify(subscriber_id, callback, action, state_snapshot)
+                continue
+
+            # The ticket is filed before the task exists: a task factory can
+            # start the notification inside create_task().
+            ticket = object()
+            queued = self._queued_notifications.setdefault(subscriber_id, {})
+            queued[ticket] = None
+            task = self.task_manager.create_task(
+                "state_store_notify",
+                self._safe_notify(subscriber_id, callback, action, state_snapshot, ticket),
             )
-        finally:
-            if _destroyed():
-                raise
-            # Restore the live interaction before awaiting the acting coro
-            # so ``refresh()`` in the acting subscriber sees the same value
-            # that ``stateful_callback`` set. Cross-view tasks already
-            # captured their context with ``None`` above.
-            _CURRENT_INTERACTION.reset(interaction_token)
+            if ticket in queued:
+                queued[ticket] = task
+                # A task cancelled before it starts never runs _safe_notify.
+                task.add_done_callback(
+                    lambda _task, sid=subscriber_id, t=ticket: self._notification_started(sid, t)
+                )
+            tasks.append(task)
+
+        # One line per dispatch: a line per skipped subscriber cost a call per
+        # listener on every action, and at DEBUG a record per listener.
+        notified = len(tasks) + (acting_coro is not None)
+        unchanged_note = f" ({skipped} skipped: selector unchanged)" if skipped else ""
+        logger.debug(
+            f"Notifying {notified}/{len(self.subscribers)} subscribers about action: "
+            f"{action['type']}{unchanged_note}"
+        )
 
         # Other subscribers run as "state_store_notify" tasks, not awaited, so a
         # slow one never stalls the store; the acting view is awaited so its
@@ -3215,6 +3204,9 @@ class StateStore:
         contract intact under fire-and-forget: the handler sees the state
         that this dispatch produced, not whatever later dispatch has since
         reassigned ``self.state``.
+
+        A ``ticket`` marks a subscriber run on a task of its own, which starts
+        outside the dispatching code's render (``TaskManager.create_task``).
         """
         if ticket is not None:
             self._notification_started(subscriber_id, ticket)

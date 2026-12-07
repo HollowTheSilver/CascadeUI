@@ -123,14 +123,21 @@ to stop, and a change made since the close is written first. A SIGTERM handler o
 On Windows, a process ended from outside (Task Manager, most process managers) runs no cleanup at all, so stop a
 bot there with Ctrl+C or `await bot.close()`.
 
-Without `bot=`, the library cannot tell the program is stopping, so close persistence yourself before the event
-loop ends:
+A program that ends without closing its bot (`await bot.start()` stopped by Ctrl+C, a bot never started, or no
+bot at all) still saves what is waiting: persistence closes when the event loop it opened on ends, as
+`asyncio.run()` ends it. A program that drives a loop by hand and closes it without `loop.shutdown_asyncgens()`
+gets no such turn, and closes persistence itself:
 
 ```python
 from cascadeui import get_store
 
 await get_store().persistence_manager.close()
 ```
+
+A program that goes on to a second event loop (a second `asyncio.run()`) keeps using persistence: the first change
+on it reopens persistence on that loop, which closes it again when it ends. Persistence the bot's close or your own
+`close()` shut stays closed until `setup_middleware()` runs again, and a change made meanwhile is held in memory with
+a warning.
 
 Closing twice is harmless, even from two tasks at once. Each backend gets up to 10 seconds to close. One that
 takes longer is logged with a WARNING, and persistence closes without it, so `close()` still returns.

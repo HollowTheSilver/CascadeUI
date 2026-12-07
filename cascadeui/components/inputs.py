@@ -5,7 +5,6 @@ import asyncio
 import contextvars
 import hashlib
 import logging
-import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import discord
@@ -34,7 +33,6 @@ from ..utils.responses import (
     _collect_skipped_answers,
     _collect_stalled_renders,
     _owing_pick,
-    _token_expiry,
     ack_backstop,
     answer_with_skipped_render,
     describe_discord_error,
@@ -970,38 +968,24 @@ class Modal(discord.ui.Modal, StatefulComponent):
         in the meantime, as on a plain discord.py view, and the code after
         ``wait()`` runs after them. Discord sends nothing when the person
         closes the dialog, so a dismissed modal's ``wait()`` never returns;
-        holding the turn would stop every later click on the view.
+        holding the turn would stop every later click on the view. It is the
+        view's ``release_turn()`` around discord.py's ``wait()``, so a timeout
+        around it resumes the callback holding the turn again.
         """
+        from ..views._interaction import _TurnReleased
+
         view = self._opened_by
-        turn = getattr(view, "_active_turn", None)
-        if turn is None or turn._task is not asyncio.current_task():
+        if getattr(view, "release_turn", None) is None:
             return await super().wait()
-        # Paused, not finished: an answer to a pick this click made still
-        # treats the click's code as running until the turn is back, until
-        # the dialog is known closed (see _release_modal), or until the
-        # opening click's token runs out, past which it can answer nothing.
-        turn._let_go()
-        view._paused_turns.add(turn)
-        self._paused_turn = turn
-        # A loop timer of its own: the view's timers are cancelled together
-        # whenever a click re-times its Continue.
-        expired = asyncio.get_running_loop().call_later(
-            max(0.0, _token_expiry(turn._holder) - time.monotonic()),
-            view._paused_turns.discard,
-            turn,
-        )
-        try:
-            # A cancel here or in the take-back leaves the turn released, and its
-            # exit then releases nothing: the lock may be another click's by then.
-            finished = await super().wait()
-            await turn._take_back()
-        finally:
-            if _destroyed():
-                raise
-            expired.cancel()
-            view._paused_turns.discard(turn)
-            self._paused_turn = None
-        return finished
+        released = _TurnReleased(view, "Modal.wait()")
+        async with released:
+            self._paused_turn = released._turn
+            try:
+                return await super().wait()
+            finally:
+                if _destroyed():
+                    raise
+                self._paused_turn = None
 
     async def _scheduled_task(self, interaction, components, resolved):
         """Arm the ack backstop before discord.py's dispatcher runs ``interaction_check``.

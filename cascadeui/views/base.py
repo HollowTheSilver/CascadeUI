@@ -31,7 +31,7 @@ from ..state.actions import ActionCreators
 from ..state.singleton import get_store
 from ..state.store import _SOURCE_VIEW, _unknown_scope
 from ..state.types import ScopedData
-from ..utils.coercion import coerce_snowflake_id, coerce_snowflake_id_set
+from ..utils.coercion import _coerce_user_id, _coerce_user_ids, coerce_snowflake_id
 from ..utils.deprecation import REMOVED_IN, _in_library, refuse_removed, warn_deprecated
 from ..utils.guards import _called_too_soon
 from ..utils.hooks import await_maybe, call_hook_safe, can_accept_positional, is_async_callable
@@ -422,8 +422,9 @@ class _StatefulMixin(
     # Subclass config: users one view can hold, owner included (a lobby cap),
     # unlike instance_limit, which counts views. ``None`` is unlimited.
     participant_limit: Optional[int] = None
-    # Sent to a joiner past the cap. Override on_participant_limit for more.
-    participant_limit_message: str = "This session is full."
+    # Sent to a joiner past the cap; None sends nothing. Override
+    # on_participant_limit for more.
+    participant_limit_message: Optional[str] = "This session is full."
 
     # Subclass config: send() registers every non-owner in ``allowed_users``
     # as a participant, all or nothing, before posting.
@@ -436,8 +437,15 @@ class _StatefulMixin(
 
     # Subclass config: interaction ownership
     owner_only: bool = True  # Reject interactions from non-owners
-    # Sent to a user the access check refuses. Override on_unauthorized for more.
-    unauthorized_message: str = "You cannot interact with this."
+    # Permissions every click must also hold, after owner_only / allowed_users pass;
+    # None sets no rule. Checked on each click, so one lost meanwhile refuses.
+    required_permissions: Optional[discord.Permissions] = None
+    # Sent to a user the access check refuses; None sends nothing. Override
+    # on_unauthorized for more.
+    unauthorized_message: Optional[str] = "You cannot interact with this."
+    # Sent to a user the view admits who lacks required_permissions; {permissions}
+    # names only what they lack, None sends nothing. Override on_missing_permissions for more.
+    missing_permissions_message: Optional[str] = "You need {permissions} to use this."
     # The description in on_error's default red embed. Override on_error for more.
     error_message: str = "An unexpected error occurred while processing your interaction."
 
@@ -479,9 +487,9 @@ class _StatefulMixin(
     refresh_button_label: str = "Continue Session"
     refresh_button_emoji: EmojiInput = "\U0001f504"  # 🔄
     refresh_button_style: discord.ButtonStyle = discord.ButtonStyle.primary
-    # Sent when the Continue button cannot resume the panel. Override
-    # on_reopen_failure for more.
-    reopen_failure_message: str = (
+    # Sent when the Continue button cannot resume the panel; None sends
+    # nothing. Override on_reopen_failure for more.
+    reopen_failure_message: Optional[str] = (
         "Could not refresh this view. Try again, or reopen it from the original command."
     )
 
@@ -609,7 +617,9 @@ class _StatefulMixin(
         )
         if not (callable(declared) or isinstance(declared, (property, classmethod, staticmethod))):
             cls._allowed_users = (
-                None if declared is None else frozenset(coerce_snowflake_id_set(declared))
+                None
+                if declared is None
+                else _coerce_user_ids(declared, f"{cls.__name__}.allowed_users")
             )
             cls.allowed_users = _AccessMixin.__dict__["allowed_users"]
         # A declared key would hide the property every registration reads, and
@@ -1026,7 +1036,7 @@ class _StatefulMixin(
         # The interaction the lock is held for, and the turn holding it; None while it is free.
         self._lock_held_for = None
         self._active_turn = None
-        # Turns a click gave up while its code waits on a modal (Modal.wait()).
+        # Turns a click gave up while its code still runs (release_turn(), Modal.wait()).
         self._paused_turns = set()
 
         # Update coalescing -- prevents concurrent on_state_changed calls
@@ -1073,11 +1083,21 @@ class _StatefulMixin(
         self._render_after_turn = False
         # The number of the newest state render deferred to that replay.
         self._deferred_origin = 0
-        # Refreshes deferred during a send, or while a push or pop from this
-        # view is in flight, by the part of the message each keyword sets (a
-        # V1 embed), with the number of the render that asked for it. The
-        # replay ships what no newer render has set.
+        # Refreshes deferred during a send, while a push or pop from this view
+        # is in flight, or by a cooldown or rate-limit window, by the part of
+        # the message each keyword sets (a V1 embed), with the number of the
+        # render that asked for it. The replay, or the window's end, ships what
+        # no newer render has set.
         self._held: Dict[str, Tuple[Dict[str, Any], int]] = {}
+        # Set when a window held a call, so the window's end (or its successor)
+        # ships it, and the held parts the window's end is merging into its
+        # render's edit, with the task making that edit.
+        self._held_for_window = False
+        self._window_merge: Optional[Tuple[dict, Any, asyncio.Task]] = None
+        # The earliest time content held again after a failed edit is retried,
+        # and how many such edits failed in a row (each doubles the wait).
+        self._held_retry_at = 0.0
+        self._held_retries = 0
         # The replay and redraw tasks scheduled to ship it (_deliver_later).
         self._deliveries: Set[asyncio.Task] = set()
         # V2: _mention_rules as the renders held during a send left them.
@@ -1310,7 +1330,7 @@ class _StatefulMixin(
 
     @user_id.setter
     def user_id(self, value) -> None:
-        value = coerce_snowflake_id(value)
+        value = _coerce_user_id(value, "user_id")
         participants = self.__dict__.get("_participants")
         if participants and value in participants:
             # The owner is never a participant, or participant_limit would
@@ -1374,7 +1394,7 @@ class _StatefulMixin(
             asyncio.get_running_loop()
         except RuntimeError:
             return
-        self.create_task(self._record_identity(name))
+        self.task_manager.create_task(self.id, self._record_identity(name))
 
     async def _record_identity(self, name: str) -> None:
         """Write a reassigned id into the view's row in the store.
@@ -1420,7 +1440,7 @@ class _StatefulMixin(
                 message_id=str(value.id),
                 channel_id=str(value.channel.id) if value.channel else None,
             )
-            self.create_task(self.dispatch("VIEW_UPDATED", payload))
+            self.task_manager.create_task(self.id, self.dispatch("VIEW_UPDATED", payload))
 
     def get_theme(self):
         """Get the theme for this view, falling back to the global default.
@@ -1481,7 +1501,7 @@ class _StatefulMixin(
             tuple(styles.items()) if isinstance(styles, dict) else None,
         )
 
-    def create_task(self, coro):
+    def create_task(self, coro, *, key=None):
         """Create a task owned by this view.
 
         The task is cancelled when the view exits, times out, or hands its
@@ -1489,8 +1509,83 @@ class _StatefulMixin(
         ``on_timeout()`` called from the task itself finishes first, and the
         task is cancelled once the call returns; one that navigates the view
         away carries on as the destination's.
+
+        With ``key``, the view keeps one task under it: a task started under
+        a key cancels the one before if it is still running, so work started
+        from ``on_load()``, which runs again on every ``reload()``, ``load()``,
+        and Continue, does not pile up. A task that starts its own successor
+        under its key is not cancelled.
+
+        The task runs outside any render, as a click callback does, even when
+        ``on_load()`` or ``build_ui()`` starts it: ``get_current_theme()``
+        returns ``None`` there, and a composite it makes starts as built.
+        Started from a click callback, it does not carry the click, so its
+        refreshes keep the view's ``refresh_cooldown_ms``.
+
+        A keyed task that closes its view and then starts its successor under
+        its own key has that successor cancelled before it starts, as the
+        teardown cancelled the view's other tasks: a timer that closes its view
+        stops there. Any other task started after a close runs, such as work
+        an ``on_timeout()`` or ``exit()`` override starts after ``super()``. A
+        task carried to a destination starts its successor on
+        ``current_view``.
         """
-        return self.task_manager.create_task(self.id, coro)
+        task = self.task_manager.create_task(self.id, coro)
+        if key is None:
+            return task
+        keyed = self.__dict__.setdefault("_keyed_tasks", {})
+        before = keyed.get(key)
+        if before is asyncio.current_task() and self._torn_down():
+            task.cancel()
+            return task
+        if before is not None and not before.done() and before is not asyncio.current_task():
+            before.cancel()
+        self._keep_keyed(key, task)
+        return task
+
+    def _keep_keyed(self, key, task: asyncio.Task) -> None:
+        """Record ``task`` under ``key``, dropping the record when it ends."""
+        keyed = self.__dict__.setdefault("_keyed_tasks", {})
+        keyed[key] = task
+
+        def _forget(done: asyncio.Task) -> None:
+            if keyed.get(key) is done:
+                del keyed[key]
+
+        task.add_done_callback(_forget)
+
+    def _carry_keyed_task(self, new_view) -> None:
+        """Move the running task's key to ``new_view``, the view it now belongs to.
+
+        So ``new_view.cancel_task(key)`` reaches it, and a task ``new_view``
+        starts under the key later replaces it rather than running beside it.
+        When ``new_view`` already holds a task under the key (its ``on_load()``
+        started one), the record stays here, where ``cancel_task(key)`` still
+        reaches it.
+        """
+        keyed = self.__dict__.get("_keyed_tasks")
+        current = asyncio.current_task()
+        if not keyed or current is None:
+            return
+        for key, task in list(keyed.items()):
+            if task is current and key not in new_view.__dict__.get("_keyed_tasks", {}):
+                del keyed[key]
+                new_view._keep_keyed(key, task)
+
+    def cancel_task(self, key) -> bool:
+        """Cancel the task started under ``key`` without starting another.
+
+        For a timer that is re-armed only sometimes: ``create_task(..., key=)``
+        when it should run, ``cancel_task(key)`` when it should not. Returns
+        ``True`` when it cancelled a task under ``key``, and ``False`` when
+        there is none, it has finished, or the call comes from that task
+        itself, which releases the key and runs on, as ``create_task`` lets it.
+        """
+        task = self.__dict__.get("_keyed_tasks", {}).pop(key, None)
+        if task is None or task.done() or task is asyncio.current_task():
+            return False
+        task.cancel()
+        return True
 
     # // ==================( State )================== // #
 

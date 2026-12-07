@@ -4,12 +4,19 @@
 import logging
 from typing import Optional
 
+import discord
 from discord import AllowedMentions, Interaction
 
 from ..exceptions import InstanceLimitError
-from ..utils.coercion import coerce_snowflake_id_set, is_snowflake
+from ..utils.coercion import _coerce_user_ids, is_snowflake
+from ..utils.guards import _holds_permissions, _missing_permissions, _permission_phrase
 from ..utils.hooks import await_maybe
-from ..utils.responses import DISCORD_CALL_ERRORS, describe_discord_error
+from ..utils.responses import (
+    DISCORD_CALL_ERRORS,
+    _answered_too_late,
+    _collect_replies,
+    describe_discord_error,
+)
 from ._common import _view_class_registry
 
 logger = logging.getLogger(__name__)
@@ -54,7 +61,7 @@ class _AccessMixin:
         if value is None:
             self._allowed_users = None
         else:
-            self._allowed_users = frozenset(coerce_snowflake_id_set(value))
+            self._allowed_users = _coerce_user_ids(value, "allowed_users")
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         """Called before every component callback to validate the interaction.
@@ -64,6 +71,10 @@ class _AccessMixin:
         1. ``allowed_users`` is not None -- only users in the set can interact.
         2. ``owner_only`` is True -- only the view creator can interact.
         3. Otherwise -- all users can interact.
+
+        A click that passes must also hold ``required_permissions`` when it is
+        set, read from ``interaction.permissions`` on every click, so someone
+        who loses a permission cannot keep using a panel they opened.
 
         When ``allowed_users`` is set, it overrides ``owner_only`` completely.
         Set it in ``__init__`` for dynamic allowlists::
@@ -83,12 +94,42 @@ class _AccessMixin:
         elif self.owner_only and self.user_id is not None:
             allowed = interaction.user.id == self.user_id
         else:
-            return True
-
+            allowed = True
         if not allowed:
-            await await_maybe(self.on_unauthorized(interaction))
+            await self._answer_access_refusal(
+                "on_unauthorized", "unauthorized_message", self.on_unauthorized, (interaction,)
+            )
+            return False
+        required = self.required_permissions
+        if required is not None and not _holds_permissions(interaction, required):
+            missing = _missing_permissions(interaction, required)
+            await self._answer_access_refusal(
+                "on_missing_permissions",
+                "missing_permissions_message",
+                self.on_missing_permissions,
+                (interaction, missing),
+            )
             return False
         return True
+
+    async def _answer_access_refusal(self, hook_name, message_name, hook, args) -> None:
+        """Run a refusal hook; send its default when it answered too late through the response."""
+        interaction = args[0]
+        replied: set = set()
+        try:
+            with _collect_replies(replied):
+                await await_maybe(hook(*args))
+        except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
+            if not _answered_too_late(failure, interaction, replied):
+                raise
+            logger.warning(
+                f"{hook_name}() of {type(self).__name__} answered through "
+                f"interaction.response after the click was acknowledged "
+                f"({describe_discord_error(failure)}), so the default {hook_name}() ran in its "
+                f"place ({message_name}). Reply through respond(), which sends a followup once the "
+                f"click is acknowledged, {self.auto_defer_delay}s after it arrives."
+            )
+            await getattr(_AccessMixin, hook_name)(self, *args)
 
     async def on_unauthorized(self, interaction: Interaction) -> None:
         """Called when a non-allowed user tries to interact with this view.
@@ -98,17 +139,43 @@ class _AccessMixin:
         sending a custom embed, falling back to a read-only view, etc.).
 
         This is *only* called when the user fails the
-        ``allowed_users`` / ``owner_only`` check inside
-        ``interaction_check``.  The library has already decided to reject
-        the interaction by the time this method runs -- overriding it
-        does not allow the interaction to proceed, only customizes the
-        response shown to the user.
+        ``allowed_users`` / ``owner_only`` check inside ``interaction_check``;
+        a user it admits who lacks ``required_permissions`` reaches
+        :meth:`on_missing_permissions` instead.  The library has already
+        decided to reject the interaction by the time this method runs --
+        overriding it does not allow the interaction to proceed, only
+        customizes the response shown to the user. With ``unauthorized_message``
+        set to ``None`` it sends nothing, and the click is still acknowledged.
         """
+        if self.unauthorized_message is None:
+            return
         try:
             await self.respond(interaction, self.unauthorized_message, ephemeral=True)
         except DISCORD_CALL_ERRORS as e:
             logger.debug(
                 f"Could not send unauthorized response in {self.__class__.__name__}: {describe_discord_error(e)}"
+            )
+
+    async def on_missing_permissions(
+        self, interaction: Interaction, missing: discord.Permissions
+    ) -> None:
+        """Called when a user the view admits lacks ``required_permissions``.
+
+        ``missing`` holds only the permissions they lack. The default sends
+        ``missing_permissions_message`` as an ephemeral reply, its
+        ``{permissions}`` naming them ("the **Manage Messages** permission"), or
+        nothing when it is ``None``. As with :meth:`on_unauthorized`, the
+        click is already refused; an override only changes the answer.
+        """
+        if self.missing_permissions_message is None:
+            return
+        text = self.missing_permissions_message.format(permissions=_permission_phrase(missing))
+        try:
+            await self.respond(interaction, text, ephemeral=True)
+        except DISCORD_CALL_ERRORS as e:
+            logger.debug(
+                f"Could not send missing-permissions response in {type(self).__name__}: "
+                f"{describe_discord_error(e)}"
             )
 
     def _warn_if_locked_out(self) -> None:
@@ -427,9 +494,10 @@ class _AccessMixin:
         missing interaction: capacity rejection is a routine lobby event,
         not an exceptional one. Callers that need to know whether the
         registration succeeded should check the bool return value of
-        ``register_participant``.
+        ``register_participant``. With ``participant_limit_message`` set to
+        ``None`` it sends nothing.
         """
-        if interaction is None:
+        if interaction is None or self.participant_limit_message is None:
             return
         try:
             await self.respond(interaction, self.participant_limit_message, ephemeral=True)

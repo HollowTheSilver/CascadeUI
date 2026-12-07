@@ -380,14 +380,14 @@ class TestBuildAsRestored:
 
         ran = []
 
-        async def ready(view):
-            ran.append(view)
+        async def ready(view, *, user_id=None, guild_id=None):
+            ran.append((view, user_id, guild_id))
 
         monkeypatch.setattr(manager, "_ready_as_restored", ready)
 
-        view = await build_as_restored(self._panel_class([]), "restored:2")
+        view = await build_as_restored(self._panel_class([]), "restored:2", user_id=7, guild_id=9)
 
-        assert ran == [view]
+        assert ran == [(view, 7, 9)]
 
     async def test_a_panel_whose_ids_a_restart_cannot_route_raises(self):
         from discord.ui import ActionRow

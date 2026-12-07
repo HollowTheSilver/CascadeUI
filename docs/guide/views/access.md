@@ -59,7 +59,8 @@ class PollView(StatefulLayoutView):
 
 ### Listing Who May Click { #listing-who-may-click }
 
-`allowed_users` is a set of Discord ids, or of anything carrying one, such as a `Member`. Set it in
+`allowed_users` is a set of user ids, members, or users. A role raises `TypeError`, since its id is no
+person's: to admit a role's members, use [your own rule](#your-own-rule). Set it in
 `__init__` after `super().__init__()`, or assign a new set later, when someone joins. Each click is checked
 against the set as it is then.
 
@@ -96,25 +97,88 @@ class GameView(StatefulLayoutView):
 
 The click is already refused when `on_unauthorized()` runs, so it decides only what the person is told.
 
-### Your Own Rule { #your-own-rule }
+### Requiring Permissions { #requiring-permissions }
+
+[`required_permissions`](../../api/views.md#shared-class-attributes) keeps a panel for people who hold
+Discord permissions, such as moderators:
+
+```python
+class ModPanel(StatefulLayoutView):
+    owner_only = False
+    required_permissions = discord.Permissions(manage_messages=True)
+    missing_permissions_message = "Moderators only: you need {permissions}."
+```
+
+It adds to the rules above rather than replacing them: a click must pass `owner_only` or `allowed_users`
+first, then hold every permission named. It is read from `interaction.permissions` on each click, what Discord
+worked out for that person in that channel, so someone who loses the permission is refused from their next
+click. A dialog they opened before then can still be submitted, as in discord.py.
+
+A direct message holds no permissions, so its clicks are refused. Someone refused is told what they lack
+("You need the **Manage Messages** permission to use this.") by
+[`missing_permissions_message`](../../api/views.md#shared-class-attributes), whose `{permissions}` names only
+the permissions they lack. `None` sends nothing, and [`on_missing_permissions()`](../../api/views.md#on_missing_permissions) replaces
+the reply. A [dynamic button](../persistence/dynamic-buttons.md#who-can-click) on the panel needs its own rule.
+
+A string, such as `"manage_messages"`, raises `TypeError` when the class is defined, and an empty
+`discord.Permissions()` raises `ValueError`, since everyone holds it. `None`, the default, sets no rule. A
+pushed view does not take the rule from the view it came from: give both a shared base class.
+
+## Your Own Rule { #your-own-rule }
 
 For a rule of your own, such as a role, override [`interaction_check()`](../../api/views.md#interaction_check) and keep the built-in checks with
 `super()`:
 
 ```python
-class AdminView(StatefulLayoutView):
+class StaffView(StatefulLayoutView):
     async def interaction_check(self, interaction):
         if not await super().interaction_check(interaction):
             return False
-        if not interaction.user.guild_permissions.administrator:
-            await self.respond(interaction, "Admins only.", ephemeral=True)
+        member = interaction.user
+        if not (isinstance(member, discord.Member) and member.get_role(STAFF_ROLE_ID)):
+            await self.respond(interaction, "Staff only.", ephemeral=True)
             return False
         return True
 ```
 
+The `isinstance` check keeps a direct message, whose user has no roles, from raising. A role check also refuses
+the server owner and administrators who lack the role, whom `required_permissions` admits. Where a user installed
+the bot rather than the server, the bot cannot see the server's roles, so `get_role()` finds none: prefer
+`required_permissions` there, which reads what Discord resolved.
+
+### A Screen for the Bot's Developer { #a-screen-for-the-bots-developer }
+
+A screen for the bot's developer alone, such as an admin tool, asks the bot who owns it. This owner is the person
+who made the bot, or a member of its team with the Admin or Developer role, not the view's owner that
+`owner_only` admits:
+
+```python
+class DeveloperView(StatefulLayoutView):
+    owner_only = False
+
+    async def interaction_check(self, interaction):
+        if not await super().interaction_check(interaction):
+            return False
+        if await interaction.client.is_owner(interaction.user):
+            return True
+        await self.respond(interaction, "This is for the bot's developer.", ephemeral=True)
+        return False
+```
+
+`owner_only = False` lets one developer use a screen another posted in a channel; on a private screen it changes
+nothing. `is_owner()` is a `commands.Bot` method, and a plain `discord.Client` has none. Give the bot
+`owner_id=` (or `owner_ids=`) so it answers at once: left unset, the first check asks Discord who owns the
+application. Put the check in one base class and every developer screen inherits it.
+
+A test clicks it offline with [`click()`](../../api/testing.md#click), passing `client=` a
+`commands.Bot(owner_id=...)`, or with no `client=` when the view's own bot is one. A
+[`StubClient`](../../api/testing.md#stubclient) has no `is_owner()`, and a bot without `owner_id` would ask Discord.
+
+### A Check That Waits { #a-check-that-waits }
+
 The click's 3-second limit is already running when `interaction_check()` runs: the library sets its
 acknowledgement going before the checks. A check that waits on something, such as a role lookup that
-misses the cache or a database read, spends that time, and past [`auto_defer_delay`](../../api/views.md#shared-class-attributes) (2.5 seconds) the
+misses the cache, a database read, or a first `is_owner()` with no `owner_id`, spends that time, and past [`auto_defer_delay`](../../api/views.md#shared-class-attributes) (2.5 seconds) the
 library acknowledges the click while the check waits. Reply through [`self.respond()`](../../api/views.md#respond), which sends a
 follow-up once the click is acknowledged, where `interaction.response.send_message()` raises
 `InteractionResponded`. See [Responding to Clicks](responding.md).

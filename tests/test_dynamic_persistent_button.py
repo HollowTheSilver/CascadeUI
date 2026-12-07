@@ -17,6 +17,7 @@ Covers the primitive's contracts:
 
 
 import asyncio
+import functools
 import logging
 import re
 import time
@@ -954,11 +955,16 @@ def _posted(*custom_ids, message_id=701):
     return Message(state=MagicMock(), channel=channel, data=data)
 
 
-async def _click(bot, custom_id, message=None):
+async def _click(bot, custom_id, message=None, permissions=None):
     """Deliver a click on ``custom_id`` as the gateway does, and wait for what it starts."""
     from helpers import make_interaction
 
-    interaction = make_interaction(user_id=200, guild_id=22, message=message or _posted(custom_id))
+    interaction = make_interaction(
+        user_id=200,
+        guild_id=22,
+        message=message or _posted(custom_id),
+        permissions=permissions,
+    )
     interaction.data = {"component_type": 2, "custom_id": custom_id}
     store = bot._connection._view_store
     before = set(store._ViewStore__tasks)
@@ -1473,3 +1479,297 @@ class TestARefusedClickIsAnswered:
         await _click(bot, "counted:9")
 
         assert len(armed) == 1
+
+
+class TestASlowRefusalIsStillAcknowledged:
+    """The acknowledgement timer was stopped before ``on_unauthorized()`` ran, so
+    an override that looked something up before replying could pass Discord's
+    three seconds with nothing answering the click."""
+
+    async def test_an_on_unauthorized_that_waits_is_acknowledged_and_its_reply_follows(
+        self, clean_registry
+    ):
+        cls, ran = TestARefusedClickIsAnswered._staff()
+
+        async def on_unauthorized(self, interaction):
+            await asyncio.sleep(0.3)
+            await self.respond(interaction, "Ask a moderator.", ephemeral=True)
+
+        cls.on_unauthorized = on_unauthorized
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+
+        interaction = await _click(bot, "staff:9")
+
+        assert ran == []
+        assert interaction.response.defer.await_count == 1
+        assert _replies(interaction) == ["Ask a moderator."]
+
+
+class TestADynamicButtonCanRequirePermissions:
+    """A staff button on a public panel has no view, so the rule sits on the button."""
+
+    MANAGE = discord.Permissions(manage_channels=True)
+
+    @staticmethod
+    def _close(**body):
+        ran = []
+
+        class _Close(DynamicPersistentButton, template=r"close:(?P<channel_id>[0-9]+)"):
+            auto_defer_delay = 0.05
+            required_permissions = TestADynamicButtonCanRequirePermissions.MANAGE
+
+            def __init__(self, *, channel_id: int):
+                super().__init__(discord.ui.Button(label="c", custom_id=f"close:{channel_id}"))
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+                await self.respond(interaction, "Closing.", ephemeral=True)
+
+        for name, value in body.items():
+            setattr(_Close, name, value)
+        return _Close, ran
+
+    async def _clicked(self, cls, permissions=None):
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+        return await _click(bot, "close:9", permissions=permissions)
+
+    async def test_a_holder_runs_on_click(self, clean_registry):
+        cls, ran = self._close()
+
+        interaction = await self._clicked(cls, self.MANAGE)
+
+        assert ran == ["close:9"]
+        assert _replies(interaction) == ["Closing."]
+
+    async def test_anyone_else_is_told_what_they_lack(self, clean_registry):
+        cls, ran = self._close()
+
+        interaction = await self._clicked(cls)
+
+        assert ran == []
+        assert _replies(interaction) == ["You need the **Manage Channels** permission to use this."]
+
+    async def test_the_missing_permissions_hook_gets_only_what_they_lack(self, clean_registry):
+        seen = []
+
+        async def told(self, interaction, missing):
+            seen.append(missing)
+            await self.respond(interaction, "Staff only.", ephemeral=True)
+
+        cls, ran = self._close(
+            required_permissions=discord.Permissions(manage_channels=True, ban_members=True),
+            on_missing_permissions=told,
+        )
+
+        interaction = await self._clicked(cls, discord.Permissions(ban_members=True))
+
+        assert ran == [] and seen == [self.MANAGE]
+        assert _replies(interaction) == ["Staff only."]
+
+    async def test_a_message_of_none_acknowledges_with_no_reply(self, clean_registry, caplog):
+        import logging
+
+        cls, ran = self._close(missing_permissions_message=None)
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            interaction = await self._clicked(cls)
+
+        assert ran == [] and _replies(interaction) == []
+        assert interaction.response.is_done()
+        # Nothing sent on purpose, not a reply that failed and was logged.
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+
+    def test_a_template_naming_another_field_is_refused_at_definition(self, clean_registry):
+        with pytest.raises(ValueError, match=r"missing_permissions_message is not a valid format"):
+
+            class _Typo(DynamicPersistentButton, template=r"typo:(?P<n>[0-9]+)"):
+                missing_permissions_message = "Need {perm}."
+
+                def __init__(self, *, n: int):
+                    super().__init__(discord.ui.Button(label="t", custom_id=f"typo:{n}"))
+
+    async def test_the_buttons_own_check_comes_before_the_permissions(self, clean_registry):
+        """The button's own check runs first, as a view checks its owner first: someone it
+        refused was told to get a permission, then refused again once they had it."""
+        admit = []
+
+        class _Close(DynamicPersistentButton, template=r"close:(?P<channel_id>[0-9]+)"):
+            auto_defer_delay = 0.05
+            required_permissions = self.MANAGE
+
+            def __init__(self, *, channel_id: int):
+                super().__init__(discord.ui.Button(label="c", custom_id=f"close:{channel_id}"))
+
+            async def interaction_check(self, interaction):
+                return bool(admit)
+
+            async def on_click(self, interaction):
+                await self.respond(interaction, "Closing.", ephemeral=True)
+
+        not_theirs = await self._clicked(_Close)
+        admit.append(True)
+        lacking = await self._clicked(_Close)
+        allowed = await self._clicked(_Close, self.MANAGE)
+
+        assert _replies(not_theirs) == ["You cannot interact with this."]
+        assert _replies(lacking) == ["You need the **Manage Channels** permission to use this."]
+        assert _replies(allowed) == ["Closing."]
+
+    def test_a_value_that_is_not_permissions_is_refused_at_definition(self, clean_registry):
+        with pytest.raises(
+            TypeError, match=r"_Bad\.required_permissions must be a discord\.Permissions"
+        ):
+
+            class _Bad(DynamicPersistentButton, template=r"bad:(?P<n>[0-9]+)"):
+                required_permissions = "manage_channels"
+
+                def __init__(self, *, n: int):
+                    super().__init__(discord.ui.Button(label="b", custom_id=f"bad:{n}"))
+
+    def test_empty_permissions_are_refused(self, clean_registry):
+        with pytest.raises(ValueError, match="names no permission"):
+
+            class _Bad(DynamicPersistentButton, template=r"bad:(?P<n>[0-9]+)"):
+                required_permissions = discord.Permissions()
+
+                def __init__(self, *, n: int):
+                    super().__init__(discord.ui.Button(label="b", custom_id=f"bad:{n}"))
+
+
+class TestAMixinsCheckIsTheButtonsCheck:
+    """``__init_subclass__`` read only the class body for ``interaction_check``,
+    so a check from a mixin was never wrapped (its refusals went unanswered),
+    and with ``required_permissions`` set it was replaced by one admitting
+    every click."""
+
+    MANAGE = discord.Permissions(manage_channels=True)
+
+    @staticmethod
+    def _button(required=None):
+        ran = []
+
+        class _StaffOnly:
+            async def interaction_check(self, interaction):
+                return False
+
+        class _Close(
+            _StaffOnly, DynamicPersistentButton, template=r"mclose:(?P<channel_id>[0-9]+)"
+        ):
+            auto_defer_delay = 0.05
+            required_permissions = required
+
+            def __init__(self, *, channel_id: int):
+                super().__init__(discord.ui.Button(label="c", custom_id=f"mclose:{channel_id}"))
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+
+        return _Close, ran
+
+    async def _clicked(self, cls, permissions=None):
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+        return await _click(bot, "mclose:9", permissions=permissions)
+
+    async def test_with_required_permissions_the_mixins_check_still_refuses(self, clean_registry):
+        cls, ran = self._button(required=self.MANAGE)
+
+        interaction = await self._clicked(cls, permissions=self.MANAGE)
+
+        assert ran == []
+        assert _replies(interaction) == ["You cannot interact with this."]
+
+    async def test_a_mixins_refusal_is_answered(self, clean_registry):
+        cls, ran = self._button()
+
+        interaction = await self._clicked(cls)
+
+        assert ran == []
+        assert _replies(interaction) == ["You cannot interact with this."]
+
+
+class TestALateRawReplyInOnUnauthorized:
+    """An ``on_unauthorized()`` that answered through ``interaction.response``
+    after the click was acknowledged raised ``InteractionResponded``: on a
+    dynamic button it was logged and the person saw nothing."""
+
+    async def test_the_refusal_is_sent_in_its_place_with_a_warning(self, clean_registry, caplog):
+        cls, ran = TestARefusedClickIsAnswered._staff()
+
+        async def on_unauthorized(self, interaction):
+            await asyncio.sleep(0.2)
+            if interaction.response.is_done():
+                raise discord.InteractionResponded(interaction)
+
+        cls.on_unauthorized = on_unauthorized
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            interaction = await _click(bot, "staff:9")
+
+        assert ran == []
+        assert _replies(interaction) == ["You cannot interact with this."]
+        assert any("respond()" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+    async def test_a_reply_the_override_made_first_is_not_followed_by_another(self, clean_registry):
+        """Only the check's replies were counted, so one the override sent before
+        a late raw send was followed by the refusal a second time."""
+        cls, ran = TestARefusedClickIsAnswered._staff()
+
+        async def on_unauthorized(self, interaction):
+            await asyncio.sleep(0.2)
+            await self.respond(interaction, "Ask a moderator.", ephemeral=True)
+            raise discord.InteractionResponded(interaction)
+
+        cls.on_unauthorized = on_unauthorized
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+
+        interaction = await _click(bot, "staff:9")
+
+        assert _replies(interaction) == ["Ask a moderator."]
+
+
+class TestACheckInAnyShapeIsTheButtonsCheck:
+    """A check written as a ``staticmethod`` or ``partialmethod`` was taken for
+    no check at all: with ``required_permissions`` set it was replaced by one
+    admitting every holder, and without, its refusal went unanswered."""
+
+    @staticmethod
+    def _button(shape, required):
+        ran = []
+
+        async def refuse(*args):
+            return False
+
+        check = staticmethod(refuse) if shape == "static" else functools.partialmethod(refuse)
+
+        class _Close(DynamicPersistentButton, template=r"sclose:(?P<channel_id>[0-9]+)"):
+            auto_defer_delay = 0.05
+            required_permissions = required
+            interaction_check = check
+
+            def __init__(self, *, channel_id: int):
+                super().__init__(discord.ui.Button(label="c", custom_id=f"sclose:{channel_id}"))
+
+            async def on_click(self, interaction):
+                ran.append(self.custom_id)
+
+        return _Close, ran
+
+    @pytest.mark.parametrize("shape", ["static", "partialmethod"])
+    @pytest.mark.parametrize("gated", [False, True], ids=["open", "gated"])
+    async def test_the_check_runs_and_its_refusal_is_answered(self, shape, gated, clean_registry):
+        manage = discord.Permissions(manage_channels=True)
+        cls, ran = self._button(shape, manage if gated else None)
+        bot = await _offline_bot()
+        bot.add_dynamic_items(cls)
+
+        interaction = await _click(bot, "sclose:9", permissions=manage)
+
+        assert ran == []
+        assert _replies(interaction) == ["You cannot interact with this."]

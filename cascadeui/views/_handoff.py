@@ -335,16 +335,11 @@ class _HandoffMixin:
         deadline first, and one not answered yet is waited for while it still
         can be, so a panel in use is not armed or timed out under its click.
         """
-        # A timer re-timed by a click runs in a copy of that click's context,
-        # and the click was answered long ago: left bound, the arming and the
-        # timeout it starts would act as answering it. The copy is the
-        # timer's own, so clearing it does not reach the click.
-        _CURRENT_INTERACTION.set(None)
         self._adopt_answered_clicks()
         if self._token_deadline_current(deadline) and self._wait_for_answer(deadline):
             return
         if self._handoff_still_owed(deadline):
-            self.create_task(self._arm_at_deadline(deadline))
+            self.task_manager.create_task(self.id, self._arm_at_deadline(deadline))
         elif self._token_deadline_current(deadline):
             self._time_out_before_token_ends()
 

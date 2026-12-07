@@ -352,6 +352,11 @@ class TestWhatAPageTakes:
         with pytest.raises(TypeError, match=refusal):
             PaginatedLayoutView(pages=["first", page], interaction=_make_interaction())
 
+    def test_a_blank_text_page_is_refused_naming_the_page(self):
+        """Refused as None is, but the message named card(), which the caller never wrote."""
+        with pytest.raises(ValueError, match=r"^PaginatedLayoutView: pages\[1\] is empty text\."):
+            PaginatedLayoutView(pages=["first", "   "], interaction=_make_interaction())
+
     async def test_a_page_callable_that_returns_nothing_is_refused_when_its_page_is_drawn(self):
         view = PaginatedLayoutView(pages=["first", lambda: None], interaction=_make_interaction())
         view._message = MagicMock(id=1)

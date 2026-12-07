@@ -143,9 +143,14 @@ class PersistenceBackend(Protocol):
 
     async def close(self) -> None:
         """Close connections cleanly. Called when persistence closes: with the
-        bot when ``bot=`` was passed, otherwise when the caller runs
-        ``persistence_manager.close()``. Persistence waits up to ten seconds
-        for it, then logs a warning and closes without it."""
+        bot when ``bot=`` was passed, when the event loop persistence opened on
+        ends through ``asyncio.run()`` or an ``asyncio.Runner`` (a loop closed
+        by hand gives no such call), or when the caller runs
+        ``persistence_manager.close()``. At a loop's end it runs after every
+        other task was cancelled, so it finishes its own work rather than
+        waiting for a background task of the backend's to drain. Persistence
+        waits up to ten seconds for it, then logs a warning and closes
+        without it."""
         ...
 
     # Key-value surface (Capability.KV)

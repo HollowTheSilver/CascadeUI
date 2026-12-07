@@ -85,7 +85,7 @@ a Discord call can raise.
 
 | Call | On such a failure |
 |---|---|
-| `refresh()` | The edit is dropped and [`refresh_degraded`](../api/views.md#refresh_degraded) is `True`. It returns `RenderOutcome.DROPPED`, and the next render sends the panel even when nothing changed. In a click, a one-request edit that fails this way is tried once more through the message first. |
+| `refresh()` | The edit is dropped and [`refresh_degraded`](../api/views.md#refresh_degraded) is `True`. It returns `RenderOutcome.DROPPED`, and the next render sends the panel even when nothing changed. In a click, a one-request edit that fails this way is tried once more through the message first. Content a [cooldown or rate limit](../api/views.md#shared-class-attributes) held for the end of its window is kept, and tried again five seconds later. |
 | [`send()`](../api/views.md#send) | A post that fails raises, and nothing of the view stays registered. Once Discord accepts the post, the panel is up. If reading the message back afterwards fails, the library tries again in the background over the next eight minutes. Until a read lands, the panel edits through the interaction, which works for 15 minutes. |
 | [`push()`](../api/views.md#push) / [`pop()`](../api/views.md#pop) | Tries the one-request edit, then an edit through the acknowledged click, then an edit through the message. A rate limit or a refused body ends the navigation at once. A timeout on the edit through the click ends it too, since that edit may have landed. Any other failure moves on to the next route. When nothing lands, the navigation rolls back: the view it started from stays live and clickable, and redraws itself when an edit may have landed. A refused body is then raised, as `refresh()` raises it. |
 | [`respond()`](../api/views.md#respond) | The reply is dropped and the call returns `None`. It is not sent again as a followup: whether the first one landed is unknown, and a doubled reply is worse than a missing notice. |
@@ -195,6 +195,10 @@ still running at that point is skipped as older. Two shapes lose part of that re
 only part of a V2 tree (a change the render made elsewhere is dropped), and a late V2 render that passes
 `attachments=`, which sends its file with its older tree, since the library's V2 edits always carry the tree. A
 `nav_rebuild` that rebuilds the whole tree avoids the first.
+
+A V2 `nav_rebuild` that awaits rebuilds the live tree when it resumes, so a change the view's own code adds by hand
+and renders while it waits (a "Saved" banner) is lost from the message and the view. A V2 view that draws in
+`on_load()` needs no `nav_rebuild`, and one that rebuilds from state rebuilds the change with everything else.
 
 ### A Close During Another Task's Reload { #a-close-during-another-tasks-reload }
 

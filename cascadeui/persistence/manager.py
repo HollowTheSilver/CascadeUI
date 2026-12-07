@@ -72,6 +72,7 @@ from ..utils.tasks import (
     _bounded_wait,
     _destroyed,
     _is_own_task,
+    _outside_starter,
     _stop_acting_for,
 )
 from .config import (
@@ -185,15 +186,24 @@ def _restorable_kwargs(init_kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in init_kwargs.items() if k not in _NON_PERSISTABLE_KWARGS}
 
 
-async def _ready_as_restored(view: Any) -> None:
+async def _ready_as_restored(
+    view: Any, *, user_id: Optional[int] = None, guild_id: Optional[int] = None
+) -> None:
     """Draw and check a view a restore just built, before it meets its message.
 
-    A V2 panel that draws only in ``build_ui()`` is drawn as its send drew it,
-    or discord.py would route the message's clicks to no items. The custom_ids
-    are checked before discord.py attaches the view, so a subclass whose ids
-    changed fails here instead of swallowing clicks. ``build_as_restored()``
-    runs the same steps.
+    The owner and guild the row recorded are set first, as a send has them
+    before it draws, so a ``build_ui()`` reading ``self.guild_id`` draws the
+    panel for its own server. A V2 panel that draws only in ``build_ui()`` is
+    drawn as its send drew it, or discord.py would route the message's clicks
+    to no items. The custom_ids are checked before discord.py attaches the
+    view, so a subclass whose ids changed fails here instead of swallowing
+    clicks. ``build_as_restored()`` runs the same steps.
     """
+    # ``is not None`` (not truthy), so a stored user_id of 0 still restores.
+    if user_id is not None:
+        view.user_id = user_id
+    if guild_id is not None:
+        view.guild_id = guild_id
     await view._draw_if_empty()
     view._validate_custom_ids()
 
@@ -467,6 +477,10 @@ class PersistenceManager:
         # A close that began and was cut off before it finished still needs
         # a reopen, though _closed is set only at the end.
         self._close_started: bool = False
+        # Calls to close(), counted even when persistence was already closed.
+        self._closes_asked: int = 0
+        # The middleware's reopen on a new event loop while it runs; close() waits for it.
+        self._reopening: Optional[asyncio.Task] = None
         self._registry_rows: list[dict[str, Any]] = []
         # The stored form of each application slot as last loaded or queued for
         # a write. PersistenceMiddleware routes through it and skips a slot whose
@@ -874,12 +888,11 @@ class PersistenceManager:
         if backend.placeholder_style != "numeric":
             return
 
+        # Never prefixed: the reconciliation that calls this skips a prefixed
+        # backend, so the name is the library's own, well under PostgreSQL's
+        # 63-byte identifier limit.
         phys = physical_table(backend, table)
-        # PostgreSQL truncates an identifier at 63 bytes, so a long
-        # table_prefix makes the name it stores shorter than the one built
-        # here. Comparing the untruncated form would never match, and this
-        # would try to rename on every boot and warn each time.
-        desired = f"{phys}_pkey".encode()[:63].decode(errors="ignore")
+        desired = f"{phys}_pkey"
         # Keyed on the table's own relation, never on a hardcoded old name:
         # PostgreSQL uniquifies auto-names (persistent_views_pkey1) when the
         # plain one is taken, and those must normalize too.
@@ -1469,7 +1482,11 @@ class PersistenceManager:
         # waits for the gateway; the views already route clicks. A bot that
         # closed during the pass never becomes ready.
         if restored_views and not _bot_closed(bot):
-            task = asyncio.create_task(self._run_post_ready_restore(restored_views))
+            # Outside the caller's context: a reattach() from a click callback
+            # would otherwise hand that click to every on_restore() repaint.
+            task = _outside_starter().run(
+                asyncio.create_task, self._run_post_ready_restore(restored_views)
+            )
             task.add_done_callback(self._on_post_ready_restore_done)
             self._post_ready_restore_tasks.add(task)
 
@@ -2323,7 +2340,11 @@ class PersistenceManager:
         registered = False
         try:
             view = view_cls(persistence_key=persistence_key, **_restorable_kwargs(init_kwargs))
-            await _ready_as_restored(view)
+            await _ready_as_restored(
+                view,
+                user_id=None if row.get("user_id") is None else int(row["user_id"]),
+                guild_id=None if row.get("guild_id") is None else int(row["guild_id"]),
+            )
 
             # Set _message, not the public message setter, to avoid firing a
             # VIEW_UPDATED dispatch before _register_state runs.
@@ -2334,15 +2355,6 @@ class PersistenceManager:
             # A teardown ahead of that render compares against it; see
             # _StatefulMixin._teardown_edit_target.
             view._reattach_baseline_digest = view._compute_tree_digest(ignore_disabled=True)
-
-            # ``is not None`` (not truthy) so a stored ``user_id=0`` still
-            # restores -- Discord doesn't mint zero snowflakes, but tests
-            # and edge-case fixtures do, and the cost of the explicit form
-            # is nothing.
-            if row.get("user_id") is not None:
-                view.user_id = int(row["user_id"])
-            if row.get("guild_id") is not None:
-                view.guild_id = int(row["guild_id"])
 
             # The recorded session is rejoined. A row without one keeps the
             # session __init__ derived, derived again for the owner set above.
@@ -3645,6 +3657,19 @@ class PersistenceManager:
         flush this waits for waits on it; the hook schedules it as a task.
         """
         self._refuse_from_hook("close()")
+        # Counted even when already closed: a change after this close does not
+        # reopen persistence on a later event loop by itself.
+        self._closes_asked += 1
+        reopening = self._reopening
+        if (
+            reopening is not None
+            and not reopening.done()
+            and reopening is not asyncio.current_task()
+            and reopening.get_loop() is asyncio.get_running_loop()
+        ):
+            # A change just before this close reopened persistence on a new
+            # event loop: it opens, and this close then writes the change.
+            await asyncio.wait([reopening])
         async with self._lifecycle_lock():
             if self._closed:
                 return

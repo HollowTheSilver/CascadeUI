@@ -114,11 +114,32 @@ the panel again with this control disabled, it runs nothing and is answered with
 A click that waited longer than that is acknowledged before its callback starts. Its `refresh()` then edits
 the message in a request of its own, and `open_modal()` sends its fallback message instead of the modal.
 
-A callback that opens a [`Modal`](../../api/components.md#modal) and awaits its
-[`wait()`](../../api/components.md#modal-wait) gives up its turn while it waits, so other clicks on the view run, and
-takes the turn back when the modal ends. Discord sends nothing when someone closes the dialog, so that `wait()` never
-returns, and holding the turn would leave the panel dead for everyone. A plain `discord.ui.Modal`'s `wait()` keeps
-the turn: give it a `timeout`, or handle the submission in its callback instead of awaiting it.
+A callback that waits on something that may take minutes, or never come, keeps every later click on the view
+waiting with it. [`release_turn()`](../../api/views.md#release_turn) gives the turn up around the wait, so other
+clicks run, and takes it back after:
+
+```python
+try:
+    async with self.release_turn():
+        reply = await self.bot.wait_for("message", check=from_them, timeout=120)
+except asyncio.TimeoutError:
+    await self.respond(interaction, "No reply came in time.", ephemeral=True)
+    return
+self.answer = reply.content
+await self.refresh()
+```
+
+![Timeline: Kael's click waits on a dialog while Mira clicks the same panel. Holding the turn, Mira's click waits until Kael's callback ends. Inside async with self.release_turn(), the turn is given up while the dialog is open, so Mira's click runs at once, and Kael's callback takes the turn back afterwards.](../../assets/guide/views/responding/release-turn.svg)
+
+Other clicks draw the panel while the turn is given up, so leave it whole before the block and change it after.
+The view can close or move to another screen meanwhile: the block still ends, and `is_finished()` and
+`current_view` say what happened. A timeout belongs inside the block. A click that waits 30 seconds for its turn
+logs a warning naming the click that holds it.
+
+A [`Modal`](../../api/components.md#modal)'s [`wait()`](../../api/components.md#modal-wait) does this by itself:
+Discord sends nothing when someone closes the dialog, so that `wait()` never returns, and holding the turn would
+leave the panel dead for everyone. A plain `discord.ui.Modal`'s `wait()` keeps the turn unless it is inside
+`release_turn()`.
 
 ## Double Clicks { #double-clicks }
 

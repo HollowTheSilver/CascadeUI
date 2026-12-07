@@ -303,6 +303,111 @@ class TestAttachmentExampleViews:
         validate_placement(view)
 
 
+class TestTheHelpDeskPause:
+    """``v2_persistence``'s staff switch: only Manage Messages pauses the desk, a
+    paused desk's topics answer with a note, the panel redraws itself, and the
+    pause lives in a slot written to disk."""
+
+    GUILD = 4242
+
+    @pytest.fixture()
+    def module(self):
+        return load_example(EXAMPLES_DIR / "v2_persistence.py")
+
+    @staticmethod
+    def _click(permissions=None):
+        from helpers import make_interaction
+
+        interaction = make_interaction(
+            user_id=7, guild_id=TestTheHelpDeskPause.GUILD, permissions=permissions
+        )
+        interaction.guild_id = TestTheHelpDeskPause.GUILD
+        return interaction
+
+    @staticmethod
+    def _replies(interaction):
+        calls = (
+            interaction.response.send_message.call_args_list
+            + interaction.followup.send.call_args_list
+        )
+        return [c.args[0] if c.args else c.kwargs.get("content") for c in calls]
+
+    async def test_a_member_without_manage_messages_is_refused(self, module):
+        button = module.PauseButton(guild_id=self.GUILD)
+        refused = self._click()
+
+        assert await button.interaction_check(refused) is False
+        assert self._replies(refused) == ["Only staff can pause the help desk."]
+        assert module.desk_paused(self.GUILD) is False
+
+    async def test_staff_pause_the_desk_and_the_panel_and_topics_follow(self, module):
+        from cascadeui.state.slots import _PERSISTENT_SLOTS
+
+        panel = module.HelpDeskPanel(
+            interaction=stub_interaction(guild_id=self.GUILD),
+            persistence_key=f"desk:panel:{self.GUILD}",
+        )
+        await panel.send()
+        staff = self._click(discord.Permissions(manage_messages=True))
+        button = module.PauseButton(guild_id=self.GUILD)
+
+        assert await button.interaction_check(staff) is True
+        await button.on_click(staff)
+        await get_store()._flush_notifications()
+
+        assert module.desk_paused(self.GUILD) is True
+        assert self._replies(staff) == ["The help desk is paused."]
+        shown = [i.content for i in panel.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+        assert "## Help Desk (paused)" in shown
+        # A dynamic button wraps the discord.py button that carries the label.
+        switch = [i.item.label for i in panel.walk_children() if isinstance(i, module.PauseButton)]
+        assert switch == ["Reopen desk"]
+        asker = self._click()
+        await module.TopicButton(topic="faq").on_click(asker)
+        assert self._replies(asker) == ["The help desk is paused. Staff will reopen it soon."]
+        assert "desk" in _PERSISTENT_SLOTS
+        await panel.exit()
+
+    async def test_a_restored_desk_draws_for_its_own_server_and_pause(self, module):
+        """A restart drew the panel before it had its server, so the pause button
+        was built for server None and the restore failed: the desk never came back."""
+        from cascadeui.testing import build_as_restored
+
+        await get_store().dispatch("DESK_PAUSED", {"guild_id": self.GUILD, "paused": True})
+
+        panel = await build_as_restored(
+            module.HelpDeskPanel, f"desk:panel:{self.GUILD}", guild_id=self.GUILD
+        )
+
+        shown = [i.content for i in panel.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+        assert "## Help Desk (paused)" in shown
+        switch = [i.item.label for i in panel.walk_children() if isinstance(i, module.PauseButton)]
+        assert switch == ["Reopen desk"]
+
+    async def test_a_pause_in_another_server_leaves_this_desk_alone(self, module):
+        panel = module.HelpDeskPanel(
+            interaction=stub_interaction(guild_id=self.GUILD),
+            persistence_key=f"desk:panel:{self.GUILD}",
+        )
+        await panel.send()
+        builds = []
+        drawn = panel.build_ui
+        panel.build_ui = lambda: (builds.append(1), drawn())[1]
+        # A view's first action after it subscribes always reaches it, since it
+        # has no selection to compare with yet; that redraw sends nothing.
+        await get_store().dispatch("DESK_PAUSED", {"guild_id": 998, "paused": True})
+        await get_store()._flush_notifications()
+        builds.clear()
+
+        await get_store().dispatch("DESK_PAUSED", {"guild_id": 999, "paused": True})
+        await get_store()._flush_notifications()
+        assert builds == []
+        await get_store().dispatch("DESK_PAUSED", {"guild_id": self.GUILD, "paused": True})
+        await get_store()._flush_notifications()
+        assert builds == [1]
+        await panel.exit()
+
+
 # // ========================================( Class )======================================== // #
 
 
@@ -370,3 +475,106 @@ class TestExampleCommandsRun:
                 json.dumps(view.to_components())
         finally:
             await bot.close()
+
+
+# // ========================================( Class )======================================== // #
+
+
+async def _sent(stem: str, name: str, monkeypatch):
+    """Run an example's command as a slash command; return the bot and the views it sent."""
+    bot = await _bot_with(stem)
+    run = _Run(bot)
+    command = bot.get_command(name)
+    if "fetch_as_file" in command.callback.__globals__:
+        monkeypatch.setitem(command.callback.__globals__, "fetch_as_file", _offline_fetch)
+    arguments = EXAMPLE_COMMANDS[stem][name]
+    before = set(get_store().get_active_views())
+    await command.callback(
+        command.cog, run.context(command, True), **(arguments(run) if arguments else {})
+    )
+    await flush_notifications()
+    views = [
+        view
+        for view_id, view in get_store().get_active_views().items()
+        if view_id not in before and view.message is not None
+    ]
+    return bot, views
+
+
+def _controls(view):
+    """The controls a person can use on ``view``: (kind, custom_id, values for a pick)."""
+    for item in view.walk_children():
+        if getattr(item, "disabled", False) is True or isinstance(item, discord.ui.DynamicItem):
+            continue
+        if isinstance(item, discord.ui.Button) and item.custom_id:
+            yield ("click", item.custom_id, None)
+        elif isinstance(item, discord.ui.Select) and item.options:
+            picked = [option.value for option in item.options[: max(1, item.min_values)]]
+            yield ("pick", item.custom_id, picked)
+
+
+class TestExampleControlsRun:
+    """Each control an example command shows runs when a person uses it.
+
+    The command is sent as a slash command, and each enabled button and string
+    select on the views it sent is used once, in a run of its own, through
+    ``click()`` and ``pick()``: discord.py's dispatch and every rule the library
+    adds between a click and the callback. A control passes when its click
+    finishes within ten seconds, raises nothing, and the library logs no
+    WARNING or ERROR.
+    """
+
+    @pytest.mark.parametrize(
+        "stem,name",
+        [(s, n) for s, names in EXAMPLE_COMMANDS.items() for n in names],
+        ids=[f"{s}-{n.replace(' ', '_')}" for s, names in EXAMPLE_COMMANDS.items() for n in names],
+    )
+    async def test_each_control_runs_and_logs_no_warning(self, stem, name, caplog, monkeypatch):
+        import asyncio
+
+        from cascadeui.testing import click, pick
+
+        bot, views = await _sent(stem, name, monkeypatch)
+        # By position: a generated custom_id carries the view instance's own prefix.
+        plan = [
+            (index, place)
+            for index, view in enumerate(views)
+            for place in range(len(list(_controls(view))))
+        ]
+        await bot.close()
+
+        failures = []
+        for index, place in plan:
+            bot, views = await _sent(stem, name, monkeypatch)
+            try:
+                caplog.set_level(logging.WARNING, logger="cascadeui")
+                caplog.clear()
+                view = views[index]
+                kind, custom_id, values = list(_controls(view))[place]
+                use = click(view, custom_id) if kind == "click" else pick(view, custom_id, values)
+                await asyncio.wait_for(use, 10)
+                loud = [
+                    f"{r.levelname}: {r.getMessage()[:200]}"
+                    for r in caplog.records
+                    if r.name.startswith("cascadeui") and r.levelno >= logging.WARNING
+                ]
+                if loud:
+                    failures.append(f"{kind} {custom_id}: {loud}")
+            except Exception as error:
+                failures.append(f"{kind} {custom_id}: {type(error).__name__}: {str(error)[:300]}")
+            finally:
+                await bot.close()
+        assert failures == []
+
+    async def test_the_interactive_commands_show_controls_to_use(self, monkeypatch):
+        """Guards the test above: with no control found, every run of it would pass."""
+        for stem, name in (
+            ("v2_hello_world", "hello"),
+            ("v2_form", "v2form"),
+            ("v2_wizard", "v2wizard"),
+        ):
+            bot, views = await _sent(stem, name, monkeypatch)
+            try:
+                assert sum(len(list(_controls(view))) for view in views) > 0, (stem, name)
+            finally:
+                await bot.close()

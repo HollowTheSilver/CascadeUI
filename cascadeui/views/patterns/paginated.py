@@ -22,6 +22,7 @@ from ...utils.guards import (
     _MESSAGE_MAX_EMBEDS,
     _TEXTDISPLAY_MAX_CHARS,
     _called_too_soon,
+    _is_blank,
     _refuse_misspelled_keys,
     _require_callable,
     _require_int,
@@ -226,6 +227,12 @@ def _page_items(owner: str, index: int, page: Any, *, built: bool = False) -> li
     where = f"{owner}: pages[{index}]" + (" returned" if built else " is")
     text = f"{owner}: " + (f"the text pages[{index}] returned" if built else f"pages[{index}]")
     if isinstance(page, str):
+        if _is_blank(page):
+            # Blank text shows nothing, as None would; refused here so the
+            # message names the page rather than card(), which the caller never wrote.
+            raise ValueError(
+                f"{where} empty text.\n  Fix: give the page its text, or leave it out."
+            )
         _check_v2_page_text(text, page)
         return [card(page)]
     if isinstance(page, discord.ui.Item):

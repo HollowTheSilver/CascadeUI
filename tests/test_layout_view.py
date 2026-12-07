@@ -13096,6 +13096,1071 @@ class TestRateLimitSchedulesARetry:
         assert self._shipped(view._message.edit) == (["Final score"], [True])
 
 
+class TestAWindowKeepsWhatACallAsked:
+    """A refresh a cooldown or rate-limit window holds back ships what it asked
+    for once the window ends. The window's end ran a fresh state render, which
+    ships only what ``on_state_changed()`` builds, so content from anywhere
+    else (a caller's ``refresh(embed=...)``, a failed push's ``nav_rebuild``, a
+    stalled answer sent again) never reached the message."""
+
+    @staticmethod
+    def _v1(message, **class_attrs):
+        from cascadeui.views.view import StatefulView
+
+        class _V(StatefulView):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.add_item(Button(label="go", custom_id="go"))
+
+        for name, value in class_attrs.items():
+            setattr(_V, name, value)
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(return_value=message)
+        return _V(context=context)
+
+    @staticmethod
+    def _message(shipped, refuse=None):
+        """A message whose edits record their embed's title; each edit while
+        ``refuse[0]`` is set is answered 429 and clears it."""
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            if refuse is not None and refuse[0]:
+                refuse[0] = False
+                raise _FakeRateLimit(retry_after=0.05)
+            embed = kwargs.get("embed")
+            shipped.append(embed.title if embed else None)
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        return message
+
+    @staticmethod
+    async def _windows_end(view, now):
+        """Close every window the held clock keeps open until the view's retry is done.
+
+        A retry that opens a window of its own each time it runs never ends,
+        and fails the test rather than spinning.
+        """
+
+        def done():
+            task = view._deferred_refresh_task
+            return task is None or task.done()
+
+        for _ in range(50):
+            if done():
+                break
+            now[0] += 1
+            await asyncio.sleep(0.01)
+        assert done(), "the view's window retry kept rescheduling itself"
+        await view.task_manager.wait_tasks(view.id)
+        assert view._held == {}, "a held call was left with nothing to ship it"
+
+    async def test_the_newest_call_of_a_cooldown_burst_ships(self):
+        shipped = []
+        view = self._v1(self._message(shipped), refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            for n in range(1, 4):
+                await view.refresh(embed=discord.Embed(title=str(n)))
+            await self._windows_end(view, now)
+
+        assert shipped == ["1", "3"]
+
+    async def test_a_call_inside_a_rate_limit_window_ships_when_it_ends(self):
+        shipped = []
+        view = self._v1(self._message(shipped))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            outcome = await view.refresh(embed=discord.Embed(title="newest"))
+            assert outcome is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+            await until(lambda: shipped == ["newest"])
+
+    async def test_an_edit_answered_429_ships_its_content_when_the_window_ends(self):
+        shipped, refuse = [], [False]
+        view = self._v1(self._message(shipped, refuse))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+        refuse[0] = True
+
+        with still_clock() as now:
+            outcome = await view.refresh(embed=discord.Embed(title="newest"))
+            assert outcome is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+
+        assert shipped == ["newest"]
+
+    async def test_a_window_end_answered_429_keeps_what_it_carried(self):
+        """The window's end merges what it held into its render's edit; a 429
+        on that edit opens a new window, which ships it at its own end."""
+        shipped, refuse = [], [False]
+        message = self._message(shipped, refuse)
+        view = self._v1(message)
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            await view.refresh(embed=discord.Embed(title="newest"))
+            refuse[0] = True
+            await self._windows_end(view, now)
+
+        assert shipped == ["newest"]
+
+    async def test_a_held_part_a_newer_render_set_is_left_as_that_render_left_it(self):
+        """A click's edit waives the cooldown and lands inside the window, so
+        the embed held before it is older and must not cover it."""
+        shipped = []
+        message = self._message(shipped)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+        interaction = _make_interaction(user_id=100, message=message)
+
+        async def answer(**kwargs):
+            shipped.append(kwargs["embed"].title)
+            interaction.response.is_done.return_value = True
+            interaction.response.type = discord.InteractionResponseType.message_update
+
+        interaction.response.edit_message = AsyncMock(side_effect=answer)
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="older")) is RenderOutcome.DEFERRED
+            token = _CURRENT_INTERACTION.set(interaction)
+            try:
+                assert await view.refresh(embed=discord.Embed(title="clicked")) is (
+                    RenderOutcome.RENDERED
+                )
+            finally:
+                _CURRENT_INTERACTION.reset(token)
+            await self._windows_end(view, now)
+
+        assert shipped == ["1", "clicked"]
+
+    async def test_a_state_render_inside_the_cooldown_is_not_sent_twice(self):
+        """The window's end runs the state render again, so the one it held
+        is not also held: a V1 scoreboard's build_ui() embed ships once."""
+        shipped = []
+        score = [0]
+
+        message = self._message(shipped)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        view.build_ui = lambda: {"embed": discord.Embed(title=f"score {score[0]}")}
+        await view.send(embed=discord.Embed(title="score 0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            for _ in range(3):
+                score[0] += 1
+                await view._render_from_state()
+            await self._windows_end(view, now)
+            await until(lambda: len(shipped) == 2)
+
+        assert shipped == ["score 1", "score 3"]
+
+    @pytest.mark.parametrize("answer", ["window", "429"])
+    async def test_a_failed_push_redraw_keeps_its_nav_rebuild_content(self, answer):
+        from cascadeui.views.view import StatefulView
+
+        class _Dest(StatefulView):
+            pass
+
+        shipped, failed = [], []
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            if isinstance(kwargs.get("view"), _Dest):
+                raise asyncio.TimeoutError()
+            embed = kwargs.get("embed")
+            if answer == "429" and embed is not None and not failed:
+                failed.append(True)
+                raise _FakeRateLimit(retry_after=0.05)
+            shipped.append(embed.title if embed else None)
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(
+            message, nav_rebuild=staticmethod(lambda v: {"embed": discord.Embed(title="home")})
+        )
+        await view.send(embed=discord.Embed(title="home"))
+        view.children[0].label = "go!"
+        await view.refresh()
+        shipped.clear()
+
+        with still_clock() as now:
+            if answer == "window":
+                view._ratelimit_not_before = now[0] + 0.05
+            await view.push(_Dest)
+            # The redraw runs on a task of its own, which before Python 3.12
+            # has not reached the window when push() returns.
+            await until(lambda: view._deferred_refresh_task is not None)
+            await self._windows_end(view, now)
+
+        assert shipped[-1] == "home"
+
+    async def test_a_stalled_answer_sent_again_inside_a_window_keeps_its_embed(self):
+        shipped = []
+        message = self._message(shipped)
+
+        async def go(interaction):
+            await view.refresh(embed=discord.Embed(title="clicked"))
+
+        view = self._v1(message, auto_defer_delay=1.5)
+        view.clear_items()
+        view.add_item(StatefulButton(label="go", custom_id="go", callback=go))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+        interaction = _make_interaction(user_id=100, message=message)
+
+        with still_clock() as now:
+
+            async def stall(*args, **kwargs):
+                view._ratelimit_not_before = now[0] + 0.05
+                await asyncio.sleep(60)
+
+            interaction.response.edit_message = AsyncMock(side_effect=stall)
+            await view._scheduled_task(view.children[0], interaction)
+            await self._windows_end(view, now)
+            await until(lambda: shipped == ["clicked"])
+
+    async def test_a_clicks_one_request_edit_answered_429_ships_its_content(self):
+        shipped = []
+        message = self._message(shipped)
+
+        async def go(interaction):
+            await view.refresh(embed=discord.Embed(title="clicked"))
+
+        view = self._v1(message)
+        view.clear_items()
+        view.add_item(StatefulButton(label="go", custom_id="go", callback=go))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+        interaction = _make_interaction(user_id=100, message=message)
+        interaction.response.edit_message = AsyncMock(side_effect=_FakeRateLimit(retry_after=0.05))
+
+        with still_clock() as now:
+            await view._scheduled_task(view.children[0], interaction)
+            await self._windows_end(view, now)
+
+        assert shipped == ["clicked"]
+
+    async def test_a_call_held_on_an_armed_panel_ships_with_its_button(self):
+        """Outside a window the call ships beside the Continue button, the
+        tree it was made on, so the window's end ships it too."""
+        shipped = []
+        view = self._v1(self._message(shipped))
+        await view.send(embed=discord.Embed(title="0"))
+        await arm(view)
+        shipped.clear()
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            await view.refresh(embed=discord.Embed(title="note"))
+            await self._windows_end(view, now)
+
+        assert shipped == ["note"]
+        assert view._refresh_armed
+
+    async def test_a_window_ending_during_a_send_leaves_its_content_to_the_send(self):
+        """While a send runs its replay owns the view's held edits, so the
+        window's end leaves them; the send posts a new message, which replaces
+        every render asked for before it began, so the held call reaches
+        neither message."""
+        from cascadeui.views.view import StatefulView
+
+        gate = asyncio.Event()
+        first_shipped, second_shipped = [], []
+        first = self._message(first_shipped)
+        second = self._message(second_shipped)
+        second.id = 2000
+
+        class _V(StatefulView):
+            held_load = False
+
+            async def on_load(self):
+                if self.held_load:
+                    await gate.wait()
+
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(side_effect=[first, second])
+        view = _V(context=context)
+        view.add_item(Button(label="go", custom_id="go"))
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            await view.refresh(embed=discord.Embed(title="older"))
+            view.held_load = True
+            sending = asyncio.create_task(view.send(embed=discord.Embed(title="posted")))
+            await until(lambda: view._sending_task is not None)
+            window = view._deferred_refresh_task
+            now[0] += 1
+            await until(window.done)
+            assert "embeds" in view._held
+            gate.set()
+            assert await sending is second
+            await self._windows_end(view, now)
+
+        assert "older" not in first_shipped + second_shipped
+        assert context.send.await_args.kwargs["embed"].title == "posted"
+
+    async def test_a_call_held_while_the_window_end_renders_still_ships(self):
+        """The window's end found its own task in the slot when another call
+        was held during its render (answered 429), and queued nothing to ship
+        it."""
+        from cascadeui.views.view import StatefulView
+
+        shipped, refuse = [], [False]
+        entered, gate = asyncio.Event(), asyncio.Event()
+
+        class _V(StatefulView):
+            refresh_cooldown_ms = 300
+
+            async def on_state_changed(self, state):
+                entered.set()
+                await gate.wait()
+
+        message = self._message(shipped, refuse)
+        record = message.edit.side_effect
+        clock, c_sent_at = [], []
+
+        async def edit(**kwargs):
+            result = await record(**kwargs)
+            embed = kwargs.get("embed")
+            if embed is not None and embed.title == "C":
+                c_sent_at.append(clock[0][0])
+            return result
+
+        message.edit = AsyncMock(side_effect=edit)
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(return_value=message)
+        view = _V(context=context)
+        view.add_item(Button(label="go", custom_id="go"))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            clock.append(now)
+            await view.refresh(embed=discord.Embed(title="A"))
+            await view.refresh(embed=discord.Embed(title="B"))
+            now[0] += 1
+            await until(entered.is_set)
+            refuse[0] = True
+            assert await view.refresh(embed=discord.Embed(title="C")) is RenderOutcome.DEFERRED
+            gate.set()
+            await self._windows_end(view, now)
+
+        assert shipped[-1] == "C"
+        # Shipped by itself, since the render made no edit, as the background
+        # edit it is: it starts the next window.
+        assert view._cooldown_not_before >= c_sent_at[0] + 0.3
+
+    async def test_a_call_held_while_a_push_is_in_flight_ships_when_it_fails(self):
+        """The window's end during a push holds the call again for the push;
+        a push that fails hands it back with the view, which ships it."""
+        from cascadeui.views.view import StatefulView
+
+        loading, gate = asyncio.Event(), asyncio.Event()
+
+        class _Dest(StatefulView):
+            async def on_load(self):
+                loading.set()
+                await gate.wait()
+                raise RuntimeError("the destination could not load")
+
+        shipped = []
+        view = self._v1(self._message(shipped), refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            pushing = asyncio.create_task(view.push(_Dest))
+            await until(loading.is_set)
+            window = view._deferred_refresh_task
+            now[0] += 1
+            await until(window.done)
+            gate.set()
+            with contextlib.suppress(RuntimeError):
+                await pushing
+            await self._windows_end(view, now)
+
+        assert shipped[-1] == "held"
+
+    async def test_a_call_held_before_a_send_stays_older_than_one_held_during_it(self):
+        """The window's end during a send gave every held part the newest
+        call's number, so an embed asked for before the send passed for newer
+        than the send's post and covered it on the new message."""
+        from cascadeui.views.view import StatefulView
+
+        gate = asyncio.Event()
+        first_shipped, second_shipped = [], []
+        first = self._message(first_shipped)
+        second = self._message(second_shipped)
+        second.id = 2000
+
+        class _V(StatefulView):
+            held_load = False
+
+            async def on_load(self):
+                if self.held_load:
+                    await gate.wait()
+
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(side_effect=[first, second])
+        view = _V(context=context)
+        view.add_item(Button(label="go", custom_id="go"))
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            await view.refresh(embed=discord.Embed(title="older"))
+            view.held_load = True
+            sending = asyncio.create_task(view.send(embed=discord.Embed(title="posted")))
+            await until(lambda: view._sending_task is not None)
+            assert await view.refresh(content="during the send") is RenderOutcome.DEFERRED
+            window = view._deferred_refresh_task
+            now[0] += 1
+            await until(window.done)
+            gate.set()
+            assert await sending is second
+            await self._windows_end(view, now)
+
+        assert "older" not in first_shipped + second_shipped
+        contents = [call.kwargs.get("content") for call in second.edit.await_args_list]
+        assert "during the send" in contents
+
+    async def test_a_call_held_before_a_failed_send_still_ships(self):
+        """The window's end during a send leaves the held call to the send's
+        replay; a send Discord refused posts nothing, so the call still ships
+        to the message the view stays on."""
+        from cascadeui.views.view import StatefulView
+
+        gate = asyncio.Event()
+        shipped = []
+        first = self._message(shipped)
+
+        class _V(StatefulView):
+            held_load = False
+
+            async def on_load(self):
+                if self.held_load:
+                    await gate.wait()
+
+        refused = discord.HTTPException(MagicMock(status=500), "unavailable")
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(side_effect=[first, refused])
+        view = _V(context=context)
+        view.add_item(Button(label="go", custom_id="go"))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            view.held_load = True
+            sending = asyncio.create_task(view.send(embed=discord.Embed(title="posted")))
+            await until(lambda: view._sending_task is not None)
+            window = view._deferred_refresh_task
+            now[0] += 1
+            await until(window.done)
+            gate.set()
+            with pytest.raises(discord.HTTPException, match="unavailable") as raised:
+                await sending
+            assert raised.value is refused
+            await self._windows_end(view, now)
+            await until(lambda: "held" in shipped)
+
+        assert view.message is first
+
+    async def test_a_call_held_before_a_failed_push_leaves_the_redraw_on_screen(self):
+        """A push whose edit stalled leaves the message unknown, so the
+        rollback redraws the panel from ``nav_rebuild``. An embed held from
+        before the push is older than that redraw, but the window's end during
+        the push renumbered it to a call made during the push, and it covered
+        the redraw."""
+        from cascadeui.views.view import StatefulView
+
+        loading, gate = asyncio.Event(), asyncio.Event()
+
+        class _Dest(StatefulView):
+            async def on_load(self):
+                loading.set()
+                await gate.wait()
+
+        shipped = []
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            if isinstance(kwargs.get("view"), _Dest):
+                raise asyncio.TimeoutError()
+            embed = kwargs.get("embed")
+            shipped.append(embed.title if embed else None)
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(
+            message,
+            refresh_cooldown_ms=300,
+            nav_rebuild=staticmethod(lambda v: {"embed": discord.Embed(title="home")}),
+        )
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            pushing = asyncio.create_task(view.push(_Dest))
+            await until(loading.is_set)
+            assert await view.refresh(content="during the push") is RenderOutcome.DEFERRED
+            window = view._deferred_refresh_task
+            now[0] += 1
+            await until(window.done)
+            gate.set()
+            await pushing
+            assert view._successor is None
+            await self._windows_end(view, now)
+
+        assert [title for title in shipped if title][-1] == "home"
+
+    async def test_held_content_ships_once_when_every_window_end_render_raises(self):
+        """A state render that raises every time took the held call down with it.
+        Held again and retried, it would run that render again on every turn of
+        the loop; shipped by itself, it lands once and the window task ends."""
+        from cascadeui.views.view import StatefulView
+
+        class _V(StatefulView):
+            refresh_cooldown_ms = 300
+            broken = False
+
+            async def on_state_changed(self, state):
+                if self.broken:
+                    raise RuntimeError("the render is broken")
+                await super().on_state_changed(state)
+
+        shipped = []
+        message = self._message(shipped)
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(return_value=message)
+        view = _V(context=context)
+        view.add_item(Button(label="go", custom_id="go"))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            view.broken = True
+            await self._windows_end(view, now)
+
+        assert shipped.count("held") == 1
+
+    async def test_held_content_ships_when_the_window_end_render_raises(self):
+        """A reload coalesced into the window whose ``on_load()`` raised took
+        the held call down with it, left with no task to ship it."""
+        from cascadeui.views.view import StatefulView
+
+        class _V(StatefulView):
+            refresh_cooldown_ms = 300
+            fail = False
+
+            async def on_load(self):
+                if self.fail:
+                    raise RuntimeError("the fetch failed")
+
+        shipped = []
+        message = self._message(shipped)
+        context = MagicMock()
+        context.author = MagicMock(id=100)
+        context.guild = MagicMock(id=200)
+        context.send = AsyncMock(return_value=message)
+        view = _V(context=context)
+        view.add_item(Button(label="go", custom_id="go"))
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            view.fail = True
+            await view.reload()
+            window = view._deferred_refresh_task
+            now[0] += 1
+            await asyncio.gather(window, return_exceptions=True)
+            assert isinstance(window.exception(), RuntimeError)
+            view.fail = False
+            await self._windows_end(view, now)
+
+        assert shipped[-1] == "held"
+
+    async def test_the_window_end_render_runs_in_its_own_views_context(self):
+        """A refresh made inside another view's render held this view's
+        window task with that render's view and theme, which a state render
+        drawing its composites by hand then read as its own."""
+        from cascadeui import Theme, dark_theme
+        from cascadeui.theming.context import _rendering_view, get_current_theme, theme_context
+
+        seen = []
+        own = Theme("own", {})
+
+        class _B(StatefulLayoutView):
+            refresh_cooldown_ms = 300
+
+            async def on_state_changed(self, state):
+                seen.append((_rendering_view(), get_current_theme()))
+                await self.refresh()
+
+        other = StatefulLayoutView()
+        view = _B(theme=own)
+        view.add_item(TextDisplay("x"))
+        message = MagicMock(id=5)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+
+        with still_clock() as now:
+            view._cooldown_not_before = now[0] + 0.3
+            with theme_context(dark_theme, view=other, part=("tab", "t")):
+                assert await view.refresh() is RenderOutcome.DEFERRED
+            now[0] += 1
+            await self._windows_end(view, now)
+
+        assert seen == [(view, own)]
+
+    async def test_a_replay_runs_in_its_own_views_context(self):
+        """A reload another view's render made held this view's turn; the
+        state render deferred behind it replayed with that render's view and
+        theme."""
+        from cascadeui import Theme, dark_theme
+        from cascadeui.theming.context import _rendering_view, get_current_theme, theme_context
+
+        seen, loading, gate = [], asyncio.Event(), asyncio.Event()
+        own = Theme("own", {})
+
+        class _B(StatefulLayoutView):
+            async def on_load(self):
+                loading.set()
+                await gate.wait()
+
+            async def on_state_changed(self, state):
+                seen.append((_rendering_view(), get_current_theme()))
+
+        other = StatefulLayoutView()
+        view = _B(theme=own)
+        view.add_item(TextDisplay("x"))
+        message = MagicMock(id=5)
+        message.edit = AsyncMock(return_value=message)
+        view._message = message
+
+        with theme_context(dark_theme, view=other, part=("tab", "t")):
+            reloading = asyncio.create_task(view.reload())
+        await until(loading.is_set)
+        await view._render_from_state()
+        assert seen == []
+        gate.set()
+        await reloading
+        await until(lambda: seen)
+        await view.task_manager.wait_tasks(view.id)
+
+        assert seen == [(view, own)]
+
+    async def test_a_failed_push_redraws_outside_the_render_that_made_it(self):
+        """A push made inside another view's render whose edit stalled
+        redrew the panel from ``nav_rebuild`` with that render's view and
+        theme."""
+        from cascadeui import dark_theme
+        from cascadeui.theming.context import _rendering_view, get_current_theme, theme_context
+        from cascadeui.views.view import StatefulView
+
+        class _Dest(StatefulView):
+            pass
+
+        seen = []
+
+        def rebuild(view):
+            seen.append((_rendering_view(), get_current_theme()))
+            return {"embed": discord.Embed(title="home")}
+
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            if isinstance(kwargs.get("view"), _Dest):
+                raise asyncio.TimeoutError()
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, nav_rebuild=staticmethod(rebuild))
+        await view.send(embed=discord.Embed(title="home"))
+        other = StatefulLayoutView()
+
+        with theme_context(dark_theme, view=other, part=("tab", "t")):
+            await view.push(_Dest)
+        assert view._successor is None
+        await until(lambda: seen)
+        await view.task_manager.wait_tasks(view.id)
+
+        assert seen[-1] == (None, None)
+
+    async def test_the_window_end_render_carries_the_held_content_in_one_edit(self):
+        """Shipped as an edit of its own, held content started the next
+        window, so a steady caller pushed the state render out for good."""
+        shipped = []
+        score = [0]
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            shipped.append((kwargs.get("content"), embed.title if embed else None))
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        view.build_ui = lambda: {"embed": discord.Embed(title=f"score {score[0]}")}
+        await view.send(embed=discord.Embed(title="score 0"))
+
+        with still_clock() as now:
+            await view.refresh(content="tick 1")
+            shipped.clear()
+            await view.refresh(content="tick 2")
+            score[0] = 7
+            await view._render_from_state()
+            await self._windows_end(view, now)
+
+        assert shipped == [("tick 2", "score 7")]
+
+    async def test_a_closed_view_ships_every_part_the_window_held(self):
+        shipped = []
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            shipped.append((kwargs.get("content"), embed.title if embed else None))
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            await view.refresh(content="final line")
+            await view.refresh(embed=discord.Embed(title="final card"))
+            await view.exit()
+            await self._windows_end(view, now)
+
+        # Both parts in the window's one edit, after the close's own.
+        assert shipped[-1] == ("final line", "final card")
+
+    async def test_a_v2_call_held_by_a_window_keeps_its_mention_rules(self):
+        class _V(StatefulLayoutView):
+            allowed_mentions = discord.AllowedMentions.none()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("<@42> joined"))
+
+        view = _V(interaction=_make_interaction())
+        view.build_ui()
+        view._message = MagicMock(id=555)
+        view._message.edit = AsyncMock()
+        users = discord.AllowedMentions(users=True)
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            upload = discord.File(io.BytesIO(b"x"), filename="a.png")
+            outcome = await view.refresh(attachments=[upload], allowed_mentions=users)
+            assert outcome is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+            await until(lambda: view._message.edit.await_count == 1)
+
+        assert view._message.edit.call_args.kwargs["allowed_mentions"] is users
+
+    @pytest.mark.parametrize("held", ["with_its_tree", "rules_alone"])
+    async def test_held_v2_rules_do_not_govern_a_tree_changed_since(self, held):
+        """A V2 edit parses mentions from the whole tree under its own rules. The
+        window's one edit put a held call's rules on a tree a newer render had
+        changed; without the window that render's own edit took the view's rules."""
+        view_rules = discord.AllowedMentions.none()
+        users = discord.AllowedMentions(users=True)
+
+        class _V(StatefulLayoutView):
+            allowed_mentions = view_rules
+            text = "<@42> joined"
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay(self.text))
+
+        view = _V(interaction=_make_interaction())
+        view.build_ui()
+        view._message = MagicMock(id=555)
+        view._message.edit = AsyncMock()
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            assert await view.refresh(allowed_mentions=users) is RenderOutcome.DEFERRED
+            view.text = "<@42> left"
+            view.build_ui()
+            if held == "rules_alone":
+                assert await view.refresh() is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+
+        rules = view._message.edit.call_args.kwargs.get("allowed_mentions")
+        assert rules is not users
+
+    @pytest.mark.parametrize("failure", ["transport", "server", "stall"])
+    async def test_held_content_ships_after_the_edit_carrying_it_failed(self, failure, monkeypatch):
+        """The window's end took what it held for its edit, and an edit that failed
+        (a dropped connection, a 5xx, a stall) left nothing to ship it: the caller
+        was told DEFERRED and the content never showed."""
+        from cascadeui.views import _refresh
+
+        monkeypatch.setattr(_refresh, "_HELD_RETRY_SECONDS", 0.05)
+        shipped, fail = [], []
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            if fail and embed is not None:
+                kind = fail.pop()
+                if kind == "transport":
+                    raise aiohttp.ClientConnectionError("connection dropped")
+                if kind == "server":
+                    raise discord.HTTPException(MagicMock(status=500, reason="Error"), "Error")
+                raise asyncio.TimeoutError()
+            shipped.append(embed.title if embed else None)
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+        shipped.clear()
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            fail.append(failure)
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+
+        assert shipped[-1] == "held"
+
+    @pytest.mark.parametrize(
+        "status, code, error",
+        [
+            (400, 50035, discord.HTTPException),
+            (403, 50013, discord.Forbidden),
+            (400, 50006, discord.HTTPException),
+        ],
+    )
+    async def test_held_content_discord_refuses_is_not_tried_again(
+        self, status, code, error, monkeypatch
+    ):
+        """A refusal below 500 comes back on every try: a malformed body, Missing
+        Permissions in a channel the bot lost, an empty message. Retried, it was
+        sent every few seconds for the view's life, each a request Discord counts
+        against the bot's invalid-request allowance."""
+        from cascadeui.views import _refresh
+
+        monkeypatch.setattr(_refresh, "_HELD_RETRY_SECONDS", 0.05)
+        sent = []
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            sent.append(embed.title if embed else None)
+            if embed is not None and embed.title == "held":
+                raise error(
+                    MagicMock(status=status, reason="Refused"),
+                    {"code": code, "message": "Refused"},
+                )
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+
+        assert sent.count("held") == 1
+
+    async def test_held_content_that_keeps_failing_waits_longer_each_time(self, monkeypatch):
+        """An edit that failed on every try (Discord unreachable, a 5xx that does
+        not clear) was retried every five seconds for the view's life. Each
+        failure in a row doubles the wait up to the ceiling, and one that lands
+        starts the count again."""
+        from cascadeui.views import _refresh
+
+        monkeypatch.setattr(_refresh, "_HELD_RETRY_SECONDS", 0.01)
+        monkeypatch.setattr(_refresh, "_HELD_RETRY_MAX_SECONDS", 0.04)
+        waits, failing = [], [True]
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            embed = kwargs.get("embed")
+            if embed is not None and embed.title == "held":
+                if view._held_retries:
+                    waits.append(round(view._held_retry_at - now[0], 6))
+                if failing[0]:
+                    raise aiohttp.ClientConnectionError("connection dropped")
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            now[0] += 1
+            await until(lambda: len(waits) >= 4)
+            failing[0] = False
+            # The held content leaves _held when an edit takes it, before that
+            # edit lands, so the wait is for the landing's reset itself.
+            await until(lambda: not view._held and view._held_retries == 0)
+
+        assert waits[:4] == [0.01, 0.02, 0.04, 0.04]
+        await view.exit()
+
+    async def test_held_content_waits_for_another_tasks_load_without_spinning(self, monkeypatch):
+        """While another task held the reload turn, the window's end handed its
+        held content to a window queued at once, which found the turn taken
+        again: thousands of runs a second, pinning a core, until the load
+        ended."""
+        from cascadeui import StatefulView
+        from cascadeui.testing import stub_context
+        from cascadeui.views import _refresh
+
+        runs = [0]
+        deferred = _refresh._RefreshMixin._deferred_refresh
+
+        async def counted(self, wait):
+            runs[0] += 1
+            return await deferred(self, wait)
+
+        monkeypatch.setattr(_refresh._RefreshMixin, "_deferred_refresh", counted)
+        loaded = asyncio.Event()
+
+        class _Slow(StatefulView):
+            refresh_cooldown_ms = 50
+            slow = False
+
+            async def on_load(self):
+                if self.slow:
+                    await loaded.wait()
+
+        view = _Slow(context=stub_context())
+        with still_clock() as now:
+            message = await view.send(embed=discord.Embed(title="0"))
+            await view.refresh(embed=discord.Embed(title="first"))
+            assert await view.refresh(embed=discord.Embed(title="held")) is RenderOutcome.DEFERRED
+            view.slow = True
+            load = asyncio.create_task(view.load())
+            # The window's end sleeps 50 ms on the loop's own timer and reads the
+            # held clock when it wakes, so the window is closed here, before then;
+            # this sleep outlasts its timer, so its handling has run on waking.
+            now[0] += 1
+            await asyncio.sleep(0.1)
+            for _ in range(50):
+                await asyncio.sleep(0)
+            spun = runs[0]
+            loaded.set()
+            await load
+            await until(
+                lambda: any(e.get("embed") and e["embed"].title == "held" for e in message.edits)
+            )
+
+            assert spun <= 2, f"the window's end ran {spun} times while the load held the turn"
+            await view.exit()
+
+    async def test_a_held_file_sent_again_after_a_429_uploads_its_bytes(self):
+        """The window's end added held files after the call's own rewind, so a
+        file an edit Discord refused with a 429 had read went out empty."""
+        uploads, refuse = [], [False]
+        message = MagicMock(id=1000, channel=MagicMock(id=888))
+
+        async def edit(**kwargs):
+            files = [f for f in kwargs.get("attachments") or () if isinstance(f, discord.File)]
+            if files:
+                uploads.append([len(f.fp.read()) for f in files])
+                for f in files:
+                    f.close()
+                if refuse[0]:
+                    refuse[0] = False
+                    raise _FakeRateLimit(retry_after=0.05)
+            return message
+
+        message.edit = AsyncMock(side_effect=edit)
+        view = self._v1(message, refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            refuse[0] = True
+            upload = discord.File(io.BytesIO(b"x" * 1000), filename="a.png")
+            assert await view.refresh(attachments=[upload]) is RenderOutcome.DEFERRED
+            await self._windows_end(view, now)
+
+        assert uploads == [[1000], [1000]]
+
+    async def test_a_call_held_by_the_cooldown_reaches_the_message_after_a_close(self):
+        """A V1 exit strips the controls and keeps the embed, so the final
+        card a caller sent just before exit() belongs on the message."""
+        shipped = []
+        view = self._v1(self._message(shipped), refresh_cooldown_ms=300)
+        await view.send(embed=discord.Embed(title="0"))
+
+        with still_clock() as now:
+            await view.refresh(embed=discord.Embed(title="1"))
+            shipped.clear()
+            assert await view.refresh(embed=discord.Embed(title="final")) is (
+                RenderOutcome.DEFERRED
+            )
+            await view.exit()
+            await self._windows_end(view, now)
+            await until(lambda: "final" in shipped)
+
+        assert shipped == [None, "final"]
+
+    async def test_an_armed_panel_does_not_hold_the_keywords_it_drops(self):
+        """On a panel showing its Continue button a rebuilt tree is put back
+        and the call's keywords are dropped; the window must not ship them
+        once the button is back on screen."""
+        shipped = []
+        view = self._v1(self._message(shipped))
+        await view.send(embed=discord.Embed(title="0"))
+        await arm(view)
+        shipped.clear()
+
+        with still_clock() as now:
+            view._ratelimit_not_before = now[0] + 0.05
+            view.clear_items()
+            view.add_item(Button(label="rebuilt", custom_id="rebuilt"))
+            await view.refresh(embed=discord.Embed(title="dropped"))
+            await self._windows_end(view, now)
+
+        assert "dropped" not in shipped
+        assert view._held == {}
+
+
 class TestSendPipelineAckBackstop:
     """A direct slash-command send arms an ack backstop over its pre-send I/O
     (on_load, on_pre_send, enforcement, seeding), which has no _scheduled_task
@@ -15581,6 +16646,286 @@ class TestRendersAfterTheCloseShipDisabledControls:
         await view.exit(delete_message=False)
 
         assert self._shipped(message) == {"Docs": False, "Go": True}
+
+
+class TestAKeyedTaskReplacesTheOneBefore:
+    """``create_task(key=)`` keeps one task per key, so a timer started from ``on_load()`` does not pile up."""
+
+    @staticmethod
+    def _sleeper(log, name):
+        async def run():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                log.append(f"{name}:cancelled")
+                raise
+
+        return run()
+
+    async def test_a_second_task_under_a_key_cancels_the_first(self):
+        view = StatefulLayoutView(interaction=_make_interaction())
+        log = []
+
+        first = view.create_task(self._sleeper(log, "first"), key="ticker")
+        # Running, as a timer the first on_load() started is when a reload starts another.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        second = view.create_task(self._sleeper(log, "second"), key="ticker")
+        await asyncio.sleep(0)
+
+        assert first.cancelled() and not second.done()
+        assert log == ["first:cancelled"]
+        second.cancel()
+
+    async def test_tasks_under_other_keys_or_none_run_side_by_side(self):
+        view = StatefulLayoutView(interaction=_make_interaction())
+        log = []
+
+        tasks = [
+            view.create_task(self._sleeper(log, "a"), key="a"),
+            view.create_task(self._sleeper(log, "b"), key="b"),
+            view.create_task(self._sleeper(log, "c")),
+            view.create_task(self._sleeper(log, "d")),
+        ]
+        await asyncio.sleep(0)
+
+        assert not any(task.done() for task in tasks) and log == []
+        for task in tasks:
+            task.cancel()
+
+    async def test_a_task_that_starts_its_own_successor_runs_on(self):
+        view = StatefulLayoutView(interaction=_make_interaction())
+        ran = []
+
+        async def step(n):
+            ran.append(n)
+            if n < 2:
+                view.create_task(step(n + 1), key="step")
+                await asyncio.sleep(0)
+                ran.append(f"{n}:after")
+
+        view.create_task(step(0), key="step")
+        await until(lambda: 2 in ran and "1:after" in ran)
+
+        assert ran[:2] == [0, 1] and "0:after" in ran
+
+    async def test_a_finished_task_leaves_its_key(self):
+        view = StatefulLayoutView(interaction=_make_interaction())
+
+        async def done():
+            return 1
+
+        task = view.create_task(done(), key="once")
+        await task
+        await asyncio.sleep(0)
+
+        assert view.__dict__.get("_keyed_tasks") == {}
+
+    async def test_cancel_task_stops_the_task_under_a_key_and_starts_none(self):
+        view = StatefulLayoutView(interaction=_make_interaction())
+        log = []
+
+        timer = view.create_task(self._sleeper(log, "timer"), key="reset")
+        other = view.create_task(self._sleeper(log, "other"), key="other")
+        await asyncio.sleep(0)
+
+        assert view.cancel_task("reset") is True
+        await asyncio.sleep(0)
+        assert timer.cancelled() and not other.done()
+        assert log == ["timer:cancelled"]
+        # Nothing left under the key: a second call and an unknown key cancel nothing.
+        assert view.cancel_task("reset") is False
+        assert view.cancel_task("never") is False
+        other.cancel()
+
+    async def test_cancel_task_from_the_task_itself_lets_it_run_on(self):
+        view = StatefulLayoutView(interaction=_make_interaction())
+        ran = []
+
+        async def timer():
+            ran.append(view.cancel_task("reset"))
+            await asyncio.sleep(0)
+            ran.append("after")
+
+        task = view.create_task(timer(), key="reset")
+        await task
+
+        assert ran == [False, "after"]
+        assert "reset" not in view.__dict__.get("_keyed_tasks", {})
+
+    async def test_a_timer_that_closes_its_view_and_re_arms_stops(self):
+        """Started after the teardown cancelled the view's tasks, the successor ran on the
+        closed view until the process ended."""
+        from cascadeui.testing import stub_interaction
+
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(TextDisplay("Ticking"))
+        await view.send()
+        ticks = []
+
+        async def tick(n):
+            ticks.append(n)
+            if n == 2:
+                await view.exit()
+                # Reached, so the re-arm below is asked for on the closed view.
+                ticks.append("closed")
+            if n < 20:
+                view.create_task(tick(n + 1), key="tick")
+
+        view.create_task(tick(1), key="tick")
+        await until(view._torn_down)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert ticks == [1, 2, "closed"]
+        assert view.task_manager.get_task_count(view.id) == 0
+
+    async def test_work_an_override_starts_after_closing_still_runs(self):
+        """Only the view's own task re-arming after a close is stopped: work an exit() override
+        starts after super() still runs."""
+        from cascadeui.testing import stub_interaction
+
+        ran = []
+
+        class _Closing(StatefulLayoutView):
+            async def exit(self, *args, **kwargs):
+                await super().exit(*args, **kwargs)
+                await self.create_task(self.later())
+
+            async def later(self):
+                ran.append("later")
+
+        view = _Closing(interaction=stub_interaction())
+        view.add_item(TextDisplay("Closing"))
+        await view.send()
+        await view.exit()
+
+        assert ran == ["later"]
+
+    async def test_work_an_override_starts_runs_when_the_views_own_task_closed_it(self):
+        """A guard keyed on the calling task's owner cancelled this: the override's work and
+        a timer re-arming looked the same. The work is not awaited here, since the view's own
+        task is cancelled once its exit() returns."""
+        from cascadeui.testing import stub_interaction
+
+        ran = []
+
+        class _Closing(StatefulLayoutView):
+            async def exit(self, *args, **kwargs):
+                await super().exit(*args, **kwargs)
+                self.create_task(self.later())
+
+            async def later(self):
+                ran.append("later")
+
+        view = _Closing(interaction=stub_interaction())
+        view.add_item(TextDisplay("Closing"))
+        await view.send()
+
+        async def countdown():
+            await view.exit()
+
+        view.create_task(countdown())
+        await until(lambda: ran)
+
+        assert ran == ["later"]
+
+    async def test_a_carried_key_stays_with_the_old_view_when_the_new_one_holds_it(self):
+        from cascadeui.testing import pushed, stub_interaction
+
+        class _Screen(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(TextDisplay("Screen"))
+
+        class _Ticking(_Screen):
+            async def on_load(self):
+                self.create_task(asyncio.sleep(10), key="tick")
+
+        view = _Screen(interaction=stub_interaction())
+        await view.send()
+        reached = {}
+
+        async def pusher():
+            reached["dest"] = await pushed(view, _Ticking)
+            await asyncio.sleep(10)
+
+        task = view.create_task(pusher(), key="tick")
+        await until(lambda: "dest" in reached)
+
+        assert view.cancel_task("tick") is True
+        await asyncio.sleep(0)
+        assert task.cancelled()
+        assert reached["dest"].cancel_task("tick") is True
+
+    async def test_a_keyed_task_carried_by_a_push_keeps_its_key_on_the_new_view(self):
+        from cascadeui.testing import pushed, stub_interaction
+
+        class _Screen(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(TextDisplay("Screen"))
+
+        view = _Screen(interaction=stub_interaction())
+        await view.send()
+        reached = {}
+
+        async def pusher():
+            reached["dest"] = await pushed(view, _Screen)
+            await asyncio.sleep(10)
+
+        task = view.create_task(pusher(), key="tick")
+        await until(lambda: "dest" in reached)
+
+        assert reached["dest"].cancel_task("tick") is True
+        await asyncio.sleep(0)
+        assert task.cancelled()
+
+    async def test_a_keyed_task_carried_by_a_replace_keeps_its_key_on_the_new_view(self):
+        """The mirror of the push above: replace() carries the task at its own call site."""
+        from cascadeui.testing import stub_interaction
+
+        class _Screen(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(TextDisplay("Screen"))
+
+        view = _Screen(interaction=stub_interaction())
+        await view.send()
+        reached = {}
+
+        async def replacer():
+            reached["dest"] = await view.replace(_Screen)
+            await asyncio.sleep(10)
+
+        task = view.create_task(replacer(), key="tick")
+        await until(lambda: "dest" in reached)
+
+        assert reached["dest"].cancel_task("tick") is True
+        await asyncio.sleep(0)
+        assert task.cancelled()
+
+    async def test_keyed_work_an_override_starts_after_closing_still_runs(self):
+        """Only a keyed task re-arming under its own key is stopped: an override's keyed
+        work after super() is another task."""
+        from cascadeui.testing import stub_interaction
+
+        ran = []
+
+        class _Closing(StatefulLayoutView):
+            async def exit(self, *args, **kwargs):
+                await super().exit(*args, **kwargs)
+                await self.create_task(self.later(), key="later")
+
+            async def later(self):
+                ran.append("later")
+
+        view = _Closing(interaction=stub_interaction())
+        view.add_item(TextDisplay("Closing"))
+        await view.send()
+        await view.exit()
+
+        assert ran == ["later"]
 
 
 class TestTeardownFromAnOwnedTask:

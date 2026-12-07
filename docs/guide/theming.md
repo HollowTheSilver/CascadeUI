@@ -111,7 +111,8 @@ panel = Dashboard(interaction=interaction, theme=light_theme)  # (3)!
 
 The theme reaches the builders at two points:
 
-- **While the view builds.** [`build_ui()`](../api/views.md#build_ui), [`on_load()`](../api/views.md#on_load), a wizard step's or a tab's builder, a paginator's
+- **While the view builds.** [`build_ui()`](../api/views.md#build_ui), [`on_load()`](../api/views.md#on_load),
+  [`on_state_changed()`](../api/views.md#on_state_changed), a wizard step's or a tab's builder, a paginator's
   formatter, and the leaderboard's page build run inside the view's theme.
 - **Each time the view is drawn.** At every send, refresh, and navigation edit, the view gives every card its
   theme's accent and every separator its theme's spacing, as long as the builder was left to choose them. That

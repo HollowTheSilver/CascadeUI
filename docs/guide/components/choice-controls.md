@@ -329,7 +329,8 @@ position), or a key too long for `{custom_id}_{key}` to fit Discord's 100 charac
 
     **Double clicks.** When someone clicks a button again while their first click on it is still running,
     the second is dropped, as for every button (see [Double Clicks](../views/responding.md#double-clicks)).
-    `button_row(allow_double_click=True)` runs every click on the row. A toggle, a cycle button, and an
+    `button_row(allow_double_click=True)` runs every click on the row, and a
+    `RowButton(allow_double_click=)` sets the rule for one button or tab. A toggle, a cycle button, and an
     option of a multi-select also drop anyone's click that arrives while the control's last click is still
     running.
 

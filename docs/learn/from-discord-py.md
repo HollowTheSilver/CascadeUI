@@ -134,6 +134,7 @@ click it, and it freezes after three minutes without a click.
 | In discord.py | In CascadeUI | See |
 |---|---|---|
 | [`interaction_check()`](../api/views.md#interaction_check) comparing the clicker with the owner, and the refusal | `owner_only = True`, the default, or [`allowed_users`](../api/views.md#shared-class-attributes) for a list of people | [Who Can Click](../guide/views/access.md#who-may-click) |
+| `interaction_check()` reading the clicker's permissions, or `app_commands.checks.has_permissions()` on the command | [`required_permissions`](../api/views.md#shared-class-attributes), checked on every click | [Requiring Permissions](../guide/views/access.md#requiring-permissions) |
 | A dict of open panels, closing the old one yourself | `instance_limit = 1` | [How Many Can Exist](../guide/views/instances.md#limiting-open-panels) |
 | [`on_timeout()`](../api/views.md#on_timeout) disabling every button and editing the message | Nothing: the default `on_timeout()` does it | [When the Timeout Ends](../guide/views/lifecycle.md#when-the-timeout-ends) |
 | `interaction.response.edit_message(view=self)` | [`refresh()`](../api/views.md#refresh), which edits the message as the click's answer | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |

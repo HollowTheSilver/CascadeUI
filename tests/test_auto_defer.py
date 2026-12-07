@@ -1825,6 +1825,64 @@ class TestAClickOnARemovedControlIsDropped:
         levels = [r.levelno for r in caplog.records if "Ran the callback of go" in r.getMessage()]
         assert levels == [logging.WARNING]
 
+    @pytest.mark.parametrize(
+        "disabled_first", [True, False], ids=["disabled_first", "enabled_first"]
+    )
+    async def test_a_click_on_the_enabled_twin_of_a_disabled_control_runs(self, disabled_first):
+        """Two controls that do the same thing, one disabled: while a rebuild
+        outside ``build_ui()`` waits to send, the click on the enabled one was
+        matched to the first twin built, the disabled one, and dropped."""
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import StatefulLayoutView
+        from cascadeui.components.base import StatefulButton
+
+        class _Seats(StatefulLayoutView):
+            auto_defer_delay = 0.05
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.joined = 0
+                self.gate = asyncio.Event()
+                self.draw()
+
+            def draw(self):
+                self.clear_items()
+                flags = (True, False) if disabled_first else (False, True)
+                self.add_item(TextDisplay("seats"))
+                self.add_item(
+                    ActionRow(
+                        *[
+                            StatefulButton(label="Join", callback=self.join, disabled=d)
+                            for d in flags
+                        ]
+                    )
+                )
+
+            async def join(self, interaction):
+                self.joined += 1
+
+            async def tick(self):
+                self.draw()
+                await self.gate.wait()
+                await self.refresh()
+
+        view = _Seats(interaction=_make_interaction())
+        await view.send()
+        shown = next(
+            c for c in view.walk_children() if isinstance(c, discord.ui.Button) and not c.disabled
+        )
+        ticking = asyncio.create_task(view.tick())
+        await asyncio.sleep(0)
+        click = _make_interaction(message=view._message)
+        click.data = {"component_type": 2, "custom_id": shown.custom_id}
+
+        await view._scheduled_task(shown, click)
+        view.gate.set()
+        await ticking
+
+        assert view.joined == 1
+
 
 class TestADoubleClickIsDropped:
     """A user's second click on a button, sent before their first click on it
@@ -2076,6 +2134,71 @@ class TestADoubleClickIsDropped:
             await RenderableLayoutView(interaction=interaction).send()
 
         assert id(interaction) in replied
+
+    def test_a_reply_recorded_inside_a_hook_still_counts_for_the_click(self):
+        """A collector opened around a hook replaced the click's, so a reply the
+        hook sent was not counted for the click it ran in."""
+        from cascadeui.utils.responses import _collect_replies, _note_reply
+
+        interaction = object()
+        with _collect_replies() as click:
+            with _collect_replies() as hook:
+                _note_reply(interaction)
+            assert id(interaction) in hook
+
+        assert id(interaction) in click
+
+    async def test_a_click_arriving_while_on_error_still_runs_is_not_a_double_click(self):
+        """``on_error()``'s reply reached the click's record only when it returned,
+        so a second click arriving while it still ran (posting to a log channel)
+        read the first as showing nothing and was dropped."""
+        from discord.ui import ActionRow, TextDisplay
+        from helpers import until
+
+        from cascadeui import PrimaryButton, StatefulLayoutView
+
+        message = MagicMock(id=999, channel=MagicMock(id=888))
+        message.edit = AsyncMock(return_value=message)
+
+        class _Panel(StatefulLayoutView):
+            auto_defer_delay = 0.01
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.runs = 0
+                self.shown = asyncio.Event()
+                self.logged = asyncio.Event()
+                self.ask = PrimaryButton("Ask", custom_id="ask", callback=self._ask)
+                self.add_item(TextDisplay("x"))
+                self.add_item(ActionRow(self.ask))
+
+            async def _ask(self, interaction):
+                self.runs += 1
+                await until(interaction.response.is_done)
+                raise RuntimeError("boom")
+
+            async def on_error(self, interaction, error, item):
+                await self.respond(interaction, "Something failed, try again.", ephemeral=True)
+                self.shown.set()
+                await self.logged.wait()
+
+        view = _Panel(interaction=_make_interaction())
+        view._message = message
+
+        def click():
+            interaction = _make_interaction(message=message)
+            interaction.followup.send = AsyncMock(return_value=MagicMock(id=777))
+            return interaction
+
+        first = asyncio.create_task(view._scheduled_task(view.ask, click()))
+        await asyncio.wait_for(view.shown.wait(), 5)
+        second = asyncio.create_task(view._scheduled_task(view.ask, click()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        view.logged.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        assert view.runs == 2
 
     async def test_a_double_click_is_judged_by_the_click_still_running(self):
         """With a modal still open on the first click, a second click runs
@@ -6224,6 +6347,23 @@ class TestAutoDeferErrorHandling:
             await view._scheduled_task(_make_item(self._failing, view), interaction)
 
         interaction.followup.send.assert_not_awaited()
+
+    async def test_a_followup_the_override_sent_first_is_not_followed_by_the_default(self):
+        """The rescue did not know the override had replied as a followup, so a
+        raw send after it sent the error card as well."""
+        view = StatefulView(interaction=_make_interaction())
+        view.owner_only = False
+        interaction = self._refusing(_make_interaction(is_done=True))
+
+        async def on_error(interaction, error, item):
+            await view.respond(interaction, "Something broke.", ephemeral=True)
+            await interaction.response.send_message("raw", ephemeral=True)
+
+        view.on_error = on_error
+        with pytest.raises(discord.InteractionResponded, match="already been responded"):
+            await view._scheduled_task(_make_item(self._failing, view), interaction)
+
+        assert [c.args[0] for c in interaction.followup.send.call_args_list] == ["Something broke."]
 
 
 # // ========================================( Default Config )======================================== // #
