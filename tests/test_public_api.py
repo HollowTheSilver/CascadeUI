@@ -192,13 +192,19 @@ _INTERNAL_NAMES = frozenset(
         # root so a client that never connects cannot be reached by a
         # production import that meant to reach a real one.
         "StubClient",
+        "StubContext",
         "StubFollowup",
         "StubInteraction",
         "StubMessage",
         "StubResponse",
         "build_as_restored",
+        "click",
+        "cooldown_key",
         "flush_notifications",
+        "pick",
+        "pushed",
         "stub_client",
+        "stub_context",
         "stub_interaction",
         "stub_message",
         "normalize_mapping",
@@ -314,6 +320,35 @@ class TestNoAccidentalInternalPublic:
             "-- export each from the package root or add it to _INTERNAL_NAMES: "
             f"{offenders}"
         )
+
+
+class TestPublicSignaturesReadCleanly:
+    """``help()`` and an editor's tooltip print a public callable's signature,
+    and a default made as a bare ``object()`` printed as its memory address
+    (``selected: Any = <object object at 0x...>``)."""
+
+    def test_no_public_signature_prints_a_memory_address(self):
+        import inspect
+
+        addressed, read = [], 0
+        for name in cascadeui.__all__:
+            value = getattr(cascadeui, name)
+            members = [value]
+            if inspect.isclass(value):
+                members += [
+                    m for k, m in vars(value).items() if not k.startswith("_") and callable(m)
+                ]
+            for member in members:
+                try:
+                    signature = str(inspect.signature(member))
+                except (TypeError, ValueError):
+                    continue
+                read += 1
+                if re.search(r" at 0x[0-9a-fA-F]+>", signature):
+                    addressed.append(f"{name}: {getattr(member, '__qualname__', member)}")
+        # Every signature unreadable would leave nothing to check.
+        assert read > 100, read
+        assert addressed == [], addressed
 
 
 class TestInstallHintsNameTheDistribution:

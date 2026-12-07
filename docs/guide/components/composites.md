@@ -220,14 +220,18 @@ their own `key`. Two with the same key are refused at send, naming the repeated 
 
     <a id="built-on-every-redraw"></a>
     **Built on every redraw.** A composite made while the view redraws (inside
-    `build_ui()`, `on_load()`, or a tab or step builder) takes the page or the open state of the one the view
+    `build_ui()`, `on_load()`, `on_state_changed()`, or a tab or step builder) takes the page or the open state of the one the view
     last showed under the same `key` in the same tab or step, and a click hands its change on to the one the
-    redraw makes. A collapsible given `expanded=` takes the view's value on every redraw instead. So does each
+    redraw makes. A collapsible given `expanded=True` or `False` takes the view's value on every redraw instead. So does each
     one a build makes after setting the state itself with `expand()`, `collapse()`, or `set_page()`: it starts
     as built, so `if self.open: picker.expand()` closes the picker once `self.open` is false.
 
     When the build's state undoes a click, one warning says so. Two made up front, in `__init__`, keep their
     own state even when they share a key.
+
+    The redraw is the one running where the composite is made. Code one view runs inside another view's
+    redraw (a call from its `on_load()` into the other view's drawing code) builds that view's composites
+    with the calling view's state and theme. Redraw a view through its own `build_ui()` or `refresh()`.
 
     **Made in a pattern's hooks.** A composite made in a pattern's own hooks is drawn again on its click
     too: the click runs `build_extra_items()` again, rebuilds a leaderboard's pages (fetching the entries,

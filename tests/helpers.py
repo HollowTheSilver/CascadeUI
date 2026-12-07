@@ -31,7 +31,7 @@ class RenderableLayoutView(StatefulLayoutView):
         self.add_item(TextDisplay("test content"))
 
 
-def make_interaction(user_id=100, guild_id=200, is_done=False, message=None):
+def make_interaction(user_id=100, guild_id=200, is_done=False, message=None, permissions=None):
     """Create a mock discord.Interaction for testing.
 
     Covers all interaction attributes used across the test suite:
@@ -54,6 +54,8 @@ def make_interaction(user_id=100, guild_id=200, is_done=False, message=None):
     interaction.guild = MagicMock(id=guild_id)
     interaction.guild_id = guild_id
     interaction.message = message
+    # What Discord resolved for the clicker; none unless given, as in a DM.
+    interaction.permissions = discord.Permissions.none() if permissions is None else permissions
     # Default to a component interaction (the common navigation/click case) so
     # the acting-view and navigation fast paths, which gate on interaction type,
     # engage by default.

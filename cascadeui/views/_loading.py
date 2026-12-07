@@ -832,15 +832,23 @@ class _LoadingMixin:
         an interaction is in flight. A rebuild driven by a timeout or an
         out-of-band dispatch races no ack, and its elapsed time is dominated by
         the message edit rather than by the rebuild.
+
+        The hook runs inside the view's own render context, as ``build_ui()``
+        and ``on_load()`` do: ``get_current_theme()`` answers with the view's
+        theme, and a composite it builds by hand takes the state of the one
+        the view last showed, rather than whatever render dispatched.
         """
-        if (
-            type(self).on_state_changed is _LoadingMixin.on_state_changed
-            or _CURRENT_INTERACTION.get() is None
-        ):
+        from ..theming.context import theme_context
+
+        with theme_context(self._render_theme(), view=self):
+            if (
+                type(self).on_state_changed is _LoadingMixin.on_state_changed
+                or _CURRENT_INTERACTION.get() is None
+            ):
+                await await_maybe(self.on_state_changed(state))
+                return
+            start = time.monotonic()
             await await_maybe(self.on_state_changed(state))
-            return
-        start = time.monotonic()
-        await await_maybe(self.on_state_changed(state))
         elapsed = time.monotonic() - start
         if elapsed > self.auto_defer_delay:
             cls_name = type(self).__name__

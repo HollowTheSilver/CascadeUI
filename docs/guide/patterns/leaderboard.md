@@ -149,8 +149,26 @@ The title, header, and footer hooks may return a component, a list of them, text
 `build_subtitle` text or `None`. Anything else raises `TypeError` naming the hook.
 
 `ranked_entries` holds the ranked entries, the first `leaderboard_top_n`, for a header or footer that counts or
-sums them. `get_entries()` returns every entry. A board draws its pages again only when its entries change, so a
-part that reads anything else shows a change after [`reload(force=True)`](../../api/views.md#reload).
+sums them. `get_entries()` returns every entry. A board draws its pages again when its entries change or one of
+its attributes does (those on this page and the row settings), so a hook that reads anything else shows a change
+after [`reload(force=True)`](../../api/views.md#reload).
+
+A heading that changes with each load, such as a tournament's name and round, keeps the banner when it is the
+`title`: set `self.title` in `on_load()` before `super().on_load()`. `build_title()` replaces the banner along
+with the title, so the banner then has to be drawn by the hook too.
+
+The title is drawn as `## {title}` in one text display, so a line after it joins the heading. A `-#` line sits
+under the title in small grey text, inside the masthead and above the divider:
+
+```python
+class CupBoard(LeaderboardLayoutView):
+    banner = "attachment://cup.png"
+
+    async def on_load(self):
+        cup = await load_cup(self.guild_id)
+        self.title = f"{cup.name}\n-# {cup.state}, results at {cup.results_at}"
+        await super().on_load()
+```
 
 With `nav_inside_container = True` the page buttons move into the rankings card, after a footer line. A header,
 or a card from `build_footer`, keeps them below the card in their own row: the page is then a card beside other
@@ -188,6 +206,17 @@ the page at once, then fetches the missing avatars and draws the page again once
 
 The fetch runs once for each set of entries and needs a bot. A player it cannot fetch, such as a deleted account,
 keeps the default avatar.
+
+By default the avatars it finds stay with the board that found them. Set `avatar_cache_seconds` (3600 for an hour) to
+share them with every board on the same bot for that long, so the next board anyone opens shows them at once, with
+no second draw. Up to 5,000 players are kept per bot, the oldest leaving first.
+
+A board that overrides `resolve_avatar_urls()` (to show each member's server profile picture, say) shares what it
+finds only with boards using the same override in the same server, and every other board still runs its own. That
+includes what the override takes from `super()`: the library cannot tell those global avatars from the override's
+own pictures, so a board on every server keeps one copy per server. A
+board keeps what it found for itself, and on any other board a player the bot can see shows their avatar as it is
+now.
 
 `resolve_avatar_urls(user_ids)` does the fetching: it gets the ids that missed and returns `{user_id: url}` for
 the ones it found. The default fetches the players one at a time. A guild's member search finds them in one

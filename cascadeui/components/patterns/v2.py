@@ -151,9 +151,13 @@ def _composed(item):
     A persistent view keeps the composed id, since its ids must survive a
     restart. Any other CascadeUI view re-derives it from what the item does,
     like an auto-generated id, so a click sent from a render that has since
-    changed cannot land on the option that took its place.
+    changed cannot land on the option that took its place. The id as composed
+    is kept as ``_cascadeui_written_id``, which ``cascadeui.testing.click()``
+    and ``pick()`` find a control by.
     """
     item._cascadeui_composed_id = True
+    if item._provided_custom_id:
+        item._cascadeui_written_id = item.custom_id
     return item
 
 
@@ -466,11 +470,12 @@ def _builder_items(content: Any, owner: str) -> list:
     """A V2 tab or wizard step builder's return as the components it shows.
 
     Text alone is a ``card()`` in the theme's accent, as a paginator's text
-    page is. Anything else reads as :func:`_as_frame_items` reads it, so text
-    inside a list stays a plain ``TextDisplay``.
+    page is, and blank text is nothing, as ``None`` is. Anything else reads as
+    :func:`_as_frame_items` reads it, so text inside a list stays a plain
+    ``TextDisplay``.
     """
     if isinstance(content, str):
-        return [card(content)]
+        return [] if _is_blank(content) else [card(content)]
     return _as_frame_items(content, owner, "builder")
 
 
@@ -981,6 +986,9 @@ class RowButton(NamedTuple):
             key that is not a non-empty string is still refused.
         owner_only: Only the view's owner may press this button; anyone
             else gets ``on_unauthorized()``, as on ``StatefulButton``.
+        allow_double_click: Run every click on this button, the second of a
+            double-click included; ``None`` takes the row's
+            ``allow_double_click`` (a tab's is off).
     """
 
     label: Optional[str]
@@ -990,6 +998,7 @@ class RowButton(NamedTuple):
     disabled: bool = False
     key: Optional[str] = None
     owner_only: bool = False
+    allow_double_click: Optional[bool] = None
 
 
 def _normalize_row_buttons(buttons, owner: str, param: str) -> List[RowButton]:
@@ -1025,6 +1034,11 @@ def _normalize_row_buttons(buttons, owner: str, param: str) -> List[RowButton]:
     return resolved
 
 
+def _entry_place(entry, position: int) -> str:
+    """Where a row entry sits, for a refusal naming it: its key, else its position."""
+    return f"key {entry.key!r}" if entry.key is not None else f"at position {position}"
+
+
 def _check_button_faces(builder: str, entries, noun: str, row_emoji=None) -> None:
     """Refuse an entry that would draw a button with neither a label nor an emoji.
 
@@ -1036,7 +1050,7 @@ def _check_button_faces(builder: str, entries, noun: str, row_emoji=None) -> Non
     """
     for position, entry in enumerate(entries):
         emoji = row_emoji if entry.emoji is None else entry.emoji
-        where = f"key {entry.key!r}" if entry.key is not None else f"at position {position}"
+        where = _entry_place(entry, position)
         if (not entry.label or _is_blank(entry.label)) and (not emoji or _is_blank(emoji)):
             raise ValueError(
                 f"{builder}: the {noun} {where} has neither a label nor an emoji, and "
@@ -1190,11 +1204,14 @@ def button_row(
             f"button_row: {len(entries)} buttons exceeds Discord's "
             f"{_ACTION_ROW_MAX_ITEMS}-per-ActionRow limit. Split into multiple rows."
         )
-    for entry in entries:
+    for position, entry in enumerate(entries):
         if entry.style is not None:
             _check_button_styles("button_row", style=entry.style)
-        _require_bool("button_row", "disabled", entry.disabled)
-        _require_bool("button_row", "owner_only", entry.owner_only)
+        owner = f"button_row, the button {_entry_place(entry, position)}"
+        _require_bool(owner, "disabled", entry.disabled)
+        _require_bool(owner, "owner_only", entry.owner_only)
+        if entry.allow_double_click is not None:
+            _require_bool(owner, "allow_double_click", entry.allow_double_click)
     _check_button_faces("button_row", entries, "button", row_emoji=emoji)
     suffixes = _entry_suffixes("button_row", entries, custom_id, "button")
     return _with_id(
@@ -1208,7 +1225,11 @@ def button_row(
                         disabled=entry.disabled,
                         custom_id=_stamp_custom_id(custom_id, suffix),
                         callback=entry.callback,
-                        allow_double_click=allow_double_click,
+                        allow_double_click=(
+                            allow_double_click
+                            if entry.allow_double_click is None
+                            else entry.allow_double_click
+                        ),
                         owner_only=entry.owner_only,
                     )
                 )
@@ -2520,14 +2541,17 @@ def tab_nav(
             f"{_ACTION_ROW_MAX_ITEMS}-per-ActionRow "
             f"limit. Use TabLayoutView for views requiring more tabs."
         )
-    for entry in entries:
+    for position, entry in enumerate(entries):
         if entry.style is not None:
             raise ValueError(
                 f"tab_nav: tab {entry.label!r} sets a style, but tabs take active_style "
                 f"and inactive_style.\n  Fix: drop style= from the RowButton."
             )
-        _require_bool("tab_nav", "disabled", entry.disabled)
-        _require_bool("tab_nav", "owner_only", entry.owner_only)
+        owner = f"tab_nav, the tab {_entry_place(entry, position)}"
+        _require_bool(owner, "disabled", entry.disabled)
+        _require_bool(owner, "owner_only", entry.owner_only)
+        if entry.allow_double_click is not None:
+            _require_bool(owner, "allow_double_click", entry.allow_double_click)
     _check_button_faces("tab_nav", entries, "tab")
     suffixes = _entry_suffixes("tab_nav", entries, custom_id, "tab")
     if active is None:
@@ -2558,6 +2582,7 @@ def tab_nav(
                         custom_id=_stamp_custom_id(custom_id, suffix),
                         callback=entry.callback,
                         owner_only=entry.owner_only,
+                        allow_double_click=entry.allow_double_click is True,
                     )
                 )
                 for i, (entry, suffix) in enumerate(zip(entries, suffixes))
@@ -3371,8 +3396,12 @@ class PaginatedRegion:
         if announced:
             await _guard_hook(self.on_page_changed, self._page, owner=self)
         await self._rerender(previous_page=previous)
-        if notify and pending and not announced and self._page != previous:
-            await _guard_hook(self.on_page_changed, self._page, owner=self)
+        if notify and pending and not announced:
+            # A host that builds its regions in each render resolved the seek on
+            # the region it made then, which now holds the key.
+            live = (_shown_on(self._view) or {}).get(self._slot, self)
+            if live._page != previous:
+                await _guard_hook(live.on_page_changed, live._page, owner=live)
 
     def _make_step(self, delta: int):
         async def callback(interaction: discord.Interaction):
@@ -3616,9 +3645,10 @@ class Collapsible:
         expanded_style: Trigger style while expanded (default secondary).
         emoji: Trigger emoji while collapsed.
         expanded_emoji: Trigger emoji while expanded. Defaults to ``emoji``.
-        expanded: The state to show, set by the host on every render. Left
-            out, it starts collapsed, and one built during a render that
-            replaces another under its ``key`` takes that one's state.
+        expanded: The state to show, set by the host on every render.
+            ``None`` (left out) states none: it starts collapsed, and one
+            built during a render that replaces another under its ``key``
+            takes that one's state.
         trigger_first: When ``True`` (default), the trigger renders above
             the revealed content; when ``False``, below it (a "Cancel"
             button under the region).
@@ -3628,9 +3658,9 @@ class Collapsible:
     Raises:
         TypeError: ``reveal`` is not callable, ``summary`` is neither a str
             nor callable, either is async, or either requires arguments (both
-            run bare on every render); or a non-bool ``expanded`` /
-            ``trigger_first`` / non-ButtonStyle style; or ``label``,
-            ``expanded_label``, or ``key`` is not a str.
+            run bare on every render); or an ``expanded`` that is neither a
+            bool nor None, a non-bool ``trigger_first``, or a non-ButtonStyle
+            style; or ``label``, ``expanded_label``, or ``key`` is not a str.
         ValueError: ``label``, ``expanded_label``, or ``key`` is empty.
     """
 
@@ -3652,13 +3682,13 @@ class Collapsible:
         expanded_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
         emoji: EmojiInput = None,
         expanded_emoji: EmojiInput = None,
-        expanded: bool = _UNSET,
+        expanded: Optional[bool] = None,
         trigger_first: bool = True,
         key: str = "collapsible",
     ) -> None:
         # Given, the state is the host's to set on every render, as choice_row's
-        # selected= is; left out, it is the collapsible's own.
-        owned = expanded is _UNSET
+        # selected= is; None (not stated) leaves it the collapsible's own.
+        owned = expanded is None
         if owned:
             expanded = False
         _require_nonempty_str(label, f"label must be a non-empty str, got {label!r}")
@@ -3714,7 +3744,7 @@ class Collapsible:
             f"shorten key to at most {_CUSTOM_ID_MAX_CHARS - len('_trigger')} characters",
         )
         if not isinstance(expanded, bool):
-            raise TypeError(f"expanded must be a bool, got {type(expanded).__name__}")
+            raise TypeError(f"expanded must be a bool or None, got {type(expanded).__name__}")
         if not isinstance(trigger_first, bool):
             raise TypeError(f"trigger_first must be a bool, got {type(trigger_first).__name__}")
         _check_button_styles("Collapsible", style=style, expanded_style=expanded_style)
@@ -3851,7 +3881,7 @@ class Collapsible:
 
         if self._summary is not None:
             text = _require_sync_result(self._summary(), "Collapsible", "summary")
-            if text:
+            if text and not _is_blank(text):
                 section = action_section(
                     text,
                     label=label,

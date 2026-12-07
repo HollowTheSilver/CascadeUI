@@ -170,6 +170,39 @@ class TestWithLoadingState:
 # // ========================================( with_cooldown )======================================== // #
 
 
+class TestCooldownKeyRead:
+    """``cascadeui.testing.cooldown_key()`` reads the name a wrapped control's deadline is kept under."""
+
+    def test_the_key_given_names_it_and_a_shared_key_is_shared(self):
+        from cascadeui.testing import cooldown_key
+
+        first = StatefulButton(label="Season", custom_id="drift_season", callback=AsyncMock())
+        second = StatefulButton(label="League", custom_id="drift_league", callback=AsyncMock())
+        with_cooldown(first, key="drift")
+        with_cooldown(second, key="drift")
+
+        assert cooldown_key(first) == cooldown_key(second) == "drift"
+
+    def test_without_a_key_the_custom_id_names_it(self):
+        from cascadeui.testing import cooldown_key
+
+        button = StatefulButton(label="Go", custom_id="go", callback=AsyncMock())
+        with_cooldown(button)
+
+        assert cooldown_key(button) == "go"
+
+    def test_a_control_not_wrapped_has_none(self):
+        from cascadeui.testing import cooldown_key
+
+        assert cooldown_key(StatefulButton(label="Go", callback=AsyncMock())) is None
+
+    def test_anything_but_a_component_is_refused(self):
+        from cascadeui.testing import cooldown_key
+
+        with pytest.raises(TypeError, match="takes a component"):
+            cooldown_key(object())
+
+
 class TestWithCooldown:
     """with_cooldown blocks rapid re-invocations within the cooldown window."""
 

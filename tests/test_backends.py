@@ -1774,7 +1774,10 @@ class TestLegacyTableRename:
         assert "Renamed primary-key constraint" not in caplog.text
 
     @pytest.mark.skipif(not postgres_available, reason="asyncpg or testcontainers not installed")
-    async def test_pkey_normalization_composes_with_table_prefix(self, postgres_container):
+    async def test_a_prefixed_backend_leaves_old_names_and_pkeys_alone(self, postgres_container):
+        """A prefixed database never held the old names, so an old-named table
+        under the prefix is another deployment's and is left as it is; the
+        library's own tables keep the primary-key names PostgreSQL gave them."""
         from tests._pg_helpers import postgres_test_db
 
         async with postgres_test_db(postgres_container) as dsn:
@@ -1784,6 +1787,10 @@ class TestLegacyTableRename:
                 await _rewind_to_legacy(backend)
                 await _manager_for(backend).apply_migrations()
 
+                old = await backend.fetch_one(
+                    "SELECT count(*) AS n FROM " + physical_table(backend, "persistent_views")
+                )
+                assert old["n"] == 1
                 for table in (TABLE_PERSISTENT_VIEWS, TABLE_APPLICATION_SLOTS):
                     expected = f"pfx_{table}_pkey"
                     assert await _pg_pkey(backend, table) == (expected, expected)

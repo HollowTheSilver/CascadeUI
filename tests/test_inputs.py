@@ -9,6 +9,7 @@ import asyncio
 import datetime
 import io
 import logging
+import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -1553,6 +1554,12 @@ class TestStubInteraction:
         assert interaction.edits == [{"content": "z"}]
         assert interaction.followup is not None and interaction.replies == ["x", ""]
 
+    def test_it_has_no_command_as_an_interaction_from_a_component_or_modal_has_none(self):
+        """A bot's error handler reads ``interaction.command``, which raised
+        AttributeError on the double while a real interaction answers None."""
+        assert hasattr(discord.Interaction, "command")
+        assert stub_interaction().command is None
+
     def test_it_expires_fifteen_minutes_after_it_was_created(self):
         interaction = stub_interaction()
 
@@ -1808,6 +1815,42 @@ class TestStubMessage:
             assert raised.value.code == 10008
         assert message.edits == []
 
+    async def test_an_edit_of_a_deleted_message_is_kept_as_refused_by_every_route(self):
+        message = stub_message()
+        click = stub_interaction(type=discord.InteractionType.component, message=message)
+        await message.delete()
+
+        with pytest.raises(discord.NotFound, match="Unknown Message"):
+            await message.edit(content="a")
+        with pytest.raises(discord.NotFound, match="Unknown Message"):
+            await click.response.edit_message(content="b")
+        with pytest.raises(discord.NotFound, match="Unknown Message"):
+            await click.edit_original_response(content="c")
+
+        assert message.refused_edits == [{"content": "a"}, {"content": "b"}, {"content": "c"}]
+        assert message.edits == []
+        # The refused answer left the response slot open, as a failed request does.
+        assert not click.response.is_done()
+
+    async def test_a_render_of_a_view_whose_message_was_deleted_is_seen_refused(self):
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(TextDisplay("Hi"))
+        message = view.message = stub_message()
+        await message.delete()
+
+        await view.refresh()
+
+        # The render tried the message, and the view let it go on the 404.
+        assert len(message.refused_edits) == 1 and message.refused_edits[0]["view"] is view
+        assert view.message is None
+
+    async def test_a_message_never_deleted_refuses_nothing(self):
+        message = stub_message()
+
+        await message.edit(content="a")
+
+        assert message.refused_edits == [] and message.edits == [{"content": "a"}]
+
     async def test_an_edit_discord_py_refuses_raises_here_too(self):
         message = stub_message()
 
@@ -1898,6 +1941,949 @@ class TestStubClient:
             stub_client()
 
         assert [r.getMessage() for r in caplog.records if r.name == "discord.state"] == []
+
+
+class TestStubInteractionKeywords:
+    """``type``, ``message``, and ``guild`` stand the double in for other interactions."""
+
+    def test_a_client_that_is_not_one_is_refused(self):
+        with pytest.raises(TypeError, match="must be a discord.Client or None, got str"):
+            stub_interaction(client="bot")
+
+    def test_an_administrator_holds_every_permission(self):
+        admin = stub_interaction(permissions=discord.Permissions(administrator=True))
+        banner = stub_interaction(permissions=discord.Permissions(ban_members=True))
+
+        assert admin.permissions == discord.Permissions.all()
+        assert banner.permissions == discord.Permissions(ban_members=True)
+
+    def test_left_out_they_keep_the_modal_from_a_slash_command(self):
+        interaction = stub_interaction()
+
+        assert interaction.type is discord.InteractionType.modal_submit
+        assert (interaction.message, interaction.guild, interaction.channel_id) == (
+            None,
+            None,
+            None,
+        )
+
+    async def test_a_clicks_custom_id_reads_as_discord_py_reads_it(self):
+        """A callback shared by several buttons branches on interaction.custom_id;
+        the double had none, so the callback raised under click() alone."""
+        from cascadeui.testing import click
+
+        seen = []
+
+        class Shared(_Board):
+            async def go(self, interaction):
+                seen.append((interaction.custom_id, interaction.command_id))
+
+        board = Shared(interaction=stub_interaction())
+        board.build_ui()
+        await board.send()
+        await click(board, "go")
+
+        assert seen == [("go", None)]
+
+    def test_custom_id_and_command_id_follow_the_type(self):
+        modal = stub_interaction()
+        modal.data["custom_id"] = "form"
+        command = stub_interaction(type=discord.InteractionType.application_command)
+        command.data["id"] = "77"
+
+        assert (modal.custom_id, modal.command_id) == ("form", None)
+        assert (command.custom_id, command.command_id) == (None, 77)
+
+    async def test_a_slash_command_defers_with_a_thinking_message(self):
+        interaction = stub_interaction(type=discord.InteractionType.application_command)
+
+        await interaction.response.defer()
+
+        assert (await interaction.original_response()).flags.loading is True
+
+    async def test_a_click_on_a_message_answers_by_editing_it(self):
+        message = stub_message(channel_id=40)
+        interaction = stub_interaction(type=discord.InteractionType.component, message=message)
+
+        await interaction.response.edit_message(content="Saved")
+
+        assert interaction.channel_id == 40
+        assert message.edits == [{"content": "Saved"}] and message.content == "Saved"
+
+    def test_a_guild_given_is_the_interactions_guild(self):
+        guild = discord.Object(id=7)
+
+        interaction = stub_interaction(guild_id=7, guild=guild)
+
+        assert interaction.guild is guild and interaction.guild_id == 7
+
+    def test_a_guild_whose_id_differs_from_guild_id_is_refused(self):
+        with pytest.raises(ValueError, match="Pass guild_id=7 too"):
+            stub_interaction(guild=discord.Object(id=7))
+
+    def test_a_type_that_is_not_an_interaction_type_is_refused(self):
+        with pytest.raises(TypeError, match="discord.InteractionType.component"):
+            stub_interaction(type="component")
+
+
+class _Board(StatefulLayoutView):
+    """A sent panel with a button and a keyed dropdown, recording what ran."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ran = []
+        self.release = None
+        self.bump = False
+
+    async def go(self, interaction):
+        self.ran.append(("go", interaction.user.id))
+        if self.bump:
+            await self.dispatch("BOARD_BUMPED")
+        if self.release is not None:
+            await self.release.wait()
+
+    async def chosen(self, interaction, value):
+        self.ran.append(("pick", value))
+
+    def build_ui(self):
+        from cascadeui import Choice, choice_row
+
+        self.clear_items()
+        self.add_item(ActionRow(StatefulButton(label="Go", custom_id="go", callback=self.go)))
+        options = [Choice(f"Size {n}", n, key=f"r{n}") for n in range(6)]
+        self.add_item(choice_row(options, on_select=self.chosen, custom_id="size"))
+
+
+async def _sent_board(**kwargs) -> _Board:
+    view = _Board(interaction=stub_interaction(), **kwargs)
+    view.build_ui()
+    await view.send()
+    return view
+
+
+class TestClickAndPick:
+    """``click()`` and ``pick()`` deliver a click as discord.py does, through the library's rules."""
+
+    async def test_a_click_runs_the_callback_as_the_owner_and_is_answered(self):
+        from cascadeui.testing import click
+
+        view = _Board(interaction=stub_interaction(user_id=7))
+        view.build_ui()
+        await view.send()
+
+        interaction = await click(view, "go")
+
+        assert view.ran == [("go", 7)]
+        assert interaction.answered
+        # The shape of a click on the panel, as Discord sends one.
+        assert interaction.type is discord.InteractionType.component
+        assert interaction.message is view.message
+
+    async def test_a_click_returns_after_the_other_views_heard_it(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        view.bump = True
+        heard = []
+
+        async def listener(state, action):
+            await asyncio.sleep(0.05)
+            heard.append(action["type"])
+
+        store = get_store()
+        store.subscribe("click_probe", listener, action_filter={"BOARD_BUMPED"})
+        try:
+            await click(view, "go")
+            assert heard == ["BOARD_BUMPED"]
+        finally:
+            store.unsubscribe("click_probe")
+
+    async def test_a_pick_reaches_the_callback_as_the_value_the_option_was_built_with(self):
+        """The key Discord sends is mapped back, which a direct callback call skips."""
+        from cascadeui.testing import pick
+
+        view = await _sent_board()
+
+        await pick(view, "size", ["r2"])
+
+        assert view.ran == [("pick", 2)]
+
+    async def test_a_pick_naming_a_removed_option_runs_nothing_and_is_answered(self):
+        from cascadeui.testing import pick
+
+        view = await _sent_board()
+
+        interaction = await pick(view, "size", ["r9"])
+
+        assert view.ran == []
+        assert interaction.answered
+
+    async def test_a_click_by_someone_else_is_refused(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+
+        interaction = await click(view, "go", user_id=99)
+
+        assert view.ran == []
+        assert interaction.answered
+
+    async def test_a_click_on_a_disabled_button_is_dropped(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "go").disabled = (
+            True
+        )
+
+        interaction = await click(view, "go")
+
+        assert view.ran == []
+        assert interaction.answered
+
+    async def test_a_second_click_while_the_first_runs_is_dropped(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        view.release = asyncio.Event()
+
+        first = asyncio.create_task(click(view, "go"))
+        await until(lambda: view.ran)
+        # The drop answers with the panel once the first click's turn ends.
+        second = asyncio.create_task(click(view, "go"))
+        await until(lambda: view._clicks_received == 2)
+        view.release.set()
+        await first
+
+        assert view.ran == [("go", 1)]
+        assert (await second).answered
+
+    async def test_a_stopped_view_takes_no_click(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        view.stop()
+
+        interaction = await click(view, "go")
+
+        assert view.ran == []
+        assert not interaction.answered
+
+    async def test_the_helper_answers_as_discord_pys_view_store_does(self):
+        """The same pick through the real view store runs the same callback with the same answer."""
+        from cascadeui.testing import pick, stub_client
+
+        through_helper = await _sent_board()
+        helped = await pick(through_helper, "size", ["r3"])
+
+        view = await _sent_board()
+        store = stub_client()._connection._view_store
+        store.add_view(view, view._message.id)
+        interaction = stub_interaction()
+        interaction.type = discord.InteractionType.component
+        interaction.message = view._message
+        # Discord sends the id on the message, which outside a persistent view is generated.
+        shown = next(i for i in view.walk_children() if isinstance(i, discord.ui.Select)).custom_id
+        interaction.data = {"custom_id": shown, "component_type": 3, "values": ["r3"]}
+        store.dispatch_view(3, shown, interaction)
+        await until(lambda: interaction.answered)
+
+        assert view.ran == through_helper.ran == [("pick", 3)]
+        assert interaction.response.type is helped.response.type
+
+    async def test_a_builder_control_is_found_by_the_id_it_was_built_with(self):
+        """Outside a persistent view a builder's composed id is replaced on the message."""
+        from cascadeui import button_row
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        ran = []
+
+        async def save(interaction):
+            ran.append("save")
+
+        view.add_item(button_row({"Save": save}, custom_id="tools"))
+        await view.refresh()
+        saved = next(i for i in view.walk_children() if getattr(i, "label", None) == "Save")
+        assert saved.custom_id != "tools_0"
+
+        await click(view, "tools_0")
+
+        assert ran == ["save"]
+
+    async def test_two_controls_built_with_one_id_are_refused_by_name(self):
+        from cascadeui import choice_row
+        from cascadeui.testing import pick
+
+        async def noop(interaction, value):
+            pass
+
+        view = await _sent_board()
+        options = {f"n{n}": n for n in range(6)}
+        view.add_item(choice_row(options, on_select=noop))
+        view.add_item(choice_row(options, on_select=noop, selected=1))
+        await view.refresh()
+
+        with pytest.raises(ValueError, match="2 controls built with custom_id 'choice'"):
+            await pick(view, "choice", ["0"])
+
+    async def test_the_refusals_name_the_mistake(self):
+        from cascadeui.testing import click, pick
+
+        view = await _sent_board()
+        with pytest.raises(ValueError, match=r"no control 'nope'.*by custom_id or label.*'go'"):
+            await click(view, "nope")
+        with pytest.raises(TypeError, match="Use pick"):
+            await click(view, "size")
+        with pytest.raises(TypeError, match="Use click"):
+            await pick(view, "go", ["x"])
+        with pytest.raises(TypeError, match=r"pass one value as \['r1'\]"):
+            await pick(view, "size", "r1")
+        with pytest.raises(TypeError, match="as text"):
+            await pick(view, "size", [1])
+        with pytest.raises(ValueError, match="twice"):
+            await pick(view, "size", ["r1", "r1"])
+        with pytest.raises(TypeError, match="takes a CascadeUI view"):
+            await click(object(), "go")
+        unsent = _Board(interaction=stub_interaction())
+        unsent.build_ui()
+        with pytest.raises(RuntimeError, match="Send the view first"):
+            await click(unsent, "go")
+        assert view.ran == []
+
+
+@pytest.fixture
+def clean_dynamic():
+    """Restore the dynamic button registry and click hold a test's own button class joins."""
+    from cascadeui.components.base import _dynamic_button_classes, _dynamic_clicks_in_flight
+
+    classes = dict(_dynamic_button_classes)
+    held = dict(_dynamic_clicks_in_flight)
+    yield
+    _dynamic_button_classes.clear()
+    _dynamic_button_classes.update(classes)
+    _dynamic_clicks_in_flight.clear()
+    _dynamic_clicks_in_flight.update(held)
+
+
+def _owner_bot(owner_id):
+    """A bot that knows its owner, so ``is_owner()`` answers with no network call."""
+    from discord.ext import commands
+
+    return commands.Bot(command_prefix="!", intents=discord.Intents.none(), owner_id=owner_id)
+
+
+class _OwnerScreen(StatefulLayoutView):
+    """A screen whose check asks the bot the click carries, as an owner-only screen does."""
+
+    owner_only = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pressed = []
+        self.add_item(ActionRow(StatefulButton(label="Go", custom_id="go", callback=self.go)))
+
+    async def interaction_check(self, interaction):
+        if not await super().interaction_check(interaction):
+            return False
+        return await interaction.client.is_owner(interaction.user)
+
+    async def go(self, interaction):
+        self.pressed.append(interaction.user.id)
+
+
+class TestWhatAClickCarriesAndFinds:
+    """``click()`` and ``pick()`` carry the view's client, and find a control by itself or its label."""
+
+    async def test_a_click_carries_the_views_own_bot(self):
+        from cascadeui.testing import click
+
+        view = _OwnerScreen(interaction=stub_interaction(user_id=5))
+        view.bot = _owner_bot(5)
+        await view.send()
+
+        owner = await click(view, "go", user_id=5)
+        other = await click(view, "go", user_id=6)
+
+        assert owner.client is view.bot
+        assert view.pressed == [5] and other.client is view.bot
+
+    async def test_a_client_passed_wins_and_the_stub_takes_one(self):
+        from cascadeui.testing import click
+
+        bot = _owner_bot(5)
+        view = _OwnerScreen(interaction=stub_interaction(user_id=5, client=_owner_bot(9)))
+        await view.send()
+
+        await click(view, "go", user_id=5)
+        await click(view, "go", user_id=5, client=bot)
+
+        # The view's interaction carried a bot owned by 9; the one passed is owned by 5.
+        assert view.pressed == [5]
+        assert stub_interaction(client=bot).client is bot
+
+    async def test_the_control_itself_and_its_label_find_it(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        button = next(i for i in view.walk_children() if getattr(i, "custom_id", None) == "go")
+
+        await click(view, button)
+        await click(view, "Go")
+
+        assert view.ran == [("go", 1), ("go", 1)]
+
+    async def test_a_control_not_on_the_view_or_a_shared_label_is_refused(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        stray = StatefulButton(label="Stray", custom_id="stray")
+        with pytest.raises(ValueError, match="not on _Board's tree"):
+            await click(view, stray)
+        view.add_item(ActionRow(StatefulButton(label="Go", custom_id="go2", callback=view.go)))
+        with pytest.raises(ValueError, match="2 buttons labelled 'Go'"):
+            await click(view, "Go")
+        assert view.ran == []
+
+    async def test_a_dynamic_button_is_routed_by_its_template_to_a_copy(self, clean_dynamic):
+        from cascadeui import DynamicPersistentButton
+        from cascadeui.testing import click
+
+        seen = []
+
+        class _Close(DynamicPersistentButton, template=r"tclose:(?P<n>[0-9]+)"):
+            required_permissions = discord.Permissions(manage_channels=True)
+
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Close", custom_id=f"tclose:{n}"))
+                self.n = n
+
+            async def on_click(self, interaction):
+                seen.append((self.n, self.view is view, interaction.client))
+                await self.respond(interaction, "Closed.", ephemeral=True)
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5))
+        view.bot = _owner_bot(5)
+        view.add_item(ActionRow(_Close(n=7)))
+        await view.send()
+
+        refused = await click(view, "Close")
+        allowed = await click(
+            view, "tclose:7", permissions=discord.Permissions(manage_channels=True)
+        )
+
+        assert refused.replies == ["You need the **Manage Channels** permission to use this."]
+        assert allowed.replies == ["Closed."]
+        assert seen == [("7", False, view.bot)]
+
+    async def test_a_dynamic_button_its_message_does_not_show_is_refused_by_name(
+        self, clean_dynamic
+    ):
+        """discord.py routes the click from the message's components, so an empty message
+        made the click do nothing and say nothing."""
+        from cascadeui import DynamicPersistentButton
+        from cascadeui.testing import click, stub_message
+
+        ran = []
+
+        class _Status(DynamicPersistentButton, template=r"tstatus:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Status", custom_id=f"tstatus:{n}"))
+
+            async def on_click(self, interaction):
+                ran.append("ran")
+                await self.respond(interaction, "Fine.", ephemeral=True)
+
+        view = StatefulLayoutView()
+        view.add_item(discord.ui.Container(ActionRow(_Status(n=1))))
+        view.message = stub_message()
+
+        with pytest.raises(RuntimeError, match=r"not on its message.*await view\.refresh\(\)"):
+            await click(view, "Status")
+        assert ran == []
+
+        await view.refresh()
+        interaction = await click(view, "Status")
+
+        assert ran == ["ran"] and interaction.replies == ["Fine."]
+
+    async def test_a_user_select_hands_the_callback_members_in_a_server(self):
+        from cascadeui import ChannelSelect, MentionableSelect, RoleSelect, UserSelect
+        from cascadeui.testing import pick
+
+        got = {}
+
+        def keep(name):
+            async def callback(interaction, values):
+                got[name] = [(type(v).__name__, v.id) for v in values]
+
+            return callback
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5, guild_id=2))
+        for name, cls in (
+            ("users", UserSelect),
+            ("roles", RoleSelect),
+            ("channels", ChannelSelect),
+        ):
+            view.add_item(ActionRow(cls(callback=keep(name), custom_id=name, max_values=2)))
+        view.add_item(
+            ActionRow(MentionableSelect(callback=keep("both"), custom_id="both", max_values=2))
+        )
+        await view.send()
+
+        await pick(view, "users", [11, discord.Object(12)])
+        await pick(view, "roles", [21])
+        await pick(view, "channels", [31])
+        await pick(
+            view,
+            "both",
+            [discord.Object(11, type=discord.User), discord.Object(21, type=discord.Role)],
+        )
+
+        assert got["users"] == [("Member", 11), ("Member", 12)]
+        assert got["roles"] == [("Role", 21)]
+        assert got["channels"] == [("AppCommandChannel", 31)]
+        assert sorted(got["both"]) == [("Member", 11), ("Role", 21)]
+
+    async def test_a_user_select_outside_a_server_hands_users(self):
+        from cascadeui import UserSelect
+        from cascadeui.testing import pick
+
+        got = []
+
+        async def callback(interaction, values):
+            got.extend(type(v).__name__ for v in values)
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5, guild_id=None))
+        view.add_item(ActionRow(UserSelect(callback=callback, custom_id="who")))
+        await view.send()
+
+        await pick(view, "who", [11])
+
+        assert got == ["User"]
+
+    async def test_a_typed_pick_names_its_mistakes(self):
+        from cascadeui import MentionableSelect, UserSelect
+        from cascadeui.testing import pick
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5))
+        view.add_item(ActionRow(UserSelect(custom_id="who")))
+        view.add_item(ActionRow(MentionableSelect(custom_id="any")))
+        await view.send()
+
+        with pytest.raises(TypeError, match="picked objects or their ids"):
+            await pick(view, "who", ["11"])
+        with pytest.raises(TypeError, match=r"discord.Object\(id, type=discord.Role\)"):
+            await pick(view, "any", [11])
+        with pytest.raises(ValueError, match="twice"):
+            await pick(view, "who", [11, discord.Object(11)])
+
+    async def test_a_click_discord_never_sends_is_refused(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        view.add_item(ActionRow(discord.ui.Button(label="Docs", url="https://example.com")))
+        view.add_item(ActionRow(StatefulButton(label="go", custom_id="other", callback=view.go)))
+
+        with pytest.raises(TypeError, match="link button"):
+            await click(view, "Docs")
+        # "go" is one control's custom_id and another button's label.
+        with pytest.raises(ValueError, match="custom_id and another button's label"):
+            await click(view, "go")
+        view.message.deleted = True
+        with pytest.raises(RuntimeError, match="message was deleted"):
+            await click(view, "Docs")
+        assert view.ran == []
+
+    async def test_a_control_added_after_the_send_is_refused_until_it_is_shown(self):
+        """No person can click a control the message never showed, so a test that clicked one
+        passed on something that cannot happen."""
+        from cascadeui import Dropdown
+        from cascadeui.testing import click, pick
+
+        picked = []
+
+        async def keep(interaction, values):
+            picked.append(values)
+
+        view = await _sent_board()
+        view.add_item(ActionRow(StatefulButton(label="Late", custom_id="late", callback=view.go)))
+        view.add_item(
+            ActionRow(
+                Dropdown(
+                    options=[{"label": "A", "value": "a"}], custom_id="late_size", callback=keep
+                )
+            )
+        )
+
+        with pytest.raises(RuntimeError, match=r"'late' on _Board, but not on its message"):
+            await click(view, "Late")
+        with pytest.raises(RuntimeError, match=r"'late_size' on _Board, but not on its message"):
+            await pick(view, "late_size", ["a"])
+        assert view.ran == [] and picked == []
+
+        await view.refresh()
+        await click(view, "Late")
+        await pick(view, "late_size", ["a"])
+
+        assert view.ran == [("go", 1)] and picked == [["a"]]
+
+    async def test_the_setups_the_docs_name_still_click(self):
+        """A stub_message() given by hand, a view whose own client is a test's stand-in, and a
+        stopped V1 view whose message lost its controls were refused by checks meant for
+        clicks Discord never sends."""
+        from cascadeui.testing import click, stub_message
+        from cascadeui.views.view import StatefulView
+
+        by_hand = _Board(interaction=stub_interaction())
+        by_hand.build_ui()
+        by_hand.message = stub_message()
+        await click(by_hand, "go")
+
+        stand_in = await _sent_board()
+        stand_in._bot = MagicMock()
+        carried = await click(stand_in, "go")
+
+        closed = StatefulView(interaction=stub_interaction())
+        closed.add_item(StatefulButton(label="Go", custom_id="v1go", callback=AsyncMock()))
+        await closed.send()
+        await closed.exit()
+        after_close = await click(closed, "v1go")
+
+        assert by_hand.ran == [("go", 1)] and stand_in.ran == [("go", 1)]
+        assert carried.client is stand_in._bot
+        assert not after_close.answered
+
+    async def test_a_builders_id_that_is_another_buttons_label_is_refused(self):
+        from cascadeui import button_row
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        view.add_item(button_row({"Tools": view.go}, custom_id="tools"))
+        view.add_item(ActionRow(StatefulButton(label="tools_0", callback=view.go)))
+        await view.refresh()
+
+        with pytest.raises(ValueError, match="custom_id and another button's label"):
+            await click(view, "tools_0")
+
+    async def test_a_channel_class_stands_for_every_type_it_covers(self):
+        from cascadeui import ChannelSelect, RoleSelect
+        from cascadeui.testing import pick, stub_message
+
+        got = []
+
+        async def keep(interaction, values):
+            got.append([(type(v).__name__, v.id, v.type.name) for v in values])
+
+        news = discord.ChannelType.news
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5, guild_id=2))
+        view.add_item(ActionRow(ChannelSelect(callback=keep, custom_id="n", channel_types=[news])))
+        view.add_item(
+            ActionRow(
+                ChannelSelect(
+                    callback=keep,
+                    custom_id="t",
+                    channel_types=[discord.ChannelType.private_thread],
+                )
+            )
+        )
+        await view.send()
+
+        await pick(view, "n", [discord.Object(5, type=discord.TextChannel)])
+        await pick(view, "t", [discord.Object(6, type=discord.Thread)])
+
+        assert got == [
+            [("AppCommandChannel", 5, "news")],
+            [("AppCommandThread", 6, "private_thread")],
+        ]
+
+        # A view built with no server is still clicked in its message's server.
+        roles = []
+
+        async def keep_role(interaction, values):
+            roles.extend(type(v).__name__ for v in values)
+
+        unplaced = StatefulLayoutView()
+        unplaced.add_item(ActionRow(RoleSelect(callback=keep_role, custom_id="r")))
+        unplaced.message = stub_message()
+        await pick(unplaced, "r", [7])
+
+        assert roles == ["Role"]
+
+    async def test_a_mock_message_is_not_read_for_what_it_shows(self):
+        from cascadeui.testing import click
+
+        view = _Board(interaction=stub_interaction())
+        view.build_ui()
+        view.message = MagicMock(spec=discord.Message, id=11, components=MagicMock())
+
+        await click(view, "go")
+
+        assert view.ran == [("go", 1)]
+
+    async def test_a_dynamic_button_on_a_mock_message_names_what_it_needs(self, clean_dynamic):
+        """It was told to refresh(), which a mock message can never answer."""
+        from cascadeui import DynamicPersistentButton
+        from cascadeui.testing import click
+
+        class _Zap(DynamicPersistentButton, template=r"tzap:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Zap", custom_id=f"tzap:{n}"))
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5))
+        view.add_item(ActionRow(_Zap(n=1)))
+        view.message = MagicMock(spec=discord.Message, id=12, components=MagicMock())
+
+        with pytest.raises(RuntimeError, match="records no components"):
+            await click(view, "Zap")
+
+    async def test_a_dynamic_button_its_message_shows_disabled_is_refused(self, clean_dynamic):
+        from cascadeui import DynamicPersistentButton
+        from cascadeui.testing import click
+
+        ran = []
+
+        class _Ping(DynamicPersistentButton, template=r"tping:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Ping", custom_id=f"tping:{n}"))
+
+            async def on_click(self, interaction):
+                ran.append("ran")
+
+        ping = _Ping(n=1)
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5))
+        view.add_item(ActionRow(ping))
+        await view.send()
+        ping.item.disabled = True
+        await view.refresh()
+
+        with pytest.raises(RuntimeError, match="disabled on StatefulLayoutView's message"):
+            await click(view, "Ping")
+        with pytest.raises(ValueError, match="Its controls: 'tping:1'"):
+            await click(view, "nothing")
+        assert ran == []
+
+    async def test_a_typed_pick_discord_never_sends_is_refused(self):
+        from cascadeui import ChannelSelect, RoleSelect, UserSelect
+        from cascadeui.testing import pick
+
+        got = []
+
+        async def keep(interaction, values):
+            got.append([(type(v).__name__, v.id, v.type.name) for v in values])
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5, guild_id=2))
+        view.add_item(ActionRow(UserSelect(custom_id="who")))
+        view.add_item(
+            ActionRow(
+                ChannelSelect(
+                    callback=keep, custom_id="room", channel_types=[discord.ChannelType.voice]
+                )
+            )
+        )
+        await view.send()
+        direct = StatefulLayoutView(interaction=stub_interaction(user_id=5, guild_id=None))
+        direct.add_item(ActionRow(RoleSelect(custom_id="role")))
+        await direct.send()
+
+        with pytest.raises(TypeError, match="picked objects or their ids"):
+            await pick(view, "who", [{"id": 11}])
+        with pytest.raises(TypeError, match="offers only users"):
+            await pick(view, "who", [discord.Object(21, type=discord.Role)])
+        with pytest.raises(ValueError, match="offering only voice channels"):
+            await pick(view, "room", [discord.Object(31, type=discord.TextChannel)])
+        with pytest.raises(ValueError, match="outside a server"):
+            await pick(direct, "role", [21])
+        # An id names no type, so it takes one the select offers.
+        await pick(view, "room", [31])
+        assert got == [[("AppCommandChannel", 31, "voice")]]
+
+    async def test_picks_this_discord_py_cannot_read_fail_at_the_pick(self, monkeypatch):
+        """discord.py reads the picks inside an ``except KeyError`` that hands the callback
+        raw ids, so a payload missing a key a later release reads went unnoticed."""
+        import discord.role
+
+        from cascadeui import RoleSelect
+        from cascadeui.testing import pick
+
+        got = []
+
+        async def keep(interaction, values):
+            got.append(values)
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5, guild_id=2))
+        view.add_item(ActionRow(RoleSelect(callback=keep, custom_id="role")))
+        await view.send()
+        update = discord.role.Role._update
+
+        def reads_more(self, data):
+            data["a_later_key"]
+            return update(self, data)
+
+        monkeypatch.setattr(discord.role.Role, "_update", reads_more)
+
+        with pytest.raises(RuntimeError, match="'a_later_key'"):
+            await pick(view, "role", [21])
+        assert got == []
+
+    async def test_a_client_or_permissions_click_cannot_carry_is_refused(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+
+        with pytest.raises(TypeError, match="client= must be a discord.Client"):
+            await click(view, "go", client="bot")
+        with pytest.raises(TypeError, match="permissions= must be a discord.Permissions"):
+            await click(view, "go", permissions=32)
+        assert view.ran == []
+
+    async def test_an_administrator_passes_a_permission_rule_through_click(self):
+        from cascadeui.testing import click
+
+        view = await _sent_board()
+        view.set_class_attribute("required_permissions", discord.Permissions(manage_guild=True))
+
+        await click(view, "go", permissions=discord.Permissions(administrator=True))
+
+        assert view.ran == [("go", 1)]
+
+    async def test_pick_takes_a_tuple(self):
+        from cascadeui import Dropdown
+        from cascadeui.testing import pick
+
+        got = []
+
+        async def keep(interaction, values):
+            got.append(values)
+
+        view = StatefulLayoutView(interaction=stub_interaction(user_id=5))
+        options = [{"label": "A", "value": "a"}, {"label": "B", "value": "b"}]
+        view.add_item(
+            ActionRow(Dropdown(options=options, custom_id="s", max_values=2, callback=keep))
+        )
+        await view.send()
+
+        await pick(view, "s", ("a", "b"))
+
+        assert got == [["a", "b"]]
+
+
+class TestStubContext:
+    """``stub_context()`` stands in for a prefix command's context."""
+
+    async def test_a_view_sent_through_it_is_owned_and_on_the_message_it_posted(self):
+        from cascadeui.testing import stub_context
+
+        context = stub_context(user_id=7, guild_id=3, channel_id=40)
+        view = StatefulLayoutView(context=context)
+        view.add_item(TextDisplay("Score 0"))
+
+        message = await view.send()
+        view.clear_items()
+        view.add_item(TextDisplay("Score 1"))
+        await view.refresh()
+
+        assert (view.user_id, view.guild_id) == (7, 3)
+        assert isinstance(message, StubMessage) and message is view.message
+        assert message.channel.id == 40 and context.sends[0]["view"] is view
+        assert len(message.edits) == 1
+
+    async def test_a_private_send_posts_publicly_as_discord_py_does(self):
+        from cascadeui.testing import stub_context
+
+        view = StatefulLayoutView(context=stub_context())
+        view.add_item(TextDisplay("Hi"))
+
+        message = await view.send(ephemeral=True)
+
+        assert message.flags.ephemeral is False
+
+    def test_the_bot_given_is_the_views_client(self):
+        from cascadeui.testing import stub_client, stub_context
+
+        bot = stub_client()
+        view = StatefulLayoutView(context=stub_context(bot=bot))
+
+        assert view._given_client() is bot
+
+    async def test_a_send_discord_py_refuses_raises_here_too(self):
+        from cascadeui.testing import stub_context
+
+        context = stub_context()
+
+        with pytest.raises(TypeError, match="conten"):
+            await context.send(conten="x")
+        assert context.sends == []
+
+
+class _Detail(StatefulLayoutView):
+    """A screen pushed from the board, recording what its load saw."""
+
+    auto_back_button = True
+
+    def __init__(self, *args, item_id=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.item_id = item_id
+        self.loaded = []
+
+    async def on_load(self):
+        self.loaded.append(self.item_id)
+        self.clear_items()
+        self.add_item(TextDisplay(f"Item {self.item_id}"))
+
+
+class TestPushed:
+    """``pushed()`` makes the real push, so the new view is what production builds."""
+
+    async def test_the_view_pushed_shows_on_the_parents_message_with_a_way_back(self):
+        from cascadeui.testing import click, pushed
+
+        hub = await _sent_board()
+        shown = hub.message
+
+        detail = await pushed(hub, _Detail, item_id=7)
+
+        assert isinstance(detail, _Detail) and detail.loaded == [7]
+        # The push hands the message on, as on Discord.
+        assert detail.message is shown and hub.message is None and hub.current_view is detail
+        assert detail.user_id == hub.user_id and detail.session_id == hub.session_id
+        back = next(i for i in detail.walk_children() if getattr(i, "label", None) == "Back")
+
+        await click(detail, back.custom_id)
+
+        assert isinstance(detail.current_view, _Board)
+
+    async def test_it_returns_after_the_other_views_heard_the_push(self):
+        from cascadeui.testing import pushed
+
+        heard = []
+
+        async def listener(state, action):
+            await asyncio.sleep(0.05)
+            heard.append(action["type"])
+
+        store = get_store()
+        store.subscribe("pushed_probe", listener, action_filter={"NAVIGATION_PUSH"})
+        try:
+            await pushed(await _sent_board(), _Detail)
+            # The push commits in one batch, which its listeners hear as one BATCH_COMPLETE.
+            assert heard == ["BATCH_COMPLETE"]
+        finally:
+            store.unsubscribe("pushed_probe")
+
+    async def test_a_parent_with_no_message_is_refused(self):
+        from cascadeui.testing import pushed
+
+        hub = _Board(interaction=stub_interaction())
+
+        with pytest.raises(RuntimeError, match="Send the parent first"):
+            await pushed(hub, _Detail)
+
+    async def test_anything_but_a_view_is_refused(self):
+        from cascadeui.testing import pushed
+
+        with pytest.raises(TypeError, match="takes a CascadeUI view"):
+            await pushed(object(), _Detail)
 
 
 class TestModalSubmit:
@@ -3973,6 +4959,159 @@ class TestModalWaitGivesUpTheClickTurn:
             and not view._interaction_lock.locked()
         )
 
+    async def test_release_turn_lets_another_click_run_and_takes_the_turn_back(self):
+        async def edit(view, interaction):
+            async with view.release_turn():
+                await view.release.wait()
+            view.events.append(("edit done", view._interaction_lock.locked()))
+
+        view = await self._sent(edit)
+        _, first = self._click(view, view.edit, 1)
+        await until(lambda: not view._interaction_lock.locked() and view._paused_turns)
+        _, second = self._click(view, view.count, 2)
+        await until(lambda: ("count", 2) in view.events)
+
+        assert not first.done()
+        view.release.set()
+        await asyncio.gather(first, second)
+        assert view.events == [("count", 2), ("edit done", True)]
+        assert not view._paused_turns and not view._interaction_lock.locked()
+
+    async def test_release_turn_outside_a_click_does_nothing(self, caplog):
+        """Code no click started (a command, a task of its own) neither releases
+        a click's turn nor is warned about, as a task the click started is."""
+
+        async def edit(view, interaction):
+            await view.release.wait()
+
+        view = await self._sent(edit)
+        async with view.release_turn():
+            locked_inside = view._interaction_lock.locked()
+
+        _, first = self._click(view, view.edit, 1)
+        await until(lambda: view._active_turn is not None)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            async with view.release_turn():
+                held_by_the_click = view._interaction_lock.locked()
+        view.release.set()
+        await first
+
+        assert locked_inside is False and held_by_the_click is True
+        assert [r for r in caplog.records if r.name.startswith("cascadeui")] == []
+
+    async def test_a_nested_release_turn_does_nothing_inside(self):
+        async def edit(view, interaction):
+            async with view.release_turn():
+                async with view.release_turn():
+                    view.events.append(("inner", view._interaction_lock.locked()))
+                view.events.append(("between", view._interaction_lock.locked()))
+            view.events.append(("after", view._interaction_lock.locked()))
+
+        view = await self._sent(edit)
+        _, first = self._click(view, view.edit, 1)
+        await first
+
+        assert view.events == [("inner", False), ("between", False), ("after", True)]
+
+    async def test_a_release_in_a_task_the_click_started_keeps_the_turn_and_warns(self, caplog):
+        async def edit(view, interaction):
+            async def helper():
+                async with view.release_turn():
+                    await view.release.wait()
+
+            await asyncio.gather(helper())
+
+        view = await self._sent(edit)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            _, first = self._click(view, view.edit, 1)
+            await until(lambda: view._active_turn is not None)
+            _, second = self._click(view, view.count, 2)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert ("count", 2) not in view.events
+            view.release.set()
+            await asyncio.gather(first, second)
+
+        kept = [r for r in caplog.records if "keeps its turn" in r.getMessage()]
+        assert len(kept) == 1 and "release_turn()" in kept[0].getMessage()
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12),
+        reason="before 3.12 wait_for runs its argument in a task of its own, which keeps the turn",
+    )
+    async def test_a_timeout_around_a_modal_wait_resumes_holding_the_turn(self):
+        """A timeout around the modal's wait resumed the callback with the turn given up,
+        beside any other click."""
+
+        async def edit(view, interaction):
+            view.modal = Modal(title="Name", inputs=[TextInput(label="Name")])
+            await view.open_modal(interaction, view.modal)
+            try:
+                await asyncio.wait_for(view.modal.wait(), 0.1)
+            except asyncio.TimeoutError:
+                view.events.append(("timed out", view._interaction_lock.locked()))
+
+        view = await self._sent(edit)
+        _, first = self._click(view, view.edit, 1)
+        await first
+
+        assert view.events == [("timed out", True)]
+        assert not view._paused_turns
+
+    async def test_a_click_waiting_long_for_its_turn_names_the_click_holding_it(
+        self, caplog, monkeypatch
+    ):
+        from cascadeui.views import _interaction
+
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARN_SECONDS", 0.05)
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARNED", set())
+
+        async def edit(view, interaction):
+            await view.release.wait()
+
+        view = await self._sent(edit)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            _, first = self._click(view, view.edit, 1)
+            await until(lambda: view._active_turn is not None)
+            _, second = self._click(view, view.count, 2)
+            await until(lambda: any("waited" in r.getMessage() for r in caplog.records))
+            view.release.set()
+            await asyncio.gather(first, second)
+
+        [record] = [r for r in caplog.records if "waited" in r.getMessage()]
+        assert "'Edit'" in record.getMessage() and "release_turn()" in record.getMessage()
+
+    async def test_a_click_that_gets_its_turn_in_time_logs_nothing(self, monkeypatch):
+        """The warning for a click kept waiting is a timer armed while it waits;
+        one left armed after the click got its turn would warn later about a
+        wait that ended. Read on the timer itself, so no machine is too slow."""
+        from cascadeui.views import _interaction
+
+        loop = asyncio.get_running_loop()
+        timers = []
+        call_later = loop.call_later
+
+        def recording(delay, callback, *args, **kwargs):
+            handle = call_later(delay, callback, *args, **kwargs)
+            if callback is _interaction._warn_turn_waited:
+                timers.append(handle)
+            return handle
+
+        monkeypatch.setattr(loop, "call_later", recording)
+        release = asyncio.Event()
+
+        async def edit(view, interaction):
+            await release.wait()
+
+        view = await self._sent(edit)
+        _, first = self._click(view, view.edit, 1)
+        _, second = self._click(view, view.count, 2)
+        await until(lambda: timers)
+        release.set()
+        await asyncio.gather(first, second)
+
+        assert len(timers) == 1 and timers[0].cancelled()
+
     async def test_another_click_runs_while_a_callback_waits_on_a_modal(self):
         view = await self._sent(self._waits)
         opening, first = self._click(view, view.edit, 1)
@@ -4053,13 +5192,20 @@ class TestModalWaitGivesUpTheClickTurn:
 
         assert view.events == [("count", 2), ("edit done", True)]
 
-    async def test_a_wait_cancelled_while_given_up_leaves_another_clicks_turn(self):
-        """The cancelled click's exit releases nothing: the lock is the other click's."""
+    async def test_a_wait_cancelled_while_given_up_waits_for_the_turn_back(self):
+        """A cancel takes the turn back, as asyncio.Condition.wait() does, so a
+        timeout around the wait resumes the callback holding it. A second cancel
+        ends that wait, and its exit releases nothing: the lock is the other click's."""
         view = await self._sent(self._waits, hold_count=True)
         opening, first = self._click(view, view.edit, 1)
         await self._given_up(view, opening)
         _, second = self._click(view, view.count, 2)
         await until(lambda: ("count", 2) in view.events)
+
+        first.cancel()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not first.done()
 
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)

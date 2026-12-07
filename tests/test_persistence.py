@@ -4274,6 +4274,75 @@ class TestManagerReattachInitKwargsDuplicate:
         assert drawn == [True]
         assert captured["custom_ids"] == ["drawn:open"]
 
+    async def test_reattach_draws_with_the_rows_owner_and_guild(self):
+        """The restore drew the panel before it set the owner and guild its row
+        recorded, so a build_ui() reading self.guild_id drew for no server: a
+        per-server read came back empty, and an id built from it failed the
+        restore."""
+        from cascadeui.components.patterns.v2 import card
+        from cascadeui.views.persistent import PersistentLayoutView
+
+        seen = []
+
+        class _ServerPanel(PersistentLayoutView):
+            def build_ui(self):
+                seen.append((self.user_id, self.guild_id))
+                self.clear_items()
+                self.add_item(card(f"Server {self.guild_id}"))
+
+        be = InMemoryBackend()
+        await be.initialize()
+        await be.row_upsert(
+            TABLE_PERSISTENT_VIEWS,
+            {
+                "persistence_key": "panel:server",
+                "view_class": _ServerPanel.__qualname__,
+                "custom_id": None,
+                "message_id": 1,
+                "channel_id": 2,
+                "guild_id": "555",
+                "user_id": "777",
+                "session_id": None,
+                "init_kwargs": json.dumps({}),
+                "kwargs_schema_version": 1,
+                "schema_version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            ["persistence_key"],
+        )
+        mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
+        await mgr.rehydrate()
+
+        class _Msg:
+            id = 1
+
+        async def _fake_register(self):
+            pass
+
+        async def _fake_update(self, message):
+            pass
+
+        _ServerPanel._register_state = _fake_register
+        _ServerPanel._update_message_state = _fake_update
+
+        class _FakeBot:
+            def add_view(self, view, message_id):
+                pass
+
+        mgr._bot = _FakeBot()
+        outcome = await mgr._reattach_one(
+            row=mgr._registry_rows[0],
+            view_cls=_ServerPanel,
+            init_kwargs={},
+            message=_Msg(),
+            class_name=_ServerPanel.__qualname__,
+            restored_views=[],
+        )
+
+        assert outcome == "restored"
+        assert seen == [(777, 555)]
+
     async def test_reattach_strips_theme_kwarg(self):
         # ``theme`` shares the same capture+re-injection shape as
         # ``persistence_key``: ``__init_subclass__`` snapshots it,
@@ -5642,6 +5711,38 @@ class TestPostReadyRestore:
         if channel_id is not None:
             view._message.channel.id = channel_id
         return view
+
+    async def test_a_reattach_from_a_click_repaints_outside_that_click(self):
+        """The repaint task was started in the caller's context, so a
+        ``reattach()`` from a click callback handed that click to every
+        ``on_restore()``, whose refresh then read as answering it."""
+        from cascadeui.state.store import _CURRENT_INTERACTION
+
+        class _FakeBot:
+            async def wait_until_ready(self):
+                return None
+
+            def is_closed(self):
+                return False
+
+        seen = []
+
+        async def _on_restore(bot):
+            seen.append(_CURRENT_INTERACTION.get())
+
+        mgr = PersistenceManager(store=get_store(), bot=_FakeBot())
+        token = _CURRENT_INTERACTION.set(object())
+        try:
+            mgr._finish_reattach_pass(
+                {"restored": [], "skipped": [], "unreachable": [], "failed": [], "removed": []},
+                [self._view("v-1", _on_restore)],
+                mgr._bot,
+            )
+        finally:
+            _CURRENT_INTERACTION.reset(token)
+        await asyncio.gather(*mgr._post_ready_restore_tasks)
+
+        assert seen == [None]
 
     async def test_the_repaint_runs_concurrently_bounded_by_restore_concurrency(self):
         """Panels repaint in parallel, not one at a time.

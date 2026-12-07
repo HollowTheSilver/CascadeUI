@@ -27,6 +27,9 @@ Features demonstrated:
     - DynamicPersistentButton   (topic buttons that carry their topic in
                                  their custom_id; a click builds the
                                  button from the id and needs no view)
+    - required_permissions      (a staff button that pauses and reopens
+                                 the desk, for members with Manage
+                                 Messages; anyone else is refused)
     - retire_previous_on_send   (a move that deletes the old panel itself
                                  once the new one has posted, found with
                                  get_store().get_active_view)
@@ -38,8 +41,8 @@ Features demonstrated:
                                  cache is ready)
     - PersistenceMiddleware     (installed via setup_middleware in
                                  setup_hook)
-    - persistent_slots          (declarative slot opt-in on the
-                                 ``PersonalVisitsView`` class)
+    - persistent_slots          (declarative slot opt-in, on both view
+                                 classes)
     - @cascade_reducer           (user actions mutate the slot)
     - slot_property             (declarative attribute reads from
                                  the slot)
@@ -84,6 +87,7 @@ from cascadeui import (
     divider,
     get_store,
     key_value,
+    read_slot,
     slot_property,
 )
 
@@ -122,6 +126,12 @@ TOPICS = {
 }
 
 
+def desk_paused(guild_id, state=None) -> bool:
+    """Whether staff paused this server's desk, read from the persistent ``desk`` slot."""
+    state = get_store().state if state is None else state
+    return read_slot(state, "desk", str(guild_id), "paused", default=False)
+
+
 # // ========================================( Topic Button )======================================== // #
 
 
@@ -149,9 +159,59 @@ class TopicButton(DynamicPersistentButton, template=r"desk:topic:(?P<topic>[a-z]
         self.topic = topic
 
     async def on_click(self, interaction: discord.Interaction):
+        if desk_paused(interaction.guild_id):
+            await self.respond(
+                interaction, "The help desk is paused. Staff will reopen it soon.", ephemeral=True
+            )
+            return
         shown = TOPICS.get(self.topic)
         answer = shown.answer if shown else "That topic was removed. Ask in the help channel."
         await self.respond(interaction, answer, ephemeral=True)
+
+
+# // ========================================( Staff Pause )======================================== // #
+
+
+@cascade_reducer("DESK_PAUSED")
+async def reduce_desk_paused(action, state):
+    payload = action["payload"]
+    access_slot(state, "desk", str(payload["guild_id"]))["paused"] = payload["paused"]
+    return state
+
+
+class PauseButton(DynamicPersistentButton, template=r"desk:pause:(?P<guild_id>[0-9]+)"):
+    """A staff switch on the desk: pauses the topic answers, or reopens them.
+
+    It sits on a public panel and runs with no view, so the panel's own
+    access rules do not reach it: the rule sits on the button. A click
+    without Manage Messages is refused with ``missing_permissions_message``,
+    checked again on every click.
+    """
+
+    # Moderators pause the desk; posting or moving it (/v2desk) needs Manage Server.
+    required_permissions = discord.Permissions(manage_messages=True)
+    missing_permissions_message = "Only staff can pause the help desk."
+
+    def __init__(self, *, guild_id: int):
+        paused = desk_paused(guild_id)
+        super().__init__(
+            discord.ui.Button(
+                label="Reopen desk" if paused else "Pause desk",
+                style=discord.ButtonStyle.success if paused else discord.ButtonStyle.danger,
+                custom_id=f"desk:pause:{guild_id}",
+            )
+        )
+        self.guild_id = guild_id
+
+    async def on_click(self, interaction: discord.Interaction):
+        paused = not desk_paused(self.guild_id)
+        # The panel lists this action in subscribed_actions, so it redraws itself.
+        await get_store().dispatch("DESK_PAUSED", {"guild_id": self.guild_id, "paused": paused})
+        await self.respond(
+            interaction,
+            "The help desk is paused." if paused else "The help desk is open.",
+            ephemeral=True,
+        )
 
 
 # // ========================================( Help Desk View )======================================== // #
@@ -162,8 +222,8 @@ class HelpDeskPanel(PersistentLayoutView):
 
     ``build_ui()`` draws the panel. The library runs it at the send, and
     again when a restart puts the panel back on its message, so its
-    topic buttons route clicks from the first one. The buttons are
-    ``TopicButton``s and read nothing from the panel.
+    buttons route clicks from the first one. The buttons are dynamic
+    (``TopicButton``, ``PauseButton``) and read nothing from the panel.
 
     The panel uses a stable ``persistence_key``, so re-running /v2desk
     freezes the previous panel and moves the registration to the new one.
@@ -179,6 +239,16 @@ class HelpDeskPanel(PersistentLayoutView):
     # its message. The panel itself never times out.
     exit_policy = "disable"
 
+    # The pause survives a restart: the desk slot is written to disk.
+    persistent_slots = ("desk",)
+
+    # Redraws only when staff pause or reopen this server's desk: the action
+    # wakes every desk, and the selector lets through only a change to its own.
+    subscribed_actions = {"DESK_PAUSED"}
+
+    def state_selector(self, state):
+        return desk_paused(self.guild_id, state)
+
     def build_ui(self) -> None:
         self.clear_items()
         # A send binds the bot before this first runs. A restore draws the
@@ -189,13 +259,19 @@ class HelpDeskPanel(PersistentLayoutView):
             footer = f"-# {guild.member_count:,} members can ask here."
         else:
             footer = "-# Anyone in this server can ask here."
+        paused = desk_paused(self.guild_id)
         self.add_item(
             card(
-                "## Help Desk",
-                "Pick a topic, and the answer is shown to you alone.",
+                "## Help Desk (paused)" if paused else "## Help Desk",
+                (
+                    "Staff paused the desk. Topics answer with a note until it reopens."
+                    if paused
+                    else "Pick a topic, and the answer is shown to you alone."
+                ),
                 ActionRow(*(TopicButton(topic=key) for key in TOPICS)),
                 footer,
-                color=discord.Color.blurple(),
+                ActionRow(PauseButton(guild_id=self.guild_id)),
+                color=discord.Color.greyple() if paused else discord.Color.blurple(),
             )
         )
 

@@ -786,6 +786,50 @@ class TestButtonRow:
         with pytest.raises(TypeError, match="^button_row: allow_double_click must be a bool"):
             button_row({"A": _noop}, allow_double_click="yes")
 
+    def test_a_button_sets_its_own_double_click_rule_or_takes_the_rows(self):
+        from cascadeui import RowButton
+
+        entries = [
+            RowButton("Step", _noop, allow_double_click=True),
+            RowButton("Save", _noop, allow_double_click=False),
+            RowButton("Undo", _noop),
+        ]
+
+        mixed = [b.allow_double_click for b in button_row(entries).children]
+        row_on = [
+            b.allow_double_click for b in button_row(entries, allow_double_click=True).children
+        ]
+
+        assert mixed == [True, False, False]
+        assert row_on == [True, False, True]
+
+    def test_a_tab_sets_its_own_double_click_rule(self):
+        from cascadeui import RowButton, tab_nav
+
+        tabs = tab_nav([RowButton("A", _noop, allow_double_click=True), RowButton("B", _noop)])
+
+        assert [b.allow_double_click for b in tabs.children] == [True, False]
+
+    def test_a_non_bool_entry_double_click_rule_is_refused(self):
+        from cascadeui import RowButton, tab_nav
+
+        with pytest.raises(
+            TypeError,
+            match="^button_row, the button at position 1: allow_double_click must be a bool",
+        ):
+            button_row([RowButton("A", _noop), RowButton("B", _noop, allow_double_click="yes")])
+        with pytest.raises(
+            TypeError, match="^tab_nav, the tab key 'a': allow_double_click must be a bool"
+        ):
+            tab_nav([RowButton("A", _noop, key="a", allow_double_click=1)])
+
+    def test_a_positional_row_button_keeps_its_fields(self):
+        from cascadeui import RowButton
+
+        entry = RowButton("A", _noop, None, None, False, "a", True)
+
+        assert (entry.key, entry.owner_only, entry.allow_double_click) == ("a", True, None)
+
     def test_an_entry_with_neither_a_label_nor_an_emoji_raises(self):
         """Discord refuses such a button at send (400, "label: This field
         is required", seen live), naming no builder."""
@@ -933,7 +977,11 @@ class TestButtonRow:
     @pytest.mark.parametrize(
         "entry, error, message",
         [
-            (dict(disabled=1), TypeError, r"^button_row: disabled must be a bool"),
+            (
+                dict(disabled=1),
+                TypeError,
+                r"^button_row, the button at position 0: disabled must be a bool",
+            ),
             (dict(style="danger"), TypeError, r"^button_row: style must be a discord.ButtonStyle"),
         ],
     )
@@ -1873,7 +1921,11 @@ class TestTabNav:
         "entry, error, message",
         [
             (dict(key="0"), ValueError, r"^tab_nav: tabs would share the custom_id suffix '0'"),
-            (dict(disabled=1), TypeError, r"^tab_nav: disabled must be a bool"),
+            (
+                dict(disabled=1),
+                TypeError,
+                r"^tab_nav, the tab at position 1: disabled must be a bool",
+            ),
         ],
     )
     def test_a_bad_entry_names_tab_nav(self, entry, error, message):
@@ -5117,8 +5169,17 @@ class TestCollapsibleConstruction:
             Collapsible(label="Edit", reveal=_reveal_one, key="")
 
     def test_non_bool_expanded_raises(self):
-        with pytest.raises(TypeError, match="expanded must be a bool"):
+        with pytest.raises(TypeError, match="expanded must be a bool or None"):
             Collapsible(label="Edit", reveal=_reveal_one, expanded="yes")
+
+    def test_expanded_none_states_nothing_as_leaving_it_out_does(self):
+        """A wrapper that forwards its own ``expanded`` passes None through."""
+
+        def wrapper(expanded=None):
+            return Collapsible(label="Edit", reveal=_reveal_one, expanded=expanded)
+
+        assert wrapper()._expanded is False
+        assert wrapper(True)._expanded is True
 
     def test_empty_expanded_label_raises(self):
         with pytest.raises(ValueError, match="expanded_label must be a non-empty str"):
@@ -5374,6 +5435,62 @@ class TestCollapsibleSummary:
 
         with pytest.raises(TypeError, match="^Collapsible: summary must be synchronous"):
             Collapsible(label="Edit", reveal=_reveal_one, summary=_async_summary)
+
+
+class TestBlankTextFromAHookIsNothing:
+    """A hook's text Discord would refuse to show (empty, or spaces alone) is
+    nothing, as ``None`` is. A falsy ``summary()`` already fell back while a
+    blank ``reveal()``, frame hook, or tab builder was refused at the send,
+    and a ``summary()`` of spaces raised: one family, three answers."""
+
+    @staticmethod
+    def _placed(view):
+        from cascadeui.views._placement import validate_placement
+
+        validate_placement(view)
+        texts = [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
+        assert all(text.strip() for text in texts), texts
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
+    def test_a_blank_reveal_shows_the_trigger_alone(self, blank):
+        c = Collapsible(label="Edit", reveal=lambda: blank, expanded=True)
+        items = c.render(_FakeHost())
+        assert len(items) == 1 and isinstance(items[0], ActionRow)
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
+    def test_a_blank_summary_falls_back_to_the_bare_button(self, blank):
+        c = Collapsible(label="Edit", reveal=_reveal_one, summary=lambda: blank)
+        assert isinstance(c.render(_FakeHost())[0], ActionRow)
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
+    def test_a_blank_text_in_a_reveal_list_is_left_out(self, blank):
+        c = Collapsible(label="Edit", reveal=lambda: [blank, "kept"], expanded=True)
+        items = c.render(_FakeHost())
+        assert [i.content for i in items[1:]] == ["kept"]
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
+    async def test_a_blank_tab_builder_draws_the_tab_row_alone(self, blank):
+        async def builder():
+            return blank
+
+        view = TabLayoutView(interaction=make_interaction(), tabs={"A": builder, "B": builder})
+        await view.on_load()
+        self._placed(view)
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
+    async def test_a_blank_menu_header_adds_nothing(self, blank):
+        from cascadeui.views.patterns import MenuLayoutView
+
+        class _Sub(StatefulLayoutView):
+            pass
+
+        class _Menu(MenuLayoutView):
+            def build_header(self):
+                return blank
+
+        view = _Menu(interaction=make_interaction(), categories=[{"label": "Stats", "view": _Sub}])
+        await view.on_load()
+        self._placed(view)
 
 
 class TestCollapsibleToggle:
@@ -6247,6 +6364,81 @@ class TestACompositeBuiltEachRenderKeepsItsState:
 
         view.build_ui()
         assert made[-1].page == 0, "the region must stay on the slice still shown"
+
+    @pytest.mark.parametrize("per_render", [False, True], ids=["kept", "per_render"])
+    async def test_a_seek_to_the_last_page_a_reload_moves_is_announced(self, per_render):
+        """A seek to the last page that only the host's reload moves is announced
+        after the render. A host building its region in each ``on_load()``
+        resolved it on the new region, while the announce read the old one,
+        which still showed the earlier last page: the hook never ran."""
+        heard = []
+
+        class Region(PaginatedRegion):
+            async def on_page_changed(self, page):
+                heard.append((page, self))
+
+        class Host(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.rows, self.grow = 15, False
+                self.pager = None if per_render else Region(per_page=3)
+
+            async def on_load(self):
+                if self.grow:
+                    self.rows += 3
+                items = [f"row {n}" for n in range(self.rows)]
+                if per_render:
+                    self.pager = Region(items=items, per_page=3)
+                else:
+                    self.pager.items = items
+                self.clear_items()
+                self.add_item(card("## Rows", *self.pager.page_items, *self.pager.controls(self)))
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        await view.pager.show_page(-1)
+        assert (view.pager.page, view.pager.page_count) == (4, 5)
+        heard.clear()
+
+        view.grow = True
+        await view.pager.show_page(-1)
+
+        assert (view.pager.page, view.pager.page_count) == (5, 6)
+        assert [page for page, _ in heard] == [5]
+        assert heard[0][1] is view.pager
+
+    async def test_another_views_render_from_a_dispatch_runs_in_its_own_context(self):
+        """A view that dispatched from its ``on_load()`` passed its render context to
+        every other subscriber's render: one drawing its composites by hand took the
+        first view's collapsible state and page, and its theme."""
+        from cascadeui.state.singleton import get_store
+        from cascadeui.theming.context import _rendering_view, get_current_theme
+
+        seen = []
+
+        class _Board(StatefulLayoutView):
+            subscribed_actions = frozenset({"PROBE_SCORES_LOADED"})
+
+            async def on_state_changed(self, state):
+                seen.append((_rendering_view(), get_current_theme()))
+
+        class _Hub(StatefulLayoutView):
+            async def on_load(self):
+                await self.dispatch("PROBE_SCORES_LOADED", {})
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("hub"))
+
+        board_theme = Theme("board", {})
+        board = _Board(interaction=make_interaction(user_id=2), theme=board_theme)
+        board.add_item(TextDisplay("board"))
+        await board.send()
+        hub = _Hub(interaction=make_interaction(user_id=1), theme=Theme("hub", {}))
+        await hub.send()
+        await get_store()._flush_notifications()
+
+        assert seen == [(board, board_theme)]
 
 
 class TestACompositeInAPatternHookRedrawsOnItsClick:

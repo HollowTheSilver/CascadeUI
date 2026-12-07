@@ -105,6 +105,20 @@ class TestTheRolesPatternIsDeprecated:
         attributed = [w for w in seen if "RolesLayoutView" in str(w.message)][0]
         assert attributed.filename.replace("\\", "/").endswith("tests/test_roles_patterns.py")
 
+    def test_the_warning_is_the_librarys_own_deprecation_category(self):
+        """A suite fails on the library's deprecations alone by filtering this category."""
+        import warnings
+
+        from cascadeui import CascadeUIDeprecationWarning
+
+        categories = [RoleCategory(name="Deprecated category check", roles={"Red": 1})]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            warnings.simplefilter("error", CascadeUIDeprecationWarning)
+            with pytest.raises(CascadeUIDeprecationWarning, match="will be removed in 5.0.0"):
+                type("CategoryPanel", (RolesLayoutView,), {"categories": categories})
+        assert issubclass(CascadeUIDeprecationWarning, DeprecationWarning)
+
     def test_a_class_defined_in_the_library_does_not_warn(self):
         import warnings
 

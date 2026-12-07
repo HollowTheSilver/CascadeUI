@@ -458,6 +458,35 @@ class TestComputedNamesBelongToOneFunction:
         _in_module("cog_reloaded", source.format(value="second"))
         assert get_store().computed["reloaded_total"] == "second"
 
+    def test_two_functions_a_factory_made_are_refused(self, registry):
+        """A factory makes every function from one code object, under one module
+        and qualified name; the second silently computed the first's name from
+        another slot."""
+
+        def make(slot):
+            @computed(selector=lambda s: slot)
+            def season_total(selected):
+                return selected
+
+        make("a")
+        with pytest.raises(ValueError, match="already registered"):
+            make("b")
+        assert get_store().computed["season_total"] == "a"
+
+    def test_a_factory_called_again_with_the_same_arguments_replaces_itself(self, registry):
+        """A cog reloaded calls a factory in a module it did not reload again with
+        the same arguments; the reload raised, naming the function twice."""
+
+        def make(slot):
+            @computed(selector=lambda s: slot)
+            def reloaded_season(selected):
+                return selected
+
+        make("a")
+        make("a")
+
+        assert get_store().computed["reloaded_season"] == "a"
+
     def test_a_name_the_inspector_uses_is_refused(self, registry):
         """The fix names the caller's function: the library's own names stay."""
         import cascadeui.devtools  # noqa: F401  registers the inspector's values

@@ -169,7 +169,7 @@ acknowledged and nothing else happens:
 
 ```python
 async def on_category_selected(self, category, index, interaction):
-    if category["label"] == "Billing" and not interaction.user.guild_permissions.administrator:
+    if category["label"] == "Billing" and not interaction.permissions.administrator:
         await self.respond(interaction, "Billing is for admins.")
         return False
 ```

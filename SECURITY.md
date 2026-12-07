@@ -64,7 +64,8 @@ Security concerns most likely involve:
   Continue button that keeps a private panel usable past Discord's 15-minute
   limit, and the time a panel shows only that button.
 - **Access-control bypass** in `owner_only`, `allowed_users`,
-  `interaction_check`, or the participant-registration path.
+  `required_permissions`, `interaction_check`, or the
+  participant-registration path.
 
 If you are unsure whether something qualifies as a security issue, report it
 privately and let the maintainer assess.

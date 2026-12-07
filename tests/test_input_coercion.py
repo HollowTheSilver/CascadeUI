@@ -92,6 +92,99 @@ class TestCoerceSnowflakeIdSet:
             coerce_snowflake_id_set([1, "not-an-id", 3])
 
 
+class TestUserSeamsRefuseOtherDiscordObjects:
+    """A role, a server, or a channel carries an ``int`` ``.id`` too, so a seam
+    naming users stored it silently: a role in ``allowed_users`` let nobody
+    click, a member holding the role included."""
+
+    @staticmethod
+    def _role():
+        import discord
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 200
+        return discord.Role(
+            guild=guild, state=MagicMock(), data={"id": 555, "name": "Mods", "position": 1}
+        )
+
+    @staticmethod
+    def _view():
+        from helpers import make_interaction
+
+        from cascadeui import StatefulLayoutView
+
+        return StatefulLayoutView(interaction=make_interaction(user_id=100))
+
+    def test_allowed_users_refuses_a_role_naming_it_and_the_fix(self):
+        view = self._view()
+        with pytest.raises(TypeError, match=r"allowed_users names users, got the role 'Mods'"):
+            view.allowed_users = {self._role()}
+
+    def test_a_class_declaring_a_role_in_allowed_users_is_refused(self):
+        from cascadeui import StatefulLayoutView
+
+        role = self._role()
+        with pytest.raises(TypeError, match=r"Panel\.allowed_users names users"):
+
+            class Panel(StatefulLayoutView):
+                allowed_users = {role}
+
+    @pytest.mark.parametrize("seam", ["user_id", "register", "unregister"])
+    async def test_every_seam_naming_a_user_refuses_a_role(self, seam):
+        view = self._view()
+        role = self._role()
+        with pytest.raises(TypeError, match="names users, got the role"):
+            if seam == "user_id":
+                view.user_id = role
+            elif seam == "register":
+                await view.register_participant(role)
+            else:
+                view.unregister_participant(role)
+
+    def test_a_server_or_channel_is_refused_too(self):
+        import discord
+
+        view = self._view()
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 200
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 300
+        dm = MagicMock(spec=discord.DMChannel)
+        dm.id = 400
+        for value in (guild, channel, dm):
+            with pytest.raises(TypeError, match="names users, got a"):
+                view.allowed_users = {value}
+
+    @pytest.mark.parametrize(
+        "kind, fix", [("Interaction", "interaction.user"), ("Message", "message.author")]
+    )
+    def test_an_interaction_or_message_names_the_person_it_carries(self, kind, fix):
+        """Its own id is not the person's, so ``user_id=interaction`` locked the
+        owner out of their own panel with nothing said."""
+        import discord
+
+        view = self._view()
+        value = MagicMock(spec=getattr(discord, kind))
+        value.id = 900
+
+        with pytest.raises(
+            TypeError, match=rf"(?s)got an? {kind} \(id 900\).*Fix: pass its .*{fix}"
+        ):
+            view.allowed_users = {value}
+        with pytest.raises(TypeError, match=fix):
+            view.user_id = value
+
+    def test_members_users_objects_and_ids_still_pass(self):
+        import discord
+
+        view = self._view()
+        member = MagicMock(spec=discord.Member)
+        member.id = 7
+        view.allowed_users = {member, discord.Object(id=8), 9}
+
+        assert view.allowed_users == frozenset({7, 8, 9})
+
+
 # // ========================================( coerce_snowflake_match )======================================== // #
 
 

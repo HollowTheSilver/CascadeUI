@@ -281,7 +281,8 @@ message to match. It works at any time, from a click's callback or from code of 
 
 Start a timer in `on_load()` with [`create_task()`](../../api/views.md#create_task), which ties the task to the
 view: `exit()`, a timeout, and a push or pop away cancel it. `on_load()` runs again on `reload()` and an ephemeral
-Continue, so keep the task it returns and start another only when that one is done.
+Continue, so keep the task it returns and start another only when that one is done, or pass `key=`, and each
+call replaces the task started before under that key.
 [v2_player.py](../../examples.md#v2_playerpy) moves a progress bar this way, and since `refresh()` sends nothing
 when nothing changed, its timer costs no requests while the player is paused.
 

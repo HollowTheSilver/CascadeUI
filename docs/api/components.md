@@ -344,6 +344,8 @@ class CloseTicket(
 | `auto_defer_delay` | `2.5` | Seconds before the library acknowledges a click `on_click` has not answered. A number above 0 and under 3.0, Discord's deadline |
 | `allow_double_click` | `False` | Run a person's second click while their first is still running and has shown them nothing. By default it is dropped, judged per person, button, and message |
 | `unauthorized_message` | `"You cannot interact with this."` | The ephemeral reply the default `on_unauthorized()` sends to a click `interaction_check` refused. `None` acknowledges the click with no reply |
+| `required_permissions` | `None` | A `discord.Permissions` every click must hold, read from `interaction.permissions` on each click. A click `interaction_check` admits without them is refused, and answered by `on_missing_permissions()` |
+| `missing_permissions_message` | `"You need {permissions} to use this."` | The ephemeral reply the default `on_missing_permissions()` sends to a click without `required_permissions`; `{permissions}` names only what the person lacks, in bold, as Discord's role settings name each permission ("the **Manage Channels** permission"). `None` acknowledges the click with no reply |
 
 Raises `TypeError` or `ValueError` when the class is defined for:
 
@@ -375,8 +377,17 @@ check.
 Answers a click `interaction_check` refused. The default sends `unauthorized_message` as an ephemeral reply, or
 nothing when it is `None`. It is not called when the check answered the click itself.
 
-An override may reply through `respond()`. One that sends nothing, or raises (logged with its traceback), leaves
+An override may reply through `respond()`. One that answers through `interaction.response` after the click was
+acknowledged gets `unauthorized_message` sent in its place, with a WARNING naming `respond()`. One that sends nothing, or raises (logged with its traceback), leaves
 the click acknowledged.
+
+#### `on_missing_permissions(interaction, missing)` *(async, override)* { #dynamic-on_missing_permissions }
+
+Answers a click `interaction_check` admits that lacks `required_permissions`. `missing` is a
+`discord.Permissions` holding only what the clicker lacks. The default sends `missing_permissions_message`, its
+`{permissions}` naming them, as an ephemeral reply, or nothing when it is `None`. An override is handled as
+`on_unauthorized()` is: a late raw answer gets the default sent in its place, and one that sends nothing or
+raises leaves the click acknowledged.
 
 #### `on_click(interaction)` *(async, override)* { #on_click }
 
@@ -510,8 +521,12 @@ Returns once the modal is submitted (`False`) or times out (`True`), as discord.
 click's callback on the view that opened it through `open_modal()`, it gives up the view's
 [click turn](../guide/views/responding.md#clicks-take-turns) while it waits and takes it back before returning, so
 other clicks on the view run meanwhile and the code after `wait()` runs after them. Discord sends nothing when the
-person closes the dialog, so that `wait()` never returns, and the view goes on working without it. A plain
-`discord.ui.Modal`'s `wait()` keeps the turn.
+person closes the dialog, so that `wait()` never returns, and the view goes on working without it.
+
+It is the view's [`release_turn()`](views.md#release_turn) around discord.py's `wait()`, so a timeout around it
+(`asyncio.timeout()`, or `asyncio.wait_for()` from Python 3.12) resumes the callback holding the turn again. Before
+3.12 `wait_for()` runs the wait in a task of its own, which keeps the turn, so give the modal a `timeout` there. A
+plain `discord.ui.Modal`'s `wait()` keeps the turn unless it is inside `release_turn()`.
 
 #### `on_submit(interaction)` *(async, override)* { #on_submit }
 
@@ -934,7 +949,8 @@ teaches it.
 - `on_change`: takes `(interaction, value)`, the value just stepped to. One that cannot take both raises
   `TypeError`
 - `selected`: the value the button shows, so a view that rebuilds it on each redraw passes the value it holds.
-  Left out, the first value
+  Left out, the first value. The `...` in the signature means left out, since `None` can be a value: passing
+  `...` itself names a value no button holds, and raises
 - `labels`: the button text per value, `str(value)` by default
 - `start` (int): a position to show in place of `selected`, for a caller holding one
 
@@ -982,14 +998,14 @@ from cascadeui import button_row
 button_row({"Save": self.save, "Reset": self.reset}, style=discord.ButtonStyle.primary)
 ```
 
-### `RowButton(label, callback, emoji=None, style=None, disabled=False, key=None, owner_only=False)` { #rowbutton }
+### `RowButton(label, callback, emoji=None, style=None, disabled=False, key=None, owner_only=False, allow_double_click=None)` { #rowbutton }
 
 An entry for `button_row` and `tab_nav` (a `NamedTuple`), for a button that needs its own emoji, style,
-`disabled`, or `owner_only` (as on `StatefulButton`), or, in a persistent view, a `key` that keeps its id when
-another button is removed or the row reordered. `label` may be `None` for a button showing its emoji alone,
-`emoji` and `style` left out take the row's, and `key` left out means the position. A `key` is a non-empty str,
-and `disabled` and `owner_only` are bools. `tab_nav` refuses a `style`, since a tab's style follows which tab is
-open.
+`disabled`, `owner_only`, or `allow_double_click` (as on `StatefulButton`), or, in a persistent view, a `key` that
+keeps its id when another button is removed or the row reordered. `label` may be `None` for a button showing its
+emoji alone, `emoji`, `style`, and `allow_double_click` left out take the row's (a tab's double-click rule is off),
+and `key` left out means the position. A `key` is a non-empty str, and `disabled`, `owner_only`, and an
+`allow_double_click` given are bools. `tab_nav` refuses a `style`, since a tab's style follows which tab is open.
 
 ```python
 from cascadeui import RowButton
@@ -1094,9 +1110,9 @@ for row in button_grid(3, 3, lambda r, c: StatefulButton(label=board[r][c], call
 
 Objects that live inside a `StatefulLayoutView` and keep their own state across clicks.
 [Composites](../guide/components/composites.md) teaches them. One made while the view renders (in
-`build_ui()`, `on_load()`, or a tab or step builder) takes the page or open state of the one the view last showed
-under the same `key` in the same tab or step, so either can be built once in `__init__` or anew on every render. One
-given `expanded=` starts as built, and so does each one a build makes after setting the state itself (`expand()`,
+`build_ui()`, `on_load()`, `on_state_changed()`, or a tab or step builder) takes the page or open state of the one
+the view last showed under the same `key` in the same tab or step, so either can be built once in `__init__` or anew
+on every render. One given `expanded=True` or `False` starts as built, and so does each one a build makes after setting the state itself (`expand()`,
 `collapse()`, `set_page()`).
 
 ### `PaginatedRegion(*, items=None, per_page=10, key="page")` { #paginatedregion }
@@ -1185,7 +1201,7 @@ Moves the index to a zero-based page without re-rendering, for before the region
 `restore_nav_state`). It and `show_page()` raise `TypeError` for an index that is not an int (a bool included),
 before anything moves.
 
-### `Collapsible(*, label, reveal, summary=None, expanded_label=None, style=ButtonStyle.secondary, expanded_style=ButtonStyle.secondary, emoji=None, expanded_emoji=None, expanded=..., trigger_first=True, key="collapsible")` { #collapsible }
+### `Collapsible(*, label, reveal, summary=None, expanded_label=None, style=ButtonStyle.secondary, expanded_style=ButtonStyle.secondary, emoji=None, expanded_emoji=None, expanded=None, trigger_first=True, key="collapsible")` { #collapsible }
 
 <a id="collapsible-label-reveal-summarynone-expanded_labelnone-stylesecondary-expanded_stylesecondary-emojinone-expanded_emojinone-expandedfalse-trigger_firsttrue-keycollapsible"></a>
 
@@ -1196,12 +1212,14 @@ teaches it.
 - `expanded_label`, `expanded_style`, `expanded_emoji`: the button while open. The label and emoji default to the
   closed ones
 - `reveal`: a function taking no arguments that returns what shows while open: a component, text (shown as a
-  `TextDisplay`), a list or other iterable of them, or `None` for nothing. It runs on every render, so it reads
+  `TextDisplay`), a list or other iterable of them, or `None` for nothing. Blank text, which Discord will not
+  show, counts as nothing too. It runs on every render, so it reads
   data the view loaded in `on_load()`. Anything else, a dict included, raises `TypeError` when it renders
 - `summary`: text, or a function taking no arguments that returns it, shown beside the button in an
-  `action_section` (the button in a row of its own when left out, or while it returns nothing)
-- `expanded` (bool): start open. Left out, one made during a render takes the state of the one it replaces
-  under its `key`; given, it is the view's value on every render, as `choice_row(selected=)` is
+  `action_section` (the button in a row of its own when left out, or while it returns nothing or blank text)
+- `expanded` (bool or None): start open. `None`, or left out, states nothing: one made during a render takes the
+  state of the one it replaces under its `key`. A bool is the view's value on every render, as
+  `choice_row(selected=)` is. A wrapper that forwards its own `expanded` passes `None` through
 - `trigger_first` (bool): the button above what it reveals, or below
 - `key` (str): tells two in one view apart. The button's id is `{key}_trigger`
 

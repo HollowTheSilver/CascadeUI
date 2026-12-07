@@ -151,7 +151,9 @@ type. See [Action History](state/store.md#action-history).
 
 ### `Overwriting existing reducer for action type ...` { #overwriting-existing-reducer }
 
-`WARNING`. A second [`@cascade_reducer`](../api/store.md#cascade_reducer) for the same type replaced the first. See
+`WARNING`. A second [`@cascade_reducer`](../api/store.md#cascade_reducer) for the same type replaced the first. The
+same function defined again, as a cog reload does, replaces itself without it, while two functions a factory makes
+from different values are two reducers. See
 [Custom Reducers](state/store.md#custom-reducers).
 
 ### `Acting-view fast path exceeded ...` { #acting-view-fast-path-exceeded }
@@ -162,6 +164,19 @@ type. See [Action History](state/store.md#action-history).
 ### `... attachment reference(s) have no matching discord.File in this send` { #attachment-references-without-a-file }
 
 `WARNING`. See [An Image Does Not Show](#an-image-does-not-show).
+
+### `PostgresBackend has waited ...s to create its tables` { #postgres-waited-to-create }
+
+`WARNING`. The bot does not start while a start creates a missing table or index on PostgreSQL, and another start
+is creating them, or a session holds a lock on one of the tables (a transaction left open, a migration). The
+message gives the query that finds that session, and [Several Processes](persistence/backends.md#cross-process-invalidation)
+says when starts wait.
+
+### `A click on <Class> has waited 30s for its turn: ...` { #click-waited-for-its-turn }
+
+`WARNING`, once per view class and control. Clicks on a view run one at a time, and a callback still running holds
+every later click, here one waiting on `bot.wait_for()`, a dialog, or another view. Wrap that wait in
+`async with self.release_turn():`, or give it a timeout. See [Clicks Take Turns](views/responding.md#clicks-take-turns).
 
 ### `Error in <item> of view <Class>: ...` { #error-in-item-of-view }
 

@@ -835,6 +835,83 @@ class TestPostgresOperational:
         finally:
             await backend.close()
 
+    async def test_two_first_starts_at_once_both_succeed(self, postgres_container):
+        """Two processes starting on an empty database at once both found a
+        table missing, and PostgreSQL failed the second CREATE with a unique
+        violation (measured: one start failed in every race)."""
+        from tests._pg_helpers import postgres_test_db
+
+        for _ in range(3):
+            async with postgres_test_db(postgres_container) as dsn:
+                first, second = PostgresBackend(dsn), PostgresBackend(dsn)
+                try:
+                    results = await asyncio.gather(
+                        first.initialize(), second.initialize(), return_exceptions=True
+                    )
+                    assert [r for r in results if isinstance(r, BaseException)] == []
+                finally:
+                    await first.close()
+                    await second.close()
+
+    async def test_a_start_with_nothing_to_create_waits_for_no_other_start(
+        self, postgres_container
+    ):
+        """Every start took the creation lock, so one with every object in place
+        waited, silently, behind another start creating, or behind any session
+        holding the lock."""
+        import asyncpg
+
+        from cascadeui.persistence.backends.postgres import _DDL_LOCK_KEY
+        from tests._pg_helpers import postgres_test_db
+
+        async with postgres_test_db(postgres_container) as dsn:
+            made = PostgresBackend(dsn)
+            await made.initialize()
+            await made.close()
+            holder = await asyncpg.connect(dsn)
+            backend = PostgresBackend(dsn)
+            try:
+                async with holder.transaction():
+                    await holder.execute("SELECT pg_advisory_xact_lock($1)", _DDL_LOCK_KEY)
+                    await asyncio.wait_for(backend.initialize(), timeout=10)
+            finally:
+                await backend.close()
+                await holder.close()
+
+    async def test_a_start_waiting_to_create_says_so(self, postgres_container, monkeypatch, caplog):
+        """A start that must create waits for the lock with no bound; it logs a
+        WARNING naming the wait instead of sitting silent."""
+        import logging
+
+        import asyncpg
+
+        from cascadeui.persistence.backends import postgres
+        from tests._pg_helpers import postgres_test_db
+
+        monkeypatch.setattr(postgres, "_DDL_WAIT_WARN_SECONDS", 0.2)
+        async with postgres_test_db(postgres_container) as dsn:
+            holder = await asyncpg.connect(dsn)
+            backend = PostgresBackend(dsn)
+            try:
+                with caplog.at_level(logging.WARNING, logger="cascadeui"):
+                    async with holder.transaction():
+                        await holder.execute(
+                            "SELECT pg_advisory_xact_lock($1)", postgres._DDL_LOCK_KEY
+                        )
+                        starting = asyncio.create_task(backend.initialize())
+                        await until(
+                            lambda: any("waited" in r.getMessage() for r in caplog.records),
+                            timeout=10,
+                        )
+                        assert not starting.done()
+                    await asyncio.wait_for(starting, timeout=10)
+                waits = [r for r in caplog.records if "waited" in r.getMessage()]
+                assert len(waits) == 1
+                assert "pg_locks" in waits[0].getMessage()
+            finally:
+                await backend.close()
+                await holder.close()
+
     async def test_close_idempotent(self, postgres_dsn):
         """Calling close() multiple times is safe."""
         backend = PostgresBackend(postgres_dsn)

@@ -757,7 +757,8 @@ return that is not a mapping, a coroutine included, raises `TypeError` naming th
 <a id="leaderboardlayoutview-persistentleaderboardlayoutview"></a>
 
 A ranked board over pages, V2 only, built on `PaginatedLayoutView`. [Leaderboard](../guide/patterns/leaderboard.md)
-teaches it.
+teaches it. A keyword shown as `...` is one left out: the class attribute applies, since `None` is a value these
+take.
 
 - `entries`: `(user_id, stats_dict)` pairs in rank order
 - `title`, `subtitle`, `banner`, `banner_description`: set the class attributes below for this board. Left out,
@@ -787,6 +788,7 @@ row that is not two items, `TypeError` for anything else, such as stats that are
 | `card_color` | `None` | The card's color. `None` takes the theme's |
 | `show_title_divider` | `True` | A line below the title |
 | `avatar_backfill` | `False` | Sections only. Draws default avatars at once, reads the real ones afterwards, then redraws ([Loading Avatars Later](../guide/patterns/leaderboard.md#avatar-backfill)) |
+| `avatar_cache_seconds` | `None` | How long the avatars a backfill found serve every board on the same bot (up to 5,000 players per bot). An overridden `resolve_avatar_urls()` shares only with boards using it in the same server. `None` keeps them to the board that found them |
 
 Checked when the class is defined, raising `TypeError` (`ValueError` for a value out of range) naming the
 attribute:

@@ -4,6 +4,8 @@
 import asyncio
 import io
 import logging
+import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import ClassVar, Dict, List, Optional, Tuple, Union
 
@@ -26,8 +28,16 @@ from ...components.types import (
     MediaInput,
 )
 from ...utils.coercion import _id_of
-from ...utils.guards import _ATTACHMENT_SCHEME, _UNSET, _any_of, _as_frame_items, coerce_colour
+from ...utils.guards import (
+    _ATTACHMENT_SCHEME,
+    _UNSET,
+    _any_of,
+    _as_frame_items,
+    _is_blank,
+    coerce_colour,
+)
 from ...utils.hooks import _read_signature, await_maybe, is_async_callable
+from ...utils.identity import _WeakIdentityMap
 from ...utils.responses import DISCORD_CALL_ERRORS
 from .._common import _no_room_item
 from .._tree import _copy_of, _file_bytes, _upload_name
@@ -187,6 +197,42 @@ _SECTIONS_SINGLE_PAGE_MAX = (
 
 _DEFAULT_AVATAR_CDN = "https://cdn.discordapp.com/embed/avatars/{index}.png"
 
+# Avatars a backfill resolved for users outside the bot's user cache, kept per
+# client (by identity: a client class may define __eq__) so the next board
+# opened paints them at once. Keyed by (source, user id), where the source is
+# None for the library's resolver (global avatars) and (override, guild id) for
+# a board's own resolve_avatar_urls(), which may pick a server's profile
+# picture. Each entry is (url, expiry on the monotonic clock); the oldest
+# leaves first past the cap, about 1.4 MiB at 5,000.
+_SHARED_AVATARS = _WeakIdentityMap()
+_SHARED_AVATARS_MAX = 5000
+
+
+def _shared_avatar(client, source, snowflake: int) -> Optional[str]:
+    """The avatar a backfill kept for ``snowflake`` from ``source``, while it has not expired."""
+    cache = _SHARED_AVATARS.get(client)
+    key = (source, snowflake)
+    entry = None if cache is None else cache.get(key)
+    if entry is None:
+        return None
+    url, expires = entry
+    if time.monotonic() >= expires:
+        del cache[key]
+        return None
+    return url
+
+
+def _keep_shared_avatars(client, source, urls: Dict[int, str], seconds: float) -> None:
+    """Keep ``urls`` from ``source`` under ``client`` for ``seconds``, the oldest leaving first."""
+    cache = _SHARED_AVATARS.setdefault(client, OrderedDict())
+    expires = time.monotonic() + seconds
+    for snowflake, url in urls.items():
+        key = (source, snowflake)
+        cache.pop(key, None)
+        cache[key] = (url, expires)
+    while len(cache) > _SHARED_AVATARS_MAX:
+        cache.popitem(last=False)
+
 
 def _default_avatar_url(user_id: int) -> str:
     """Discord's default-avatar CDN URL for an unresolved user id.
@@ -309,6 +355,12 @@ class _BaseLeaderboardMixin:
     # ones off the render path and reload(force=True) when ready. Avoids
     # choosing between cached defaults and a per-row fetch before the first render.
     avatar_backfill: ClassVar[bool] = False
+    # How long an avatar a backfill resolved serves the other boards on the same
+    # bot (with an overridden resolve_avatar_urls(), only boards using it in the
+    # same server), so the next one opened shows it at once. None, the default,
+    # keeps it to this board.
+    avatar_cache_seconds: ClassVar[Optional[float]] = None
+    _OPTIONAL_POSITIVE_NUMBER_ATTRS: ClassVar[tuple] = ("avatar_cache_seconds",)
     _BOOL_ATTRS: ClassVar[tuple] = (
         *_BasePaginatedMixin._BOOL_ATTRS,
         "show_title_divider",
@@ -606,8 +658,11 @@ class _BaseLeaderboardMixin:
 
         - a cache hit (``bot.get_user``) returns the member's 128px avatar,
           a synchronous lookup that keeps the resolve off the render path;
-        - a cache miss returns a Discord default-avatar URL, so every entry
-          still renders a Section thumbnail instead of an uneven mix;
+        - a cache miss returns the avatar an ``avatar_backfill`` resolved for
+          the same bot within ``avatar_cache_seconds``, on any board using the
+          same ``resolve_avatar_urls()`` (an override: in the same server);
+        - otherwise a Discord default-avatar URL, so every entry still renders
+          a Section thumbnail instead of an uneven mix;
         - with no bot, returns ``None`` and the entry falls back to a stacked
           two-line ``TextDisplay`` (Discord's ``Section`` requires a non-None
           accessory).
@@ -633,7 +688,29 @@ class _BaseLeaderboardMixin:
         user = bot.get_user(snowflake)
         if user is not None:
             return user.display_avatar.with_size(128).url
+        if self.avatar_cache_seconds is not None:
+            kept = _shared_avatar(bot, self._avatar_source(), snowflake)
+            if kept:
+                return kept
         return _default_avatar_url(snowflake)
+
+    def _avatar_source(self):
+        """What the shared avatar cache files this board's backfill under.
+
+        ``None`` for the library's ``resolve_avatar_urls()``, whose global
+        avatars suit every board on the bot. An override may resolve by server
+        (a member's server profile picture) or from art of its own, so its
+        results are shared only with boards using the same override in the
+        same server, and every other board still runs its own resolver. The
+        override is named by module and qualified name rather than held, so a
+        reloaded cog's old module is not kept alive by the cache.
+        """
+        from ...state.computed import _where
+
+        resolver = type(self).resolve_avatar_urls
+        if resolver is _BaseLeaderboardMixin.resolve_avatar_urls:
+            return None
+        return (_where(resolver), self.guild_id)
 
     def _maybe_schedule_avatar_backfill(self, top, avatar_urls) -> None:
         """Schedule an off-path avatar resolve when section-mode entries missed
@@ -664,17 +741,16 @@ class _BaseLeaderboardMixin:
 
     async def _backfill_avatars(self, user_ids: list) -> None:
         """Resolve missed avatars off-path, then reload to render them."""
-        # This runs in a task that inherited the acting-interaction contextvar;
-        # clear it so the reload below cannot route through the acting-view fast
-        # path on a stale interaction (mirrors _deferred_refresh's reset).
-        from ...state.store import _CURRENT_INTERACTION
-
-        _CURRENT_INTERACTION.set(None)
         resolved = await await_maybe(self.resolve_avatar_urls(user_ids))
         if not resolved:
             return
         cache = self.__dict__.setdefault("_avatar_cache", {})
         cache.update(resolved)
+        client = self._avatar_client()
+        if self.avatar_cache_seconds is not None and client is not None:
+            kept = {_snowflake_of(uid): url for uid, url in resolved.items() if url}
+            kept.pop(None, None)
+            _keep_shared_avatars(client, self._avatar_source(), kept, self.avatar_cache_seconds)
         await self.reload(force=True)
 
     async def resolve_avatar_urls(self, user_ids: list) -> dict:
@@ -988,6 +1064,14 @@ class _BaseLeaderboardMixin:
                     f"  Fix: return card(...) or a string, or "
                     f"super().on_leaderboard_empty() for the default card."
                 )
+            if isinstance(empty, str) and _is_blank(empty):
+                # The card says why the board is empty; blank text would leave
+                # it with nothing in it, which Discord refuses without a title.
+                raise ValueError(
+                    f"{owner}.on_leaderboard_empty() returned blank text, which shows nothing\n"
+                    f"  Fix: return the text the empty board shows, or "
+                    f"super().on_leaderboard_empty() for the default card."
+                )
             body = _as_frame_items(empty, owner, "on_leaderboard_empty")
             return [[*header, *self._empty_page(masthead, body, footer)]]
 
@@ -1165,7 +1249,10 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
             uses a ``discord.File`` banner's own ``description``, which a
             persistent board saves with its row.
         ``title``
-            H2 heading on the rankings card (default ``"Leaderboard"``).
+            H2 heading on the rankings card (default ``"Leaderboard"``),
+            drawn as ``## {title}`` in one text display, so a second line
+            joins it: ``"Weekly Cup\\n-# Live, results at 9 PM"`` draws
+            the heading with a small line under it.
             Class attribute OR ``title=`` constructor kwarg. Pass
             ``title=None`` (or an empty string) to render no text
             heading: with ``banner`` set, the banner alone is the

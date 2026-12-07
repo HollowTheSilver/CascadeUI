@@ -1283,6 +1283,21 @@ class TestParticipantLimit:
         await view.register_participant(200, interaction=joiner)
         joiner.response.send_message.assert_awaited_once_with("No room left.", ephemeral=True)
 
+    async def test_a_message_of_none_sends_nothing(self):
+        """The default hook sent an empty message, which Discord refuses."""
+
+        class _Lobby(StatefulView):
+            participant_limit = 1
+            participant_limit_message = None
+
+        view = _Lobby(interaction=_make_interaction(user_id=100))
+        await view.send()
+        joiner = _make_interaction(user_id=200)
+
+        assert await view.register_participant(200, interaction=joiner) is False
+        joiner.response.send_message.assert_not_called()
+        joiner.followup.send.assert_not_called()
+
     async def test_default_hook_no_interaction_silent(self):
         """Without an interaction, the default hook returns silently."""
 

@@ -12,7 +12,7 @@ import discord
 
 from ..utils.hooks import await_maybe
 from ..utils.responses import _rewind_files, describe_discord_error
-from ..utils.tasks import _destroyed, _in_teardown_scope, _is_own_task
+from ..utils.tasks import _destroyed, _in_teardown_scope, _is_own_task, _outside_starter
 from ._common import (
     _CLOSE_RESUME_TASK_OWNER,
     _CONTENT_EDIT_FIELDS,
@@ -828,7 +828,10 @@ class _ClosingMixin:
         """Time the view out: stop it and schedule ``on_timeout()``."""
         self._timed_out = True
         self._cancel_idle_timer()
-        super()._dispatch_timeout()
+        # discord.py schedules on_timeout() here, in the timer's context, and starts
+        # that timer inside the edit that stored the view: a click's, often. Started
+        # outside it, on_timeout() runs as the library's own tasks do, answering no click.
+        _outside_starter().run(super()._dispatch_timeout)
         # discord.py calls this from its timer task, which ends with it. From
         # anywhere else (a failed return to the panel), a timer restarted
         # meanwhile would run on past the view.

@@ -604,7 +604,9 @@ connection is terminated. Safe to call twice, from two tasks at once.
 [Shutdown](../guide/persistence/setup.md#shutdown) explains when it runs.
 
 With `bot=`, it runs when the bot closes, after the bot's own `close()` and even when that raises, and on Linux and
-macOS a SIGTERM closes the bot unless the program handles SIGTERM itself. Without a bot, await it at shutdown:
+macOS a SIGTERM closes the bot unless the program handles SIGTERM itself. Otherwise it runs when the event loop
+persistence opened on ends through `asyncio.run()`. A loop closed by hand without `loop.shutdown_asyncgens()` runs
+nothing, so await it there:
 
 ```python
 await get_store().persistence_manager.close()

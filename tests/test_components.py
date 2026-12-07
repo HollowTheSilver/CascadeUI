@@ -1451,7 +1451,9 @@ class TestOwnerOnlyReachesEveryControl:
             ),
         }
         for name, build in builds.items():
-            with pytest.raises(TypeError, match=f"^{name}: owner_only must be a bool"):
+            with pytest.raises(
+                TypeError, match=f"^{name}(, the [a-z]+ at position 0)?: owner_only must be a bool"
+            ):
                 build()
 
 

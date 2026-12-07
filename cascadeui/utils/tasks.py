@@ -217,12 +217,32 @@ async def _bounded_wait(awaitable: Awaitable[Any], timeout: Optional[float]) -> 
     return task.result()
 
 
+def _outside_starter() -> contextvars.Context:
+    """A copy of the running context without the click or render the starting code ran in.
+
+    A task or timer started from a click callback or a render runs after that
+    click was answered and that render returned. Left bound, the click would
+    let its renders claim the click's answer (and skip the view's cooldown),
+    and the render's theme and composite state would read as its own.
+    """
+    from ..state.store import _CURRENT_INTERACTION
+    from ..theming.context import _leave_render_context
+
+    context = contextvars.copy_context()
+    context.run(_leave_render_context)
+    context.run(_CURRENT_INTERACTION.set, None)
+    return context
+
+
 class TaskManager:
     """Tracks background tasks by owner ID with cancellation on teardown."""
 
     def __init__(self):
         self._tasks: Dict[str, Set[asyncio.Task]] = {}
         self._owners: Dict[asyncio.Task, str] = {}
+        # The qualified name of each task's coroutine, for its error log: a
+        # task wrapped for a task factory runs another coroutine.
+        self._coro_names: Dict[asyncio.Task, str] = {}
         # Held weakly: the loop holds a timer until it fires, and one pending
         # when its loop closes goes with the loop instead of keeping its owner.
         self._timers: Dict[str, "weakref.WeakSet[asyncio.TimerHandle]"] = {}
@@ -241,7 +261,7 @@ class TaskManager:
             self._drop_timer(owner_id, handle)
             callback(*args)
 
-        handle = asyncio.get_running_loop().call_later(delay, fire)
+        handle = asyncio.get_running_loop().call_later(delay, fire, context=_outside_starter())
         self._timers.setdefault(owner_id, weakref.WeakSet()).add(handle)
         return handle
 
@@ -264,11 +284,18 @@ class TaskManager:
         has recorded it: here, where a teardown or a navigation that moves it
         finds it, and in the caller's own bookkeeping. Such a task starts its
         body once the caller's code has run, as it does without a factory.
+
+        The task starts outside the code that started it
+        (:func:`_outside_starter`): it runs after that click or render
+        returned. Every other context variable is copied, as
+        ``asyncio.create_task`` copies them.
         """
         wrapped = asyncio.get_running_loop().get_task_factory() is not None
-        task = asyncio.create_task(self._recorded_first(coro) if wrapped else coro)
+        context = _outside_starter()
+        task = context.run(asyncio.create_task, self._recorded_first(coro) if wrapped else coro)
         self._tasks.setdefault(owner_id, set()).add(task)
         self._owners[task] = owner_id
+        self._coro_names[task] = getattr(coro, "__qualname__", type(coro).__name__)
         task.add_done_callback(self._on_task_done)
         if wrapped:
             # A task cancelled before its first step never awaits the body.
@@ -292,15 +319,17 @@ class TaskManager:
         asyncio does not separately log it as never-retrieved, and the error is
         logged here with its traceback instead; cancellation is not an error
         and is skipped. The owner is read at completion, since a
-        task can change owners while it runs.
+        task can change owners while it runs. The log names the coroutine
+        (``MyView._ticker``), since an owner is a view's id.
         """
         owner_id = self._owners.pop(task, None)
+        name = self._coro_names.pop(task, None)
         self._discard(owner_id, task)
         if task.cancelled():
             return
         exc = task.exception()
         if exc is not None:
-            logger.error(f"Task error for owner {owner_id}: {exc}", exc_info=exc)
+            logger.error(f"Task error in {name} for owner {owner_id}: {exc}", exc_info=exc)
 
     def _discard(self, owner_id: Optional[str], task: asyncio.Task) -> None:
         owned = self._tasks.get(owner_id)
@@ -330,6 +359,7 @@ class TaskManager:
         for task in list(self._tasks.get(owner_id, ())):
             if task.get_loop().is_closed():
                 self._owners.pop(task, None)
+                self._coro_names.pop(task, None)
                 self._discard(owner_id, task)
             else:
                 tasks.append(task)

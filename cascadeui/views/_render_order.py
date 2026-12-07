@@ -5,7 +5,6 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Dict, Optional, Tuple
 
-from ..state.store import _CURRENT_INTERACTION
 from ..utils.tasks import _destroyed
 from ._common import _CONTENT_EDIT_FIELDS, _RENDER_ORIGIN, RenderOutcome, _newer_render
 from ._tree import _with_own_files
@@ -98,10 +97,13 @@ class _RenderOrderMixin:
         """
         if kwargs is None:
             self._redraw_later(origin)
-            self._render_after_turn = True
         else:
             self._hold_for_replay(kwargs, origin, resending)
-            self._render_after_turn = True
+        self._replay_when_built()
+
+    def _replay_when_built(self) -> None:
+        """Owe the replay that runs once another task's build ends: at its turn's release, or after its state render."""
+        self._render_after_turn = True
         render = self._render_task
         if render is not None and render is not asyncio.current_task():
             self._replay_after_render = True
@@ -280,7 +282,6 @@ class _RenderOrderMixin:
         from state is then, and held content ships under the controls as the
         close left them.
         """
-        _CURRENT_INTERACTION.set(None)
         if self._sending_task is not None:
             # A send began after this was scheduled: the replay after it runs
             # this, against the message it posts, or the one it stays on.
@@ -373,8 +374,8 @@ class _RenderOrderMixin:
         """Ship refreshes held for a replay: a bare one's tree, then content by number, oldest first.
 
         Each edit on its own, so one that raises leaves the others to ship.
-        None waits out a ``refresh_cooldown_ms`` window: its deferred render
-        would rebuild from state and drop what was held.
+        None waits out a ``refresh_cooldown_ms`` window, since each has
+        already waited for the send or navigation it was held behind.
         """
         tree = held.pop("tree", None)
         if tree is not None:
@@ -426,8 +427,8 @@ class _RenderOrderMixin:
         whether it is that render sent again, the task running it, a cell
         holding True until it returns, whether it skips the cooldown). A render
         sent again (a stalled answer, content held during a send or a build),
-        and a failed navigation's redraw skip the cooldown, whose deferred
-        re-render runs from state and would drop what they carry.
+        and a failed navigation's redraw skip the cooldown, since each has
+        already waited and the message shows an older screen until it lands.
         """
         running = [True]
         token = _RENDER_ORIGIN.set(

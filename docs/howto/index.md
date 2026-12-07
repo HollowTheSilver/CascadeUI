@@ -52,7 +52,10 @@ async def test_a_click_counts():
    the checks [`send()`](../api/views.md#send) runs first.
 
 Calling the callback directly skips what the library does between a click and the callback: who may click, the
-dropped double-click, and the answer to Discord. Three more stand-ins cover the rest:
+dropped double-click, and the answer to Discord. [`click()`](../api/testing.md#click) and
+[`pick()`](../api/testing.md#pick) send a click on a sent view through all of it, by the control's `custom_id`, and
+[`pushed()`](../api/testing.md#pushed) reaches a screen through the real `push()`. Three more stand-ins cover the
+rest:
 
 - A modal's validators run through [`modal.submit()`](../api/components.md#submit) with a
   [`stub_interaction()`](../api/testing.md#stub_interaction), which records the reply

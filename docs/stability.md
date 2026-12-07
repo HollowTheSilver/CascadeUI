@@ -8,14 +8,18 @@ In short: code written against 4.0.0 keeps working on every later 4.x
 release that supports its Python and discord.py versions, and a panel posted
 by one 4.x release keeps answering clicks after an upgrade to a later one.
 Anything that would break either waits for 5.0.0, and reaches it through a
-deprecation warning first.
+deprecation warning first. Two kinds of change can still ask for an edit in
+a minor release: a fix to behavior your code relied on, and a new class
+attribute whose name your class already uses (see
+[Fixes and Additions](#fixes-and-additions)). The CHANGELOG lists each under
+Breaking.
 
 ---
 
 ## What Is Public { #what-is-public }
 
 **Names in `__all__`.** Every name listed in `cascadeui.__all__` is public,
-along with the eight names in `cascadeui.testing`. The subpackages
+along with the fourteen names in `cascadeui.testing`. The subpackages
 `cascadeui.components`, `cascadeui.persistence`, `cascadeui.state`,
 `cascadeui.theming`, `cascadeui.utils`, and `cascadeui.views` each re-export
 the public names defined inside them and keep doing so. The rest (the
@@ -69,7 +73,11 @@ did before, new warnings, and new log lines. A new method on a public class
 can share a name with one your subclass already defines. Your method keeps
 its place in your class, and when the library calls the new method itself,
 the CHANGELOG entry says that it does, so a subclass whose method means
-something else can rename its own.
+something else can rename its own. A new class attribute can share a name
+with one your subclass already sets, too: the library checks it when your
+class is defined and reads it from then on, so a value of your own that
+means something else raises there, and the CHANGELOG entry names the
+attribute.
 
 ## Python and discord.py Versions { #python-and-discordpy-versions }
 
@@ -122,8 +130,16 @@ The roles pattern (`RolesLayoutView`, `PersistentRolesLayoutView`, and `RoleCate
 removed in 5.0.0. A panel class defined on it warns when the class is defined, and
 [Roles](guide/patterns/roles.md) says what to build instead.
 
-Python hides `DeprecationWarning` by default outside `__main__` and test
-runners. To see them in a running bot, start it with
+Each one is a `cascadeui.CascadeUIDeprecationWarning`, a `DeprecationWarning`
+of the library's own. Python hides `DeprecationWarning` by default outside
+`__main__` and test runners. To see them in a running bot, start it with
 `python -W default::DeprecationWarning bot.py`. To fail a test suite on
-them, add `filterwarnings = ["error::DeprecationWarning"]` under
-`[tool.pytest.ini_options]` in `pyproject.toml`.
+them, add this under `[tool.pytest.ini_options]` in `pyproject.toml`:
+
+```toml
+filterwarnings = ["error::cascadeui.CascadeUIDeprecationWarning"]
+```
+
+It selects the library's deprecations alone. A bare `error::DeprecationWarning` also fails on what Python and
+discord.py deprecate: `import discord` fails on Python 3.11 and 3.12 (its `audioop` import), and
+`import cascadeui` on 3.14 (discord.py's command decorators, which `DevToolsCog` uses).

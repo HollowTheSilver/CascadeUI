@@ -174,7 +174,8 @@ the reducer for one action type:
   fix, and the store keeps the state it had.
 - A reducer that raises is logged at ERROR with its traceback. The store keeps the state it had, and the
   action still reaches its subscribers and hooks.
-- A second reducer for the same type replaces the first and logs a WARNING.
+- A second reducer for the same type replaces the first and logs a WARNING. The same function defined again,
+  as a cog reload does, replaces itself without one.
 
 The decorator refuses what could never run: a function that cannot take `(action, state)` and an action type
 that is not a string raise `TypeError`, and `""` or a built-in action's name raise `ValueError`.

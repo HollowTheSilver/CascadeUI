@@ -13,6 +13,8 @@ filters decide by. A deprecated name keeps working until the release
 import sys
 import warnings
 
+from ..exceptions import CascadeUIDeprecationWarning
+
 # // ========================================( Constants )======================================== // #
 
 
@@ -68,14 +70,15 @@ def refuse_removed(cls, old, removed_in, *, new=None, instead=None, fix=None) ->
 
 
 def warn_deprecated(message: str) -> None:
-    """Issue a ``DeprecationWarning`` attributed to the first frame outside cascadeui.
+    """Issue a ``CascadeUIDeprecationWarning`` attributed to the first frame outside cascadeui.
 
     ``message`` names the deprecated thing, what replaces it, and
-    :data:`REMOVED_IN`. Python shows a ``DeprecationWarning`` by default
-    only for code run as ``__main__`` and under test runners, so a bot sees
-    it with ``python -W default::DeprecationWarning`` or in its test suite.
+    :data:`REMOVED_IN`. The category is a ``DeprecationWarning``, which
+    Python shows by default only for code run as ``__main__`` and under test
+    runners, so a bot sees it with ``python -W default::DeprecationWarning``
+    or in its test suite.
     """
-    warnings.warn(message, DeprecationWarning, stacklevel=_stacklevel_outside_library())
+    warnings.warn(message, CascadeUIDeprecationWarning, stacklevel=_stacklevel_outside_library())
 
 
 # // ========================================( Classes )======================================== // #

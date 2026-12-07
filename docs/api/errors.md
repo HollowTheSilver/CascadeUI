@@ -28,6 +28,7 @@ Each is raised at the first point the library can judge the value:
 | A view whose `__init__` never reaches the library's, such as one that skips `super().__init__()` | When the view is built |
 | A callable the library calls later (a tab builder, a step `condition`, a validator, a store subscriber), for the arguments it will be called with | When it is passed in |
 | `set_class_attribute(name, value)` | At the call, through the same checks as the class attribute, plus a pattern's check that it has room to draw the value (see [`set_class_attribute()`](views.md#set_class_attribute)) |
+| An argument to a testing helper (`click()`, `pick()`, `stub_interaction()`), including a click or pick Discord never sends | At the call (see [Testing](testing.md)) |
 | The finished component tree (an empty `Container`, a label past 80 characters, two components sharing an id) | At `send()` and `refresh()`, and before a `push()` or `pop()` edit, before the request reaches Discord. See [`validate()`](views.md#validate) |
 
 ## Calls From the Wrong Place { #wrong-place }
@@ -83,6 +84,18 @@ on one not built by `from_cursor()`. Each message names the call to make instead
 **A wrapped callback.** A callback under `with_loading_state` that answers through `interaction.response`, which the
 loading state already used. Reply with `self.respond()` or `interaction.followup.send()`.
 
+**Testing.**
+
+- [`click()`](testing.md#click) or [`pick()`](testing.md#pick) on a view with no message, since Discord delivers a
+  click only to a message that exists, and [`pushed()`](testing.md#pushed) from a parent with no message, as a push
+  edits the message it shows. Send the view first, or give it a message with `stub_message()`.
+- `click()` or `pick()` on a view whose message was deleted.
+- `click()` or `pick()` on a control the view holds but its message does not show, since no person can click it
+  (put the view on its message with `await view.refresh()`), and `click()` on a dynamic button the message shows
+  disabled, or on a message that records no components (a mock).
+- `pick()` when the installed discord.py cannot read the picks it builds, so the callback would get raw ids
+  instead of objects.
+
 **Persistence.**
 
 - A backend used before `initialize()` or after `close()`, and a raw-SQL transaction whose backend closed while it was
@@ -109,8 +122,10 @@ Exception
 │   ├── PersistenceSchemaError
 │   └── PersistenceRehydrateError
 └── Warning
-    └── UserWarning
-        └── PrivateNameWarning
+    ├── UserWarning
+    │   └── PrivateNameWarning
+    └── DeprecationWarning
+        └── CascadeUIDeprecationWarning
 ```
 
 ### `InstanceLimitError(view_type, limit, blocked_user_id=None, scope=None)` { #instancelimiterror }
@@ -211,6 +226,12 @@ from cascadeui import PrivateNameWarning
 
 warnings.filterwarnings("ignore", category=PrivateNameWarning)
 ```
+
+Code that uses a name a later major release removes gets a deprecation warning, attributed to its own line:
+
+| Class | Issued when |
+|---|---|
+| <a id="cascadeuideprecationwarning"></a>`CascadeUIDeprecationWarning` | A deprecated name is used. A `DeprecationWarning`, so Python hides it outside `__main__` and test runners. [Deprecations](../stability.md#deprecations) shows the filter that fails a test suite on it alone |
 
 ## Discord Call Failures { #discord-call-failures }
 

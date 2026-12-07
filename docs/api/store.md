@@ -245,7 +245,10 @@ def add_to_count(action, state):
 - The function may be a plain `def` or an `async def`.
 - One that returns anything but a dict, such as a function that ends without `return state`, is logged at
   ERROR naming the reducer and the action, and the store keeps the state it had.
-- A second reducer for the same type replaces the first and logs a WARNING.
+- A second reducer for the same type replaces the first and logs a WARNING. The same function defined again,
+  as a cog reload does, replaces itself without one, and so does a factory's function made again from the same
+  values. Functions a factory makes from different values, partials, and callable objects are different reducers,
+  even when they share a module and qualified name.
 - Reducers run one at a time, from reading the state to committing the result, so a reducer that awaits holds
   up every other dispatch until it returns. A dispatch kept waiting 30 seconds logs a WARNING naming the
   reducer it waits for. `dispatch()` called from inside a reducer, or from a task the reducer starts while it
@@ -296,7 +299,9 @@ Raises `TypeError`:
 - at decoration, when the function is async or cannot take the selected value
 - at a read, when the function returns a coroutine
 
-Raises `ValueError` when another function already registered the name, naming both.
+Raises `ValueError` when another function already registered the name, naming both, including one a factory
+makes from different values. The same function defined again, as a cog reload does, replaces itself, as does a
+factory's function and selector made again from the same values.
 
 ## `ComputedValue(name, selector, compute_fn)` { #computedvalue }
 

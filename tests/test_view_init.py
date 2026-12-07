@@ -1250,7 +1250,9 @@ class TestPrivateNamesAClassReplaces:
                 def _freeze_components(self):
                     pass
 
-        assert [w.category for w in seen] == [DeprecationWarning]
+        from cascadeui import CascadeUIDeprecationWarning
+
+        assert [w.category for w in seen] == [CascadeUIDeprecationWarning]
         assert "_freeze_components" in str(seen[0].message)
 
     @pytest.mark.parametrize(

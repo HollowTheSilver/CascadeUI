@@ -388,6 +388,15 @@ class TestLeaderboardOverrideHooks:
         ):
             await _make_view(cls=self._returning("on_leaderboard_empty", None), entries=[])
 
+    async def test_an_empty_state_hook_returning_blank_text_is_refused_naming_it(self):
+        """Blank text left the empty card with nothing in it, and a board with no
+        title failed its send naming an empty Container, not the hook."""
+        board = self._returning("on_leaderboard_empty", "   ")
+        board.title = None
+        board.subtitle = None
+        with pytest.raises(ValueError, match=r"on_leaderboard_empty\(\) returned blank text"):
+            await _make_view(cls=board, entries=[])
+
     @pytest.mark.parametrize(
         "value",
         [["Nobody yet", "Play a game"], lambda: TextDisplay("Nobody yet")],
@@ -698,6 +707,171 @@ class TestDefaultAvatarResolution:
         with pytest.raises(TypeError, match="bot must be a discord.Client"):
             view.bot = "not a client"
         assert view.bot is None
+
+
+class TestASharedAvatarCache:
+    """An avatar a backfill resolved serves every board on the same bot for ``avatar_cache_seconds``."""
+
+    @staticmethod
+    def _bot(url="https://real/111.png"):
+        user = MagicMock()
+        user.display_avatar.with_size.return_value.url = url
+        bot = MagicMock(spec=discord.Client)
+        bot.get_user = MagicMock(return_value=None)
+        bot.fetch_user = AsyncMock(return_value=user)
+        return bot
+
+    @staticmethod
+    async def _backfilled(board_class, bot, ids=(111,)):
+        view = board_class(interaction=_make_interaction(), bot=bot)
+        view.reload = AsyncMock()
+        await view._backfill_avatars(list(ids))
+        return view
+
+    class _Board(LeaderboardLayoutView):
+        avatar_backfill = True
+        avatar_cache_seconds = 3600
+
+    async def test_by_default_a_backfill_keeps_its_avatars_to_its_board(self):
+        """A minor release keeps what the library did before: sharing is opt-in."""
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        class Board(LeaderboardLayoutView):
+            avatar_backfill = True
+
+        bot = self._bot()
+        first = await self._backfilled(Board, bot)
+        second = Board(interaction=_make_interaction(), bot=bot)
+
+        assert Board.avatar_cache_seconds is None
+        assert await first.get_avatar_url(111, {}) == "https://real/111.png"
+        assert await second.get_avatar_url(111, {}) == _default_avatar_url(111)
+
+    async def test_the_next_board_on_the_bot_shows_it_at_once(self):
+        bot = self._bot()
+        await self._backfilled(self._Board, bot)
+
+        second = self._Board(interaction=_make_interaction(), bot=bot)
+
+        assert await second.get_avatar_url(111, {}) == "https://real/111.png"
+        assert await second.get_avatar_url("111", {}) == "https://real/111.png"
+
+    async def test_another_bot_does_not_see_it(self):
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        await self._backfilled(self._Board, self._bot())
+        other = self._Board(interaction=_make_interaction(), bot=self._bot())
+
+        assert await other.get_avatar_url(111, {}) == _default_avatar_url(111)
+
+    async def test_an_expired_avatar_gives_the_default_again(self):
+        from cascadeui.views.patterns import leaderboard
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        bot = self._bot()
+        await self._backfilled(self._Board, bot)
+        cache = leaderboard._SHARED_AVATARS.get(bot)
+        cache[(None, 111)] = (cache[(None, 111)][0], 0.0)
+
+        second = self._Board(interaction=_make_interaction(), bot=bot)
+
+        assert await second.get_avatar_url(111, {}) == _default_avatar_url(111)
+        assert (None, 111) not in cache
+
+    async def test_a_member_the_bot_can_see_shows_their_current_avatar(self):
+        bot = self._bot()
+        await self._backfilled(self._Board, bot)
+        now = MagicMock()
+        now.display_avatar.with_size.return_value.url = "https://now/111.png"
+        bot.get_user.return_value = now
+
+        second = self._Board(interaction=_make_interaction(), bot=bot)
+
+        assert await second.get_avatar_url(111, {}) == "https://now/111.png"
+
+    async def test_none_keeps_it_to_the_board_that_resolved_it(self):
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        class Board(self._Board):
+            avatar_cache_seconds = None
+
+        bot = self._bot()
+        first = await self._backfilled(Board, bot)
+        second = Board(interaction=_make_interaction(), bot=bot)
+
+        assert await first.get_avatar_url(111, {}) == "https://real/111.png"
+        assert await second.get_avatar_url(111, {}) == _default_avatar_url(111)
+
+    async def test_past_the_cap_the_oldest_leaves(self, monkeypatch):
+        from cascadeui.views.patterns import leaderboard
+
+        monkeypatch.setattr(leaderboard, "_SHARED_AVATARS_MAX", 2)
+        bot = self._bot()
+        await self._backfilled(self._Board, bot, ids=(111, 222, 333))
+
+        assert list(leaderboard._SHARED_AVATARS.get(bot)) == [(None, 222), (None, 333)]
+
+    @staticmethod
+    def _resolving(name):
+        """A board whose own resolver records its calls and returns ``name``'s avatars."""
+        calls = []
+
+        class Board(TestASharedAvatarCache._Board):
+            async def resolve_avatar_urls(self, user_ids):
+                calls.append((self.guild_id, list(user_ids)))
+                return {uid: f"https://{name}-{self.guild_id}/{uid}.png" for uid in user_ids}
+
+        return Board, calls
+
+    @staticmethod
+    async def _backfilled_in(board_class, bot, guild_id, ids=(111,)):
+        view = board_class(interaction=_make_interaction(guild_id=guild_id), bot=bot)
+        view.reload = AsyncMock()
+        await view._backfill_avatars(list(ids))
+        return view
+
+    async def test_a_boards_own_resolver_serves_only_its_own_server(self):
+        """An override resolving server profile pictures served them on every board
+        of the bot, other servers included, and the other boards' overrides never ran."""
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        bot = self._bot()
+        Board, calls = self._resolving("profile")
+        await self._backfilled_in(Board, bot, 900)
+
+        same_server = Board(interaction=_make_interaction(guild_id=900), bot=bot)
+        other_server = Board(interaction=_make_interaction(guild_id=901), bot=bot)
+        library = self._Board(interaction=_make_interaction(guild_id=900), bot=bot)
+
+        assert await same_server.get_avatar_url(111, {}) == "https://profile-900/111.png"
+        assert await other_server.get_avatar_url(111, {}) == _default_avatar_url(111)
+        assert await library.get_avatar_url(111, {}) == _default_avatar_url(111)
+        await self._backfilled_in(Board, bot, 901)
+        assert calls == [(900, [111]), (901, [111])]
+
+    async def test_the_library_resolvers_avatars_do_not_stand_in_for_an_override(self):
+        from cascadeui.views.patterns.leaderboard import _default_avatar_url
+
+        bot = self._bot()
+        await self._backfilled_in(self._Board, bot, 900)
+        Board, _ = self._resolving("profile")
+
+        mine = Board(interaction=_make_interaction(guild_id=900), bot=bot)
+
+        assert await mine.get_avatar_url(111, {}) == _default_avatar_url(111)
+
+    def test_the_setting_is_checked_when_the_class_is_defined(self):
+        with pytest.raises(
+            TypeError, match="avatar_cache_seconds must be a positive number or None"
+        ):
+
+            class Words(LeaderboardLayoutView):
+                avatar_cache_seconds = "1h"
+
+        with pytest.raises(ValueError, match="avatar_cache_seconds must be a positive number"):
+
+            class Zero(LeaderboardLayoutView):
+                avatar_cache_seconds = 0
 
 
 class TestAvatarBackfill:

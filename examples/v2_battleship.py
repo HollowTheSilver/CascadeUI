@@ -573,7 +573,6 @@ class BattleshipView(StatefulLayoutView):
         self._last_result: str | None = None  # "Hit!", "Miss!", "Sunk the Carrier!"
         self._rematch_votes: set[int] = set()
         self._ready: set[int] = set()
-        self._setup_task: asyncio.Task | None = None
 
         # Selected coordinates (from selects)
         self._selected_row: int | None = None
@@ -1067,12 +1066,10 @@ class BattleshipView(StatefulLayoutView):
         """Start the auto-lock countdown for fleet setup, replacing any earlier one.
 
         ``create_task()`` makes the view own the timer, so it is cancelled
-        when the view exits. Cancelling through the kept handle leaves the
-        view's other tasks alone.
+        when the view exits, and its ``key`` cancels the countdown started
+        before, leaving the view's other tasks alone.
         """
-        if self._setup_task is not None:
-            self._setup_task.cancel()
-        self._setup_task = self.create_task(self._auto_start())
+        self.create_task(self._auto_start(), key="setup_timer")
 
     async def _auto_start(self):
         """Auto-start the game after SETUP_TIMEOUT if still in setup phase."""

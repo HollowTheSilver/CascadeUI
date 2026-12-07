@@ -368,8 +368,10 @@ Runs when an action the view listens to changes what its `state_selector()` retu
 page, tab, step, or fields.
 
 A second change that arrives while one runs makes it run once more with the newest state. An override, sync or
-async, takes `(self, state)`, and one that cannot raises `TypeError` when its class is defined. [Redrawing When
-State Changes](../guide/views/building.md#redrawing-when-state-changes) explains it.
+async, takes `(self, state)`, and one that cannot raises `TypeError` when its class is defined. It runs in the
+view's own render context, as `build_ui()` does: [`get_current_theme()`](theming.md#get_current_theme) returns the
+view's theme, and a `Collapsible` or `PaginatedRegion` it builds by hand keeps the state of the one the view last
+showed. [Redrawing When State Changes](../guide/views/building.md#redrawing-when-state-changes) explains it.
 
 A `build_ui()` that raises part way puts the tree back as it was before its first change, so the panel stays
 whole for the next render or close, and the exception goes on. One whose tree another task changed while it
@@ -555,12 +557,44 @@ async def on_export(self, interaction):
     await self.respond(interaction, f"Exported {len(rows)} rows.", ephemeral=True)
 ```
 
+#### `release_turn()` { #release_turn }
+
+Returns an async context manager that gives up this click's [turn](../guide/views/responding.md#clicks-take-turns)
+around a long wait and takes it back after, so other clicks on the view run while a callback waits on something that
+may take minutes or never come (`bot.wait_for()` for a message, another view's `wait()`). The code after the block
+runs once the turn is free again.
+
+```python
+try:
+    async with self.release_turn():
+        reply = await self.bot.wait_for("message", check=from_them, timeout=120)
+except asyncio.TimeoutError:
+    await self.respond(interaction, "No reply came in time.", ephemeral=True)
+    return
+self.answer = reply.content
+await self.refresh()
+```
+
+- Other clicks draw the view while the turn is given up: leave it whole before the block and change it after.
+- Sending another view inside it, such as a private screen built from a slow query, is a wait like these: the send
+  answers this click and leaves this view as it is, so other clicks on the panel are answered meanwhile.
+- The view can close or move to another screen meanwhile. The block still ends normally, and `is_finished()` and
+  [`current_view`](#current_view) say what happened.
+- An exception or a cancel inside the block takes the turn back before it leaves; a second cancel during that wait
+  ends it. A timeout belongs inside the block or on the awaited call.
+- It does nothing outside a click, inside another `release_turn()` block, and with `serialize_interactions` off.
+  Called in a task the click started (a `gather()` child, or `asyncio.wait_for()` before Python 3.12), it keeps the
+  turn and logs a warning, since the click's own code may still be running.
+
+A click that waits 30 seconds for its turn logs a warning naming the click that holds it.
+
 #### `interaction_check(interaction)` *(async, override)* { #interaction_check }
 
 <a id="interaction_checkinteraction-override"></a>
 
 Runs before every component callback and returns `True` to let the click through. The default admits
-`allowed_users` when it is set, else only the owner when `owner_only` is on, else everyone.
+`allowed_users` when it is set, else only the owner when `owner_only` is on, else everyone, and then, when
+`required_permissions` is set, only a click holding those permissions.
 [Your Own Rule](../guide/views/access.md#your-own-rule) shows an override.
 
 #### `on_unauthorized(interaction)` *(async, override)* { #on_unauthorized }
@@ -568,8 +602,18 @@ Runs before every component callback and returns `True` to let the click through
 <a id="on_unauthorizedinteraction-async-override"></a>
 
 Runs when someone the view does not admit clicks it, after the click is already refused, and changes only what
-that person sees. The default sends `unauthorized_message` as an ephemeral.
+that person sees. The default sends `unauthorized_message` as an ephemeral. An override that answers through
+`interaction.response` after the click was acknowledged gets `unauthorized_message` sent in its place, with a
+WARNING naming `respond()`, which replies either way.
 [Changing the Refusal](../guide/views/access.md#changing-the-refusal) shows it.
+
+#### `on_missing_permissions(interaction, missing)` *(async, override)* { #on_missing_permissions }
+
+Runs when someone the view admits lacks [`required_permissions`](#shared-class-attributes), after the click is
+already refused, with `missing` holding only what they lack. The default sends `missing_permissions_message` as an
+ephemeral, its `{permissions}` naming them, or nothing when it is `None`. A late answer through
+`interaction.response` is handled as in `on_unauthorized()`, and
+[Requiring Permissions](../guide/views/access.md#requiring-permissions) shows it.
 
 #### `on_error(interaction, error, item)` *(async, override)* { #on_error }
 
@@ -802,13 +846,34 @@ sent again. A deletion the gateway also reports reaches both hooks, so keep the 
 
 The default does nothing. An override that requires an argument raises `TypeError` when its class is defined.
 
-#### `create_task(coro) -> asyncio.Task` { #create_task }
+#### `create_task(coro, *, key=None) -> asyncio.Task` { #create_task }
 
 <a id="create_taskcoro"></a>
 
 Starts a task the view owns: it is cancelled when the view closes, times out, or hands its message to a `push()`
 or `pop()`. An `exit()` or `on_timeout()` called from the task finishes first, and a push or pop from it carries on
 as the new view's. Keep the returned task to cancel a timer without touching the view's others.
+
+A keyed task that closes its view and then starts its successor under its own key has that successor cancelled
+before it starts, so a timer that closes its view stops there. Any other task started after a close runs, such as
+work an `on_timeout()` or `exit()` override starts after `super()`. A task carried to a new view starts its successor on `current_view`, and its key
+moves there unless the new view already holds one.
+
+With `key`, the view keeps one task under it: a task started under a key cancels the earlier one under that key if
+it is still running. Work started from `on_load()`, which runs again on every `reload()`, `load()`, and Continue, then does not pile
+up. A task that starts its own successor under its key runs on. A timer that must keep its pace across reloads
+checks its own task instead (`if self.ticker is None or self.ticker.done()`), since a key restarts it.
+
+The task runs outside any render, as a click callback does, even when `on_load()` or `build_ui()` starts it:
+[`get_current_theme()`](theming.md#get_current_theme) returns `None` there. To draw, it calls `build_ui()` then
+`refresh()`, or `reload()`, which build in the view's theme. Started from a click callback, it does not carry the click: its
+refreshes keep the view's `refresh_cooldown_ms`.
+
+#### `cancel_task(key) -> bool` { #cancel_task }
+
+Cancels the task started under `key` without starting another, for a timer that is re-armed only sometimes:
+`create_task(..., key=)` when it should run, `cancel_task(key)` when it should not. Returns `True` when it cancelled a
+task under `key`. Called from that task itself, it releases the key, returns `False`, and the task runs on.
 
 ---
 
@@ -855,7 +920,8 @@ Counts a person as taking part, so `participant_limit` and the instance limit ap
 success (and for the owner, who is skipped), `False` when refused. It does not let them click: `allowed_users`
 and `owner_only` decide that. [Participants](../guide/views/access.md#participants) explains it.
 
-- `user_id`: an `int`, or an object with an `int` `.id` such as a `Member`. Anything else raises `TypeError`
+- `user_id`: an `int`, or an object with an `int` `.id` such as a `Member`. A role, server, channel, interaction,
+  or message raises `TypeError`, as does anything else
 - `interaction` (`discord.Interaction`): the joiner's click, so the refusal answers them. A joiner already in
   another view of the class runs `on_instance_limit()`, and a full view runs `on_participant_limit()`
 
@@ -1130,7 +1196,8 @@ grey, and `session_ended_message` goes out only while the class keeps this defau
 
 - `id` (str): the view's own id, unique per view
 - `user_id` (int | None): the owner's id. Assigning takes a `Member`, a `User`, or an object with an `int` `.id`,
-  and raises `TypeError` for anything else. A participant made owner stops counting as a participant. On a sent
+  and raises `TypeError` for anything else, a role, server, channel, interaction, or message included. A
+  participant made owner stops counting as a participant. On a sent
   view, the instance limit counts it for the new owner from then on, while the session stays the one it opened with,
   and a restored panel keeps the owner it was registered with. Assigned while a push, pop, or `replace()` loads
   the next screen, the new owner goes to that screen too, unless the call passed `user_id=` or the
@@ -1192,8 +1259,19 @@ single view.
 - `allowed_users` (set of ids, `None`): when set, only these people may click and `owner_only` is not read. An
   empty set admits no one, so assign `None` to clear it, and code testing membership checks for `None` first.
   Takes ids or members and keeps a `frozenset`. To add a person, assign a new set
-  (`view.allowed_users = view.allowed_users | {member}`)
-- `unauthorized_message` (str, `"You cannot interact with this."`): what the default `on_unauthorized()` sends
+  (`view.allowed_users = view.allowed_users | {member}`). A role, server, channel, interaction, or message raises `TypeError`: to admit a
+  role's members, check the role in an `interaction_check()` override
+- `required_permissions` (`discord.Permissions`, `None`): permissions a click must also hold once `owner_only` or
+  `allowed_users` admits it, read from `interaction.permissions` on each click (none in a direct message). A
+  string or other type raises `TypeError` and an empty `discord.Permissions()` raises `ValueError`. See
+  [Requiring Permissions](../guide/views/access.md#requiring-permissions)
+- `missing_permissions_message` (str or `None`, `"You need {permissions} to use this."`): what the default
+  [`on_missing_permissions()`](#on_missing_permissions) sends someone the view admits who lacks
+  `required_permissions`. `{permissions}` names only what they lack, in bold, as Discord's role settings name each
+  permission ("the **Manage Messages** permission", "the **Timeout Members** permission" for `moderate_members`);
+  `None` sends nothing. Another placeholder raises `ValueError` when
+  the class is defined or through `set_class_attribute()`
+- `unauthorized_message` (str or `None`, `"You cannot interact with this."`): what the default `on_unauthorized()` sends; `None` sends nothing
 
 **How many may exist** ([How Many Can Exist](../guide/views/instances.md))
 
@@ -1211,14 +1289,15 @@ single view.
 - `instance_limit_message` (str, `None`): what the default `on_instance_limit()` sends. `None` or `""` uses
   `InstanceLimitError.default_message`, worded for who the limit counts
 - `participant_limit` (int, `None`): the most people a view holds, the owner included
-- `participant_limit_message` (str, `"This session is full."`): what the default `on_participant_limit()` sends
+- `participant_limit_message` (str or `None`, `"This session is full."`): what the default `on_participant_limit()` sends; `None` sends nothing
 - `auto_register_participants` (bool, `False`): the send registers everyone in `allowed_users`, and if one is
   refused, none is, and the send returns `None` with nothing posted
 
 **Answering clicks** ([Responding to Clicks](../guide/views/responding.md))
 
 - `auto_defer` (bool, `True`): acknowledge a click its callback has not answered by `auto_defer_delay`. With it
-  off, a click on a control the library built, and one the library drops, is still acknowledged, while a control with
+  off, a click on a control the library built, one the library drops, and one an access check refuses (the view's,
+  a control's `owner_only`, or your own `interaction_check()`) is still acknowledged, while a control with
   a callback the bot wrote answers its own clicks. A click that waits for an earlier one, or for a push or pop, is
   acknowledged at `auto_defer_delay` either way, so its callback finds it deferred. A `send()` from a slash
   command leaves its 3 seconds to the view's `on_load()` and hooks, but the library's own waits before the post (an
@@ -1238,9 +1317,10 @@ single view.
 - `subscribed_actions` (set of str, empty): the action types the view hears, beside an undo or redo of its own
   history. `None` hears every action. Each one heard runs `on_state_changed()`, so list only what the view
   shows
-- `refresh_cooldown_ms` (positive int, `None`): the least time between the library's background edits of the view, which
-  are merged into one at the window's end. An edit answering a click on the view ships at once, while a `reload()`
-  waits for the window. It paces renders, and is no spam guard: wrap one control in `with_cooldown` for that.
+- `refresh_cooldown_ms` (positive int, `None`): the least time between the library's background edits of the view.
+  Edits asked for inside the window wait for its end: the content the calls passed ships then, the newest for each
+  part of the message, and the view renders once from its state. An edit answering a click on the view ships at
+  once, while a `reload()` waits for the window. It paces renders, and is no spam guard: wrap one control in `with_cooldown` for that.
   The rate-limit backoff runs either way
 - `edit_timeout` (float, `60.0`): the most seconds one edit may stall before it is cancelled. `None` leaves
   aiohttp's five minutes
@@ -1274,8 +1354,8 @@ single view.
 - `auto_back_button` (bool, `False`): show a Back button while the view has somewhere to go back to, kept through
   every redraw. A V1 Back takes row 4, or the first row with room. With no room the view renders without it and
   logs a warning once per class
-- `reopen_failure_message` (str, `"Could not refresh this view. Try again, or reopen it from the original command."`): what
-  the default `on_reopen_failure()` sends
+- `reopen_failure_message` (str or `None`, `"Could not refresh this view. Try again, or reopen it from the original command."`): what
+  the default `on_reopen_failure()` sends; `None` sends nothing
 - `session_ended_message` (str, `"This session has ended."`): what the default `on_session_ended()` sends, what a
   `with_confirmation` prompt answered after the close shows, and what a Continue clicked after its view is gone
   sends while the class keeps the default `on_session_ended()`, or nothing for `None`

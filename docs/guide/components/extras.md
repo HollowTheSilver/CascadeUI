@@ -87,7 +87,8 @@ The cooldown is kept on the view, so a button rebuilt by the next redraw keeps i
 including one [`pop()`](../../api/views.md#pop) rebuilds, starts without one. It is named after the button's `custom_id` when you
 gave one, else after your callback (other wrappers on the button do not change it), and buttons with the
 same name share it: give buttons a loop builds around one callback their own `custom_id=` or `key=`. When buttons with different callbacks share a
-name, the first click the cooldown turns away logs a warning naming the fix.
+name, the first click the cooldown turns away logs a warning naming the fix, and a test reads the name with
+[`cooldown_key()`](../../api/testing.md#cooldown_key).
 
 [`refresh_cooldown_ms`](../../api/views.md#shared-class-attributes) looks like a cooldown and is not one: it paces a view's redraws and lets the edit a
 click asks for through. See

@@ -87,7 +87,7 @@ the wrong type, 4.0.0 raises `TypeError`.
 | What raises | What to do |
 |---|---|
 | A view whose `__init__` never calls `super().__init__()` | Call it |
-| `view.user_id` or `view.guild_id` assigned something that is not an id | Assign an `int` or a `Member`, `Guild`, or other object with an `.id` |
+| `view.user_id` or `view.guild_id` assigned something that is not an id | Assign an `int`, a `Member` or `User` to `user_id`, or a `Guild` to `guild_id` |
 | `view.bot` assigned something that is not a `discord.Client` | Assign the bot. In tests, use [`stub_client()`](api/testing.md#stub_client) or `MagicMock(spec=commands.Bot)` |
 | `send()` through a `context` whose own `send()` returns no message raises `RuntimeError` | Return the posted message from that `send()` |
 | `push()` or `pop()` whose new screen Discord refuses (an embed past its limits) | Fix the screen's content; the error reaches `on_error()` like any other |
@@ -159,7 +159,9 @@ the wrong type, 4.0.0 raises `TypeError`.
   view from `build_ui()` itself.
 - An `on_leaderboard_empty()` override that only kept the masthead and the message in one card: the empty board
   draws that way now.
-- `guild`, `type`, `message`, or `data` set by hand on `stub_interaction()`: it carries them.
+- `message = None` or `data = {}` set by hand on `stub_interaction()`: it starts with both. Its `guild` is `None`
+  and its `type` a modal submission, so a test that reads `interaction.guild` or stands in for a slash command or a
+  click still passes those, as `guild=` and `type=`.
 
 ## Deprecated Names { #deprecated-names }
 

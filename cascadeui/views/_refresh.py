@@ -9,7 +9,7 @@ import logging
 import time
 import weakref
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
 import discord
@@ -57,6 +57,13 @@ _CLOUDFLARE_BAN_BACKOFF = 60.0
 
 # The least time a request that carries a click's acknowledgement is given.
 _ACK_REQUEST_MIN_SECONDS = 0.5
+
+# How long content a window held waits to be tried again after the edit
+# carrying it failed (a transport drop, a stall, a 5xx), so an outage is not
+# met with an edit on every turn of the loop. Each failure in a row doubles
+# the wait, up to the ceiling.
+_HELD_RETRY_SECONDS = 5.0
+_HELD_RETRY_MAX_SECONDS = 300.0
 
 
 # // ========================================( Mixin )======================================== // #
@@ -226,6 +233,7 @@ class _RefreshMixin:
         ):
             self._put_children(self._armed_children)
             kwargs.clear()
+            asked.clear()
 
         # Whether this edit answers a click (or a modal opened from one) on
         # this view's own message. Resolved before the gate, which it
@@ -240,13 +248,22 @@ class _RefreshMixin:
         wait = self._throttle_until(acting=answering) - now
         if wait > 0:
             self._queue_deferred_refresh(wait)
+            self._hold_for_window(asked, seq, resending)
             return RenderOutcome.DEFERRED
+        # The window's end ships what it held with this edit, if this is its render.
+        # Its files may have gone out on an edit refused with a 429, read to the end.
+        merged = self._merge_window_held(kwargs)
+        if merged is not None:
+            _rewind_files(kwargs)
 
         store = self.state_store
         perf_on = getattr(store, "_perf_enabled", False)
         t0 = time.perf_counter() if perf_on else 0.0
         skipped = False
         rendering = None
+        # Set where the edit carrying what the window held failed in a way a
+        # later attempt can fix, so the content is held for that attempt.
+        retry_merged = False
         # The message this render is for. One the view leaves while the edit
         # is in flight does not get the render's fallback edit.
         bound = self._message
@@ -381,6 +398,8 @@ class _RefreshMixin:
                     pass
                 except DISCORD_CALL_ERRORS as e:
                     if self._handle_rate_limit(e):
+                        self._hold_for_window(asked, seq, resending)
+                        self._put_back_window_held(merged)
                         return RenderOutcome.DEFERRED
                     if _refused_as_malformed(e):
                         # The channel edit carries the same body.
@@ -394,6 +413,7 @@ class _RefreshMixin:
             # A fast path that falls through has awaited: a push or pop can have
             # begun, or a concurrent refresh found the message deleted.
             if self._edit_held(asked, seq, resending):
+                self._put_back_window_held(merged, again=False)
                 return RenderOutcome.DEFERRED
             if self._left_message(bound):
                 return RenderOutcome.DROPPED
@@ -445,6 +465,7 @@ class _RefreshMixin:
                     self._note_transport_failure(e, where="Refresh")
                 else:
                     self._note_stalled_edit(where="Edit")
+                retry_merged = True
                 return RenderOutcome.DROPPED
             except DISCORD_CALL_ERRORS as e:
                 if self._ephemeral and getattr(e, "status", None) == 401:
@@ -461,13 +482,32 @@ class _RefreshMixin:
                     # committed, so the next refresh re-ships it. Raising would
                     # put on_error's failure card over a repaint.
                     self._note_transport_failure(e, where="Refresh")
+                    retry_merged = True
                     return RenderOutcome.DROPPED
                 elif not self._handle_rate_limit(e):
+                    # A refusal below 500 (a 403 in a channel that lost permissions, a
+                    # malformed body) comes back on every try, and retrying it every few
+                    # seconds spends Discord's invalid-request allowance for the bot.
+                    status = getattr(e, "status", None)
+                    retry_merged = not isinstance(e, discord.HTTPException) or (
+                        isinstance(status, int) and status >= 500
+                    )
                     raise
+                self._hold_for_window(asked, seq, resending)
+                self._put_back_window_held(merged)
                 return RenderOutcome.DEFERRED
         finally:
             if _destroyed():
                 raise
+            if merged is not None and retry_merged:
+                # What the window held was taken for this edit and did not land:
+                # held again, tried once the retry delay has passed.
+                self._put_back_window_held(merged)
+                wait = min(_HELD_RETRY_SECONDS * 2**self._held_retries, _HELD_RETRY_MAX_SECONDS)
+                self._held_retries += 1
+                self._held_retry_at = time.monotonic() + wait
+            elif merged is not None:
+                self._held_retries = 0
             self._release_render(rendering)
             if perf_on:
                 store._refresh_samples.append(
@@ -743,6 +783,203 @@ class _RefreshMixin:
         if self.refresh_cooldown_ms:
             self._cooldown_not_before = time.monotonic() + (self.refresh_cooldown_ms / 1000)
 
+    def _hold_for_window(self, kwargs: dict, seq: int, resending: bool) -> None:
+        """Keep a call's keywords for the end of the window that held its edit back.
+
+        The window's end runs a state render, which ships only what
+        ``on_state_changed()`` builds, so content that came from anywhere else
+        (a callback's ``refresh(embed=...)``, a failed navigation's
+        ``nav_rebuild``, a stalled answer sent again) would never ship. Held
+        by the part of the message it sets, as a send holds a refresh; a part
+        the window's end render sets itself is left to that newer render. A
+        closed view's last render is kept in ``_closed_render_kwargs``
+        instead.
+
+        The task that ships it at the window's end is then a delivery, which a
+        close that freezes the message leaves running, so the content still
+        reaches the message, under the controls as the close left them.
+        """
+        if not kwargs or self._torn_down():
+            return
+        self._hold_for_replay(kwargs, seq, resending)
+        self._held_for_window = True
+        self._keep_through_close()
+
+    def _keep_through_close(self) -> None:
+        """Make the pending window task a delivery, which a close that freezes the message leaves running."""
+        task = self._deferred_refresh_task
+        if task is not None and not task.done() and task not in self._deliveries:
+            self._deliveries.add(task)
+            task.add_done_callback(self._deliveries.discard)
+
+    def _take_window_held(self) -> Optional[tuple]:
+        """Take what this view holds for the window's end: the held parts and a V2 call's rules.
+
+        While a send or a navigation holds this view's edits, the edit that
+        carries them is held again, for the replay after it.
+        """
+        self._held_for_window = False
+        if not self._held:
+            return None
+        held, self._held = self._held, {}
+        rules, self._held_mention_rules = self._held_mention_rules, None
+        return held, rules
+
+    def _put_back_window_held(self, taken: Optional[tuple], *, again: bool = True) -> None:
+        """Hold again what a window's end took and could not ship, keeping anything held since.
+
+        With ``again`` the next window's end ships it; otherwise the replay
+        that already owes this view's held edits does.
+        """
+        if taken is None:
+            return
+        held, rules = taken
+        for part, (piece, at) in held.items():
+            current = self._held.get(part)
+            if current is None or current[1] < at:
+                self._held[part] = (piece, at)
+        current = self._held_mention_rules
+        if rules is not None and (current is None or current[1] < rules[1]):
+            self._held_mention_rules = rules
+        if again:
+            self._held_for_window = True
+            self._keep_through_close()
+
+    def _merge_window_held(self, kwargs: dict) -> Optional[tuple]:
+        """Add what the window's end holds to the edit its own render is making, and return it.
+
+        Only the first edit the window's end task makes past the gate carries
+        it, so the window spends one edit. A part this edit sets is its own,
+        and a part a newer render set since stays as that render left it. A V2
+        call's rules go on an edit that names none, as they would have before
+        the edit that follows.
+        """
+        pending = self._window_merge
+        if pending is None or pending[2] is not asyncio.current_task():
+            return None
+        self._window_merge = None
+        held, rules, _ = pending
+        own = {_CONTENT_EDIT_FIELDS[key] for key in kwargs if key in _CONTENT_EDIT_FIELDS}
+        for key, value in self._held_content(held, rules, own).items():
+            kwargs.setdefault(key, value)
+        return held, rules
+
+    def _held_content(self, held: dict, rules: Optional[tuple], skip: set = frozenset()) -> dict:
+        """The keywords that ship the held parts: each part from the newest call that set it,
+        left out where a newer render has set it since, or where ``skip`` names it.
+
+        A V2 edit parses mentions from the whole tree under its own rules, so
+        a held call's rules go on the edit only while the tree is the one
+        they were set for (``rules[2]``). After a newer render changed it, the
+        edit carries none and takes the view's rules, as the newer render's
+        own edit would have.
+        """
+        layout = self._is_layout()
+        content: dict = {}
+        for part, (piece, at) in held.items():
+            if layout and part == "mentions":
+                continue
+            if part not in skip and self._superseded_at.get(part, 0) <= at:
+                content.update(piece)
+        if (
+            layout
+            and rules is not None
+            and rules[0] is not None
+            and rules[2] == self._shown_digest()
+        ):
+            content.setdefault("allowed_mentions", rules[0])
+        return content
+
+    async def _at_window_end(self, render: Optional[Callable[[], Awaitable[Any]]]) -> None:
+        """Run the window's end ``render`` with what the window held merged into its edit.
+
+        When ``render`` makes no edit (an ``on_state_changed()`` that decides
+        nothing changed, a render folded into one another task runs) or
+        raises, the held parts ship in one edit of their own, which starts the
+        next window. A cancel leaves them held for the next window's end.
+        """
+        taken = self._take_window_held()
+        if taken is None:
+            if render is not None:
+                await render()
+            return
+        self._window_merge = (*taken, asyncio.current_task())
+        try:
+            if render is not None:
+                await render()
+        except GeneratorExit:
+            raise
+        except Exception:
+            # Held content is the caller's, not the render's: a failing fetch
+            # or build does not stop it, and a render that fails every time
+            # would otherwise hold it for good.
+            left, self._window_merge = self._window_merge, None
+            if left is not None:
+                await self._ship_held_alone(*left[:2])
+            raise
+        except BaseException:
+            left, self._window_merge = self._window_merge, None
+            self._put_back_window_held(None if left is None else left[:2])
+            raise
+        left, self._window_merge = self._window_merge, None
+        if left is not None:
+            await self._ship_held_alone(*left[:2])
+
+    def _replay_owes_held(self) -> bool:
+        """Whether a send or a navigation away holds this view's edits for a replay after it.
+
+        The window's end render, held there too, has already marked that
+        replay owed.
+        """
+        sending = self._sending_task
+        return (
+            sending is not None and sending is not asyncio.current_task()
+        ) or self._away_for_navigation
+
+    async def _ship_held_alone(self, held: dict, rules: Optional[tuple]) -> None:
+        """Ship the held parts in one edit, numbered as the newest call among them.
+
+        While a send or a navigation away holds this view's edits, the parts
+        go back to the replay it owes, each keeping its own number: shipped as
+        one edit, they would all be held again at the newest one, and a part
+        asked for before the send or the push would then pass for newer than
+        what that send posted or that rollback redrew.
+        """
+        if self._replay_owes_held():
+            self._put_back_window_held((held, rules), again=False)
+            return
+        if self._another_task_renders():
+            # The build ends with a replay, which ships them; a window's end queued
+            # for them meanwhile would run again on every turn of the loop.
+            self._put_back_window_held((held, rules), again=False)
+            self._replay_when_built()
+            return
+        newest = max(at for _, at in held.values())
+        # Merged into a bare refresh, as into the window end's own render, so
+        # an edit that fails holds them again the same way.
+        self._window_merge = (held, rules, asyncio.current_task())
+        try:
+            await self._render_late(self.refresh(), newest)
+        except Exception as e:
+            self._log_held_failure(e)
+        finally:
+            if _destroyed():
+                raise
+            left, self._window_merge = self._window_merge, None
+            if left is not None:
+                # The refresh stopped before its edit (a new window, a send or a
+                # push begun meanwhile): held for the next window's end.
+                self._put_back_window_held(left[:2])
+
+    def _queue_held_retry(self) -> None:
+        """Queue a window's end for content still held for one, after any window and retry delay."""
+        if self._held_for_window and not self._torn_down() and self._message:
+            now = time.monotonic()
+            self._queue_deferred_refresh(
+                max(0.0, self._throttle_until() - now, self._held_retry_at - now)
+            )
+            self._keep_through_close()
+
     def _queue_deferred_refresh(self, wait: float) -> None:
         """Own the single deferred-refresh slot.
 
@@ -759,17 +996,22 @@ class _RefreshMixin:
         """
         current = self._deferred_refresh_task
         if current is None or current.done() or current is asyncio.current_task():
-            self._deferred_refresh_task = self.create_task(self._deferred_refresh(wait))
+            self._deferred_refresh_task = self.task_manager.create_task(
+                self.id, self._deferred_refresh(wait)
+            )
 
     async def _deferred_refresh(self, wait: float) -> None:
-        """Sleep until the cooldown boundary, then re-render.
+        """Sleep until the window's end, then re-render.
 
         Re-enters :meth:`reload` when a reload was coalesced into this window
         (so the deferred render re-fetches via ``on_load``), otherwise
         :meth:`on_state_changed` (so ``build_ui()`` re-runs against the latest
         store state). Either way the deferred edit ships what the view should
         look like *at the moment it fires*, not what it looked like when the
-        cooldown kicked in.
+        window opened. Content a held call carried (:meth:`_hold_for_window`)
+        rides on that render's edit, or ships in an edit of its own when the
+        render makes none, so the newest call of a burst shows even when its
+        content lives outside the view's state, and the window spends one edit.
 
         A torn-down view cannot re-render from state, so the last render asked
         of it (an ``on_timeout()`` override's final card) ships as the tree
@@ -783,22 +1025,16 @@ class _RefreshMixin:
 
         The sleep re-checks the window rather than trusting the *wait* it was
         handed, because the window can grow while this task sleeps (a 429 on
-        a concurrent edit, a background stamp). Waking into a still-active
-        window and simply re-entering :meth:`refresh` would lose the edit
-        outright: the gate finds this very task registered as the pending
-        retry, declines to schedule a replacement, and the ``finally`` below
-        then clears the last reference to it. Nothing is left to ship the
-        edit and nothing reports that.
+        a concurrent edit, a background stamp). A render made into the open
+        window would be deferred again, and :meth:`_queue_deferred_refresh`
+        lets this task hand the slot to that successor rather than drop it.
         """
-        # The task copied the scheduling click's context, and that click was
-        # answered long ago: left bound, the render would claim the acting
-        # waiver and edit through a spent response slot. The copy is this
-        # task's own, so clearing it does not reach the caller.
-        _CURRENT_INTERACTION.set(None)
         try:
             while True:
                 await asyncio.sleep(wait)
-                if not self._message or (self._torn_down() and self._closed_render_kwargs is None):
+                if not self._message or (
+                    self._torn_down() and self._closed_render_kwargs is None and not self._held
+                ):
                     return
                 wait = self._throttle_until() - time.monotonic()
                 if wait <= 0:
@@ -807,8 +1043,11 @@ class _RefreshMixin:
             # rather than as the state render, which carries none of it.
             redraw, self._redraw_owed = self._redraw_owed, None
             if self._torn_down():
+                # The render asked after the close carries what was held before it.
                 kwargs, self._closed_render_kwargs = self._closed_render_kwargs, None
-                await self.refresh(**kwargs)
+                await self._at_window_end(
+                    None if kwargs is None else functools.partial(self.refresh, **kwargs)
+                )
                 return
             if self._refresh_armed:
                 # Rebuilding here would clear the Continue button, and the
@@ -816,7 +1055,7 @@ class _RefreshMixin:
                 # back, leaving a stale panel with nothing to press once its
                 # token expires.
                 try:
-                    await self.refresh()
+                    await self._at_window_end(self.refresh)
                 except discord.HTTPException as e:
                     if e.status < 500:
                         raise
@@ -842,17 +1081,16 @@ class _RefreshMixin:
                     self._reload_pending = False
                     kwargs = self._pending_reload_kwargs
                     self._pending_reload_kwargs = {}
-                    await self.reload(**kwargs)
+                    await self._at_window_end(functools.partial(self.reload, **kwargs))
                 elif from_state:
                     # That redraw is a state render: made now, it is the
                     # window's state render too, with the redraw's fallback.
-                    if not self._closed():
-                        await self._redraw()
+                    await self._at_window_end(None if self._closed() else self._redraw)
                 else:
                     # Through the notification entry, so a render landing while
                     # another task loads the view waits for it, and one landing
                     # during a notification's render coalesces into it.
-                    await self._render_from_state()
+                    await self._at_window_end(self._render_from_state)
             if (
                 self._reload_pending
                 and not self._refresh_armed
@@ -864,6 +1102,13 @@ class _RefreshMixin:
                 # task to run it. Not while armed: the armed branch never
                 # clears the flag, and successors would respawn until the cliff.
                 self._queue_deferred_refresh(max(0.0, self._throttle_until() - time.monotonic()))
+            # A call held while this window's end ran found this task alive and
+            # queued nothing; its content would wait for an unrelated render.
+            self._queue_held_retry()
+        except Exception:
+            # The window end's edit raised after putting back what it carried.
+            self._queue_held_retry()
+            raise
         finally:
             if _destroyed():
                 raise

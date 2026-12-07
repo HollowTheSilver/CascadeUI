@@ -285,6 +285,24 @@ to set your own.
     **Cost.** The answer is the one request the pick needed anyway. A refusal's words then cost one more
     request.
 
+## Testing a Click Offline { #testing-a-click-offline }
+
+[`click()`](../../api/testing.md#click) and [`pick()`](../../api/testing.md#pick) click a sent view without Discord,
+through the same checks, drops, and acknowledgement a real click takes:
+
+```python
+from cascadeui.testing import pick, click, stub_interaction
+
+view = SettingsPanel(interaction=stub_interaction())
+await view.send()
+
+await click(view, "save")
+await pick(view, "size", ["large"])
+```
+
+A pick takes the strings Discord sends, each option's value. Each call returns the stub interaction it used, so a
+test reads what the click was answered with, and passing another `user_id` tests a refusal.
+
 ## Related
 
 - [Responding to Clicks](../views/responding.md): replies, modals, and the 3-second rule.

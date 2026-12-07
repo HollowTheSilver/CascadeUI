@@ -108,11 +108,11 @@ anyone can click them, they never time out, and they cannot be sent ephemeral.
 | [Building and Sending](building.md) | Drawing a panel, loading its data, sending it, and redrawing it |
 | [Class Settings](class-settings.md) | The checks on a view's class attributes, and changing one for a single view |
 | [Lifecycle and Closing](lifecycle.md) | How a view ends: `exit()`, a timeout, a deleted message, and the views that close with it |
-| [Who Can Click](access.md) | Opening a panel to more people, refusing in your own words, and participants |
+| [Who Can Click](access.md) | Opening a panel to more people, requiring Discord permissions, refusing in your own words, and participants |
 | [How Many Can Exist](instances.md) | Limiting how many of a view are open, and what happens at the limit |
 | [Navigation](navigation.md) | Screens on one message: `push()`, [`pop()`](../../api/views.md#pop), and [`replace()`](../../api/views.md#replace) |
 | [How Discord Interactions Work](interactions.md) | The rules Discord sets for answering a click, and what the library does about them |
-| [Responding to Clicks](responding.md) | Answering in time, replying, opening a modal, and double-clicks |
+| [Responding to Clicks](responding.md) | Answering in time, replying, opening a modal, long waits inside a click, and double-clicks |
 | [Ephemeral Views](ephemeral.md) | Panels only their opener sees, and Discord's 15-minute limit |
 
 ## Related

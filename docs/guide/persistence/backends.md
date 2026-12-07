@@ -115,6 +115,10 @@ Run those as the owner, then go back to the smaller role. On SQLite, access to t
 
 ## Several Processes { #cross-process-invalidation }
 
+Processes starting together on an empty PostgreSQL database take turns creating the tables, so each start succeeds.
+A start that finds every table waits for no other, and one kept waiting logs a
+[WARNING](../troubleshooting.md#postgres-waited-to-create) after 30 seconds.
+
 Each process keeps its own copy of every saved slot in memory, read at its start. On PostgreSQL, every write sends a
 notification through `LISTEN`/`NOTIFY` to each process listening under the same prefix, and persistence reads the slot
 it names back into that process's store:

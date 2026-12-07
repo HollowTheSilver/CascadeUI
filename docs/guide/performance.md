@@ -173,6 +173,8 @@ The INFO line means the click worked only because the timer answered it, and a h
 | "People mash this one expensive button." | [`with_cooldown()`](components/extras.md#a-cooldown) | One button, for each person by default |
 | "Discord is telling the bot to slow down." | Nothing: the library waits as long as Discord asks | Every edit |
 
+![Timeline: an edit lands and opens the refresh_cooldown_ms window. Three refresh() calls arrive inside it and nothing is sent: they are held, and the newer embed replaces the older one. When the window ends, one edit carries the newest of each: embed B and the content.](../assets/guide/performance/cooldown-window.svg)
+
 `refresh_cooldown_ms` paces a panel that redraws on its own, such as a scoreboard fed by match results. It is the wrong guard for a button: it holds the panel for everyone, and a `reload()` the button starts waits out the window too. Guard the button instead:
 
 ```python

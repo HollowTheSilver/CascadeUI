@@ -65,7 +65,7 @@ answers one question about a panel's life:
 <!-- --8<-- [start:rest] -->
 | Pillar | Question answered | Surface |
 |--------|-------------------|---------|
-| **Access Control** | Who can interact? | `owner_only`, `allowed_users`, `on_unauthorized` |
+| **Access Control** | Who can interact? | `owner_only`, `allowed_users`, `required_permissions`, `on_unauthorized` |
 | **Instance Constraints** | How many exist? What happens at the limit? | `instance_limit`, `instance_scope`, `instance_policy`, `replace_policy`, `protect_attached`, `participant_limit` |
 | **View Lifecycle** | What happens on timeout, error, or exit? | `timeout`, `exit_policy`, `on_timeout`, `on_error`, `auto_defer`, `enable_undo` |
 | **Session Membership** | Which views share data? | `session_id`, `shared_data`, `attach_child`, `session_continuity` |

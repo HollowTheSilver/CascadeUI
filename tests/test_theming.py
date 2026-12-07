@@ -915,3 +915,225 @@ class TestThemeDoesNotAdoptTheCallersMapping:
 
         assert theme.get_style("primary_color") == discord.Color.gold()
         assert theme.get_style("separator_spacing") == "small"
+
+
+class TestARenderContextStaysWithItsRender:
+    """Code another view's render starts runs outside that render, so that view's theme
+    and the composites it shows (open sections, a region's page) reach no other view.
+    A view drawing its composites by hand took them from whichever render started it.
+    A state render runs in its own view's context, as build_ui() and on_load() do."""
+
+    @staticmethod
+    def _seen(where=None):
+        from cascadeui.theming.context import _rendering_view
+
+        rendering = _rendering_view()
+        theme = get_current_theme()
+        return (
+            where,
+            type(rendering).__name__ if rendering is not None else None,
+            theme.name if theme is not None else None,
+        )
+
+    @staticmethod
+    def _hub(load):
+        from discord.ui import TextDisplay
+
+        class Hub(StatefulLayoutView):
+            async def on_load(self):
+                await load(self)
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("hub"))
+
+        return Hub
+
+    async def _board(self, seen, **hooks):
+        from discord.ui import TextDisplay
+        from helpers import make_interaction
+
+        test = self
+
+        class Board(StatefulLayoutView):
+            subscribed_actions = frozenset({"RENDER_CONTEXT_PING"})
+
+            async def on_state_changed(self, state):
+                seen.append(test._seen("render"))
+
+        for name, hook in hooks.items():
+            setattr(Board, name, hook)
+        board = Board(interaction=make_interaction(user_id=2), theme=Theme("board", {}))
+        board.add_item(TextDisplay("board"))
+        await board.send()
+        return board
+
+    async def test_a_dispatch_as_another_view_renders_it_in_its_own_context(self):
+        """Dispatched as the board, the board is the acting subscriber, which
+        runs inline: it ran inside the hub's render, with the hub's theme."""
+        from helpers import make_interaction
+
+        from cascadeui.state.singleton import get_store
+
+        seen = []
+        board = await self._board(seen)
+
+        async def load(hub):
+            await board.dispatch("RENDER_CONTEXT_PING", {})
+
+        hub = self._hub(load)(interaction=make_interaction(user_id=1), theme=Theme("hub", {}))
+        await hub.send()
+        await get_store()._flush_notifications()
+
+        assert seen == [("render", "Board", "board")]
+
+    async def test_a_subscriber_notified_on_a_task_renders_in_its_own_context(self):
+        from helpers import make_interaction
+
+        from cascadeui.state.singleton import get_store
+
+        seen = []
+        await self._board(seen)
+
+        async def load(hub):
+            await hub.dispatch("RENDER_CONTEXT_PING", {})
+
+        hub = self._hub(load)(interaction=make_interaction(user_id=1), theme=Theme("hub", {}))
+        await hub.send()
+        await get_store()._flush_notifications()
+
+        assert seen == [("render", "Board", "board")]
+
+    async def test_a_task_a_render_starts_runs_outside_it(self):
+        from helpers import make_interaction
+
+        seen = []
+
+        async def remember():
+            seen.append(self._seen("task"))
+
+        async def load(hub):
+            hub.create_task(remember())
+
+        hub = self._hub(load)(interaction=make_interaction(user_id=1), theme=Theme("hub", {}))
+        await hub.send()
+        await hub.task_manager.wait_tasks(hub.id)
+
+        assert seen == [("task", None, None)]
+
+    async def test_a_section_built_in_on_state_changed_stays_open_across_renders(self):
+        """A state render ran outside any render, so a Collapsible built by hand in
+        on_state_changed() came back closed after every change, as one built in a
+        click callback does, where build_ui() kept it open."""
+        from discord.ui import TextDisplay
+        from helpers import make_interaction
+
+        from cascadeui import Collapsible
+        from cascadeui.state.singleton import get_store
+
+        built = []
+
+        class Board(StatefulLayoutView):
+            subscribed_actions = frozenset({"RENDER_CONTEXT_PING"})
+
+            async def on_state_changed(self, state):
+                section = Collapsible(label="Details", reveal=lambda: "Rules", key="rules")
+                built.append(section)
+                self.clear_items()
+                for item in section.render(self):
+                    self.add_item(item)
+                await self.refresh()
+
+        board = Board(interaction=make_interaction(user_id=2))
+        board.add_item(TextDisplay("board"))
+        await board.send()
+        await board.dispatch("RENDER_CONTEXT_PING", {})
+        built[-1].expand()
+        await board.dispatch("RENDER_CONTEXT_PING", {})
+        await get_store()._flush_notifications()
+
+        assert len(built) == 2
+        assert built[-1].expanded is True
+
+    async def test_a_task_or_timer_a_click_starts_does_not_answer_that_click(self):
+        """A ticker started from a click callback carried the click, so every
+        refresh it made read as answering it and skipped the view's cooldown."""
+        import asyncio
+
+        from cascadeui.state.store import _CURRENT_INTERACTION
+
+        view = StatefulLayoutView()
+        seen = []
+
+        async def tick():
+            seen.append(("task", _CURRENT_INTERACTION.get()))
+
+        token = _CURRENT_INTERACTION.set(object())
+        try:
+            task = view.create_task(tick())
+            fired = asyncio.Event()
+            view.task_manager._call_later(
+                view.id,
+                0,
+                lambda: (seen.append(("timer", _CURRENT_INTERACTION.get())), fired.set()),
+            )
+        finally:
+            _CURRENT_INTERACTION.reset(token)
+        await task
+        await fired.wait()
+
+        assert sorted(seen, key=str) == [("task", None), ("timer", None)]
+
+    async def test_a_timeout_whose_timer_a_click_started_does_not_answer_that_click(self):
+        """discord.py starts a view's timer inside the edit that stores it, so a
+        timer a click's render started carried the click into on_timeout(), whose
+        refresh then read as answering it and skipped the view's cooldown."""
+        import asyncio
+
+        from cascadeui.state.store import _CURRENT_INTERACTION
+        from cascadeui.theming.context import _rendering_view
+
+        seen = []
+
+        class _Timed(StatefulLayoutView):
+            async def on_timeout(self):
+                seen.append((_CURRENT_INTERACTION.get(), _rendering_view()))
+
+        view = _Timed(timeout=60)
+        token = _CURRENT_INTERACTION.set(object())
+        try:
+            view._time_out()
+        finally:
+            _CURRENT_INTERACTION.reset(token)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert seen == [(None, None)]
+
+    async def test_a_message_gone_teardown_runs_outside_the_render_that_found_it(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from discord.ui import TextDisplay
+        from helpers import make_interaction
+
+        seen = []
+
+        async def on_message_gone(board):
+            seen.append(self._seen("gone"))
+
+        board = await self._board(seen, on_message_gone=on_message_gone)
+        refused = discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Message")
+        board._message.edit = AsyncMock(side_effect=refused)
+        board.add_item(TextDisplay("more"))
+
+        async def load(hub):
+            await board.refresh()
+
+        hub = self._hub(load)(interaction=make_interaction(user_id=1), theme=Theme("hub", {}))
+        await hub.send()
+        task = board._message_gone_task
+        assert task is not None
+        await asyncio.wait({task})
+
+        assert seen == [("gone", None, None)]
