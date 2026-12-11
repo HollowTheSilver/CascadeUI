@@ -17,6 +17,7 @@ from ..state.singleton import get_store
 from ..state.store import _CURRENT_INTERACTION
 from ..utils.coercion import coerce_snowflake_match
 from ..utils.deprecation import refuse_removed
+from ..utils.errors import _note_click_error
 from ..utils.guards import (
     _check_emoji,
     _check_format_template,
@@ -1319,6 +1320,10 @@ class DynamicPersistentButton(
                 _dynamic_clicks_in_flight.setdefault(pressed, []).append(clicking)
             with _collect_replies(replied), _collect_stalled_renders() as stalled:
                 await await_maybe(self.on_click(interaction))
+        except Exception as error:
+            # discord.py logs it and goes on; a test helper delivering the click raises it.
+            _note_click_error(error)
+            raise
         finally:
             if _destroyed():
                 raise
@@ -1385,6 +1390,7 @@ class DynamicPersistentButton(
         except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
             if not _answered_too_late(failure, interaction, replied):
                 logger.exception(f"{hook_name}() of {type(self).__name__} raised")
+                _note_click_error(failure)
             else:
                 logger.warning(
                     f"{hook_name}() of {type(self).__name__} answered through "
@@ -1394,8 +1400,9 @@ class DynamicPersistentButton(
                     f"click is acknowledged, {self.auto_defer_delay}s after it arrives."
                 )
                 await getattr(DynamicPersistentButton, hook_name)(self, interaction, *extra)
-        except Exception:
+        except Exception as error:
             logger.exception(f"{hook_name}() of {type(self).__name__} raised")
+            _note_click_error(error)
         # Whatever the hook left unanswered is acknowledged, so the click does not fail.
         await trailing_ack(interaction, owner=type(self).__name__, log=logger)
 

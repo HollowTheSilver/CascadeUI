@@ -548,8 +548,9 @@ class _PersistentMixin:
         ``on_bind`` is for attribute assignment, not UI side effects: the
         view is not displayed yet when it runs (the first render and
         :meth:`on_restore` both run after it), so a ``refresh()`` or
-        ``send()`` call from the hook is premature. Load data in
-        :meth:`on_load` or :meth:`on_restore`.
+        ``send()`` call from the hook is premature. A send runs
+        :meth:`on_load`, but a restore does not: a restored panel loads its
+        data in :meth:`on_restore` (``await self.load()`` runs ``on_load``).
 
         Args:
             bot: The discord.py Bot instance.

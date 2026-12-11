@@ -2104,8 +2104,8 @@ class TestABuilderlessStepShowsWhatSendWasGiven:
         assert "embeds" not in sent and sent.get("embed") is None
 
 
-class TestWizardRefreshContent:
-    """refresh_content() re-renders the current step (V1's carries the embed)."""
+class TestWizardRedraw:
+    """redraw() re-renders the current step (V1's carries the embed)."""
 
     async def test_v1_rerenders(self):
         async def embed_builder():
@@ -2119,7 +2119,7 @@ class TestWizardRefreshContent:
             ],
         )
         view.refresh = AsyncMock()
-        await view.refresh_content()
+        await view.redraw()
         embed = view.refresh.call_args.kwargs.get("embed")
         assert embed is not None  # not the empty-kwargs no-op reload() shipped
 
@@ -2160,7 +2160,7 @@ class TestWizardRefreshContent:
 
         reloading = asyncio.create_task(view.reload())
         await asyncio.sleep(0)
-        rendering = asyncio.create_task(view.refresh_content())
+        rendering = asyncio.create_task(view.redraw())
         await asyncio.wait_for(asyncio.gather(reloading, rendering), timeout=3)
 
         ids = [c.custom_id for c in view.walk_children() if getattr(c, "custom_id", None)]
@@ -2193,7 +2193,7 @@ class TestWizardRefreshContent:
         await view._arm_refresh_button()
         armed_tree = [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
 
-        await view.refresh_content()
+        await view.redraw()
 
         assert [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)] == (
             armed_tree
@@ -2247,9 +2247,9 @@ class TestWizardRefreshContent:
         )
         await view.send()
         message = view._message
-        in_flight = asyncio.create_task(view.refresh_content())
+        in_flight = asyncio.create_task(view.redraw())
         await asyncio.sleep(0)
-        queued = asyncio.create_task(view.refresh_content())
+        queued = asyncio.create_task(view.redraw())
         await asyncio.sleep(0)
         await view.exit()
         shipped = _snapshot_edits(view)
@@ -2507,7 +2507,7 @@ class TestAStepRenderThatOutlastsAClose:
         )
         await view.send()
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         await view.exit(delete_message=False)
         shipped = _snapshot_edits(view)
@@ -2549,7 +2549,7 @@ class TestAStepRenderThatOutlastsAClose:
         child._message.delete = AsyncMock(side_effect=slow_close)
         shipped = _snapshot_edits(view)
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         view.clear_items()
         view.add_item(TextDisplay("Goodbye"))
@@ -2580,7 +2580,7 @@ class TestAStepRenderThatOutlastsAClose:
         )
         await view.send()
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         view.add_item(discord.ui.Button(label="Note", disabled=True, row=4))
         assert await view.refresh() is RenderOutcome.RENDERED
@@ -2629,7 +2629,7 @@ class TestAStepRenderShowsTheStepItBuilt:
     bar for the new step over the body it had built: a live panel showed
     the mismatch for one edit, and a panel that closed meanwhile kept it."""
 
-    @pytest.mark.parametrize("mode", ["reload", "refresh_content", "close"])
+    @pytest.mark.parametrize("mode", ["reload", "redraw", "close"])
     async def test_every_edit_labels_the_step_it_shows(self, mode):
         building, release = asyncio.Event(), asyncio.Event()
         slow = []
@@ -2663,7 +2663,7 @@ class TestAStepRenderShowsTheStepItBuilt:
 
         view._message.edit = AsyncMock(side_effect=edit)
         slow.append(True)
-        first = asyncio.create_task(view.reload() if mode == "reload" else view.refresh_content())
+        first = asyncio.create_task(view.reload() if mode == "reload" else view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         click = _make_interaction()
         click.data = {"custom_id": view._next_btn.custom_id}
@@ -2872,7 +2872,7 @@ class TestTheStepsAPersonMovesThrough:
         await view._go_next(_make_interaction())
         assert view.current_step == 1
         flags["b"] = False
-        await view.refresh_content()
+        await view.redraw()
         assert view._step_indicator.label == "Step 2/3"
         assert view._back_btn.disabled is False
         assert any(text.endswith("67%") for text in _texts(view))

@@ -30,6 +30,7 @@ from typing import (
 )
 
 from ..utils.coercion import _id_of
+from ..utils.errors import _note_click_error
 from ..utils.guards import _called_too_soon
 from ..utils.hooks import await_maybe, can_accept_positional
 from ..utils.identity import _drop, _holds, _WeakIdentitySet
@@ -1347,6 +1348,7 @@ class StateStore:
                         caller_error = carried.error
                     except Exception as e:
                         logger.error(f"Error in reducer for {act['type']}: {e}", exc_info=True)
+                        _note_click_error(e)
                     if caller_error is not None:
                         # Outside the except block, so the caller's own cause and
                         # context reach it as the function raised them.
@@ -1618,6 +1620,7 @@ class StateStore:
                     await await_maybe(hook.callback(action, state))
                 except Exception as e:
                     logger.error(f"Error in hook for {action['type']}: {e}", exc_info=True)
+                    _note_click_error(e)
 
     # // ========================================( Computed State )======================================== // #
 
@@ -2070,7 +2073,7 @@ class StateStore:
                 getattr(view, "_instance_root_class", None) or view.__class__._class_session_key()
             )
             self._add_to_instance_index(view.id, view_type, scope_key)
-        for user_id in getattr(view, "_participants", set()):
+        for user_id in getattr(view, "_cascadeui_participants", set()):
             self._register_participant(view, user_id)
 
     def _reindex_registry_message(self, view, previous, current) -> None:
@@ -2170,7 +2173,7 @@ class StateStore:
                 self._remove_from_instance_index(view_id, view_type, scope_key)
 
             # Remove participant scope keys (skip if same as owner's key)
-            for pid in getattr(view, "_participants", set()):
+            for pid in getattr(view, "_cascadeui_participants", set()):
                 p_key = self._build_instance_scope_key(view, user_id=pid)
                 if p_key is not None and p_key != scope_key:
                     self._remove_from_instance_index(view_id, view_type, p_key)
@@ -3224,6 +3227,7 @@ class StateStore:
             if subscriber_id in self._view_subscriptions and view is not None:
                 named = f"{subscriber_id} ({type(view).__name__})"
             logger.error(f"Error notifying subscriber {named}: {e}", exc_info=True)
+            _note_click_error(e)
         finally:
             if _destroyed():
                 raise

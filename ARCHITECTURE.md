@@ -31,7 +31,7 @@ middleware in the order it was given to `setup_middleware()`. The store
 keeps the reducer's new state and notifies its subscribers. A view hears
 the actions listed in its `subscribed_actions`, and one whose selector
 reports a change, or that has no selector, calls `on_state_changed()`,
-which runs `build_ui()` and then `refresh()` to edit its message.
+which runs `redraw()`: `build_ui()` and then `refresh()` to edit its message.
 <!-- --8<-- [end:head] -->
 
 ![Animation: Kael's counter in server 22 and Kael's badge in server 33 both show 2. Kael clicks +1. The callback's dispatch_scoped() sends a SCOPED_UPDATE action to the store. LoggingMiddleware logs it and passes it on. The reducer works on a copy of the state, and the store keeps it, with user:100 now at 3. Both views list SCOPED_UPDATE and their selectors return 3, was 2, so each redraws: the counter's edit answers the click, and the badge edits its own message.](docs/assets/learn/how-it-thinks/flow.svg)

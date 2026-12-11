@@ -126,6 +126,9 @@ method:
 | `_freeze_components()` | `freeze_components()` |
 | `_extract_page()` (V1 paginator) | `page_kwargs()` |
 
+`refresh_content()` on the tab and wizard views was renamed `redraw()` in 4.2.0 and is removed in 5.0.0, with
+the same warning.
+
 The roles pattern (`RolesLayoutView`, `PersistentRolesLayoutView`, and `RoleCategory`) is deprecated in 4.0.0 and
 removed in 5.0.0. A panel class defined on it warns when the class is defined, and
 [Roles](guide/patterns/roles.md) says what to build instead.

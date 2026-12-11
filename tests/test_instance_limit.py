@@ -867,7 +867,7 @@ class TestParticipantSessions:
         assert (
             len(store._get_active_views(_GameView._class_session_key(), "user_guild:300:200")) == 1
         )
-        assert 300 in view._participants
+        assert 300 in view._cascadeui_participants
 
     async def test_an_instance_scope_override_files_participants_again(self):
         """Only the owner was filed under the new scope, so a participant was
@@ -915,7 +915,7 @@ class TestParticipantSessions:
         member = MagicMock()
         member.id = 777
         await view.register_participant(member)
-        assert 777 in view._participants
+        assert 777 in view._cascadeui_participants
 
     async def test_register_participant_invalid_type_raises(self):
         """register_participant rejects non-Snowflake input with TypeError."""
@@ -943,8 +943,8 @@ class TestParticipantSessions:
 
         await view.register_participant(100)
 
-        # Owner is not in _participants (tracked via register_view instead)
-        assert 100 not in view._participants
+        # Owner is not in _cascadeui_participants (tracked via register_view instead)
+        assert 100 not in view._cascadeui_participants
         # Only one entry under the owner's scope key (the view itself)
         assert (
             len(store._get_active_views(_GameView._class_session_key(), "user_guild:100:200")) == 1
@@ -1126,8 +1126,8 @@ class TestParticipantSessions:
 
         view.unregister_participant(300)
 
-        assert 300 not in view._participants
-        assert 400 in view._participants
+        assert 300 not in view._cascadeui_participants
+        assert 400 in view._cascadeui_participants
         assert (
             len(store._get_active_views(_GameView._class_session_key(), "user_guild:300:200")) == 0
         )
@@ -1203,7 +1203,7 @@ class TestParticipantLimit:
         await view.send()
         for uid in range(200, 220):
             assert await view.register_participant(uid) is True
-        assert len(view._participants) == 20
+        assert len(view._cascadeui_participants) == 20
 
     async def test_hard_cap_rejects_overflow(self):
         """participant_limit=3 with an owner accepts 2 more, rejects the 3rd."""
@@ -1217,7 +1217,7 @@ class TestParticipantLimit:
         assert await view.register_participant(300) is True
         # Owner (100) + 200 + 300 = 3, at cap
         assert await view.register_participant(400) is False
-        assert 400 not in view._participants
+        assert 400 not in view._cascadeui_participants
 
     async def test_owner_counted_against_cap(self):
         """A view with user_id=None can hold the full cap as participants."""
@@ -1240,7 +1240,7 @@ class TestParticipantLimit:
         view = _Lobby(interaction=_make_interaction(user_id=100))
         await view.send()
         assert await view.register_participant(100) is True
-        assert 100 not in view._participants
+        assert 100 not in view._cascadeui_participants
 
     async def test_overflow_fires_on_participant_limit_hook(self):
         """The on_participant_limit hook should fire on rejection."""
@@ -1321,7 +1321,7 @@ class TestParticipantLimit:
         view.allowed_users = {100, 200, 300}
         msg = await view.send()
         assert msg is not None
-        assert view._participants == {200, 300}
+        assert view._cascadeui_participants == {200, 300}
 
     async def test_auto_register_owner_excluded(self):
         """The owner ID in allowed_users should be skipped, not registered."""
@@ -1332,7 +1332,7 @@ class TestParticipantLimit:
         view = _Lobby(interaction=_make_interaction(user_id=100))
         view.allowed_users = {100}
         await view.send()
-        assert view._participants == set()
+        assert view._cascadeui_participants == set()
 
     async def test_auto_register_rollback_on_failure(self):
         """First rejection rolls back claimed participants and returns None."""
@@ -1346,7 +1346,7 @@ class TestParticipantLimit:
         result = await view.send()
         assert result is None
         # Rollback: no participant should remain
-        assert view._participants == set()
+        assert view._cascadeui_participants == set()
         # View should be unregistered from the active view registry
         assert view.id not in get_store()._active_views
 
@@ -1408,7 +1408,7 @@ class TestParticipantLimit:
 
         child = await root.push(_SubView)
 
-        assert 300 in child._participants
+        assert 300 in child._cascadeui_participants
         # Participant scope key should exist under the child view
         assert (
             len(store._get_active_views(_GameView._class_session_key(), "user_guild:300:200")) == 1
@@ -1431,7 +1431,7 @@ class TestParticipantLimit:
 
         dest = await game.replace(_ResultView)
 
-        assert 300 not in dest._participants
+        assert 300 not in dest._cascadeui_participants
         # Participant's scope key should be cleaned up (game was unregistered)
         assert (
             len(store._get_active_views(_GameView._class_session_key(), "user_guild:300:200")) == 0
@@ -1452,7 +1452,7 @@ class TestParticipantLimit:
         await view.register_participant(300)
 
         # Participant is tracked on the view for propagation
-        assert 300 in view._participants
+        assert 300 in view._cascadeui_participants
         # But only one entry in the session index (the owner's, not duplicated)
         guild_views = store._get_active_views(_GuildView._class_session_key(), "guild:200")
         assert len(guild_views) == 1
@@ -1537,7 +1537,7 @@ class TestProtectAttached:
         store = get_store()
         game1 = _ProtectedGame(interaction=_make_interaction(user_id=1, guild_id=100))
         await game1.send()
-        game1._participants.add(2)
+        game1._cascadeui_participants.add(2)
         store._register_participant(game1, 2)
 
         game2 = _ProtectedGame(interaction=_make_interaction(user_id=1, guild_id=100))
@@ -1580,7 +1580,7 @@ class TestProtectAttached:
         store = get_store()
         game1 = _UnprotectedGame(interaction=_make_interaction(user_id=1, guild_id=100))
         await game1.send()
-        game1._participants.add(2)
+        game1._cascadeui_participants.add(2)
         store._register_participant(game1, 2)
 
         game2 = _UnprotectedGame(interaction=_make_interaction(user_id=1, guild_id=100))
@@ -1649,7 +1649,7 @@ class TestProtectAttached:
         store = get_store()
         game1 = _NotifyGame(interaction=_make_interaction(user_id=1, guild_id=100))
         await game1.send()
-        game1._participants.add(2)
+        game1._cascadeui_participants.add(2)
         store._register_participant(game1, 2)
 
         # Mock the channel.send on the old view's message
@@ -1672,7 +1672,7 @@ class TestProtectAttached:
             replaced_message = "This game has been cancelled."
 
         game = _NotifyGame(interaction=_make_interaction(user_id=1, guild_id=100))
-        game._participants.add(2)
+        game._cascadeui_participants.add(2)
         game._message = MagicMock(channel=None)
 
         assert await game.on_replaced() is None

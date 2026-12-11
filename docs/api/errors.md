@@ -26,6 +26,7 @@ Each is raised at the first point the library can judge the value:
 | A name that starts with an underscore and replaces one the library's base class uses, in a shape the library cannot call (see [`PrivateNameWarning`](#privatenamewarning)) | When the class is defined |
 | A constructor or builder argument (`card()`, `choice_row()`, `Dropdown(...)`, `FormField(...)`) | When the object is built |
 | A view whose `__init__` never reaches the library's, such as one that skips `super().__init__()` | When the view is built |
+| A screen class whose `__init__` cannot take the keywords `push()`, `pop()`, or `replace()` builds it with | At the call, before anything changes (see [Troubleshooting](../guide/troubleshooting.md#init-cannot-take-the-keywords)) |
 | A callable the library calls later (a tab builder, a step `condition`, a validator, a store subscriber), for the arguments it will be called with | When it is passed in |
 | `set_class_attribute(name, value)` | At the call, through the same checks as the class attribute, plus a pattern's check that it has room to draw the value (see [`set_class_attribute()`](views.md#set_class_attribute)) |
 | An argument to a testing helper (`click()`, `pick()`, `stub_interaction()`), including a click or pick Discord never sends | At the call (see [Testing](testing.md)) |
@@ -40,10 +41,10 @@ themselves forever, so the library refuses them with a message naming the call a
 
 **A view's own work, re-entered.**
 
-- `reload()` or `load()` from the view's own `on_load()`, or from a `rebuild=` or `nav_rebuild` hook during a `push()`
-  or `pop()`, and two views whose `on_load()` each reload the other.
+- `reload()` or `load()` from the view's own `on_load()`, or from `on_return()` or a `rebuild=` or `nav_rebuild`
+  hook during a `push()` or `pop()`, and two views whose `on_load()` each reload the other.
 - `push()`, `pop()`, `replace()`, `send()`, `exit()`, or `on_timeout()` from inside a `push()` or `pop()` of the same
-  view (the new view's `on_load()` or a rebuild hook). A parent's `exit()` or `exit_children()` is refused the same
+  view (the new view's `on_return()`, `on_load()`, or a rebuild hook). A parent's `exit()` or `exit_children()` is refused the same
   way from inside a navigation of a view attached to it.
 - `push()`, `pop()`, or `replace()` from inside the view's own `send()` (its `on_pre_send()`, `on_load()`, or
   `seed_initial_state()`).
@@ -93,8 +94,11 @@ loading state already used. Reply with `self.respond()` or `interaction.followup
 - `click()` or `pick()` on a control the view holds but its message does not show, since no person can click it
   (put the view on its message with `await view.refresh()`), and `click()` on a dynamic button the message shows
   disabled, or on a message that records no components (a mock).
-- `pick()` when the installed discord.py cannot read the picks it builds, so the callback would get raw ids
-  instead of objects.
+- `pick()` when the installed discord.py cannot read the picks it builds (the callback would get raw ids instead
+  of objects) or the server and channel it caches for them.
+- A [`StubClient`](testing.md#stubclient) asked to send a request to Discord, which it never connects to. The
+  error names the route, and `fetch_channel()` answers from the cache instead. A read from Discord's CDN (an
+  upload a restored panel reads back) raises the same way, naming the address.
 
 **Persistence.**
 

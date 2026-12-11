@@ -54,14 +54,14 @@ class _AccessMixin:
     # ``{ctx.author, opponent}`` works. ``None`` falls back to owner_only.
     @property
     def allowed_users(self) -> Optional[frozenset]:
-        return getattr(self, "_allowed_users", None)
+        return getattr(self, "_cascadeui_allowed_users", None)
 
     @allowed_users.setter
     def allowed_users(self, value) -> None:
         if value is None:
-            self._allowed_users = None
+            self._cascadeui_allowed_users = None
         else:
-            self._allowed_users = _coerce_user_ids(value, "allowed_users")
+            self._cascadeui_allowed_users = _coerce_user_ids(value, "allowed_users")
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         """Called before every component callback to validate the interaction.
@@ -321,7 +321,7 @@ class _AccessMixin:
 
         Fired by ``_enforce_instance_limit`` before ``exit()`` when
         ``instance_policy = "replace"`` evicts this view.  At this point
-        the view is fully intact: ``_message``, ``_participants``, and
+        the view is fully intact: ``_message``, ``_cascadeui_participants``, and
         channel access are all still live.
 
         Default implementation sends ``replaced_message`` to the channel
@@ -332,7 +332,7 @@ class _AccessMixin:
         """
         # A message posted in a channel discord.py cannot build carries none.
         channel = getattr(self._message, "channel", None)
-        if self.replaced_message and self._participants and channel is not None:
+        if self.replaced_message and self._cascadeui_participants and channel is not None:
             try:
                 await channel.send(self.replaced_message)
             except DISCORD_CALL_ERRORS as e:

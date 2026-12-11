@@ -292,7 +292,10 @@ async def arm(view):
     The arming edit lands on a stand-in, so the view's own edit mock records
     only what follows. As in a bot, the landed edit stamps the render
     baseline; a test that needs the armed tree to ship again clears it, as
-    an arming edit that did not land does.
+    an arming edit that did not land does. Setting ``_refresh_armed`` by
+    hand instead leaves a view no arming produces: the flag without the
+    button or the records that a later render and ``_disarm()`` read. That
+    shortcut suits only a test where no render follows.
     """
     message = view._message
     edit = message.edit

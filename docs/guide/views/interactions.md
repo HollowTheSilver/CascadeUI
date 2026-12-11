@@ -97,8 +97,8 @@ What the library does when the 15 minutes run out is on [Ephemeral Views](epheme
 A [`StatefulView`](../../api/views.md#statefulview) sends an embed with buttons under it. A [`StatefulLayoutView`](../../api/views.md#statefullayoutview)'s components are the whole message.
 That changes what an edit can do:
 
-- A `StatefulView` redraws its embed by passing it to `refresh()`: `refresh(embed=...)`. A `StatefulLayoutView`
-  passes nothing, since the components it redraws are its content.
+- A `StatefulView`'s edit carries its embed: `redraw()` sends the dict its `build_ui()` returns, as
+  `refresh(embed=...)` would. A `StatefulLayoutView` sends its components alone, since they are its content.
 - Closing a `StatefulView` can remove its buttons and keep the embed. A `StatefulLayoutView` cannot remove its
   components, which would leave a message with nothing in it, so its close disables them instead. See
   [Closing a View](lifecycle.md#closing-a-view).

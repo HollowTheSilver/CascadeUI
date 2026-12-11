@@ -2,6 +2,7 @@
 
 
 import asyncio
+import contextvars
 import functools
 import inspect
 import logging
@@ -54,6 +55,60 @@ class RetryConfig:
 
 
 # // ========================================( Functions )======================================== // #
+
+
+def _explain(
+    error: BaseException, text: str, *, warned: set, key: str, log: logging.Logger
+) -> None:
+    """Attach ``text`` to ``error``, which keeps its type and traceback.
+
+    Python 3.11 and later carry it as a note on the error, which every
+    traceback prints. 3.10 has no notes, so there the text goes to ``log``
+    once per ``key`` in ``warned``, with the error it explains.
+    """
+    if hasattr(error, "add_note"):
+        error.add_note(text)
+    elif key not in warned:
+        warned.add(key)
+        log.warning(f"{text} (The error: {type(error).__name__}: {error})")
+
+
+class _ClickErrors:
+    """The errors one click caused, collected while cascadeui.testing delivers it.
+
+    Closed once the helper returns: a task the click started may outlive it,
+    and its errors then belong to no click.
+    """
+
+    __slots__ = ("errors", "open")
+
+    def __init__(self) -> None:
+        self.errors: list = []
+        self.open = True
+
+
+# The collectors of the clicks the running code acts for. A task the click
+# starts copies the context, so its state renders record here too; a render
+# held for a later turn records the clicks that asked for it and replays under
+# them, rather than under whichever task released the turn.
+_CLICK_ERRORS: contextvars.ContextVar[tuple] = contextvars.ContextVar("_CLICK_ERRORS", default=())
+
+
+def _note_click_error(error: BaseException, clicks: Optional[tuple] = None) -> None:
+    """Record ``error`` on each open click in ``clicks`` (by default, the running code's)."""
+    for collector in _CLICK_ERRORS.get() if clicks is None else clicks:
+        if collector.open:
+            collector.errors.append(error)
+
+
+def _with_asking_clicks(held: tuple) -> tuple:
+    """``held`` plus the open clicks the running code acts for, each once."""
+    added = tuple(
+        collector
+        for collector in _CLICK_ERRORS.get()
+        if collector.open and not any(collector is kept for kept in held)
+    )
+    return held + added if added else held
 
 
 def _seconds(name: str, value: Any) -> Any:

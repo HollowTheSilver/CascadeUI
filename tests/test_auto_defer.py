@@ -5783,7 +5783,7 @@ class TestClicksFromAnEarlierRenderAreAnswered:
             # The message shows an older render, as a stale click's redraw finds it.
             view._last_tree_digest = None
 
-            await view._redraw()
+            await view._send_current_render()
             assert await view.reload() is RenderOutcome.POSTPONED
             assert shipped == []
 

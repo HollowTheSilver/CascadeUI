@@ -108,7 +108,7 @@ A tab view that opens another screen with [`push()`](../../api/views.md#push) co
 
 ## Redrawing a Tab { #properties-and-methods }
 
-Call [`refresh_content()`](../../api/patterns.md#step-refresh_content) after a callback changes what the open tab's builder reads. It draws the tab again in
+Call [`redraw()`](../../api/views.md#redraw) after a callback changes what the open tab's builder reads. It draws the tab again in
 place.
 
 [`reload()`](../../api/views.md#reload) runs [`on_load()`](../../api/views.md#on_load) first, for data loaded there. A redraw made while a `reload()` runs waits for it and
@@ -119,7 +119,7 @@ Changes](../views/building.md#redrawing-when-state-changes)) draws the open tab 
 |---|---|
 | `active_tab` | The open tab's name. Read-only. |
 | `switch_tab(name, *, notify=True)` | Opens the tab named `name` and draws it. |
-| `refresh_content()` | Draws the open tab again in place. |
+| `redraw()` | Draws the open tab again in place. Its old name, `refresh_content()`, is deprecated. |
 
 ## When the Tab Changes { #on_tab_switchedindex }
 

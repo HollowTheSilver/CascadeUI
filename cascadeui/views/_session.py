@@ -119,7 +119,7 @@ class _SessionMixin:
 
     @property
     def participants(self) -> frozenset:
-        return frozenset(self._participants)
+        return frozenset(self._cascadeui_participants)
 
     async def register_participant(
         self, user_id, *, interaction: Optional[Interaction] = None
@@ -196,12 +196,12 @@ class _SessionMixin:
 
         # 2. View capacity overflow check (participant_limit). Owner counts.
         if self.participant_limit is not None:
-            current = len(self._participants) + (1 if self.user_id is not None else 0)
+            current = len(self._cascadeui_participants) + (1 if self.user_id is not None else 0)
             if current >= self.participant_limit:
                 await await_maybe(self.on_participant_limit(user_id, interaction=interaction))
                 return False
 
-        self._participants.add(user_id)
+        self._cascadeui_participants.add(user_id)
         self.state_store._register_participant(self, user_id)
         return True
 
@@ -246,7 +246,7 @@ class _SessionMixin:
                 object.
         """
         user_id = _coerce_user_id(user_id, "unregister_participant()")
-        self._participants.discard(user_id)
+        self._cascadeui_participants.discard(user_id)
         self.state_store._unregister_participant(self, user_id)
 
     # // ==================( Attachments )================== // #
@@ -274,7 +274,7 @@ class _SessionMixin:
 
     def _has_other_users_attached(self, requester_id) -> bool:
         """Check if any participant or attached child belongs to a different user."""
-        if any(p != requester_id for p in self._participants):
+        if any(p != requester_id for p in self._cascadeui_participants):
             return True
         return any(
             c.user_id is not None and c.user_id != requester_id
@@ -478,9 +478,9 @@ class _SessionMixin:
         it idempotent against participants the successor already claimed
         for itself.
         """
-        for pid in self._participants:
-            if pid not in new_view._participants:
-                new_view._participants.add(pid)
+        for pid in self._cascadeui_participants:
+            if pid not in new_view._cascadeui_participants:
+                new_view._cascadeui_participants.add(pid)
                 self.state_store._register_participant(new_view, pid)
 
     def _identity_copy(self, *, user_id=True, guild_id=True, carried=None):
@@ -492,7 +492,7 @@ class _SessionMixin:
         return (
             self.user_id if user_id else _NOT_COPIED,
             self.guild_id if guild_id else _NOT_COPIED,
-            None if carried is None else frozenset(self._participants),
+            None if carried is None else frozenset(self._cascadeui_participants),
             frozenset(carried or ()),
         )
 
@@ -514,12 +514,12 @@ class _SessionMixin:
             new_view.guild_id = self.guild_id
         if participants is None:
             return
-        held = self._participants
+        held = self._cascadeui_participants
         left = {pid for pid in carried if pid not in held}
         joined = {pid for pid in held if pid not in participants and pid != new_view.user_id}
-        if left & new_view._participants or joined - new_view._participants:
-            new_view._participants -= left
-            new_view._participants |= joined
+        if left & new_view._cascadeui_participants or joined - new_view._cascadeui_participants:
+            new_view._cascadeui_participants -= left
+            new_view._cascadeui_participants |= joined
             self.state_store._reindex_instance(new_view)
 
     def _carry_attachments_to(self, new_view) -> None:

@@ -113,7 +113,7 @@ their stats derived from their ids so every run ranks the same. Pairs with [Lead
 
 A music player card that moves with no click: a task started in [`on_load()`](api/views.md#on_load) with
 [`create_task()`](api/views.md#create_task) fills the progress bar from [`render_progress()`](api/components.md#render_progress)
-one cell at a time, and [`refresh()`](api/views.md#refresh) sends nothing while the card is unchanged, so a paused
+one cell at a time, and [`redraw()`](api/views.md#redraw) sends nothing while the card is unchanged, so a paused
 player makes no requests. Back, Pause, and Skip are emoji-only [`RowButton`](api/components.md#rowbutton) entries in a
 [`button_row()`](api/components.md#button_row), and a [`Collapsible`](api/components.md#collapsible) opens the queue
 inside the card. Pairs with [Redrawing](guide/views/building.md#redrawing) and [Composites](guide/components/composites.md).
@@ -160,9 +160,11 @@ poll and keyed by server, where a `state_selector` would be worked out again in 
 ### v2_db_navigation.py { #v2_db_navigationpy }
 
 A task list whose screens read their rows in [`on_load()`](api/views.md#on_load), so deleting a task goes back to a list without it, with
-no rebuild to write. A [`PaginatedRegion`](api/components.md#paginatedregion) pages the list inside the screen, and `/tasks_close` closes a
+no rebuild to write. The delete hands the task's title back with `pop(result=...)`, and the list's
+[`on_return()`](api/views.md#on_return) shows it in a "Deleted" notice. A [`PaginatedRegion`](api/components.md#paginatedregion) pages the list inside the screen, and `/tasks_close` closes a
 person's panel through [`current_view`](api/views.md#current_view), whichever screen it shows. Pairs with
-[Building and Sending: Loading Data](guide/views/building.md#loading-data).
+[Building and Sending: Loading Data](guide/views/building.md#loading-data) and
+[Handing a Result Back](guide/views/navigation.md#handing-a-result-back).
 
 **Commands:** `/tasks`, `/tasks_close`
 

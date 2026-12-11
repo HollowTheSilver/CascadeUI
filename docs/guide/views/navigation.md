@@ -9,15 +9,23 @@ screen gets back when you return to it, and the rules while a navigation is runn
 ```python
 import discord
 
-from cascadeui import StatefulButton, StatefulLayoutView, card
+from cascadeui import StatefulLayoutView, action_section, card, divider, key_value
 
 
 class HubView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.add_item(card("## Hub"))
         self.add_item(
-            discord.ui.ActionRow(StatefulButton(label="Settings", callback=self.open_settings))
+            card(
+                "## Server Hub",
+                "Everything this bot runs for the server.",
+                divider(),
+                action_section(
+                    "**Settings**\nPrefix, language, and alerts",
+                    label="Open",
+                    callback=self.open_settings,
+                ),
+            )
         )
 
     async def open_settings(self, interaction: discord.Interaction):
@@ -27,7 +35,9 @@ class HubView(StatefulLayoutView):
 class SettingsView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.add_item(card("## Settings"))
+        self.add_item(
+            card("## Settings", key_value({"Prefix": "!", "Language": "English", "Alerts": "On"}))
+        )
         self.add_item(self.make_nav_row())  # (2)!
 ```
 
@@ -35,14 +45,21 @@ class SettingsView(StatefulLayoutView):
 2. [`make_nav_row()`](../../api/views.md#make_nav_row) comes with every V2 view: a Back button and an Exit button.
    Back calls `pop()`.
 
-![Clicking Settings calls push(): the hub's class and keywords go on the navigation stack and the same message is edited to show Settings. Clicking Back calls pop(): a new HubView is built from that entry and the message is edited back](../../assets/guide/views/navigation/push-pop.svg)
+![Clicking Open beside Settings calls push(): the hub's class and keywords go on the navigation stack and the same message is edited to show Settings. Clicking Back calls pop(): a new HubView is built from that entry and the message is edited back](../../assets/guide/views/navigation/push-pop.svg)
 
 - **[`push(view_class, interaction, **kwargs)`](../../api/views.md#pushview_or_class-interaction-rebuildnone-kwargs)**
   builds the new screen with the keywords you pass, puts the current screen on the stack, and edits the
   message to show the new one.
 - **[`pop(interaction)`](../../api/views.md#popinteraction-rebuildnone)** builds the screen below again and
-  edits the message back to it. It returns `None` when nothing is below.
+  edits the message back to it. It returns `None` when nothing is below. `result=` hands the screen below a
+  value ([Handing a Result Back](#handing-a-result-back)).
 - **[`replace()`](#push-vs-replace)** swaps the panel for a new message, with no way back.
+
+`push()` and `pop()` build the screen with your keywords and the library's own (`interaction`, `user_id`,
+`guild_id`, `session_id`, `state_store`), so a screen's `__init__` takes `**kwargs` and passes them to `super().__init__()`, as both classes
+above do. One that names only its own keywords is refused before anything changes, with
+`TypeError: <Class>.__init__ cannot take the keywords push() builds it with` (see
+[Troubleshooting](../troubleshooting.md#init-cannot-take-the-keywords)).
 
 The screens of one stack share a session, so [session data](../state/session.md) reaches all of them, and the
 instance limit counts them as one panel (see [How Many Can Exist](instances.md#screens-reached-by-push)).
@@ -73,7 +90,9 @@ A screen that draws itself in `__init__` or `on_load()` needs nothing more.
 
 For setup that is not loading data, pass `rebuild=`, a function the library calls with the new view after its
 `on_load()` and before the edit. A view set up the same way every time names its own as [`nav_rebuild`](../../api/views.md#nav_rebuild), which
-runs whenever the call passes none, as Back does. Either can be a plain function or `async def`.
+runs on every push and pop to it, Back included. When both are given, `rebuild=` runs first, so `nav_rebuild`
+reads what it set up, and a keyword the `rebuild=` dict returns replaces the same keyword from `nav_rebuild`. Either can be a plain function
+or `async def`.
 
 A [`StatefulView`](../../api/views.md#statefulview) keeps its content in its embed, outside its components, so its edit needs the embed too.
 `nav_rebuild` returns the keywords the edit sends with the view:
@@ -93,7 +112,13 @@ class SettingsView(StatefulView):
 
 A `StatefulView` with no `nav_rebuild` sends the dict its [`build_ui()`](../../api/views.md#build_ui) returns, as its first [`send()`](../../api/views.md#send) does.
 
-`on_load()` and the rebuild hooks run inside the navigation, so they cannot start another one: `push()`,
+Each screen shows only its own content. A field that content leaves out (the text above an embed, or the
+embed under a text page) shows what that view's `send()` was given, or nothing, so the screen navigated from
+does not show through. A header passed as `send(content=...)` comes back when Back returns to the view. The
+exception is a `StatefulView` that names no content at all (no `build_ui()` dict and no `nav_rebuild`): it
+leaves the message's text and embed as they were, as a discord.py edit of the view alone does.
+
+[`on_return()`](../../api/views.md#on_return), `on_load()`, and the rebuild hooks run inside the navigation, so they cannot start another one: `push()`,
 `pop()`, `replace()`, `exit()`, [`reload()`](../../api/views.md#reload), and [`load()`](../../api/views.md#load) called from there raise `RuntimeError`. Decide where to
 go before navigating, and pass anything the load reads as a constructor keyword.
 
@@ -111,6 +136,9 @@ class PolicyView(StatefulLayoutView):
 ```
 
 1. Not a keyword. Someone picks "low", opens another screen, and clicks Back: the rebuilt view shows "high".
+
+An error raised while `pop()` builds the view again carries a note saying so, which names `on_load()` and
+`get_nav_state()`. From Python 3.11 it prints with the traceback; on 3.10 it is logged once per class.
 
 Name what should come back in [`get_nav_state()`](../../api/views.md#get_nav_state). The library hands it to [`restore_nav_state()`](../../api/views.md#restore_nav_state) on the rebuilt
 view, before its `on_load()`, so the load reads the restored value:
@@ -130,14 +158,15 @@ optional.
 | What should come back | Where it goes |
 |---|---|
 | Something this view picked: a page, a tab, a level | `get_nav_state()` and `restore_nav_state()` |
+| Something the screen you left chose | `pop(result=...)` and `on_return()`, below |
 | Something several screens read | [Session data](../state/session.md), which outlives every screen of the stack |
 | Setup that is not data | `rebuild=` or `nav_rebuild` |
 
 <a id="combining-patterns-with-navigation"></a>The patterns bring their own place back: a paginated view
 returns on the page the person left, tabs on the open tab, a wizard on its step, and a form with what was typed.
 The page of a [`PaginatedRegion`](../../api/components.md#paginatedregion) and the state of a [`Collapsible`](../../api/components.md#collapsible) belong to the view that built them, which
-decides whether a return resumes or starts fresh. Named nothing, they come back as a fresh open shows them: a
-region on its first page. Name them to bring them back:
+decides whether a return resumes or starts fresh. When `get_nav_state()` names neither, they come back as a fresh
+open shows them: a region on its first page. Name them to bring them back:
 
 ```python
 def get_nav_state(self):
@@ -147,6 +176,79 @@ def get_nav_state(self):
 def restore_nav_state(self, state):
     self.pager.set_page(state.get("page", 0))
 ```
+
+### Handing a Result Back { #handing-a-result-back }
+
+A screen where someone chooses something passes the choice back with `pop(result=...)`. The view below gets it
+in [`on_return()`](../../api/views.md#on_return), after `restore_nav_state()` and before its `on_load()`, so the
+load can draw with it:
+
+![Clicking Change Tier calls push(): the profile's keywords and its tier go on the navigation stack and the same message shows the picker. Clicking Pro calls pop(result="pro"): a new ProfileView is built from that entry, on_return("pro") sets its tier, then on_load() draws it, and the message shows Tier: Pro](../../assets/guide/views/navigation/handing-back.svg)
+
+```python
+from cascadeui import StatefulLayoutView, action_section, card, choice_row, divider, key_value
+
+PERKS = {"free": "5 saved panels", "pro": "Unlimited panels and priority support"}
+
+
+class TierPicker(StatefulLayoutView):
+    def __init__(self, current, **kwargs):
+        super().__init__(**kwargs)
+        self.add_item(
+            card(
+                "## Choose a Tier",
+                f"Pro includes {PERKS['pro'].lower()}.",
+                choice_row(
+                    {"Free": "free", "Pro": "pro"}, selected=current, on_select=self.pick
+                ),  # (1)!
+            )
+        )
+        self.add_item(self.make_nav_row())
+
+    async def pick(self, interaction, tier):
+        await self.pop(interaction, result=tier)
+
+
+class ProfileView(StatefulLayoutView):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.tier = "free"
+
+    async def on_return(self, result):
+        if result is not None:
+            self.tier = result
+
+    def get_nav_state(self):  # (2)!
+        return {"tier": self.tier}
+
+    def restore_nav_state(self, state):
+        self.tier = state.get("tier", self.tier)
+
+    async def on_load(self):
+        self.clear_items()
+        self.add_item(
+            card(
+                "## Profile",
+                key_value({"Tier": self.tier.title(), "Includes": PERKS[self.tier]}),
+                divider(),
+                action_section("Pick another tier", label="Change Tier", callback=self.change_tier),
+            )
+        )
+
+    async def change_tier(self, interaction):
+        await self.push(TierPicker, interaction, current=self.tier)  # (3)!
+```
+
+1. `choice_row()` passes the picked option's value to its callback as a second argument, and `selected=` marks
+   the current tier as picked. A button's callback takes the interaction alone.
+2. `pop()` builds this view again on every return, so a value `on_return()` sets lasts only until the next return.
+   Naming it here keeps it.
+3. A keyword of your own reaches the new screen's `__init__`, beside the ones the library passes.
+
+`on_return()` runs on every return, so the Back button calls it too, with `None`, and the tier stays as it was.
+The library holds the result for that one pop only. A value meant for a single draw, such as a "Deleted" notice,
+is cleared where `on_load()` reads it, because `on_load()` also runs on every `reload()`.
+[v2_db_navigation.py](../../examples.md#v2_db_navigationpy) does this.
 
 ## Back Buttons { #auto-back-button }
 
@@ -224,7 +326,7 @@ need. `replace()` sends a new message, so it can move between the two.
 
 Only the navigation edits the message while it runs.
 
-![While the edit is on the way, HubView keeps the message and SettingsView renders nothing. If the edit lands, SettingsView owns the message and HubView's tasks are cancelled. If it fails, HubView keeps the message, and the SettingsView push() returns refuses push() and send()](../../assets/guide/views/navigation/while-running.svg)
+![While the edit is on the way, HubView keeps the message and SettingsView renders nothing. If the edit lands, SettingsView owns the message and HubView's tasks are cancelled. If it fails, HubView keeps the message, and the SettingsView that push() returned refuses push() and send()](../../assets/guide/views/navigation/while-running.svg)
 
 - The current view stays live until the edit lands. If the edit fails, it stays on the message with its tasks
   running and shows anything it was asked to render meanwhile. `push()` still returns the new view, and pushing

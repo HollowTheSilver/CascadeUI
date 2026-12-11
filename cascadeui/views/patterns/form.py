@@ -36,6 +36,7 @@ from ...utils.guards import (
     _TEXT_INPUT_MAX_CHARS,
     _check_default_length,
     _is_blank,
+    _refuse_misspelled_keys,
 )
 from ...utils.hooks import await_maybe
 from ...utils.identity import _added, _same_items
@@ -44,7 +45,7 @@ from .._sending import _preload_nav_embed
 from ..base import RenderOutcome, _library_load, _StatefulMixin
 from ..layout import StatefulLayoutView, _fits_first, _room_beside, count_components
 from ..view import StatefulView
-from .types import FormSchema, _normalize_fields
+from .types import _FIELD_KEYS, FormSchema, _normalize_fields
 
 logger = logging.getLogger(__name__)
 
@@ -434,6 +435,36 @@ def _dialog_answer(field: Dict[str, Any], item):
     return picked[0] if picked else None
 
 
+def _answer_still_accepted(field: Dict[str, Any], value):
+    """Return what of a held answer ``field`` still accepts as it stands now, else ``None``.
+
+    ``update_field()`` keeps an answer only where the changed settings would
+    have taken it: picks the options still offer (at most ``max_values``), a
+    number or date the field still parses, and text within its length bounds.
+    """
+    ftype = field.get("type", "text")
+    if ftype in ("select", "multi_select"):
+        offered = {_option_value(option) for option in field.get("options") or ()}
+        if isinstance(value, list):
+            if not value:
+                # An empty pick is an answer of its own: an optional select cleared.
+                return value
+            kept = [picked for picked in value if picked in offered]
+            most = field.get("max_values")
+            if most is not None:
+                kept = kept[:most]
+            return kept or None
+        return value if value in offered else None
+    if ftype in ("integer", "float", "date"):
+        _, error = _parse_field_value(field, str(value))
+        return None if error else value
+    if ftype == "text" and isinstance(value, str):
+        low, high = field.get("min_length"), field.get("max_length")
+        if (low is not None and len(value) < low) or (high is not None and len(value) > high):
+            return None
+    return value
+
+
 def _parse_field_value(field: Dict[str, Any], raw: Optional[str]):
     """Parse a modal input string per field type.
 
@@ -442,8 +473,9 @@ def _parse_field_value(field: Dict[str, Any], raw: Optional[str]):
     ``_validate_form`` so the two concerns stay separated.
 
     For ``type="text"`` the raw string passes through unchanged. Integer
-    and float parse via ``int()`` / ``float()``; ``min_value`` and
-    ``max_value`` field keys clamp the parsed result. ``date`` uses
+    and float parse via ``int()`` / ``float()``; a parsed number outside
+    the ``min_value`` and ``max_value`` field keys is refused with the
+    message the field shows. ``date`` uses
     :meth:`datetime.date.fromisoformat` (YYYY-MM-DD) and stores the
     canonical ISO string back so values round-trip through persistence
     without a datetime serializer.
@@ -648,11 +680,18 @@ def _build_form_modal(
         changes: List[tuple] = []
         parse_errors: Dict[Any, List[str]] = {}
 
+        # The fields as they stand now: update_field() can change one while the
+        # dialog is open, and an answer the change refuses is not stored.
+        current = {f.get("id"): f for f in form.fields}
         for item, field_id in answered_by:
-            field = field_by_id[field_id]
+            field = current.get(field_id, field_by_id[field_id])
             old_value = form.values.get(field_id)
             if field.get("type", "text") not in _MODAL_TYPES:
                 picked = _dialog_answer(field, item)
+                if picked is not None:
+                    picked = _answer_still_accepted(field, picked)
+                    if picked is None:
+                        continue
                 form.values[field_id] = picked
                 if _changed(old_value, picked):
                     changes.append((field_id, old_value, picked))
@@ -817,6 +856,9 @@ class _BaseFormMixin:
         # parse can change the text ("0042" stores 42), and the stored
         # value's own text may no longer fit the field's length bounds.
         self._typed: Dict[str, str] = {}
+        # What update_field() changed, by field id, carried across a pop so
+        # the rebuilt form offers what this one did.
+        self._field_changes: Dict[str, Dict[str, Any]] = {}
 
         # Inline validation error state. ``_field_errors`` maps field id
         # to list[str]; ``_form_error`` holds a form-level message used
@@ -1005,12 +1047,15 @@ class _BaseFormMixin:
         either way. Validation errors do not: they are
         the output of a submit that has not run against this data yet, and
         re-showing them beside values the user may have come back to fix
-        would be stale. The next submit recomputes them.
+        would be stale. The next submit recomputes them. What
+        :meth:`update_field` changed travels too, so the rebuilt form offers
+        the options and bounds this one did.
         """
         return {
             "values": dict(self.values),
             "raw_drafts": dict(self._raw_drafts),
             "typed": dict(self._typed),
+            "field_changes": {fid: dict(changed) for fid, changed in self._field_changes.items()},
         }
 
     def _sync_select_defaults(self) -> None:
@@ -1045,12 +1090,28 @@ class _BaseFormMixin:
         reconstruction can build a different set than it had at push time
         (a schema change, a conditional field). A value with no field to
         render it would sit in ``values`` and reach the submit payload
-        without ever being shown.
+        without ever being shown. The fields' :meth:`update_field` changes
+        are applied first, and an answer the fields as they stand refuse is
+        dropped, as ``update_field`` drops one.
         """
-        known = {field.get("id") for field in self.fields}
-        values = state.get("values")
-        if values:
-            self.values.update({k: v for k, v in values.items() if k in known})
+        for field_id, changed in (state.get("field_changes") or {}).items():
+            try:
+                self.update_field(field_id, **changed)
+            except (TypeError, ValueError) as error:
+                # The rebuilt form declares other fields than the one that changed them.
+                logger.warning(
+                    f"{type(self).__name__} could not apply update_field({field_id!r}) "
+                    f"again after a pop: {error}"
+                )
+        by_id = {field.get("id"): field for field in self.fields}
+        known = set(by_id)
+        for field_id, value in (state.get("values") or {}).items():
+            field = by_id.get(field_id)
+            if field is None:
+                continue
+            kept = value if value is None else _answer_still_accepted(field, value)
+            if value is None or kept is not None:
+                self.values[field_id] = kept
         drafts = state.get("raw_drafts")
         if drafts:
             self._raw_drafts.update({k: v for k, v in drafts.items() if k in known})
@@ -1211,6 +1272,80 @@ class _BaseFormMixin:
             self._field_errors.pop(field_id, None)
         await self._update_form_display()
 
+    def update_field(self, field_id: str, **changes) -> None:
+        """Change one field's settings (label, placeholder, options), without redrawing.
+
+        Takes the keys a field is declared with (those of :class:`FormField`)
+        and checks the field as the constructor checks it, before anything
+        changes. The change shows from the next render: inside
+        ``on_field_changed()`` the render that follows it shows it, and
+        elsewhere :meth:`redraw` does.
+
+        A held answer the new settings refuse is dropped, and the rest is kept:
+        picks the options still offer, at most ``max_values`` of them, a number
+        or date the field still parses, text within its length bounds. A
+        declared ``default`` the new settings refuse is dropped the same way,
+        unless the call gives one. A new ``default`` fills a field left with
+        no answer, as the constructor does. A ``pop()`` back to the form
+        applies the changes again, so it offers what the form offered.
+
+        Raises ``ValueError`` for an id the form does not declare, and for
+        ``id`` or ``type``, which the form's values and controls are keyed
+        by; otherwise what the constructor raises for the same field.
+        """
+        cls_name = type(self).__name__
+        known = [field.get("id") for field in self.fields]
+        if field_id not in known:
+            raise ValueError(
+                f"{cls_name}.update_field: no field has the id {field_id!r}; "
+                f"the form's fields are {known!r}."
+            )
+        fixed = sorted({"id", "type"} & changes.keys())
+        if fixed:
+            raise ValueError(
+                f"{cls_name}.update_field cannot change {', '.join(fixed)} of {field_id!r}: "
+                f"the form keys its values and controls by them. Declare a field of its own "
+                f"for a different one."
+            )
+        # Checked against the call first, so a typo names update_field, not fields[i].
+        _refuse_misspelled_keys(f"{cls_name}.update_field({field_id!r})", changes, _FIELD_KEYS)
+        index = known.index(field_id)
+        candidate = [dict(field) for field in self.fields]
+        candidate[index].update(changes)
+        fields = _normalize_fields(candidate, None, cls_name)
+        field = fields[index]
+        if field.get("default") is not None:
+            try:
+                _checked_default(cls_name, field)
+            except ValueError:
+                if "default" in changes:
+                    raise
+                # Valid under the old settings, so it is dropped, as a held answer they refuse is.
+                field["default"] = None
+        with self._trying_setting("fields", fields, "_controls_built_for"):
+            self._check_drawable()
+            self._check_fits()
+        self.fields = fields
+        self._field_changes.setdefault(field_id, {}).update(changes)
+        if field_id in self.values:
+            kept = _answer_still_accepted(field, self.values[field_id])
+            if kept is None:
+                del self.values[field_id]
+                self._typed.pop(field_id, None)
+            else:
+                self.values[field_id] = kept
+        if (
+            field_id not in self.values
+            and "default" in changes
+            and field.get("default") is not None
+        ):
+            # As the constructor seeds it: an unanswered field starts from its default.
+            seeded = _checked_default(cls_name, field)
+            if seeded is not None:
+                self.values[field_id] = seeded
+        # The next render draws the controls again from the new fields.
+        self._controls_built_for = None
+
     def _build_form(self):
         """Draw the form's first tree, before ``build_extra_items()`` runs.
 
@@ -1270,7 +1405,20 @@ class _BaseFormMixin:
         return []
 
     async def _change_field(self, field_id, new_value) -> None:
-        """Store a field's new value, run ``on_field_changed`` when it differs, and re-render."""
+        """Store a field's new value, run ``on_field_changed`` when it differs, and re-render.
+
+        A pick made on a render drawn before an :meth:`update_field` change is
+        checked against the field as it stands, as the change checked the answer
+        it found.
+        """
+        field = next((f for f in self.fields if f.get("id") == field_id), None)
+        if new_value is not None and field is not None:
+            new_value = _answer_still_accepted(field, new_value)
+            if new_value is None:
+                # Nothing picked is still offered: the answer stays, and the
+                # render shows the field as it stands.
+                await self._update_form_display()
+                return
         old_value = self.values.get(field_id)
         self.values[field_id] = new_value
         if _changed(old_value, new_value):
@@ -1605,9 +1753,21 @@ class _BaseFormMixin:
         valid = not missing_labels and not field_errors
         return valid, field_errors, form_error
 
+    async def redraw(self) -> Optional[RenderOutcome]:
+        """Draw the form again from its values and show it.
+
+        It waits for a ``reload()`` already running, and draws nothing on a
+        closed view.
+        """
+        async with self._within_reload_turn("redraw()", lineage=True):
+            declined = self._declined_render()
+            if declined is not None:
+                return declined
+            return await self._update_form_display()
+
     async def on_state_changed(self, state):
-        """Update form display when state changes."""
-        await self._update_form_display()
+        """Update form display when state changes: runs :meth:`redraw`."""
+        await await_maybe(self.redraw())
 
 
 # // ========================================( V1: FormView )======================================== // #
@@ -1737,6 +1897,8 @@ class FormView(_BaseFormMixin, StatefulView):
         render.
         """
         self._match_controls()
+        # An on_return() may have set an answer after the pop restored them.
+        self._sync_select_defaults()
         return {"embed": self._build_form_embed()}
 
 

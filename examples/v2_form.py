@@ -151,7 +151,7 @@ class RegistrationFormView(FormLayoutView):
                 max_length=20,
                 validators=[
                     min_length(3),
-                    regex(r"^[a-zA-Z0-9_]+$", "Alphanumeric and underscores only"),
+                    regex(r"[a-zA-Z0-9_]+", "Alphanumeric and underscores only"),
                     username_available,
                 ],
                 group="Account",
@@ -164,7 +164,7 @@ class RegistrationFormView(FormLayoutView):
                 placeholder="you@example.com",
                 max_length=100,
                 validators=[
-                    regex(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", "Must be a valid email address"),
+                    regex(r"[^@\s]+@[^@\s]+\.[^@\s]+", "Must be a valid email address"),
                 ],
                 group="Account",
             ),
@@ -252,7 +252,9 @@ class RegistrationFormView(FormLayoutView):
         The country choice sets the email field's *placeholder* to a matching
         domain hint for the next modal open. It rides the placeholder rather
         than ``self.values``, because a hint is not an entered value and must
-        never reach the data the form validates and submits.
+        never reach the data the form validates and submits. ``update_field()``
+        checks the new placeholder as the constructor would, and the render
+        that follows this hook shows it.
         """
         if field_id == "country" and new:
             default_domain = {
@@ -262,10 +264,7 @@ class RegistrationFormView(FormLayoutView):
                 "de": "example.de",
                 "jp": "example.co.jp",
             }.get(new, "example.com")
-            for field in self.fields:
-                if field.get("id") == "email":
-                    field["placeholder"] = f"you@{default_domain}"
-                    break
+            self.update_field("email", placeholder=f"you@{default_domain}")
 
     async def on_submit(self, interaction, values):
         """Confirm registration, or reject a cross-field rule and stay open."""

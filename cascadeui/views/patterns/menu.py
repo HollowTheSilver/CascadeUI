@@ -216,9 +216,9 @@ class _BaseMenuMixin:
 
     def _make_push_callback(self, category: Dict[str, Any], index: int):
         view_cls = category["view"]
-        # An explicit per-category rebuild wins, then the destination's own
-        # nav_rebuild. The menu's fallback applies only to a destination that
-        # has the render hook it calls.
+        # An explicit per-category rebuild runs before the destination's own
+        # nav_rebuild. Without one, the menu's fallback applies only to a
+        # destination that names no nav_rebuild and has the hook it calls.
         rebuild = category.get("rebuild")
         if (
             rebuild is None
@@ -269,8 +269,9 @@ class MenuView(_BaseMenuMixin, StatefulView):
         style (ButtonStyle): Per-category override. Falls back to
             ``menu_style``. Optional.
         rebuild (callable): Per-category rebuild callable passed to
-            ``push(rebuild=...)``. A destination naming its own
-            ``nav_rebuild`` uses that; one naming none falls back to
+            ``push(rebuild=...)``. It runs before the destination's own
+            ``nav_rebuild``, and what its dict names wins. Without one, a
+            destination naming no ``nav_rebuild`` falls back to
             ``lambda v: {"embed": v.build_embed()}``. Optional.
 
     Customization:
@@ -414,8 +415,9 @@ class MenuLayoutView(_BaseMenuMixin, StatefulLayoutView):
         style (ButtonStyle): Per-category override. Falls back to
             ``menu_style``. Optional.
         rebuild (callable): Per-category rebuild callable passed to
-            ``push(rebuild=...)``. A destination naming its own
-            ``nav_rebuild`` uses that; one naming none falls back to
+            ``push(rebuild=...)``. It runs before the destination's own
+            ``nav_rebuild``, and what its dict names wins. Without one, a
+            destination naming no ``nav_rebuild`` falls back to
             ``lambda v: v.build_ui()``. Optional.
 
     Customization:

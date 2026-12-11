@@ -4,12 +4,12 @@
 import asyncio
 import contextlib
 import contextvars
-import inspect
 import logging
 import time
 from typing import Any, Dict, Optional
 
 from ..state.store import _CURRENT_INTERACTION
+from ..utils.errors import _CLICK_ERRORS, _note_click_error, _with_asking_clicks
 from ..utils.hooks import await_maybe
 from ..utils.tasks import _bounded_wait, _destroyed, _is_own_task, _reset_var
 from ._common import _LATE_RENDER, _MESSAGE_DELETE, _RENDER_ORIGIN, RenderOutcome
@@ -359,10 +359,11 @@ class _LoadingMixin:
             if self._reload_label == _NAVIGATION_TURN:
                 raise RuntimeError(
                     f"{method} called while {self._reload_label} holds "
-                    f"{type(self).__name__}'s reload turn in this task, from its on_load(), "
+                    f"{type(self).__name__}'s reload turn in this task, from its on_return(), "
+                    f"on_load(), "
                     f"a rebuild= or nav_rebuild hook, or the build_ui() a V1 view with no "
-                    f"nav_rebuild is drawn with. Navigation runs on_load() before any of "
-                    f"them and ships the view after, so the view is already loaded. "
+                    f"nav_rebuild is drawn with. Navigation runs on_load() itself and ships "
+                    f"the view once these return, so a reload here is not needed. "
                     f"Fix: drop the {method}, and set any state the load reads before "
                     f"navigating (a constructor keyword, or push() a view built beforehand)."
                 )
@@ -607,7 +608,9 @@ class _LoadingMixin:
         refresh button so it stays clickable inside the 90-second
         pre-warning window. Allowing rebuilds to proceed would clobber the
         button and leave the user with no recovery path once the
-        interaction token expires.
+        interaction token expires. The check runs in ``_may_render_now``,
+        before ``on_state_changed`` is called, so an override of that hook
+        cannot rebuild over the button.
         """
         logger.debug(f"View '{self.id}' received state update for action '{action['type']}'")
         try:
@@ -642,17 +645,25 @@ class _LoadingMixin:
 
         if self._update_lock.locked():
             self._update_pending = True
+            self._pending_click_errors = _with_asking_clicks(self._pending_click_errors)
             return False
 
         async with self._update_lock:
             self._render_task = asyncio.current_task()
             self._render_mark = mark = object()
             lineage = _RELOAD_LINEAGE.set(_RELOAD_LINEAGE.get() | {mark})
+            asking = None
             try:
                 while True:
                     self._update_pending = False
                     self._render_rounds += 1
-                    await self._run_state_changed(self.state_store.state)
+                    try:
+                        await self._run_state_changed(self.state_store.state)
+                    except Exception as error:
+                        # A round reads the state when it runs, so the clicks
+                        # whose notifications folded in meanwhile asked for it too.
+                        _note_click_error(error, self._pending_click_errors)
+                        raise
                     self._render_rounds_done = self._render_rounds
                     self._end_render_round()
                     if not self._update_pending:
@@ -663,6 +674,13 @@ class _LoadingMixin:
                     late = _RENDER_ORIGIN.get()
                     if late is not None and late[0] is self:
                         _RENDER_ORIGIN.set(None)
+                    # Likewise for the clicks whose notifications folded in,
+                    # before the check below, which a deferral records from.
+                    folded, self._pending_click_errors = self._pending_click_errors, ()
+                    if asking is None:
+                        asking = _CLICK_ERRORS.set(folded)
+                    else:
+                        _CLICK_ERRORS.set(folded)
                     if not self._may_render_now():
                         break
             finally:
@@ -671,6 +689,8 @@ class _LoadingMixin:
                 self._render_task = None
                 self._render_mark = None
                 _RELOAD_LINEAGE.reset(lineage)
+                if asking is not None:
+                    _reset_var(_CLICK_ERRORS, asking)
                 # Also for a round cut short by a raise or a cancel, so a close
                 # waiting on it goes on and a later close owes it nothing.
                 self._render_rounds_done = self._render_rounds
@@ -813,8 +833,11 @@ class _LoadingMixin:
             await self._render_by_default()
 
     async def _render_by_default(self) -> None:
-        """Render as the default ``on_state_changed()`` does, whatever the view overrides."""
-        await _LoadingMixin.on_state_changed(self, self.state_store.state)
+        """Render as the base ``redraw()`` does, past an override of it or ``on_state_changed()``.
+
+        Calls the base method directly, so a view's own ``redraw()`` is not run.
+        """
+        await _LoadingMixin.redraw(self)
 
     async def _run_state_changed(self, state) -> None:
         """Run ``on_state_changed()``, warning once per class if it overruns budget.
@@ -861,13 +884,57 @@ class _LoadingMixin:
                     f"render path -- resolve from cache or batch fetches."
                 )
 
+    async def redraw(self) -> Optional["RenderOutcome"]:
+        """Draw the panel again from the view's data and show it.
+
+        Call it after changing what the view shows, in a callback or
+        anywhere else::
+
+            async def add(self, interaction):
+                self.count += 1
+                await self.redraw()
+
+        It runs ``build_ui()`` (sync or async) and then :meth:`refresh`. A
+        ``StatefulView`` whose ``build_ui()`` returns a dict sends that dict
+        with the edit, so the embed it builds is the one shown. A view with
+        no ``build_ui()`` sends its tree as it stands. The patterns answer
+        with their own render: the open tab, the current wizard step, the
+        current page, the form.
+
+        A state change runs it too, through the default
+        :meth:`on_state_changed`, so overriding ``redraw()`` changes both.
+        It loads nothing: :meth:`reload` runs ``on_load()`` first, for a
+        Refresh button or a change to the data source.
+
+        It takes the view's reload turn, so a ``reload()`` already running
+        finishes first rather than building beside it; a ``redraw()`` the
+        running reload's ``on_load()`` awaits (through ``asyncio.gather()``)
+        runs inside it. On a closed view it builds and ships as
+        ``build_ui()`` then ``refresh()`` do, with the controls as the
+        close left them, so a closing card drawn by
+        ``build_ui()`` still shows. The tab, wizard, paginator, leaderboard,
+        and form views draw nothing on a closed view.
+
+        Returns:
+            What :meth:`refresh` returned, or ``None`` from a render that
+            reports nothing.
+        """
+        async with self._within_reload_turn("redraw()", lineage=True):
+            build = getattr(self, "build_ui", None)
+            content = {}
+            if build is not None:
+                result = await await_maybe(build())
+                if isinstance(result, dict):
+                    content = result
+            return await self.refresh(**content)
+
     async def on_state_changed(self, state):
         """Update this view based on current state.
 
-        The default implementation calls ``build_ui()`` (if the subclass
-        defines it) followed by :meth:`refresh`.  Override this method
-        for custom state-driven updates, or when using a different rebuild
-        method.
+        The default implementation calls :meth:`redraw`: ``build_ui()`` (if
+        the subclass defines it) followed by :meth:`refresh`. Override this
+        method for custom state-driven updates, or override ``redraw()`` to
+        change how the view draws on every route.
 
         ``build_ui()`` may be sync or async. If it returns a ``dict``, the
         dict is splatted as keyword arguments into :meth:`refresh` -- this
@@ -878,9 +945,10 @@ class _LoadingMixin:
 
         A view with no ``build_ui`` still refreshes. Its tree is composed
         elsewhere (in ``__init__``, or by a callback that rebuilds it), so
-        the already-composed tree is what ships. The patterns override this
-        method to rebuild their own content: the form, paginator,
-        leaderboard, tabs, and wizard. This is what a throttled refresh depends on: the
+        the already-composed tree is what ships. The patterns override
+        :meth:`redraw` to rebuild their own content: the form, paginator,
+        leaderboard, tabs, and wizard. This is what a throttled refresh
+        depends on: the
         deferred edit re-enters this method at the cooldown boundary, and
         returning without an edit would drop it. The render-hash
         short-circuit in :meth:`refresh` makes the call free when the tree
@@ -894,15 +962,7 @@ class _LoadingMixin:
         Args:
             state: The current application state.
         """
-        build = getattr(self, "build_ui", None)
-        kwargs = {}
-        if build is not None:
-            result = build()
-            if inspect.isawaitable(result):
-                result = await result
-            if isinstance(result, dict):
-                kwargs = result
-        await self.refresh(**kwargs)
+        await await_maybe(self.redraw())
 
     # // ==================( Declined Renders )================== // #
 

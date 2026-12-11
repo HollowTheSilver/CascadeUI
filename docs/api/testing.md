@@ -31,7 +31,11 @@ The library calls through a view's client: it re-registers dynamic buttons when 
 `discord.Client` subclass whose `__init__` skips `super().__init__()` raises `AttributeError` naming `_connection`
 there, and the stub takes those calls.
 
-## `stub_interaction(user_id=1, guild_id=2, *, type=InteractionType.modal_submit, message=None, guild=None, permissions=None, client=None)` { #stub_interaction }
+It sends nothing to Discord. `fetch_channel()` returns a channel from its cache, as Discord returns one the bot
+can see, and raises `discord.NotFound` for any other. Every other request raises `RuntimeError` naming the route.
+A plain client that never logged in fails inside discord.py instead, with an `AttributeError` that names nothing.
+
+## `stub_interaction(user_id=1, guild_id=2, *, type=InteractionType.modal_submit, message=None, guild=None, permissions=None, client=None, app_permissions=None)` { #stub_interaction }
 
 Returns a new [`StubInteraction`](#stubinteraction): what [`Modal.submit()`](components.md#submit) takes, and an
 interaction a view can be built with.
@@ -48,9 +52,11 @@ interaction a view can be built with.
 - `client` (`discord.Client`): the bot the interaction carries, `interaction.client`. Left out, `None`. Pass the
   bot a check reads, such as a `commands.Bot` built with `owner_id=` (or `owner_ids=`) for
   `interaction.client.is_owner()`
+- `app_permissions` (`discord.Permissions`): what the bot holds, `interaction.app_permissions`. Left out, every
+  permission, so a check on the bot's permissions passes until a test sets them
 
-Raises `TypeError` when `type` is not a `discord.InteractionType`, `permissions` is not a `discord.Permissions`, or
-`client` is not a `discord.Client`, and `ValueError` when `guild`'s id is not `guild_id`.
+Raises `TypeError` when `type` is not a `discord.InteractionType`, `permissions` or `app_permissions` is not a
+`discord.Permissions`, or `client` is not a `discord.Client`, and `ValueError` when `guild`'s id is not `guild_id`.
 
 ```python
 from cascadeui import Modal, TextInput, min_length
@@ -85,6 +91,7 @@ discord.py method it stands for, so a call discord.py refuses before sending rai
 | `channel_id` | The given message's channel id, else `None` |
 | `client` | The one given, by default `None`. Give the bot a check reads, such as `interaction.client.is_owner()` |
 | `permissions` | The one given, by default none (`discord.Permissions.none()`), as in a DM. Every permission with `administrator=True` |
+| `app_permissions` | The bot's own: the one given, by default every permission (`discord.Permissions.all()`), so a check on the bot's permissions passes until a test sets them |
 | `command` | `None`, as on a real interaction that is not a slash command. Set it where code reads the command |
 | `data` | `{}` |
 | `custom_id`, `command_id` | Read from `data` as discord.py reads them: the component's id on a click or a modal submission, the command's id on a slash command, `None` otherwise |
@@ -228,7 +235,7 @@ own, which a second call waits for.
 
 Raises `TypeError` when `store` is not a `StateStore`.
 
-## `click(view, control, *, user_id=None, permissions=None, client=None)` *(async)* { #click }
+## `click(view, control, *, user_id=None, permissions=None, client=None, app_permissions=None, raise_errors=True)` *(async)* { #click }
 
 Clicks a button on a sent view, the way a person's click arrives: through discord.py's dispatch
 and everything the library adds between a click and the callback (the access checks, the double-click and
@@ -249,6 +256,9 @@ the click used, once the click and the store's notifications to other views have
   interaction or command it was sent with, else its [`bot`](views.md#bot), as a click carries the client that
   received it. A check that asks `interaction.client.is_owner()` needs a `commands.Bot` built with `owner_id=` (or
   `owner_ids=`), which answers with no network call
+- `app_permissions` (`discord.Permissions`): what the bot holds, as [`stub_interaction()`](#stub_interaction)
+  takes it. Left out, every permission
+- `raise_errors` (bool): `False` returns the interaction when the click raised, for a test of the error reply
 
 ```python
 from cascadeui.testing import click
@@ -266,19 +276,30 @@ unanswered. Timing is real: a callback that runs past `auto_defer_delay` meets t
 Discord. To drive a double-click, start the first `click()` as a task with a callback that waits, then call
 `click()` again.
 
+An error the click caused is raised once everything has run: one its callback or the view's check raised (after
+[`on_error()`](views.md#on_error) has answered it, as on Discord), or one raised by what it set off: a reducer, a
+`store.on()` hook, a hook such as `on_page_changed()`, or a state render. On Discord the person sees the error
+reply and the log holds the traceback, so a test that reads neither would pass with the callback unfinished. A
+test of the reply itself passes `raise_errors=False` and reads the interaction. An error `on_error()` itself raises
+is raised either way, since the reply never went.
+
+When one render shows the changes of two overlapping clicks, both get its error. What runs after `click()` returns is not waited for: a render held behind a `reload()`, send, or
+navigation the test is still running, or a task the callback started without awaiting it. Their errors go to the
+log, never to another click.
+
 A click Discord never sends is refused, so a test cannot pass on one:
 
 - `ValueError`: no control matches (the message lists the view's ids and labels), two controls carry it, it is one
   control's `custom_id` and another button's label, or the control given is not on the view.
 - `TypeError`: `view` is not a CascadeUI view, `control` is neither an item nor a str, the control is not a button
-  or is a link or premium button (which sends the bot no click), or `permissions=` or `client=` is not what
-  [`stub_interaction()`](#stub_interaction) takes.
+  or is a link or premium button (which sends the bot no click), `permissions=`, `app_permissions=`, or `client=`
+  is not what [`stub_interaction()`](#stub_interaction) takes, or `raise_errors` is not a bool.
 - `RuntimeError`: the view has no message, its message was deleted, the control is on the view but not on the
   message (added since the last render: `await view.refresh()` puts it there), or a dynamic button shows disabled
   there. A mock message, which records no components, is not checked, except for a dynamic button, which needs a
   sent view or a `stub_message()` a render has drawn on.
 
-## `pick(view, control, values, *, user_id=None, permissions=None, client=None)` *(async)* { #pick }
+## `pick(view, control, values, *, user_id=None, permissions=None, client=None, app_permissions=None, raise_errors=True)` *(async)* { #pick }
 
 Picks `values` from a select, as [`click()`](#click) clicks a button. `control` is the select itself or its
 `custom_id`. For a string select, `values` are the strings Discord sends: each option's `value`, which for a
@@ -301,6 +322,29 @@ arrives with no roles. A mentionable select takes objects, since an id alone nam
 await pick(view, "log_channel", [log_channel.id])
 
 assert view.log_channel_id == log_channel.id
+```
+
+A picked channel is also cached in the server the pick came from, as a bot with the `guilds` intent would hold
+it: `values[0].resolve()` returns it, `fetch()` finds it whichever client the click carries, and
+`permissions_for(interaction.guild.me)` answers with `app_permissions`. A picked thread comes with its parent
+channel. So a check on the bot's permissions runs as written:
+
+```python
+import discord
+
+from cascadeui.testing import pick
+
+
+async def set_log_channel(self, interaction, values):
+    channel = values[0].resolve() or await values[0].fetch()
+    if not channel.permissions_for(interaction.guild.me).send_messages:
+        await self.respond(interaction, "I can't post there.", ephemeral=True)
+        return
+    self.log_channel_id = channel.id
+
+interaction = await pick(view, "log_channel", [1234], app_permissions=discord.Permissions.none())
+
+assert "I can't post there." in interaction.replies
 ```
 
 A value no option holds, and a count outside the select's `min_values` and `max_values`, are passed on, since a pick

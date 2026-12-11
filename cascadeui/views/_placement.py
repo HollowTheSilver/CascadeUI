@@ -110,13 +110,31 @@ def validate_placement(view) -> None:
     # An empty tree is the one size-violation the per-child walk below
     # cannot reach, since the loop no-ops on empty children.
     if not view.children:
+        # A view with no build_ui() is told where content belongs, since a fix
+        # naming a build_ui() it never wrote points at the wrong hook. Every
+        # library view has on_load(); the last branch serves a plain
+        # discord.py LayoutView handed to validate_placement().
+        if callable(getattr(view, "build_ui", None)):
+            fix = "build_ui() must add at least one top-level component (e.g. a card())."
+        elif getattr(view, "_persistent", False) is True:
+            # A restore runs no on_load(), so on_load() is no home for a panel's controls.
+            fix = (
+                "build the panel's content (e.g. a card()) in __init__ or build_ui(): a restore "
+                "after a restart draws from those and runs no on_load()."
+            )
+        elif callable(getattr(view, "on_load", None)):
+            fix = (
+                "build the view's content (e.g. a card()) in on_load() or build_ui(). "
+                "The library runs on_load() before every send, push, and pop."
+            )
+        else:
+            fix = "add at least one top-level component (e.g. a card())."
         raise ValueError(
             f"Invalid V2 placement: {type(view).__name__} has no top-level "
             f"components (a components-v2 message requires at least 1).\n"
             f"  Path: {type(view).__name__}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: build_ui() must add at least one top-level component "
-            f"(e.g. a card()). Render a placeholder card when the view would "
+            f"  Fix: {fix} Render a placeholder card when the view would "
             f"otherwise be empty."
         )
 

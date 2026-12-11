@@ -556,6 +556,7 @@ class _BasePaginatedMixin:
         cursor on such a slot across a ``pop``, which would otherwise render
         the "Loading..." placeholder with nothing left to replace it.
         """
+        self._take_refetch_request()
         # Only a cursor view indexes the list here. An eager view's list can
         # still grow after this returns (an override that fetches after it).
         if self._is_cursor_mode and self.pages:
@@ -1037,9 +1038,42 @@ class _BasePaginatedMixin:
 
             await self._update_page(show_empty=True)
 
+    async def reload(self, **kwargs) -> Optional[RenderOutcome]:
+        """Load the pages again and show the current one.
+
+        A cursor view (``from_cursor``) fetches the page on screen again and
+        drops the other cached pages, as :meth:`refresh_pages` does without
+        ``new_total``; pass a changed row count to ``refresh_pages()``. A
+        ``from_data`` view holds no source to read again: its ``on_load()``
+        runs, and new items go through :meth:`refresh_data`.
+        """
+        # Recorded for the next on_load() to act on inside the reload turn: a
+        # cache emptied here, outside the turn, would be refilled by a load
+        # already running.
+        if self._is_cursor_mode:
+            self.__dict__["_cascadeui_refetch_wanted"] = True
+        return await super().reload(**kwargs)
+
+    def _take_refetch_request(self) -> None:
+        """Empty the page cache when a :meth:`reload` asked for the pages again."""
+        if self.__dict__.pop("_cascadeui_refetch_wanted", False) and self._is_cursor_mode:
+            self.pages = [None] * len(self.pages)
+            self._page_cache_order.clear()
+
+    async def redraw(self) -> Optional[RenderOutcome]:
+        """Draw the current page again from the pages the view holds and show it.
+
+        A page already loaded is not fetched again: ``refresh_data()`` takes
+        new items, and a cursor view's ``refresh_pages()`` fetches the page
+        again. With no pages left it shows the empty state, as
+        ``refresh_data([])`` does. It waits for a ``reload()`` already running.
+        """
+        async with self._within_reload_turn("redraw()", lineage=True):
+            return await self._update_page(show_empty=True)
+
     async def on_state_changed(self, state):
-        """Update pagination when state changes."""
-        await self._update_page()
+        """Update pagination when state changes: runs :meth:`redraw`."""
+        await await_maybe(self.redraw())
 
 
 # // ========================================( V1: PaginatedView )======================================== // #
@@ -1073,7 +1107,10 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
 
     _SYNC_HOOKS: ClassVar[tuple] = ("page_kwargs",)
 
-    _send_records = ("_page_fields_shown", "_sent_fields")
+    _send_records = ("_page_fields_shown", "_sent_fields", "_no_pages_shown")
+    # Whether the message already shows the empty state, so a redraw with the
+    # same controls edits nothing.
+    _no_pages_shown = False
 
     def __init__(self, *args, pages=None, **kwargs):
         _per_page, _formatter, _fetch_fn, _cursor_total, _cache_size = _paging_source(kwargs)
@@ -1096,8 +1133,6 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         # The message fields ("content", "embeds") this view's own pages may
         # have left on the message, so the next page clears what it does not set.
         self._page_fields_shown: set = set()
-        # What the caller passed to send(), shown again by a page that sets none of it.
-        self._sent_fields: dict = {}
 
         self._build_navigation_buttons()
         for btn in self._nav_buttons:
@@ -1370,14 +1405,25 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
             set_now.add("embeds")
         if outcome is not RenderOutcome.RENDERED:
             set_now |= self._page_fields_shown
+        else:
+            self._no_pages_shown = False
         self._page_fields_shown = set_now
 
     async def _render_empty(self) -> Optional[RenderOutcome]:
-        """Show that there are no pages, clearing what the last page left."""
+        """Show that there are no pages, clearing what the last page left.
+
+        A V1 edit carries its text, which no tree digest skips, so a message
+        already saying so is not edited again on each state change.
+        """
         self._match_controls()
+        if self._no_pages_shown and self._compute_tree_digest() == self._last_tree_digest:
+            # The controls the setting changes still ship (an Exit turned on).
+            return RenderOutcome.SKIPPED
         fields = self._fields_to_show({"content": _NO_PAGES})
         outcome = await self.refresh(**fields)
         self._note_page_fields(fields, outcome)
+        if outcome is RenderOutcome.RENDERED:
+            self._no_pages_shown = True
         return outcome
 
     async def _preload_send_content(self, send_kwargs: dict) -> None:
@@ -1398,15 +1444,9 @@ class PaginatedView(_BasePaginatedMixin, StatefulView):
         self._match_controls()
         # A new message carries nothing from an earlier page.
         self._page_fields_shown = set()
-        self._sent_fields = {}
-        if send_kwargs.get("content") is not None:
-            self._sent_fields["content"] = send_kwargs["content"]
-        if send_kwargs.get("embed") is not None:
-            self._sent_fields["embeds"] = [send_kwargs["embed"]]
-        elif send_kwargs.get("embeds") is not None:
-            self._sent_fields["embeds"] = list(send_kwargs["embeds"])
         fields = self._current_page_kwargs() if self.pages else {"content": _NO_PAGES}
         self._note_page_fields(_fill_send_fields(send_kwargs, fields), RenderOutcome.RENDERED)
+        self._no_pages_shown = not self.pages
 
     def _match_controls(self) -> None:
         """Bring the buttons in line with what they are built from, at a render.
@@ -1613,6 +1653,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
             self._add_auto_exit_button("paginated_exit")
         self._extra_items = _added(self.children, pre_extra)
         self._tree_built_for = self._tree_inputs()
+        self._page_built_for = self.current_page
         if self._extra_items:
             self._check_pages_fit(self.pages)
 
@@ -1953,6 +1994,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         is built from has changed (an instance override): this runs on every
         navigation edit, and an eager view usually has nothing to do.
         """
+        self._take_refetch_request()
         if self._is_cursor_mode and self.pages:
             self._clamp_page()
         needs_recompose = (
@@ -1962,7 +2004,11 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
         # leaves its request for the next one.
         asked = self.__dict__.pop("_cascadeui_recompose_wanted", False)
         await super().on_load()
-        if needs_recompose or asked or self._tree_inputs() != self._tree_built_for:
+        # An on_return() can move the page after a pop rebuilt the view. A
+        # page past the list is left alone: a load after super() may still grow it.
+        moved = self.current_page != self._page_built_for and self.current_page < len(self.pages)
+        if needs_recompose or asked or moved or self._tree_inputs() != self._tree_built_for:
+            self._sync_nav_state()
             self._recompose_page_tree()
 
     async def _reload_for_composite(self) -> Optional[RenderOutcome]:
@@ -2018,6 +2064,7 @@ class PaginatedLayoutView(_BasePaginatedMixin, StatefulLayoutView):
             self._add_extra_items(self._page_named(), _LESS_PER_PAGE)
             self._restore_navigation_artifacts()
         self._tree_built_for = self._tree_inputs()
+        self._page_built_for = self.current_page
 
     async def _render_page(self, *, previous_page: Optional[int] = None) -> Optional[RenderOutcome]:
         """Mutate nav in place, rebuild page content, preserve extra items.

@@ -111,8 +111,7 @@ click it, and it freezes after three minutes without a click.
 
         async def increment(self, interaction: discord.Interaction):
             self.count += 1
-            self.build_ui()
-            await self.refresh()  # (3)!
+            await self.redraw()  # (3)!
 
 
     @bot.tree.command(description="Open a counter")
@@ -122,12 +121,12 @@ click it, and it freezes after three minutes without a click.
 
     1. One counter per person in each server. A second `/counter` closes the first and deletes its message.
     2. Counts both clicks of a double click, as the discord.py version does. Without it, the second is dropped.
-    3. [`refresh()`](../api/views.md#refresh) comes with every view: it edits the message as the click's answer,
-       in one request.
+    3. [`redraw()`](../api/views.md#redraw) comes with every view: it runs `build_ui()` again and edits the
+       message as the click's answer, in one request.
 
     The owner check and the freeze at the timeout take no code: they are the defaults.
 
-![Diagram: one click on the counter, in each library. In discord.py the code you write checks who clicked and replies to a refusal, changes the count and rebuilds the panel, and answers with edit_message() within 3 seconds. A callback slower than that fails the click, and two clicks run at the same time. In CascadeUI the library acknowledges a click still running after 2.5 seconds, checks who clicked and replies to a refusal, and runs clicks one at a time, and the code you write changes the count and calls build_ui() and refresh(), and the library sends the edit as the click's answer, in one request.](../assets/learn/from-discord-py/one-click.svg)
+![Diagram: one click on the counter, in each library. In discord.py the code you write checks who clicked and replies to a refusal, changes the count and rebuilds the panel, and answers with edit_message() within 3 seconds. A callback slower than that fails the click, and two clicks run at the same time. In CascadeUI the library acknowledges a click still running after 2.5 seconds, checks who clicked and replies to a refusal, and runs clicks one at a time, and the code you write changes the count and calls redraw(), and the library runs build_ui() and sends the edit as the click's answer, in one request.](../assets/learn/from-discord-py/one-click.svg)
 
 ## What Replaces What { #what-replaces-what }
 
@@ -137,7 +136,7 @@ click it, and it freezes after three minutes without a click.
 | `interaction_check()` reading the clicker's permissions, or `app_commands.checks.has_permissions()` on the command | [`required_permissions`](../api/views.md#shared-class-attributes), checked on every click | [Requiring Permissions](../guide/views/access.md#requiring-permissions) |
 | A dict of open panels, closing the old one yourself | `instance_limit = 1` | [How Many Can Exist](../guide/views/instances.md#limiting-open-panels) |
 | [`on_timeout()`](../api/views.md#on_timeout) disabling every button and editing the message | Nothing: the default `on_timeout()` does it | [When the Timeout Ends](../guide/views/lifecycle.md#when-the-timeout-ends) |
-| `interaction.response.edit_message(view=self)` | [`refresh()`](../api/views.md#refresh), which edits the message as the click's answer | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |
+| `interaction.response.edit_message(view=self)` | [`redraw()`](../api/views.md#redraw), which draws the panel again and edits the message as the click's answer ([`refresh()`](../api/views.md#refresh) edits it as it stands) | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |
 | `interaction.response.defer()` before slow work | Nothing: a click still running after 2.5 seconds is acknowledged for it | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |
 | `interaction.original_response()`, kept for later edits | [`send()`](../api/views.md#send) keeps the message. A public panel's is read back through the channel, so its edits outlast the interaction's 15 minutes once that read lands | [Two Ways to Edit a Message](../guide/views/interactions.md#two-ways-to-edit-a-message) |
 | [`stop()`](../api/views.md#stop), then editing or deleting the message | [`exit()`](../api/views.md#exit), which freezes or deletes it by [`exit_policy`](../api/views.md#shared-class-attributes) | [Closing a View](../guide/views/lifecycle.md#closing-a-view) |
@@ -161,6 +160,8 @@ click it, and it freezes after three minutes without a click.
   ([Timeout](../guide/views/lifecycle.md#timeout)).
 - **Bots and commands.** The bot, its intents, its commands, and its cogs are unchanged. Build the view with the
   command's `interaction` (or `context`) and call `send()` in place of `interaction.response.send_message(view=...)`.
+  A view passed to `send_message(view=...)` takes clicks but cannot edit its message, and the first click on one
+  logs a warning (once per view class).
 
 ## Coming From a Paginator Gist { #coming-from-a-paginator-gist }
 

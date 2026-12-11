@@ -117,8 +117,7 @@ class CounterView(StatefulLayoutView):
 
     async def increment(self, interaction: discord.Interaction):
         self.count += 1
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
 
 @bot.tree.command(description="Open a counter")  # bot is your commands.Bot

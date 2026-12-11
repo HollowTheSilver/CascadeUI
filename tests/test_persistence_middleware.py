@@ -160,7 +160,7 @@ def _register_fake_view(store, **attrs):
         user_id=None,
         guild_id=None,
         _instance_root_class="FakeView",
-        _participants=set(),
+        _cascadeui_participants=set(),
         is_finished=lambda: False,
         **attrs,
     )

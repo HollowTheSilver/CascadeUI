@@ -221,6 +221,10 @@ async def call_hook_safe(
         name = getattr(hook, "__name__", repr(hook))
         where = f" in {owner}" if owner else ""
         (log or logger).warning(f"{name} raised{where}: {exc}")
+        # errors imports this module, so it is read here, on the error path only.
+        from .errors import _note_click_error
+
+        _note_click_error(exc)
 
 
 def _check_hook_override(cls: type, name: str, value: Any, params: str) -> None:

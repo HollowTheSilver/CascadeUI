@@ -31,13 +31,11 @@ class SettingsView(StatefulLayoutView):
 
     async def toggle_notify(self, interaction, active):  # (2)!
         self.notify = active
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def reset(self, interaction):
         self.notify = True
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. A string becomes a text block, and `##` makes it a heading.

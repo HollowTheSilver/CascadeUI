@@ -14,10 +14,10 @@ pattern with V2 components:
       see a personalized "lobby is full" message
     - Host vs participant authority distinction: anyone can Join/Leave,
       only the host (``user_id``) can Start Game or Disband
-    - Live participant card refresh on every join/leave via ``refresh()``
+    - Live participant card refresh on every join/leave via ``redraw()``
     - ``unregister_participant`` for the Leave path -- the library owns
-      both the join and leave directions, so users never touch
-      ``_participants`` or the instance index directly
+      both the join and leave directions, so users never touch the
+      participant set or the instance index directly
     - ``on_pre_send`` veto gate -- aborts the open in a DM before any
       work happens, with the response slot still open to explain why
     - ``protect_attached = False`` -- a lobby is a staging area, not
@@ -171,8 +171,7 @@ class LobbyView(StatefulLayoutView):
         """Render the lobby as one status-colored card, or the started recap.
 
         Both states branch on ``_started`` here, so every caller renders
-        the right panel through the same ``build_ui()`` + ``refresh()``
-        pair.
+        the right panel through ``redraw()``.
         """
         self.clear_items()
 
@@ -330,8 +329,7 @@ class LobbyView(StatefulLayoutView):
         if not await self.register_participant(interaction.user.id, interaction=interaction):
             return
 
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def _leave(self, interaction: discord.Interaction):
         if interaction.user.id == self.user_id:
@@ -346,8 +344,7 @@ class LobbyView(StatefulLayoutView):
             return
 
         self.unregister_participant(interaction.user.id)
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def _start(self, interaction: discord.Interaction):
         # Host-only auth is declared on the button via ``owner_only=True``;
@@ -358,8 +355,7 @@ class LobbyView(StatefulLayoutView):
         await self.dispatch("LOBBY_STARTED", {"players": len(self.participants) + 1})
 
         # build_ui renders the started recap once the flag is set.
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
         # Close the lobby so every player can host or join another. The
         # argument keeps the recap on screen, overriding exit_policy = "delete".
         await self.exit(delete_message=False)
@@ -392,8 +388,6 @@ class LobbyExample(commands.Cog, name="v2_lobby_example"):
     ) -> None:
         view = LobbyView(
             context=context,
-            user_id=context.author.id,
-            guild_id=context.guild.id if context.guild else None,
             max_players=max_players,
             # display_avatar always resolves (falls back to the default
             # avatar), and the 128px variant keeps the thumbnail light.

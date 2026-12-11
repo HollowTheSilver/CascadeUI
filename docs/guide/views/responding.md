@@ -8,7 +8,7 @@ need to answer themselves, and how double clicks are handled.
 
 ## The Usual Callback { #the-usual-callback }
 
-A callback that changes the view and calls [`refresh()`](../../api/views.md#refresh) needs nothing more:
+A callback that changes the view's data and calls [`redraw()`](../../api/views.md#redraw) needs nothing more:
 
 ```python
 import discord
@@ -16,22 +16,23 @@ import discord
 
 async def increment(self, interaction: discord.Interaction):
     self.count += 1
-    self.build_ui()
-    await self.refresh()
+    await self.redraw()
 ```
 
 CascadeUI makes sure the click is answered, whichever way the callback goes:
 
-- **It redraws.** `refresh()` edits the message as the answer to the click, so one request does both. A
-  callback that dispatches an action instead is answered the same way, since the view redraws as part of the
-  dispatch.
+- **It redraws.** `redraw()` sends the new panel through [`refresh()`](../../api/views.md#refresh), which edits
+  the message as the answer to the click, so one request does both. A callback that dispatches an action the
+  view lists in [`subscribed_actions`](../../api/views.md#shared-class-attributes) is answered the same way,
+  since the view redraws as part of the dispatch. One the view does not list is acknowledged, and the panel
+  stays as it was.
 - **It finishes without answering.** The click is acknowledged as soon as the callback returns. This covers
   a callback that changed nothing on screen, or edited some other message.
 - **It is still running after 2.5 seconds.** The click is acknowledged then, before Discord's 3 seconds run
-  out, and the callback carries on. Its `refresh()` edits the message in a request of its own.
+  out, and the callback carries on. Its `redraw()` edits the message in a request of its own.
 
 !!! warning "Do not call `interaction.response.defer()`"
-    A defer takes the click's answer, so `refresh()` has to edit the message in a second request. And a
+    A defer takes the click's answer, so `redraw()` has to edit the message in a second request. And a
     click that waited its turn behind a slow one may already be acknowledged when its callback starts, and a
     `defer()` then raises `discord.InteractionResponded` and ends the callback before it redraws. To
     acknowledge early, use [`safe_defer()`](#slow-work-safe_defer).
@@ -47,8 +48,7 @@ async def claim(self, interaction: discord.Interaction):
         await self.respond(interaction, "Already claimed.", ephemeral=True)
         return
     self.claimed_by = interaction.user.id
-    self.build_ui()
-    await self.refresh()
+    await self.redraw()
 ```
 
 `respond()` sends the reply as the click's answer when it can, and as a followup when the click was already
@@ -69,8 +69,7 @@ async def rename(self, interaction: discord.Interaction):
 
     async def on_submit(interaction: discord.Interaction, values):
         self.name = field.value
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     modal = Modal(title="Rename", inputs=[field], callback=on_submit)
     await self.open_modal(interaction, modal)
@@ -81,7 +80,7 @@ that has already happened, `open_modal()` sends the person an ephemeral "Could n
 try again." instead, and returns `False`. Pass `fallback_message=` to change the text.
 
 The submission is an interaction of its own, with its own 3 seconds, and it is answered the way a click is:
-the `refresh()` in `on_submit` answers it.
+the `redraw()` in `on_submit` answers it.
 
 Do not wait for the modal inside the click's callback. Discord reports nothing when the person closes a
 modal without submitting it, so a callback waiting for the submission never ends, and every later click on
@@ -96,12 +95,11 @@ another service, acknowledge the click at once with [`safe_defer()`](../../api/v
 async def reload_scores(self, interaction: discord.Interaction):
     await self.safe_defer(interaction)
     self.scores = await fetch_scores()
-    self.build_ui()
-    await self.refresh()
+    await self.redraw()
 ```
 
 Without it, the click is still acknowledged at 2.5 seconds, and `safe_defer()` only answers sooner. The cost is
-the one-request edit: after the acknowledgement, `refresh()` edits the message in a request of its own.
+the one-request edit: after the acknowledgement, `redraw()` edits the message in a request of its own.
 `safe_defer()` does nothing when the click was already acknowledged.
 
 ## Clicks Take Turns { #clicks-take-turns }
@@ -111,7 +109,7 @@ over each other. A click waiting its turn is still answered in time: the 2.5-sec
 waits. When its turn comes, the click is judged against the panel as it is then: if a click ahead of it drew
 the panel again with this control disabled, it runs nothing and is answered with the panel.
 
-A click that waited longer than that is acknowledged before its callback starts. Its `refresh()` then edits
+A click that waited past `auto_defer_delay` (2.5 seconds) is acknowledged before its callback starts. Its `redraw()` then edits
 the message in a request of its own, and `open_modal()` sends its fallback message instead of the modal.
 
 A callback that waits on something that may take minutes, or never come, keeps every later click on the view
@@ -119,14 +117,21 @@ waiting with it. [`release_turn()`](../../api/views.md#release_turn) gives the t
 clicks run, and takes it back after:
 
 ```python
-try:
-    async with self.release_turn():
-        reply = await self.bot.wait_for("message", check=from_them, timeout=120)
-except asyncio.TimeoutError:
-    await self.respond(interaction, "No reply came in time.", ephemeral=True)
-    return
-self.answer = reply.content
-await self.refresh()
+import asyncio
+
+
+async def ask(self, interaction: discord.Interaction):
+    def from_them(message):
+        return message.author == interaction.user
+
+    try:
+        async with self.release_turn():
+            reply = await self.bot.wait_for("message", check=from_them, timeout=120)
+    except asyncio.TimeoutError:
+        await self.respond(interaction, "No reply came in time.", ephemeral=True)
+        return
+    self.answer = reply.content
+    await self.redraw()
 ```
 
 ![Timeline: Kael's click waits on a dialog while Mira clicks the same panel. Holding the turn, Mira's click waits until Kael's callback ends. Inside async with self.release_turn(), the turn is given up while the dialog is open, so Mira's click runs at once, and Kael's callback takes the turn back afterwards.](../../assets/guide/views/responding/release-turn.svg)
@@ -173,7 +178,7 @@ buttons set it.
 
 ??? note "More on double clicks"
     **What counts as showing the person something.** The library sees the replies and edits made through
-    it: `respond()`, `open_modal()`, a view's [`send()`](../../api/views.md#send), and `refresh()`. A followup sent with
+    it: `respond()`, `open_modal()`, a view's [`send()`](../../api/views.md#send), `redraw()`, and `refresh()`. A followup sent with
     `interaction.followup.send()` is not seen, so until the callback finishes, the person's next click is
     still dropped. Reply through `respond()`.
 
@@ -210,7 +215,7 @@ answered.
 
 **`ack_first = True`** is for a callback that blocks the event loop, such as heavy computation between
 awaits, which would also hold up the 2.5-second timer. Every click is acknowledged before anything else
-runs. In exchange, `refresh()` always takes a second request, and `open_modal()` always sends its fallback
+runs. In exchange, `redraw()` always takes a second request, and `open_modal()` always sends its fallback
 message, since the click is acknowledged before the modal could be its answer.
 
 **`serialize_interactions = False`** lets clicks on one view run at the same time. Use it only where clicks
@@ -230,7 +235,7 @@ board, keeps the default. Without it, a dropped click is acknowledged without th
     view's current render instead whenever a render was skipped, or a select pick on the view's own message has
     not been redrawn, so the screen catches up with no extra request. When the library acknowledged the click
     first (`ack_first`, or a callback slower than `auto_defer_delay`), a toggle's new label or a change the
-    callback made for a pick is drawn with one edit of the message, the edit the callback's own `refresh()`
+    callback made for a pick is drawn with one edit of the message, the edit the callback's own `redraw()`
     would make. That edit follows a raise too, unless the raise cut a rebuild short, and a click that changed
     nothing spends no edit.
 

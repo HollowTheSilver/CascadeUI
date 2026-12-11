@@ -228,13 +228,11 @@ class LobbyView(StatefulLayoutView):
 
     async def join(self, interaction):
         if await self.register_participant(interaction.user, interaction=interaction):  # (2)!
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
 
     async def leave(self, interaction):
         self.unregister_participant(interaction.user)
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def start(self, interaction):
         await self.respond(interaction, "Starting.", ephemeral=False)

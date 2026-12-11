@@ -47,15 +47,15 @@ async def test_a_click_counts():
 
 1. Your First Panel's `CounterView`, wherever your bot keeps it.
 2. [`user_id`](../api/views.md#shared-constructor-parameters) and [`guild_id`](../api/views.md#shared-properties) stand for the person and the server a command would give the view.
-3. Calls the callback as a click would. The view has no message yet, so its [`refresh()`](../api/views.md#refresh) sends nothing.
+3. Calls the callback as a click would. The view has no message yet, so its [`redraw()`](../api/views.md#redraw) sends nothing.
 4. [`validate()`](../api/views.md#validate) comes with every view. It raises if Discord would refuse the panel, with
    the checks [`send()`](../api/views.md#send) runs first.
 
 Calling the callback directly skips what the library does between a click and the callback: who may click, the
 dropped double-click, and the answer to Discord. [`click()`](../api/testing.md#click) and
 [`pick()`](../api/testing.md#pick) send a click on a sent view through all of it, by the control's `custom_id`, and
-[`pushed()`](../api/testing.md#pushed) reaches a screen through the real `push()`. Three more stand-ins cover the
-rest:
+raise the error a click causes, so a broken callback fails the test. [`pushed()`](../api/testing.md#pushed) reaches
+a screen through the real `push()`. Three more stand-ins cover the rest:
 
 - A modal's validators run through [`modal.submit()`](../api/components.md#submit) with a
   [`stub_interaction()`](../api/testing.md#stub_interaction), which records the reply
@@ -105,16 +105,14 @@ class IconView(StatefulLayoutView):
             await self.open_modal(interaction, self.custom_modal())  # (2)!
             return
         self.icon = value
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     def custom_modal(self):
         field = TextInput(label="Emoji", validators=[emoji()])  # (3)!
 
         async def submitted(interaction: discord.Interaction, values):
             self.icon = field.value
-            self.build_ui()
-            await self.refresh()  # (4)!
+            await self.redraw()  # (4)!
 
         return Modal(title="Custom Icon", inputs=[field], callback=submitted)
 ```

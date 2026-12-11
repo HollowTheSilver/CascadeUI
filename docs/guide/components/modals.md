@@ -27,17 +27,16 @@ class ProfileView(StatefulLayoutView):
 
         async def save(interaction, values):  # (2)!
             self.name = field.value
-            self.build_ui()
-            await self.refresh()  # (3)!
+            await self.redraw()  # (3)!
 
         await self.open_modal(interaction, Modal(title="Rename", inputs=[field], callback=save))
 ```
 
 1. A new modal for each click: a modal takes one submission.
 2. Runs once every validator has passed.
-3. Answers the submission by redrawing the panel, as a click's [`refresh()`](../../api/views.md#refresh) does.
+3. Answers the submission by redrawing the panel, as a click's [`redraw()`](../../api/views.md#redraw) does.
 
-![Kael clicks Rename, and open_modal() shows a modal whose Name box holds the current name, Unnamed. Kael types Ada and submits. save() runs and refresh() answers the submission, so one request redraws the panel as Ada](../../assets/guide/components/modals/rename.svg)
+![Kael clicks Rename, and open_modal() shows a modal whose Name box holds the current name, Unnamed. Kael types Ada and submits. save() runs and redraw() answers the submission, so one request redraws the panel as Ada](../../assets/guide/components/modals/rename.svg)
 
 ## Opening a Modal { #opening-a-modal }
 
@@ -202,8 +201,7 @@ class ProfileEditor(StatefulLayoutView):
             self.region = region.value
             self.roles = roles.values
             self.dms = dms.value
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
 
         return Modal(title="Edit Profile", inputs=[bio, region, roles, dms], callback=save)
 
@@ -217,14 +215,13 @@ and its background step puts a text box, a radio group, a checkbox group, and a 
 ## Replying From a Modal { #replying-from-a-modal }
 
 A submission is an interaction of its own, with its own 3 seconds to answer. A callback that redraws the
-view with `refresh()` answers it, as in the example. To say something, use [`respond()`](../../api/views.md#respond), which works before
+view with `redraw()` answers it, as in the example. To say something, use [`respond()`](../../api/views.md#respond), which works before
 or after a redraw:
 
 ```python
 async def save(interaction, values):
     self.name = field.value
-    self.build_ui()
-    await self.refresh()
+    await self.redraw()
     await self.respond(interaction, "Saved.", ephemeral=True)
 ```
 
@@ -245,7 +242,7 @@ callback answered them.
 - Override [`on_session_ended(interaction)`](../../api/views.md#on_session_ended) on the view to answer these submissions your own way, or set
   `session_ended_message = None` to send nothing. An override that cannot take the interaction is refused
   when its class is defined.
-- A callback that rebuilds the view and calls `refresh()` updates the closed message, with its controls
+- A callback that calls `redraw()` updates the closed message, with its controls
   still disabled or removed, so the panel still reads as closed.
 - An answer a validator refuses gets the notice instead of the list of fields, since the form cannot be
   opened again.

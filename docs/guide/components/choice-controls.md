@@ -39,8 +39,7 @@ class MatchSettings(StatefulLayoutView):
 
     async def set_difficulty(self, interaction, value):  # (1)!
         self.difficulty = value
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def set_ranked(self, interaction, active):  # (2)!
         self.ranked = active
@@ -231,8 +230,7 @@ class ReportView(StatefulLayoutView):
 
     async def set_range(self, interaction, value):
         self.range = value
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. The value the button shows when it is built. Left out, every redraw goes back to the first value.

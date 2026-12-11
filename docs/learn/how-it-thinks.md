@@ -19,7 +19,7 @@ This is what happens when Kael clicks **+1** on the counter from [Adding Shared 
 4. **The reducer** works on a copy of the state and returns the new state, and the store keeps it. Reducers run
    one at a time ([Store, Actions, and Reducers](../guide/state/store.md)).
 5. **The views that listen are told.** A view that lists the action redraws: [`on_state_changed()`](../api/views.md#on_state_changed) calls
-   [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh). A view with a selector redraws only when what its selector returns has
+   [`redraw()`](../api/views.md#redraw), which runs [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh). A view with a selector redraws only when what its selector returns has
    changed ([Subscribers and Slots](../guide/state/subscribers-slots.md)).
 6. **The edits go out.** The clicked view's refresh answers the click and edits its message in one request. Every
    other view that redraws does so on a task of its own and edits its own message, so a slow one never holds up
@@ -29,8 +29,8 @@ When the callback returns, the library records a click on a [`StatefulButton`](.
 the view open as a [`COMPONENT_INTERACTION`](../api/actions.md#component_interaction) action, which takes the
 same path.
 
-A callback can also change the view's own attributes and call `refresh()`, as [Your First Panel](first-panel.md)
-does. That redraws the panel that was clicked and no other: only an action reaches the rest.
+A callback can also change the view's own attributes and call [`redraw()`](../api/views.md#redraw), as
+[Your First Panel](first-panel.md) does. That redraws the panel that was clicked and no other: only an action reaches the rest.
 
 ## The State Tree { #the-state-tree }
 

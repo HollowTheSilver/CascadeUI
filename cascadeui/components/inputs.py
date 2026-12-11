@@ -690,8 +690,10 @@ def _check_option_values(inner, key: str, value) -> None:
                 f"  Fix: pass one of {allowed}."
             )
     if many:
-        # Discord sends each option once, and no more of them than the
-        # control lets a person pick.
+        # Discord sends each option once, no more of them than the control
+        # lets a person pick, and none or at least min_values of them: the
+        # client refuses a pick under the minimum but sends an optional
+        # control left empty.
         if len(set(value)) != len(value):
             raise ValueError(
                 f"Modal.submit: {key!r} names an option more than once: {list(value)}.\n"
@@ -702,6 +704,13 @@ def _check_option_values(inner, key: str, value) -> None:
             raise ValueError(
                 f"Modal.submit: {key!r} takes at most {most} picks, got {len(value)}.\n"
                 f"  Fix: pass {most} or fewer."
+            )
+        least = getattr(inner, "min_values", None)
+        if least is not None and 0 < len(value) < least:
+            raise ValueError(
+                f"Modal.submit: {key!r} takes at least {least} picks once any is "
+                f"picked, got {len(value)}.\n"
+                f"  Fix: pass {least} or more, or none."
             )
 
 
@@ -1344,8 +1353,9 @@ class Modal(discord.ui.Modal, StatefulComponent):
             ValueError: A key matches no input on this modal, two keys
                 name the same input (its label and its custom_id both), a
                 choice's value is none of its options, or a list names an
-                option twice, or names more options than the input's
-                ``max_values``.
+                option twice, names more options than the input's
+                ``max_values``, or names some but fewer than its
+                ``min_values``.
                 Raised before any value is written, so a mapping carrying
                 one bad key leaves the modal untouched.
             RuntimeError: The component has no storage behind its value

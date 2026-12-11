@@ -80,6 +80,6 @@ class LobbyView(PersistentLayoutView):
 ## Related { #related }
 
 - [The Five Pillars](../five-pillars.md): every class attribute, grouped by what it governs
-- [Building and Sending](building.md): `build_ui()`, `on_load()`, `send()`, and `refresh()`
+- [Building and Sending](building.md): `build_ui()`, `on_load()`, `send()`, and `redraw()`
 - [Errors](../../api/errors.md): every refusal, with its message
 - [API: `set_class_attribute()`](../../api/views.md#set_class_attributename-value)

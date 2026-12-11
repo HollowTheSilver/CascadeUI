@@ -44,8 +44,9 @@ least 1). The view renders the slice however it likes. The region only slices it
 
 [`controls(view)`](../../api/components.md#controls-method) returns the page buttons as one action row, or nothing when everything fits on one page.
 Put the row in the card it pages, as above, or add it to the view. A click moves the page and redraws the
-view through the same path as before: a view with `build_ui()` runs it, a view that builds in [`on_load()`](../../api/views.md#on_load)
-loads again, and a tab view rebuilds its open tab. The edit answers the click in one request.
+view through the same path as before: a view that overrides [`redraw()`](../../api/views.md#redraw) runs it, a view with `build_ui()` runs that,
+a view that builds in [`on_load()`](../../api/views.md#on_load) loads again, and a tab view rebuilds its open tab. The edit answers the
+click in one request.
 
 Data that loads in `on_load()` is set there, before the view reads `page_items`:
 
@@ -161,8 +162,7 @@ class Filters(StatefulLayoutView):
     async def pick(self, interaction, value):
         self.region = value
         self.picker.collapse()  # (2)!
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. Called on every redraw while open, so the row shows the region picked now.
@@ -231,7 +231,7 @@ their own `key`. Two with the same key are refused at send, naming the repeated 
 
     The redraw is the one running where the composite is made. Code one view runs inside another view's
     redraw (a call from its `on_load()` into the other view's drawing code) builds that view's composites
-    with the calling view's state and theme. Redraw a view through its own `build_ui()` or `refresh()`.
+    with the calling view's state and theme. Redraw a view through its own `redraw()`.
 
     **Made in a pattern's hooks.** A composite made in a pattern's own hooks is drawn again on its click
     too: the click runs `build_extra_items()` again, rebuilds a leaderboard's pages (fetching the entries,

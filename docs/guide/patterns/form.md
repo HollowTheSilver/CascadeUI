@@ -268,8 +268,19 @@ async def on_field_changed(self, field_name, old, new):
 An exception it raises is logged, and the form redraws anyway. An override that cannot take
 `(field_name, old, new)` is refused when its class is defined, since every call to it would fail.
 
+To change another field's settings rather than its answer, call
+[`update_field(field_id, **changes)`](../../api/patterns.md#update_field), which checks the new settings as the
+constructor would:
+
+```python
+async def on_field_changed(self, field_name, old, new):
+    if field_name == "country":
+        self.update_field("email", placeholder=f"you@example.{new}")
+```
+
 Answers survive navigation: a form that pushes to another screen and comes back with Back still holds
-what was entered. Its error messages do not come back with it, since the next Submit checks again.
+what was entered, and offers what `update_field()` last set. Its error messages do not come back with it, since
+the next Submit checks again.
 
 ## Customizing { #customization_1 }
 

@@ -36,12 +36,13 @@ CascadeUI patterns demonstrated
   owns it and cancels it on exit.
 * ``exit_children()`` closes both players' private fleet panels on a
   rematch or at game end, while the board itself stays open.
-* ``seed_initial_state`` hook -- fleet randomization, defense-grid
-  paint, and the initial component build all happen here instead of
-  in ``__init__``. The hook fires inside the send-pipeline batch
-  after ``register_view`` (so other views' selectors see the slot)
-  but before the Discord HTTP send (so the painted grids ship in the
-  first render). ``__init__`` stays pure: instance attributes only.
+* ``seed_initial_state`` hook -- fleet randomization and defense-grid
+  paint happen here instead of in ``__init__``, and the library then
+  draws the first panel from ``build_ui()``. The hook fires inside the
+  send-pipeline batch after ``register_view`` (so other views'
+  selectors see the slot) but before the Discord HTTP send (so the
+  painted grids ship in the first render). ``__init__`` stays pure:
+  instance attributes only.
 * Mixed-scope state design -- shared per-game data (phase, fleets,
   shots_fired) lives under a custom ``access_slot`` because both
   players read it; per-player lifetime stats (games, wins, forfeits) live
@@ -332,9 +333,9 @@ class BattleshipChallengeView(StatefulLayoutView):
     # No scoped state -- the challenge prompt is a one-shot gate that
     # reads nothing from the store and writes nothing.
     state_scope = None
+    timeout = CHALLENGE_TIMEOUT
 
     def __init__(self, *args, challenger_id: int, opponent: discord.Member, **kwargs):
-        kwargs.setdefault("timeout", CHALLENGE_TIMEOUT)
         super().__init__(*args, **kwargs)
         self.challenger_id = challenger_id
         self.opponent = opponent
@@ -474,8 +475,8 @@ class BattleshipView(StatefulLayoutView):
     persistent_slots = ("battleship_stats",)
     auto_defer = True
     # allowed_users already fixes the roster at two, so this cap never fires;
-    # it is set to show the capacity check beside the access check. See
-    # "Choosing a Shape" in docs/guide/views/access.md.
+    # it is set to show the capacity check beside the access check. See Choosing a Shape:
+    # https://hollowthesilver.github.io/CascadeUI/guide/views/access/#choosing-a-shape
     participant_limit = 2
     auto_register_participants = True
     # exit_policy is not set here -- the choice is phase-dependent, so
@@ -579,22 +580,18 @@ class BattleshipView(StatefulLayoutView):
         self._selected_col: int | None = None
 
     async def seed_initial_state(self, state):
-        """Place fresh ships, paint defense grids, and build the component tree.
+        """Place fresh ships and paint the defense grids.
 
-        Each step reads the one before it: the grids paint the placed
-        ships, and ``build_ui`` reads the fleets from state.
+        The grids paint the placed ships. The library then draws the first
+        panel from ``build_ui()``, which reads the fleets from state.
         """
         self._place_fresh_fleets(state)
         self._repaint_defense_grids()
-        self.build_ui()
 
-    async def send(self, *, ephemeral: bool = False):
-        result = await super().send(ephemeral=ephemeral)
-        # send() returns None when instance limiting blocks the view, so the
-        # setup countdown starts only for a board that was posted.
-        if result is not None:
-            self._start_setup_timer()
-        return result
+    async def on_load(self):
+        # The setup countdown is the view's own task: a send the instance
+        # limit refuses cancels it with the view, so only a posted board counts.
+        self._start_setup_timer()
 
     # // ==================( UI Building )================== // #
 
@@ -841,8 +838,7 @@ class BattleshipView(StatefulLayoutView):
         if started:
             self.phase = "active"
 
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
         if started:
             # Notify open MyShipsView instances so their re-roll button hides.
@@ -853,14 +849,12 @@ class BattleshipView(StatefulLayoutView):
         self._selected_row = int(values[0])
         # A pick is answered with the screen the view holds, so one that is
         # only stored would show the placeholder again.
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def _on_col_select(self, interaction: discord.Interaction, values: list[str]):
         """Store the selected column and draw it as the select's default."""
         self._selected_col = int(values[0])
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def _fire(self, interaction: discord.Interaction):
         """Fire at the selected cell, marking both players' grids in place."""
@@ -927,8 +921,7 @@ class BattleshipView(StatefulLayoutView):
                 if len(sunk_set) == len(opponent_ships):
                     self.winner = self.turn
                     await self._finish_game(forfeit=False)
-                    self.build_ui()
-                    await self.refresh()
+                    await self.redraw()
                     return
             else:
                 self._last_result = f"\N{FIRE} Hit <@{victim_id}>'s ship at **{coord}**!"
@@ -941,8 +934,7 @@ class BattleshipView(StatefulLayoutView):
         self._selected_row = None
         self._selected_col = None
 
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
         # Notify ephemeral MyShipsView subscribers
         await self.dispatch("BATTLESHIP_SHOT", {"cell": target, "match_id": self._match_key})
@@ -977,8 +969,7 @@ class BattleshipView(StatefulLayoutView):
         self.winner = 2 if interaction.user.id == self.player_1 else 1
         self._last_result = None
         await self._finish_game(forfeit=True)
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def _rematch(self, interaction: discord.Interaction):
         """Vote for a rematch. Resets to fleet setup when both players agree."""
@@ -1034,8 +1025,7 @@ class BattleshipView(StatefulLayoutView):
 
             self._start_setup_timer()
 
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def exit(self, delete_message: bool | None = None):
         # Phase-aware default: setup-phase exits delete the message (nothing
@@ -1076,8 +1066,7 @@ class BattleshipView(StatefulLayoutView):
         await asyncio.sleep(SETUP_TIMEOUT)
         if not self.is_finished() and self.phase == "setup":
             self.phase = "active"
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
             await self.dispatch("BATTLESHIP_STARTED", {"match_id": self._match_key})
 
     async def _finish_game(self, forfeit: bool):
@@ -1164,8 +1153,8 @@ class MyShipsView(StatefulLayoutView):
     +--------------------------------+------------------------------------------+
     | Game ends                      | _finish_game closes the fleet panels     |
     +--------------------------------+------------------------------------------+
-    | User clicks Re-Roll            | No exit -- self.refresh() in place via   |
-    |                                | the BATTLESHIP_REROLL subscriber path    |
+    | User clicks Re-Roll            | No exit: redraws in place via the        |
+    |                                | BATTLESHIP_REROLL subscriber path        |
     +--------------------------------+------------------------------------------+
     | Bot restart                    | Ephemerals are not persistent -- gone    |
     +--------------------------------+------------------------------------------+
@@ -1389,7 +1378,6 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
             context=context,
             challenger_id=context.author.id,
             opponent=opponent,
-            guild_id=context.guild.id,
         )
         await view.send()
 

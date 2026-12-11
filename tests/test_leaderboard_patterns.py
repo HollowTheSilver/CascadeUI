@@ -2225,7 +2225,7 @@ class TestFormatHooks:
         view = self._make_view(SAMPLE_ENTRIES)
         line = view.format_entry(4, 111, {"wins": 7, "games": 10})
         assert not line.endswith(" ")
-        assert line == "**4.** <@111> -- 7W / 10G"
+        assert line == "**4.** <@111> • 7W / 10G"
 
     def test_format_entry_appends_accessory_when_present(self):
         class FlaggedBoard(LeaderboardLayoutView):
@@ -2234,7 +2234,7 @@ class TestFormatHooks:
 
         view = FlaggedBoard(interaction=_make_interaction(), entries=SAMPLE_ENTRIES)
         line = view.format_entry(4, 111, {"wins": 7, "games": 10})
-        assert line == "**4.** <@111> -- 7W / 10G \U0001f525"
+        assert line == "**4.** <@111> • 7W / 10G \U0001f525"
 
     def test_custom_format_rank_reaches_default_format_entry(self):
         """Overriding one hook propagates through the default composition."""
@@ -2858,10 +2858,10 @@ class TestPodiumEmojis:
 class TestEntrySeparator:
     """entry_separator class attribute drives format_entry without method override."""
 
-    async def test_default_separator_is_double_dash(self):
+    async def test_default_separator_is_a_bullet(self):
         view = await _make_view(entries=SAMPLE_ENTRIES)
         line = view.format_entry(1, 111, {"wins": 10, "games": 15})
-        assert " -- " in line
+        assert " • " in line
 
     async def test_subclass_override_changes_separator(self):
         class PipeBoard(LeaderboardLayoutView):

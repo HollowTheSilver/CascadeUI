@@ -336,11 +336,11 @@ class CharacterCreatorView(WizardLayoutView):
         """Draw a new face, then rebuild the step that is on screen.
 
         The whole pattern in one callback: mutate local state, re-run the
-        builder, ship one edit. ``refresh_content`` is the wizard's own
-        rebuild seam, so the sheet and the step's controls both re-render.
+        builder, ship one edit. ``redraw()`` runs the wizard's own step
+        render, so the sheet and the step's controls both re-render.
         """
         self._portrait_seed = uuid.uuid4().hex[:8]
-        await self.refresh_content()
+        await self.redraw()
 
     def _build_sheet_preview(self):
         """The live character sheet, shown on top of every step.
@@ -452,7 +452,7 @@ class CharacterCreatorView(WizardLayoutView):
             self._name = (name_input.value or "").strip()
             if portrait_input.values:
                 self._portrait = portrait_input.values[0].url
-            await self.refresh_content()
+            await self.redraw()
 
         return Modal(
             title="Name your character",
@@ -471,7 +471,7 @@ class CharacterCreatorView(WizardLayoutView):
             self._class = ""
             self._subclass = ""
             self._languages = sorted({"Common"} | set(RACIAL_LANGUAGES[value]))
-        await self.refresh_content()
+        await self.redraw()
 
     async def validate_identity(self):
         if not self._name:
@@ -518,11 +518,11 @@ class CharacterCreatorView(WizardLayoutView):
             # any stale subclass choice.
             self._class = value
             self._subclass = ""
-        await self.refresh_content()
+        await self.redraw()
 
     async def _on_subclass_selected(self, interaction, value):
         self._subclass = value
-        await self.refresh_content()
+        await self.redraw()
 
     async def validate_class(self):
         if not self._class:
@@ -592,11 +592,11 @@ class CharacterCreatorView(WizardLayoutView):
         if ability in self._scores and self._points_remaining > 0:
             if self._scores[ability] < MAX_SCORE:
                 self._scores[ability] += 1
-        await self.refresh_content()
+        await self.redraw()
 
     async def _reset_scores(self, interaction):
         self._scores = {a: STARTING_SCORE for a in ABILITIES}
-        await self.refresh_content()
+        await self.redraw()
 
     async def validate_attributes(self):
         if self._points_remaining != 0:
@@ -697,7 +697,7 @@ class CharacterCreatorView(WizardLayoutView):
             self._origin = origin_input.value or ""
             self._tools = list(tools_input.values or [])
             self._haunted = bool(haunted_input.value)
-            await self.refresh_content()
+            await self.redraw()
 
         return Modal(
             title="Character Background",
@@ -710,17 +710,17 @@ class CharacterCreatorView(WizardLayoutView):
 
     async def _on_alignment_selected(self, interaction, value):
         self._alignment = value
-        await self.refresh_content()
+        await self.redraw()
 
     async def _on_languages_selected(self, interaction, values):
         self._languages = sorted(values)
-        await self.refresh_content()
+        await self.redraw()
 
     async def _on_destiny_toggled(self, interaction, active):
         # toggle_section delivers the requested state when the callback
         # declares a second parameter, so no manual flip is needed.
         self._heroic_destiny = active
-        await self.refresh_content()
+        await self.redraw()
 
     async def validate_background(self):
         if len(self._backstory.strip()) < 20:

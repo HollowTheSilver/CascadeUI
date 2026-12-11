@@ -85,6 +85,14 @@ class TestTopLevelRejections:
         with pytest.raises(ValueError, match="no top-level components"):
             validate_placement(v)
 
+    def test_an_empty_persistent_panel_is_not_told_to_draw_in_on_load(self):
+        """A restore runs no on_load(), so the fix names __init__ or build_ui()."""
+        from cascadeui import PersistentLayoutView
+
+        with pytest.raises(ValueError, match=r"__init__ or build_ui\(\): a restore") as held:
+            validate_placement(PersistentLayoutView(persistence_key="empty:1"))
+        assert "before every send" not in str(held.value)
+
     def test_standalone_button_at_top_level_rejected(self):
         v = _view_with(Button(custom_id="b", label="L"))
         with pytest.raises(ValueError, match="Button cannot be a child of LayoutView"):

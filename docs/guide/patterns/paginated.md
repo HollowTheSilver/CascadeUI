@@ -131,7 +131,8 @@ called. So does a `total`, `per_page`, or `cache_size` that is not an `int`, and
 
 When the rows change, call [`refresh_pages()`](../../api/patterns.md#refresh_pages). It empties the cache and fetches the page on screen again. Pass
 `new_total=` when rows were added or removed: the page count follows it, and a view past the new last page moves
-to it.
+to it. [`reload()`](../../api/views.md#reload) does the same as `refresh_pages()` with no count, so a Refresh
+button that calls `reload()` shows the rows as they are now.
 
 `refresh_data()` works only on a view built with `from_data()`, and `refresh_pages()` only on one built with
 `from_cursor()`. Each raises `RuntimeError` naming the other when called on the wrong one.

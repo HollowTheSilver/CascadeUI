@@ -2768,6 +2768,405 @@ class TestWhatAClickCarriesAndFinds:
         assert got == [["a", "b"]]
 
 
+class TestAClickThatFailsFailsTheTest:
+    """click() and pick() returned normally when the click raised, as a click
+    in production does (its error goes to on_error() and the log), so a test
+    that did not read the log passed with the callback unfinished."""
+
+    class _Raises(StatefulLayoutView):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.add_item(TextDisplay("x"))
+            self.add_item(ActionRow(StatefulButton(label="Go", callback=self.go)))
+
+        async def go(self, interaction):
+            raise ValueError("callback broke")
+
+    async def test_a_callback_error_is_raised_after_on_error_answered(self):
+        from cascadeui.testing import click
+
+        view = self._Raises(interaction=stub_interaction())
+        await view.send()
+
+        with pytest.raises(ValueError, match="callback broke"):
+            await click(view, "Go")
+        returned = await click(view, "Go", raise_errors=False)
+
+        assert returned.answered
+
+    async def test_a_state_render_the_click_set_off_raises(self):
+        from cascadeui.testing import click
+
+        class _RenderBreaks(StatefulLayoutView):
+            subscribed_actions = {"BUMP"}
+
+            def build_ui(self):
+                if getattr(self, "bumped", False):
+                    raise ValueError("render broke")
+                self.clear_items()
+                self.add_item(TextDisplay("x"))
+                self.add_item(ActionRow(StatefulButton(label="Go", callback=self.go)))
+
+            async def go(self, interaction):
+                self.bumped = True
+                await self.dispatch("BUMP")
+
+        view = _RenderBreaks(interaction=stub_interaction())
+        await view.send()
+
+        with pytest.raises(ValueError, match="render broke"):
+            await click(view, "Go")
+
+    async def test_a_dynamic_buttons_error_is_raised(self, clean_dynamic):
+        from cascadeui import DynamicPersistentButton
+        from cascadeui.testing import click
+
+        class _Breaks(DynamicPersistentButton, template=r"tbreak:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Break", custom_id=f"tbreak:{n}"))
+
+            async def on_click(self, interaction):
+                raise ValueError("dynamic broke")
+
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(ActionRow(_Breaks(n=1)))
+        await view.send()
+
+        with pytest.raises(ValueError, match="dynamic broke"):
+            await click(view, "Break")
+
+    class _Dispatches(StatefulLayoutView):
+        action = None
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.add_item(TextDisplay("x"))
+            self.add_item(ActionRow(StatefulButton(label="Go", callback=self.go)))
+
+        async def go(self, interaction):
+            await self.dispatch(self.action)
+
+    async def test_a_reducer_error_the_click_set_off_raises(self):
+        """The store logs a reducer's error and skips the change, so a test of
+        the click passed while the state never changed."""
+        from cascadeui.testing import click
+
+        def broken(action, state):
+            raise ValueError("reducer broke")
+
+        view = self._Dispatches(interaction=stub_interaction())
+        view.action = "CLICK_REDUCER_BREAKS"
+        view.state_store._register_reducer(view.action, broken)
+        await view.send()
+
+        with pytest.raises(ValueError, match="reducer broke"):
+            await click(view, "Go")
+
+    async def test_a_store_hook_error_the_click_set_off_raises(self):
+        from cascadeui.testing import click
+
+        async def hook(action, state):
+            raise ValueError("hook broke")
+
+        view = self._Dispatches(interaction=stub_interaction())
+        view.action = "CLICK_HOOK_BREAKS"
+        view.state_store.on(view.action, hook)
+        await view.send()
+
+        with pytest.raises(ValueError, match="hook broke"):
+            await click(view, "Go")
+
+    async def test_a_post_event_hook_error_the_click_set_off_raises(self):
+        """on_page_changed() and its siblings are logged and the render goes on,
+        so a test turning the page passed over the crash."""
+        from cascadeui import PaginatedLayoutView
+        from cascadeui.testing import click
+
+        class Pages(PaginatedLayoutView):
+            async def on_page_changed(self, page):
+                raise ValueError("page hook broke")
+
+        view = Pages(interaction=stub_interaction(), pages=[[TextDisplay(t)] for t in "abc"])
+        await view.send()
+        forward = next(
+            item
+            for item in view.walk_children()
+            if isinstance(item, discord.ui.Button) and "next" in (item.custom_id or "")
+        )
+
+        with pytest.raises(ValueError, match="page hook broke"):
+            await click(view, forward)
+        assert view.current_page == 1
+
+    async def test_a_refusal_hook_error_on_a_dynamic_button_raises(self, clean_dynamic):
+        from cascadeui import DynamicPersistentButton
+        from cascadeui.testing import click
+
+        class _Guarded(DynamicPersistentButton, template=r"tguard:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Guarded", custom_id=f"tguard:{n}"))
+
+            async def interaction_check(self, interaction):
+                return False
+
+            async def on_unauthorized(self, interaction):
+                raise ValueError("refusal broke")
+
+            async def on_click(self, interaction):
+                pass
+
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(ActionRow(_Guarded(n=1)))
+        await view.send()
+
+        with pytest.raises(ValueError, match="refusal broke"):
+            await click(view, "Guarded")
+
+    async def test_a_held_render_is_not_given_to_the_click_that_released_it(self, caplog):
+        """A state render held behind a reload replays in the task that releases
+        the turn, so its error was raised by that click, which never caused it."""
+        from cascadeui.testing import click
+
+        loading, gate = asyncio.Event(), asyncio.Event()
+
+        class Panel(StatefulLayoutView):
+            subscribed_actions = {"HELD_RENDER_BREAKS"}
+
+            def build_ui(self):
+                if getattr(self, "bumped", False):
+                    raise ValueError("render broke")
+                self.clear_items()
+                self.add_item(TextDisplay("x"))
+                self.add_item(
+                    ActionRow(
+                        StatefulButton(label="Wait", callback=self.wait),
+                        StatefulButton(label="Bump", callback=self.bump),
+                    )
+                )
+
+            async def on_load(self):
+                if getattr(self, "slow", False):
+                    loading.set()
+                    await gate.wait()
+
+            async def wait(self, interaction):
+                self.slow = True
+                async with self.release_turn():
+                    await self.reload()
+
+            async def bump(self, interaction):
+                self.bumped = True
+                await self.dispatch("HELD_RENDER_BREAKS")
+
+        view = Panel(interaction=stub_interaction())
+        await view.send()
+        waiting = asyncio.create_task(click(view, "Wait"))
+        await asyncio.wait_for(loading.wait(), 5)
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await click(view, "Bump")
+            gate.set()
+
+            await asyncio.wait_for(waiting, 5)
+            await view.state_store._flush_notifications()
+
+        # The held render ran, and its error went to the log, not to the Wait click.
+        assert any("render broke" in r.getMessage() for r in caplog.records)
+
+    async def test_a_render_two_clicks_asked_for_raises_for_both(self):
+        """A notification that folded into a render already running recorded no
+        asking click, so the render's error went to the click whose render it
+        was and the click whose change broke it returned normally."""
+        from cascadeui.testing import click
+
+        started, gate = asyncio.Event(), asyncio.Event()
+
+        async def bump(action, state):
+            app = dict(state.get("application", {}))
+            app["n"] = app.get("n", 0) + 1
+            return {**state, "application": app}
+
+        class Watcher(StatefulLayoutView):
+            subscribed_actions = {"FOLDED_BUMP"}
+
+            async def on_state_changed(self, state):
+                if not started.is_set():
+                    started.set()
+                    await gate.wait()
+                if self.state_store.state["application"]["n"] >= 2:
+                    raise ValueError("render of n=2 broke")
+
+        class Panel(self._Dispatches):
+            action = "FOLDED_BUMP"
+
+        watcher = Watcher(interaction=stub_interaction(user_id=9))
+        watcher.add_item(TextDisplay("w"))
+        watcher.state_store._register_reducer("FOLDED_BUMP", bump)
+        await watcher.send()
+        first, second = (Panel(interaction=stub_interaction(user_id=n)) for n in (1, 2))
+        await first.send()
+        await second.send()
+
+        async def outcome(view):
+            try:
+                await click(view, "Go")
+            except ValueError as error:
+                return str(error)
+            return "returned"
+
+        a = asyncio.create_task(outcome(first))
+        await asyncio.wait_for(started.wait(), 5)
+        b = asyncio.create_task(outcome(second))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        gate.set()
+
+        assert await asyncio.wait_for(b, 5) == "render of n=2 broke"
+        await asyncio.wait_for(a, 5)
+
+    async def test_an_error_on_error_raises_is_raised_after_the_other_views_render(self):
+        """An on_error() that raised escaped click() before the store's
+        notifications to other views ran, and even with raise_errors=False."""
+        from cascadeui.testing import click
+
+        heard = []
+
+        class Other(StatefulLayoutView):
+            subscribed_actions = {"ON_ERROR_BUMP"}
+
+            async def on_state_changed(self, state):
+                # A render that takes some turns of the loop, as one that edits does.
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                heard.append(True)
+
+        class Breaks(self._Dispatches):
+            action = "ON_ERROR_BUMP"
+
+            async def go(self, interaction):
+                await self.dispatch(self.action)
+                raise ValueError("callback broke")
+
+            async def on_error(self, interaction, error, item):
+                raise KeyError("on_error broke")
+
+        other = Other(interaction=stub_interaction(user_id=9))
+        other.add_item(TextDisplay("o"))
+        await other.send()
+        view = Breaks(interaction=stub_interaction())
+        await view.send()
+
+        with pytest.raises(KeyError, match="on_error broke"):
+            await click(view, "Go", raise_errors=False)
+        assert heard == [True]
+
+    async def test_raise_errors_must_be_a_bool(self):
+        from cascadeui.testing import click
+
+        view = self._Raises(interaction=stub_interaction())
+        await view.send()
+
+        with pytest.raises(TypeError, match="raise_errors must be True or False"):
+            await click(view, "Go", raise_errors=1)
+
+
+class TestAPickedChannelResolves:
+    """A ChannelSelect's docstring teaches resolve() or fetch(), then a check
+    on the bot's permissions in the channel. Under pick(), resolve() found
+    nothing and fetch() failed inside discord.py's HTTP client with an
+    AttributeError naming nothing."""
+
+    def _picker(self, seen):
+        from cascadeui import ChannelSelect
+
+        class _Picker(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(TextDisplay("Pick"))
+                self.add_item(ActionRow(ChannelSelect(callback=self.on_pick, custom_id="room")))
+
+            async def on_pick(self, interaction, values):
+                resolved = values[0].resolve()
+                fetched = await values[0].fetch()
+                can_send = resolved.permissions_for(interaction.guild.me).send_messages
+                seen.append((resolved, fetched, can_send))
+
+        return _Picker
+
+    @pytest.mark.parametrize("given", [1234, discord.Object(1234, type=discord.Thread)])
+    async def test_the_recipe_runs_as_written(self, given):
+        from cascadeui.testing import pick
+
+        seen = []
+        view = self._picker(seen)(interaction=stub_interaction(user_id=7))
+        await view.send()
+
+        await pick(view, "room", [given])
+
+        ((resolved, fetched, can_send),) = seen
+        assert resolved is not None and fetched is resolved and resolved.id == 1234
+        assert can_send is True
+
+    async def test_a_bot_that_never_connected_still_resolves_and_fetches(self):
+        """A commands.Bot a test builds for is_owner() never connected, so its
+        own fetch_channel() fails inside discord.py; the pick resolves into a
+        stub kept for it, and the click still carries the test's bot."""
+        from discord.ext import commands
+
+        from cascadeui.testing import pick
+
+        seen = []
+        bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+        view = self._picker(seen)(interaction=stub_interaction(user_id=7))
+        view.bot = bot
+        await view.send()
+
+        interaction = await pick(view, "room", [1234], client=bot)
+
+        ((resolved, fetched, _),) = seen
+        assert fetched is resolved and resolved.id == 1234
+        assert interaction.client is bot
+
+    async def test_app_permissions_set_what_the_bot_holds(self):
+        from cascadeui.testing import pick
+
+        seen = []
+        view = self._picker(seen)(interaction=stub_interaction(user_id=7))
+        await view.send()
+
+        await pick(view, "room", [1234], app_permissions=discord.Permissions.none())
+
+        assert seen[0][2] is False
+
+    async def test_a_stub_client_names_a_request_it_cannot_send(self):
+        from cascadeui.testing import stub_client
+
+        client = stub_client()
+
+        with pytest.raises(RuntimeError, match="A StubClient sends nothing to Discord, so GET"):
+            await client.fetch_user(1)
+        with pytest.raises(discord.NotFound, match="Unknown Channel"):
+            await client.fetch_channel(55)
+
+    async def test_a_write_and_a_cdn_read_are_refused_with_their_own_fix(self):
+        """A write was told to read the object from the cache, which only fits a
+        GET, and a CDN read (Asset.read(), Attachment.read()) failed inside
+        discord.py with an AttributeError naming nothing."""
+        from cascadeui.testing import stub_client
+
+        client = stub_client()
+        route = discord.http.Route("POST", "/channels/{channel_id}/messages", channel_id=1)
+
+        with pytest.raises(RuntimeError, match=r"POST .* Replace this call in the test"):
+            await client.http.request(route)
+        with pytest.raises(RuntimeError, match="reads nothing from Discord's CDN"):
+            await client.http.get_from_cdn("https://cdn.discordapp.com/avatars/1/a.png")
+
+    def test_app_permissions_are_every_permission_unless_given(self):
+        assert stub_interaction().app_permissions == discord.Permissions.all()
+        with pytest.raises(TypeError, match="app_permissions= must be a discord.Permissions"):
+            stub_interaction(app_permissions=8)
+
+
 class TestStubContext:
     """``stub_context()`` stands in for a prefix command's context."""
 
@@ -2952,6 +3351,32 @@ class TestModalSubmit:
             await modal.submit(stub_interaction(), {"Tags": ["a", "b", "c"]})
         with pytest.raises(ValueError, match=r"'Tags' names an option more than once"):
             await modal.submit(stub_interaction(), {"Tags": ["a", "a"]})
+
+    async def test_a_pick_under_min_values_is_refused_and_none_is_sent(self):
+        """Live 12-10: with min_values=2 on an optional checkbox group and an
+        optional string select, Discord sent no picks and two picks, and the
+        client refused one ("Select at least 2")."""
+        opts = [{"label": n, "value": n} for n in "abcd"]
+        size = discord.ui.Select(
+            custom_id="size",
+            options=[discord.SelectOption(label=n, value=n) for n in "sml"],
+            min_values=2,
+            max_values=3,
+            required=False,
+        )
+        modal = Modal(
+            title="T",
+            inputs=[
+                CheckboxGroup("Toppings", opts, required=False, min_values=2, max_values=4),
+                discord.ui.Label(text="Size", component=size),
+            ],
+        )
+        with pytest.raises(ValueError, match=r"'Toppings' takes at least 2 picks .* got 1"):
+            await modal.submit(stub_interaction(), {"Toppings": ["a"]})
+        with pytest.raises(ValueError, match=r"'size' takes at least 2 picks .* got 1"):
+            await modal.submit(stub_interaction(), {"size": ["m"]})
+        assert await modal.submit(stub_interaction(), {"Toppings": [], "size": []}) is True
+        assert await modal.submit(stub_interaction(), {"Toppings": ["b", "d"], "size": ["m", "l"]})
 
     async def test_a_choice_given_a_value_no_option_has_is_refused(self):
         opts = [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]

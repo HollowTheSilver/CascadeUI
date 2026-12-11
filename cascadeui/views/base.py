@@ -35,6 +35,7 @@ from ..utils.coercion import _coerce_user_id, _coerce_user_ids, coerce_snowflake
 from ..utils.deprecation import REMOVED_IN, _in_library, refuse_removed, warn_deprecated
 from ..utils.guards import _called_too_soon
 from ..utils.hooks import await_maybe, call_hook_safe, can_accept_positional, is_async_callable
+from ..utils.identity import _WeakIdentitySet
 from ..utils.overrides import check_private_names
 from ..utils.responses import _refused_by_closed_session, _store_of
 from ..utils.tasks import _destroyed, _reset_var, get_task_manager
@@ -61,6 +62,10 @@ from ._session import _SessionMixin
 from ._tree import _TreeMixin
 
 logger = logging.getLogger(__name__)
+
+# View classes already warned that their state_selector hears no action; weak, and
+# matched by identity, as the click-side warned sets are.
+_HEARS_NOTHING_WARNED = _WeakIdentitySet()
 
 # An id a scoped read takes: an int, a string of digits, or a Member, User, or Guild.
 _ScopeId = Optional[Union[int, str, discord.abc.Snowflake]]
@@ -125,6 +130,7 @@ _RENAMED_METHODS = (
     ("_build_progress_header", "build_progress_header"),
     ("_build_category_card", "build_menu_card"),
     ("_extract_page", "page_kwargs"),
+    ("refresh_content", "redraw"),
 )
 
 # Old names removed after their deprecation, as (old name, public name, the
@@ -514,9 +520,9 @@ class _StatefulMixin(
     # ``None`` uses the client's. Unrelated to allowed_users.
     allowed_mentions: Optional[discord.AllowedMentions] = None
 
-    # Subclass config: the rebuild this view supplies for its own push and pop
-    # edits when the caller passes no rebuild= (a V1 view's embed), wrapped in
-    # staticmethod(). See docs/api/views.md#nav_rebuild.
+    # Subclass config, wrapped in staticmethod(): the content this view supplies
+    # for its own push and pop edits (a V1 view's embed). A caller's rebuild=
+    # dict overrides it for the fields it names. See docs/api/views.md#nav_rebuild.
     nav_rebuild: ClassVar[Optional[Callable]] = None
 
     # Persistent view marker -- overridden to True by PersistentView / PersistentLayoutView
@@ -616,7 +622,7 @@ class _StatefulMixin(
             k.__dict__["allowed_users"] for k in cls.__mro__ if "allowed_users" in k.__dict__
         )
         if not (callable(declared) or isinstance(declared, (property, classmethod, staticmethod))):
-            cls._allowed_users = (
+            cls._cascadeui_allowed_users = (
                 None
                 if declared is None
                 else _coerce_user_ids(declared, f"{cls.__name__}.allowed_users")
@@ -1009,7 +1015,7 @@ class _StatefulMixin(
         # Participants: non-owner users registered in the instance index.
         # Used by multi-user views (games, collaborative tools) so that
         # instance limiting applies to all participants, not just the owner.
-        self._participants: Set[int] = set()
+        self._cascadeui_participants: Set[int] = set()
 
         # Attached children: tracked for automatic cleanup on exit/timeout.
         # Views registered via attach_child() are exited when this view exits.
@@ -1043,6 +1049,12 @@ class _StatefulMixin(
         # on the same view when multiple dispatches converge on one subscriber
         self._update_lock = asyncio.Lock()
         self._update_pending = False
+        # The clicks a testing helper delivers whose notifications folded into
+        # the render running, so its re-run's errors are theirs.
+        self._pending_click_errors: tuple = ()
+        # What a V1 view's send() was given for the message's own fields
+        # ("content", "embeds"), shown again when navigation comes back to it.
+        self._sent_fields: dict = {}
 
         # Two windows, kept apart because only the first is waived for an
         # edit answering a click: the refresh_cooldown_ms pacing, and
@@ -1083,6 +1095,9 @@ class _StatefulMixin(
         self._render_after_turn = False
         # The number of the newest state render deferred to that replay.
         self._deferred_origin = 0
+        # The clicks a testing helper delivers that asked for what the replay
+        # runs, so an error it raises is theirs, not the releasing task's.
+        self._replay_click_errors: tuple = ()
         # Refreshes deferred during a send, while a push or pop from this view
         # is in flight, or by a cooldown or rate-limit window, by the part of
         # the message each keyword sets (a V1 embed), with the number of the
@@ -1326,17 +1341,17 @@ class _StatefulMixin(
         session it was opened with, and a persistent panel restored after a
         restart keeps the owner it was registered with.
         """
-        return self.__dict__.get("_user_id")
+        return self.__dict__.get("_cascadeui_user_id")
 
     @user_id.setter
     def user_id(self, value) -> None:
         value = _coerce_user_id(value, "user_id")
-        participants = self.__dict__.get("_participants")
+        participants = self.__dict__.get("_cascadeui_participants")
         if participants and value in participants:
             # The owner is never a participant, or participant_limit would
             # count them twice. The re-file below drops their participant key.
             participants.discard(value)
-        self.__dict__["_user_id"] = value
+        self.__dict__["_cascadeui_user_id"] = value
         self._rederive_session()
         self._identity_changed("user_id")
 
@@ -1349,11 +1364,11 @@ class _StatefulMixin(
         from then on. On a view not yet sent, participants already registered
         are counted for the new guild.
         """
-        return self.__dict__.get("_guild_id")
+        return self.__dict__.get("_cascadeui_guild_id")
 
     @guild_id.setter
     def guild_id(self, value) -> None:
-        self.__dict__["_guild_id"] = coerce_snowflake_id(value)
+        self.__dict__["_cascadeui_guild_id"] = coerce_snowflake_id(value)
         self._rederive_session()
         self._identity_changed("guild_id")
 
@@ -1617,6 +1632,33 @@ class _StatefulMixin(
         """
         return self.state_store.batch(source_id=self.id)
 
+    def _warn_if_hears_nothing(self) -> None:
+        """Warn once per class when a ``state_selector`` can never be called.
+
+        ``subscribed_actions`` filters before the selector runs, and its empty
+        default hears no action (the view's own dispatches included), so a
+        selector with nothing to hear never runs and the view never redraws
+        on a state change. Checked when the view is first registered (a send,
+        a push or pop to it, a restore) rather than at class definition, since
+        ``set_class_attribute()`` can give one instance its filter. An
+        ``enable_undo`` view still hears the undo of its own history, which
+        the selector may be written for, so it is left alone.
+        """
+        if type(self).state_selector is _StatefulMixin.state_selector:
+            return
+        if self.subscribed_actions is None or self.subscribed_actions or self.enable_undo:
+            return
+        cls = type(self)
+        if cls in _HEARS_NOTHING_WARNED:
+            return
+        _HEARS_NOTHING_WARNED.add(cls)
+        logger.warning(
+            f"{cls.__name__} defines state_selector() but subscribed_actions is empty, so "
+            f"it hears no action, its own dispatches included: the selector is never called "
+            f"and the view does not redraw on a state change. Fix: list the action types it "
+            f'redraws for (subscribed_actions = {{"MY_ACTION"}}), or None to hear every action.'
+        )
+
     def state_selector(self, state):
         """Extract the state slice this view cares about.
 
@@ -1663,10 +1705,14 @@ class _StatefulMixin(
         return None
 
     async def _register_state(self):
-        """Register this view in the state store. Called once on first send."""
+        """Register this view in the state store, once.
+
+        Runs at a send, a push or pop to the view, or a restore.
+        """
         if self._registered:
             return
         self._registered = True
+        self._warn_if_hears_nothing()
 
         if self.session_id:
             # Session data written before the session opened: the new session

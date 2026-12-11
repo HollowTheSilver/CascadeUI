@@ -10,7 +10,8 @@ import discord
 
 from ..components.base import StatefulButton
 from ..state.actions import ActionCreators
-from ..utils.hooks import await_maybe
+from ..utils.errors import _explain
+from ..utils.hooks import _read_signature, await_maybe
 from ..utils.identity import _holds
 from ..utils.responses import (
     DISCORD_CALL_ERRORS,
@@ -61,6 +62,57 @@ def _stack_seqs(stack) -> tuple:
 def _rebuild_with_build_ui(view):
     """A V1 destination's default rebuild: its ``build_ui()``, as the state render calls it."""
     return view.build_ui()
+
+
+# The keywords a navigation passes a destination class beside the caller's own.
+_LIBRARY_KEYWORDS = ("interaction", "state_store", "session_id", "user_id", "guild_id")
+
+
+def _refuse_narrow_init(view_class: type, method: str) -> None:
+    """Refuse a screen class whose ``__init__`` cannot take a navigation's keywords.
+
+    Checked before anything is dispatched. Python's own error names only the
+    first keyword it could not bind, ``interaction``, and neither the
+    navigation nor the fix. An ``__init__`` whose signature cannot be read is
+    left to Python.
+    """
+    try:
+        params = _read_signature(view_class.__init__).parameters.values()
+    except (TypeError, ValueError):
+        return
+    if any(p.kind is p.VAR_KEYWORD for p in params):
+        return
+    named = {p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+    missing = [name for name in _LIBRARY_KEYWORDS if name not in named]
+    if missing:
+        raise TypeError(
+            f"{view_class.__name__}.__init__ cannot take the keywords {method} builds it with: "
+            f"{', '.join(missing)}. A screen reached by push(), pop(), or replace() is built "
+            f"with the library's own keywords beside yours."
+            f"\n  Fix: def __init__(self, ..., **kwargs), and pass them on with "
+            f"super().__init__(**kwargs)."
+        )
+
+
+# Classes already warned, on Python 3.10, that a pop's rebuild of them failed.
+_pop_rebuild_warned: set = set()
+
+
+def _explain_pop_rebuild(view_cls: type, error: Exception) -> None:
+    """Add a note on how ``pop()`` rebuilds to an error raised while it rebuilt ``view_cls``.
+
+    The error is the caller's or the library's, raised before the edit. On
+    Python 3.10 the text is logged once per class.
+    """
+    class_name = view_cls.__name__
+    text = (
+        f"This was raised while pop() rebuilt {class_name}. pop() does not keep the "
+        f"old {class_name}: it constructs a new one with the same keywords, then runs "
+        f"its on_return() and on_load(). If the error reads something the old one "
+        f"gained after construction, build it in on_load(), or save what the user "
+        f"picked with get_nav_state()."
+    )
+    _explain(error, text, warned=_pop_rebuild_warned, key=_class_path(view_cls), log=logger)
 
 
 # // ========================================( Mixin )======================================== // #
@@ -165,6 +217,12 @@ class _NavigationMixin:
         else:
             view_class = view_or_class
             new_view = None  # constructed inside the batch below
+            _refuse_narrow_init(
+                view_class,
+                {"NAVIGATION_PUSH": "push()", "NAVIGATION_POP": "pop()"}.get(
+                    action_type, "replace()"
+                ),
+            )
 
         current_interaction = interaction or self.interaction
 
@@ -317,6 +375,8 @@ class _NavigationMixin:
                         # names none), so the reconstruction renders the same.
                         "nav_rebuild": self.__dict__.get("nav_rebuild"),
                         "class_overrides": dict(self._class_overrides),
+                        # What this view's send() was given, which a pop shows again.
+                        "sent_fields": dict(self._sent_fields),
                     }
                     new_view._nav_stack = list(self._nav_stack) + [entry]
                 elif action_type == "NAVIGATION_POP":
@@ -353,9 +413,9 @@ class _NavigationMixin:
                 # pre-constructed instances that already hold participants.
                 carried = None
                 if action_type != "NAVIGATION_REPLACE":
-                    held = set(new_view._participants)
+                    held = set(new_view._cascadeui_participants)
                     self._carry_participants_to(new_view)
-                    carried = new_view._participants - held
+                    carried = new_view._cascadeui_participants - held
                 # What changes on this view from here until the hand-over follows
                 # the destination: the commit for push and pop, the exit below for
                 # replace().
@@ -446,7 +506,7 @@ class _NavigationMixin:
                 ``exit()``, a timeout, or ``stop()``, or is closing in an
                 ``exit()`` still running. Also raised when called
                 from inside a push or pop this view takes part in: from the
-                new view's ``on_load()`` or a rebuild hook, or from inside this
+                new view's ``on_return()``, ``on_load()``, or a rebuild hook, or from inside this
                 view's own ``send()``, which has not finished with its message.
         """
         await self._wait_to_navigate("push()")
@@ -476,7 +536,7 @@ class _NavigationMixin:
             build, interaction, rebuild, prepare=prepare, inherit_handoff=True
         )
 
-    async def pop(self, interaction=None, *, rebuild=None):
+    async def pop(self, interaction=None, *, rebuild=None, result=None):
         """Pop the current view and return to the previous one on the nav stack.
 
         Returns the reconstructed previous view, or None if the stack is empty.
@@ -489,6 +549,9 @@ class _NavigationMixin:
                 ``embed`` / ``content`` dict for the edit. The message
                 is edited with the restored view regardless of whether
                 ``rebuild`` is supplied.
+            result: Handed to the restored view's :meth:`on_return` before
+                its ``on_load()`` runs. Held for this pop only, never saved
+                or kept in the session, so it may be any object.
 
         Raises:
             RuntimeError: This view already navigated away with ``push()``
@@ -497,7 +560,7 @@ class _NavigationMixin:
                 ``exit()``, a timeout, or ``stop()``, or is closing in an
                 ``exit()`` still running. Also raised when called
                 from inside a push or pop this view takes part in: from the
-                new view's ``on_load()`` or a rebuild hook, or from inside this
+                new view's ``on_return()``, ``on_load()``, or a rebuild hook, or from inside this
                 view's own ``send()``, which has not finished with its message.
         """
         await self._wait_to_navigate("pop()")
@@ -506,9 +569,9 @@ class _NavigationMixin:
         if not self._nav_stack:
             return None
 
-        return await self._pop_to(len(self._nav_stack) - 1, interaction, rebuild)
+        return await self._pop_to(len(self._nav_stack) - 1, interaction, rebuild, result)
 
-    async def _pop_to(self, depth: int, interaction, rebuild):
+    async def _pop_to(self, depth: int, interaction, rebuild, result=None):
         """Return to the navigation entry at ``depth``, dropping every entry above it.
 
         ``pop()`` is ``depth = len(self._nav_stack) - 1``. The caller has
@@ -523,6 +586,8 @@ class _NavigationMixin:
             logger.warning(f"Cannot pop: view class '{class_name}' not in registry")
             return None
 
+        # Before the navigation begins, so the refusal carries no rebuild note.
+        _refuse_narrow_init(view_cls, "pop()")
         pop_payload = ActionCreators.navigation_pop(self.session_id)
         saved_kwargs = entry.get("kwargs") or {}
 
@@ -544,6 +609,7 @@ class _NavigationMixin:
             # What the parent selected since it was constructed. Before the
             # edit, so on_load and a rebuild hook read the restored value.
             new_view._apply_nav_state(entry.get("view_state") or {})
+            new_view._sent_fields = dict(entry.get("sent_fields") or {})
             # Reconstruction resets the resolution and a pop never inherits, so
             # without this a derived engagement would be lost to the token cliff.
             new_view._refresh_handoff_resolved = entry.get("refresh_handoff_resolved")
@@ -551,12 +617,22 @@ class _NavigationMixin:
                 new_view.nav_rebuild = entry["nav_rebuild"]
             # A return to a view that is itself pushed keeps its way back.
             new_view._add_auto_back_button()
+            # Read once by _edit_to_destination, which runs on_return() under
+            # the destination's reload turn, just before its on_load().
+            new_view._returned_with = (result,)
 
         return await self._navigate_in_place(
-            build, interaction, rebuild, prepare=prepare, inherit_handoff=False
+            build,
+            interaction,
+            rebuild,
+            prepare=prepare,
+            inherit_handoff=False,
+            explain=lambda error: _explain_pop_rebuild(view_cls, error),
         )
 
-    async def _navigate_in_place(self, build, interaction, rebuild, *, prepare, inherit_handoff):
+    async def _navigate_in_place(
+        self, build, interaction, rebuild, *, prepare, inherit_handoff, explain=None
+    ):
         """Run a push or pop: move this view's message to a new view, or keep it.
 
         A transaction on the message. While it runs this view is away: live,
@@ -577,6 +653,9 @@ class _NavigationMixin:
         ``build`` constructs and registers the new view; ``prepare`` runs on it
         before the edit. ``inherit_handoff`` lets a push destination adopt this
         view's refresh-handoff policy; a pop hands the restored view its own.
+        ``explain`` is called with an error raised before any request left
+        (the build, ``on_load()``, a rebuild hook, the draw, the pre-flight
+        checks), to say how the new view was built.
 
         An edit Discord refused for its body (code 50035) is raised once the
         rollback has settled, as ``refresh()`` raises it: every route carries
@@ -594,9 +673,11 @@ class _NavigationMixin:
             outcome = await self._apply_navigation_edit(new_view, interaction, rebuild)
         except GeneratorExit:
             raise
-        except BaseException:
+        except BaseException as error:
             if self._nav_edit_started:
                 outcome = _NAV_UNKNOWN
+            elif explain is not None and isinstance(error, Exception):
+                explain(error)
             raise
         finally:
             if _destroyed():
@@ -629,8 +710,33 @@ class _NavigationMixin:
         async with new_view._reload_turn(_NAVIGATION_TURN):
             return await self._edit_to_destination(new_view, interaction, rebuild)
 
+    @staticmethod
+    async def _adopt_clicked_message(new_view, interaction, response_message) -> None:
+        """Give a destination with no message the clicked one its edit landed on, and record it.
+
+        Only a source that was never sent carries no message onto the
+        destination, so the edit goes to the message the click is on. A
+        public message is kept as the click delivered it, which edits through
+        the channel with no expiry; an ephemeral one is reached only through
+        a token, so the edit's own response is kept, and each later click on
+        it renews the token.
+        """
+        if new_view._message is not None:
+            return
+        clicked = getattr(interaction, "message", None)
+        public = getattr(getattr(clicked, "flags", None), "ephemeral", None) is False
+        message = clicked if public else response_message
+        if message is None:
+            return
+        new_view._message = message
+        await new_view._update_message_state(message)
+
     async def _edit_to_destination(self, new_view, interaction, rebuild) -> str:
-        """Run the optional rebuild hook, then edit the message to the new view.
+        """Run the destination's content hooks, then edit the message to the new view.
+
+        A caller's ``rebuild`` runs before the destination's own content
+        (``nav_rebuild``, else a V1 view's ``build_ui()`` dict), which can read
+        what the hook set up; what the hook's dict names replaces the view's own.
 
         Called by ``_apply_navigation_edit``. Returns ``_NAV_LANDED`` when the
         destination reached the message, ``_NAV_FAILED`` when no endpoint took
@@ -680,34 +786,54 @@ class _NavigationMixin:
 
         The destination's ``on_load()`` runs first, on every push and pop, so
         a view re-reads its data source whenever it is navigated to and needs
-        no ``rebuild`` hook for loading. A ``rebuild`` hook runs after it, for
-        setup other than data loading.
+        no ``rebuild`` hook for loading; on a pop, ``on_return()`` runs just
+        before it. A ``rebuild`` hook runs after it, for setup other than
+        data loading, and then the view's own content (``nav_rebuild``, else
+        a V1 view's ``build_ui()``), so that content reads what the hook set up;
+        the hook's dict wins for what it names.
         """
         current_interaction = interaction or self.interaction
 
+        returned = new_view.__dict__.pop("_returned_with", None)
+        if returned is not None:
+            from ..theming.context import theme_context
+
+            with theme_context(new_view._render_theme(), view=new_view):
+                await await_maybe(new_view.on_return(returned[0]))
         await new_view._run_on_load()
 
-        # Fall back to the destination's own default rebuild. pop() passes no
-        # rebuild (the back button is library code with nothing to hand it), so
-        # a V1 destination names its own edit through nav_rebuild, else ships
-        # the dict build_ui() returns, as its state renders and its first send
-        # do: an edit keeps the embed it does not name, so without either the
-        # message keeps the previous screen's. A V2 destination ships its
-        # components alone.
-        if rebuild is None:
-            rebuild = getattr(new_view, "nav_rebuild", None)
-        if rebuild is None and not new_view._is_layout() and getattr(new_view, "build_ui", None):
-            rebuild = _rebuild_with_build_ui
+        # An edit keeps the embed it does not name, so a V1 destination always
+        # names its own, or the message keeps the previous screen's.
+        own = getattr(new_view, "nav_rebuild", None)
+        if own is None and not new_view._is_layout() and getattr(new_view, "build_ui", None):
+            own = _rebuild_with_build_ui
 
+        # The caller's hook runs first, since it may set up what the view's own
+        # content reads; its dict then wins over the view's for what it names.
+        hooked = await await_maybe(rebuild(new_view)) if rebuild is not None else None
+        owned = await await_maybe(own(new_view)) if own is not None else None
         edit_kwargs: dict = {}
-        if rebuild is not None:
-            result = await await_maybe(rebuild(new_view))
+        for result in (owned, hooked):
             if isinstance(result, dict):
-                edit_kwargs = result
                 # This dict reaches whichever of the three edit endpoints
                 # the runtime picks, so it is held to the same portable set
                 # refresh() enforces.
-                new_view._reject_non_portable_edit_kwargs(edit_kwargs)
+                new_view._reject_non_portable_edit_kwargs(result)
+                # embed and embeds set one field: Discord refuses both in one edit.
+                if "embed" in result or "embeds" in result:
+                    edit_kwargs.pop("embed", None)
+                    edit_kwargs.pop("embeds", None)
+                edit_kwargs.update(result)
+        # A V1 field neither names shows what the view's send() was given, as a
+        # paginator's page turn does, and is cleared otherwise: an edit keeps what
+        # it does not name, so the screen left would show through. A view that
+        # names no content and was sent with none leaves the message as it is.
+        sent = new_view._sent_fields
+        if not new_view._is_layout() and (edit_kwargs or sent):
+            if "content" not in edit_kwargs:
+                edit_kwargs["content"] = sent.get("content")
+            if not {"embed", "embeds"} & edit_kwargs.keys():
+                edit_kwargs["embeds"] = sent.get("embeds", [])
         # A V2 destination whose __init__ and on_load() left it empty, popped
         # back from its constructor keywords or pushed by class, is drawn as
         # its first send would draw it.
@@ -753,8 +879,6 @@ class _NavigationMixin:
             # message match before its own fast path.
             if current_interaction is not None:
                 await self._defer_for_library(current_interaction)
-            if new_view._message is None:
-                new_view._message = target_message
             try:
                 result = await new_view.refresh(**edit_kwargs)
             except discord.HTTPException as e:
@@ -792,15 +916,24 @@ class _NavigationMixin:
         # slash-command interaction.
         fast_eligible = current_interaction.type in _ACTING_INTERACTION_TYPES
         if fast_eligible and not current_interaction.response.is_done():
+            responded = {}
+
+            async def edit_response(**kw):
+                responded["response"] = await current_interaction.response.edit_message(
+                    view=new_view, **kw
+                )
+
             try:
                 new_view._last_tree_digest = await self._ack_bounded(
-                    new_view._edit_and_digest(
-                        lambda **kw: current_interaction.response.edit_message(view=new_view, **kw),
-                        dict(direct_kwargs),
-                        target_id,
-                    )
+                    new_view._edit_and_digest(edit_response, dict(direct_kwargs), target_id)
                 )
                 new_view._has_rendered = True
+                resource = getattr(responded.get("response"), "resource", None)
+                await self._adopt_clicked_message(
+                    new_view,
+                    current_interaction,
+                    resource if isinstance(resource, discord.InteractionMessage) else None,
+                )
                 new_view._redrive_dynamic_items()
                 return _NAV_LANDED
             except asyncio.TimeoutError:
@@ -851,12 +984,13 @@ class _NavigationMixin:
                     new_view._edit_and_digest(edit_original, dict(direct_kwargs), target_id)
                 )
                 new_view._has_rendered = True
-                # Preserve the parent's plain Message ref. The edit response
-                # is an InteractionMessage / WebhookMessage bound to the
-                # 15-minute interaction token; subsequent edits need the
-                # channel endpoint, which the plain ref provides.
-                if new_view._message is None:
-                    new_view._message = sent["message"]
+                # A carried message is the parent's plain Message, which edits
+                # through the channel with no expiry; the edit's response is
+                # bound to the interaction token, so it is kept only for an
+                # ephemeral message the source never had.
+                await self._adopt_clicked_message(
+                    new_view, current_interaction, sent.get("message")
+                )
                 new_view._redrive_dynamic_items()
                 return _NAV_LANDED
             except DISCORD_CALL_ERRORS as e:
@@ -1059,7 +1193,8 @@ class _NavigationMixin:
         role = "from it" if source is self else "bringing it in"
         raise RuntimeError(
             f"{method} on {type(self).__name__} was called inside the push() or pop() "
-            f"{role}, by the new view's on_load() or a rebuild= or nav_rebuild hook. "
+            f"{role}, by the new view's on_return(), on_load(), or a rebuild= or "
+            f"nav_rebuild hook. "
             f"That navigation has not yet decided which view owns the message. Fix: "
             f"decide before calling push() or pop(), or act on the view it returns "
             f"once it has returned."
@@ -1107,7 +1242,7 @@ class _NavigationMixin:
             f"{method} on {type(self).__name__} has waited "
             f"{_NAVIGATION_WAIT_WARN_SECONDS:g}s for a push() or pop() it takes part in "
             f"to finish. If that navigation is waiting on this call (the new view's "
-            f"on_load or a rebuild hook awaits a task that exits, navigates, or "
+            f"on_return, on_load, or a rebuild hook awaits a task that exits, navigates, or "
             f"clicks this view), the wait never ends."
         )
 
@@ -1844,6 +1979,31 @@ class _NavigationMixin:
 
         Args:
             state: The mapping captured at push time.
+        """
+        return
+
+    async def on_return(self, result) -> None:
+        """Called on the view :meth:`pop` rebuilt, with the value the screen above passed back.
+
+        Runs on every return to this view: a ``pop()`` from code, the Back
+        button, and a pushed screen's timeout returning to its panel.
+        ``result`` is the ``result=`` given to ``pop()``, or ``None`` when
+        none was (the Back button passes none). It runs after
+        :meth:`restore_nav_state` and before :meth:`on_load`, so the load
+        reads what it set::
+
+            async def on_return(self, result):
+                if result is not None:
+                    self.tier = result["tier"]
+
+        Sync or async. It runs inside the navigation, so ``push()``,
+        ``pop()``, ``reload()``, and ``exit()`` from it raise ``RuntimeError``.
+        An exception it raises rolls the ``pop()`` back, as one from
+        ``on_load()`` does, and reaches the caller (``on_error()`` for a
+        click). ``push()`` never calls it. Default does nothing.
+
+        Args:
+            result: The value passed to ``pop(result=...)``, or ``None``.
         """
         return
 

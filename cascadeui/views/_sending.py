@@ -118,6 +118,18 @@ async def _hold_cancel(awaitable: Any, cut: _HeldCancel) -> Any:
         return None
 
 
+def _given_fields(send_kwargs: dict) -> dict:
+    """What a V1 send was given for the message's own fields, ``embed`` read as ``embeds``."""
+    given = {}
+    if send_kwargs.get("content") is not None:
+        given["content"] = send_kwargs["content"]
+    if send_kwargs.get("embed") is not None:
+        given["embeds"] = [send_kwargs["embed"]]
+    elif send_kwargs.get("embeds") is not None:
+        given["embeds"] = list(send_kwargs["embeds"])
+    return given
+
+
 def _fill_send_fields(send_kwargs: dict, body: dict) -> dict:
     """Add the fields of a V1 view's own ``body`` that the send leaves out; return those added.
 
@@ -170,7 +182,7 @@ class _SendingMixin:
 
     # Attributes a send resets before its post that describe the message the
     # view is on; a failed re-send of a live view puts them back.
-    _send_records: tuple = ()
+    _send_records: tuple = ("_sent_fields",)
 
     # // ==================( Send Pipeline )================== // #
 
@@ -508,6 +520,9 @@ class _SendingMixin:
                 await turn.enter_async_context(self._reload_turn("send()"))
                 if await self._draw_if_empty():
                     self._restamp_held_rules()
+                if not self._is_layout():
+                    # Before the view's own content fills the fields it leaves out.
+                    self._sent_fields = _given_fields(send_kwargs)
                 await self._preload_send_content(send_kwargs)
                 # Again on the tree the send posts: seed_initial_state() or the
                 # first draw may have built it after the check above.
@@ -537,6 +552,8 @@ class _SendingMixin:
                     # was, a public panel keeps None, and a view with the
                     # Continue handoff would end while its button still shows.
                     if not delivered or self._refresh_handoff or not posted:
+                        # Only the value discord.py wrote: a timeout other
+                        # code set meanwhile stays.
                         if self.timeout == 15 * 60.0:
                             self.timeout = None
                     elif self.timeout is None:

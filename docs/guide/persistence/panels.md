@@ -67,10 +67,16 @@ The panel shows what its message showed before the restart until something redra
 Its buttons work without one: `on_restore` changes what the message shows, and no override is needed to draw the
 panel.
 
-The default does nothing, and the leaderboard and roles panels redraw. An `on_restore` that raises is logged at ERROR
+The default `on_restore` does nothing, and the leaderboard and roles panels redraw. An `on_restore` that raises is logged at ERROR
 and the panel stays up and clickable. To take a panel down there, call [`exit()`](../../api/views.md#exit). The same restore runs after a
 [`reattach()`](../../api/persistence.md#reattach) and when the [unreachable sweep](maintenance.md#rows-that-stay-unreachable) finds a panel's message
 again, so `on_restore` can run while the bot is up.
+
+A restore runs no [`on_load()`](../../api/views.md#on_load): it draws the panel from `__init__`, or from
+`build_ui()` when `__init__` drew nothing. So draw the controls from what `__init__` sets. A `build_ui()` that
+reads data only `on_load()` fetches raises at the restore, and controls added only in `on_load()` are missing,
+so the message's clicks reach nothing (the log says which panel). Load that data in `on_restore`, for example with `await self.load()`,
+which runs `on_load()` without editing the message.
 
 ## What the Restore Reports { #what-the-restore-reports }
 

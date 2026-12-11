@@ -39,7 +39,7 @@ class SignupWizard(WizardLayoutView):
 
     async def pick_role(self, interaction, value):
         self.answers["role"] = value  # (3)!
-        await self.refresh_content()
+        await self.redraw()
 
     def check_role(self):  # (4)!
         if "role" not in self.answers:
@@ -157,7 +157,7 @@ steps = [
 
 Conditions are read each time a step is drawn and on every Back and Next. The counter and the progress bar count
 only the steps that will show, and Next becomes Finish when none is left after the current one. A control that
-changes what a condition reads should redraw the step with [`refresh_content()`](../../api/patterns.md#step-refresh_content), so the new count shows at once.
+changes what a condition reads should redraw the step with [`redraw()`](../../api/views.md#redraw), so the new count shows at once.
 
 The wizard opens on the first step whose condition passes. A condition must answer at once, so an `async` one is
 refused when the step is declared, and one that raises is logged and its step shown.
@@ -175,8 +175,8 @@ there everything stays.
 
 ## Redrawing a Step { #properties }
 
-Call `refresh_content()` after a callback changes what the current step's builder reads, as `pick_role()` does
-above. It draws the step again in place.
+Call `redraw()` after a callback changes what the current step's builder reads, as `pick_role()` does
+above. It draws the step again in place. Its old name, `refresh_content()`, is deprecated.
 
 [`reload()`](../../api/views.md#reload) runs [`on_load()`](../../api/views.md#on_load) first, for data loaded there. A redraw made while a `reload()` runs waits for it and
 draws from the reloaded data. A state change the view receives (see [Redrawing When State
@@ -186,7 +186,7 @@ Changes](../views/building.md#redrawing-when-state-changes)) draws the step agai
 |---|---|
 | [`current_step`](../../api/patterns.md#wizardlayoutview) | The index of the step on screen, counting steps a condition hides. Read-only. |
 | [`step_count`](../../api/patterns.md#wizardlayoutview) | How many steps the wizard has, hidden ones included. |
-| `refresh_content()` | Draws the current step again in place. |
+| `redraw()` | Draws the current step again in place. Its old name, `refresh_content()`, is deprecated. |
 
 ## When Finish Is Clicked { #on_finishinteraction }
 

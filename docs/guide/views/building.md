@@ -1,7 +1,7 @@
 # Building and Sending
 
 A view draws its panel in [`build_ui()`](../../api/views.md#build_ui), loads anything it has to wait for in [`on_load()`](../../api/views.md#on_load), and goes to
-Discord with [`send()`](../../api/views.md#send). This page covers those three steps, redrawing with [`refresh()`](../../api/views.md#refresh), and the settings that
+Discord with [`send()`](../../api/views.md#send). This page covers those three steps, redrawing with [`redraw()`](../../api/views.md#redraw), and the settings that
 apply to every message a view sends.
 
 ## Two Kinds of View { #two-kinds-of-view }
@@ -19,7 +19,7 @@ message is made:
 
 | | `StatefulLayoutView` | `StatefulView` |
 |---|---|---|
-| The message's content | The view's components | Embeds and text, passed to `send()` and `refresh()` |
+| The message's content | The view's components | Embeds and text, returned by `build_ui()` or passed to `send()` |
 | Buttons and selects | Inside an `ActionRow`, anywhere in the layout | Up to 5 rows under the content |
 | Components per message | 40, counting every nested one | 25 (5 rows of 5) |
 | Accent color | One per card | One per embed |
@@ -31,10 +31,14 @@ Prebuilt views for menus, forms, wizards, tabs, pages, and leaderboards are on t
 
 ## Drawing the Panel { #drawing-the-panel }
 
-`build_ui()` draws the panel from the view's data. Call it again whenever the data changes. A
-`StatefulLayoutView` that nothing has drawn yet is drawn from its `build_ui()` when it is sent, so the call in
-`__init__` below is optional: it draws the view sooner, which a test may want. A `StatefulView`'s `build_ui()`
-returns the message's content instead, and the send reads it:
+`build_ui()` draws the panel from the view's data. After the data changes,
+[`await self.redraw()`](../../api/views.md#redraw) runs `build_ui()` again and shows the result. A
+`StatefulView`'s `build_ui()` returns the message's content, and the send reads it.
+
+A `StatefulLayoutView` that nothing has drawn yet is drawn from its `build_ui()` when it is sent, so the call in
+`__init__` below is optional: it draws the view sooner, which a test may want. A view that loads its data in
+`on_load()` calls `build_ui()` at the end of it: the send draws only a view that is still empty, so a panel
+`__init__` drew goes out as `__init__` left it.
 
 === "StatefulLayoutView"
 
@@ -59,8 +63,7 @@ returns the message's content instead, and the send reads it:
 
         async def increment(self, interaction: discord.Interaction):
             self.count += 1
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
     ```
 
 === "StatefulView"
@@ -82,11 +85,11 @@ returns the message's content instead, and the send reads it:
 
         async def increment(self, interaction: discord.Interaction):
             self.count += 1
-            await self.refresh(**self.build_ui())
+            await self.redraw()
     ```
 
     1. The controls are added once and stay. Only the embed changes.
-    2. The message's content: `send()` posts it, and a redraw passes it to `refresh()`.
+    2. The message's content: `send()` posts it, and `redraw()` sends it with the edit.
 
 What `build_ui()` does depends on the class:
 
@@ -96,8 +99,8 @@ What `build_ui()` does depends on the class:
   and [`action_section()`](../components/layout-builders.md#a-button) place buttons
   for you. [Layout Rules and Limits](../components/layout-rules.md) lists what goes where.
 - **`StatefulView`**: it returns a dict of `embed=`, `embeds=`, or `content=`. `send()` posts it, and
-  what you pass to `send()` takes the place of the field it names. A state redraw passes it to `refresh()`,
-  and a [`push()`](../../api/views.md#push) or [`pop()`](../../api/views.md#pop) onto the view edits with it unless the view names a
+  what you pass to `send()` takes the place of the field it names. `redraw()` and a state change send it with
+  the edit, and a [`push()`](../../api/views.md#push) or [`pop()`](../../api/views.md#pop) onto the view edits with it unless the view names a
   [`nav_rebuild`](navigation.md#the-rebuild-callback).
 
 `build_ui()` is a plain method, so `__init__` can call it. Data you have to await is loaded in `on_load()`.
@@ -131,7 +134,7 @@ class ProfileView(StatefulLayoutView):
 ```
 
 1. A keyword of your own. See the warning below for the names the library reserves.
-2. [`reload()`](../../api/views.md#reload) comes with every view: it runs `on_load()` again and redraws the panel with what it loaded.
+2. [`reload()`](../../api/views.md#reload) comes with every view: it runs `on_load()` again and sends the panel as `on_load()` left it. That is why this `on_load()` ends with `self.build_ui()`: without it, `reload()` loads the new data and shows the old panel.
 
 `on_load()` runs at these points:
 
@@ -139,7 +142,8 @@ class ProfileView(StatefulLayoutView):
 - **On a view pushed or popped to.** The screen loads before the message changes to show it, so a Back button
   shows fresh data. See [Navigation](navigation.md).
 - **[`reload()`](../../api/views.md#reload)** runs `on_load()` and then `refresh()`. Use it for a Refresh
-  button, or after a click changed the data the view shows. The library calls it too, with no arguments (a
+  button, or after a click changed data `on_load()` fetches. A change to the view's own attributes needs only
+  `redraw()`. The library calls it too, with no arguments (a
   persistent leaderboard's restore does), so give a Refresh button's callback another name: a `reload` that
   takes the click raises `TypeError` there.
 - **[`load()`](../../api/views.md#await-load)** runs `on_load()` without redrawing, for a view whose data
@@ -276,19 +280,18 @@ async def send(self, **kwargs):
 
 ## Redrawing { #redrawing }
 
-After the view changes, call `build_ui()` and then [`refresh()`](../../api/views.md#refresh), which edits the
+After the view changes, call [`redraw()`](../../api/views.md#redraw), which runs `build_ui()` again and edits the
 message to match. It works at any time, from a click's callback or from code of your own, such as a timer.
 
 Start a timer in `on_load()` with [`create_task()`](../../api/views.md#create_task), which ties the task to the
 view: `exit()`, a timeout, and a push or pop away cancel it. `on_load()` runs again on `reload()` and an ephemeral
 Continue, so keep the task it returns and start another only when that one is done, or pass `key=`, and each
 call replaces the task started before under that key.
-[v2_player.py](../../examples.md#v2_playerpy) moves a progress bar this way, and since `refresh()` sends nothing
-when nothing changed, its timer costs no requests while the player is paused.
+[v2_player.py](../../examples.md#v2_playerpy) moves a progress bar this way with `redraw()`, and since an edit
+that changes nothing is not sent, its timer costs no requests while the player is paused.
 
-`refresh()` sends the components as they are. It does not rebuild them, so call `build_ui()` first. A
-`StatefulLayoutView` passes no arguments. A `StatefulView` passes its content again:
-`await self.refresh(**self.build_ui())`.
+`refresh()` sends the components as they are. It does not rebuild them: `redraw()` runs `build_ui()` first, and
+a `StatefulView`'s `build_ui()` dict goes with its edit.
 
 It accepts `content=`, `embed=`, `embeds=`, `attachments=`, and `allowed_mentions=`. `refresh()` chooses
 between three ways to edit a message at run time, and other keywords, such as `suppress=` or
@@ -308,8 +311,8 @@ set, and the next change sends the panel again. See
 
 When a view shows data from the [state store](../state/index.md), the library redraws it for you. List the
 actions the view reacts to in [`subscribed_actions`](../../api/views.md#shared-class-attributes). On each one, the default
-[`on_state_changed()`](../../api/views.md#on_state_changedstate-override) calls `build_ui()` and then
-`refresh()`, passing on the dict a `StatefulView`'s `build_ui()` returns:
+[`on_state_changed()`](../../api/views.md#on_state_changedstate-override) calls `redraw()`, which runs
+`build_ui()` and `refresh()`, passing on the dict a `StatefulView`'s `build_ui()` returns:
 
 ```python
 class ScoreView(StatefulLayoutView):

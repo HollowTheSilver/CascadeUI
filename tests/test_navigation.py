@@ -414,8 +414,8 @@ class TestParticipantPropagation:
         await root.register_participant(3)
 
         child = await root.push(_Sub)
-        assert 2 in child._participants
-        assert 3 in child._participants
+        assert 2 in child._cascadeui_participants
+        assert 3 in child._cascadeui_participants
 
     async def test_pop_propagates_participants(self):
 
@@ -431,10 +431,10 @@ class TestParticipantPropagation:
         await root.register_participant(2)
 
         child = await root.push(_Child)
-        assert 2 in child._participants
+        assert 2 in child._cascadeui_participants
 
         restored = await child.pop()
-        assert 2 in restored._participants
+        assert 2 in restored._cascadeui_participants
 
     async def test_replace_drops_participants(self):
 
@@ -450,7 +450,7 @@ class TestParticipantPropagation:
         await old.register_participant(2)
 
         new = await old.replace(_New)
-        assert 2 not in new._participants
+        assert 2 not in new._cascadeui_participants
 
 
 class TestNavigationAttachmentTransfer:
@@ -1824,6 +1824,47 @@ class TestNavigationMessageState:
         assert restored_state["message_id"] == original_msg_id
         assert restored_state["channel_id"] is not None
 
+    @pytest.mark.parametrize("acked", [False, True], ids=["one_request", "deferred"])
+    @pytest.mark.parametrize("ephemeral", [False, True], ids=["public", "ephemeral"])
+    async def test_a_push_from_a_view_never_sent_keeps_the_clicked_message(self, ephemeral, acked):
+        """A source with no message has its destination edited onto the clicked message. The
+        destination keeps that message (the plain one when public, the token-bound response when
+        ephemeral) and its state row names it. It kept nothing on the one-request edit, and an
+        unrecorded message on the deferred one."""
+
+        class _Source(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(discord.ui.TextDisplay("Source"))
+
+        class _Dest(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(discord.ui.TextDisplay("Dest"))
+
+        clicked = MagicMock(
+            id=7001, channel=MagicMock(id=555), flags=discord.MessageFlags(ephemeral=ephemeral)
+        )
+        clicked.edit = AsyncMock(return_value=clicked)
+        token = MagicMock(spec=discord.InteractionMessage, id=7001, channel=MagicMock(id=555))
+        click = _make_interaction(user_id=1, guild_id=100, message=clicked, is_done=acked)
+        click.edit_original_response = AsyncMock(return_value=token)
+        answered = click.response.edit_message.side_effect
+
+        async def edit_message(*args, **kwargs):
+            answered(*args, **kwargs)
+            return MagicMock(resource=token)
+
+        click.response.edit_message = AsyncMock(side_effect=edit_message)
+
+        source = _Source(interaction=_make_interaction(user_id=1, guild_id=100))
+        dest = await source.push(_Dest, click)
+
+        assert isinstance(dest, _Dest)
+        assert dest._message is (token if ephemeral else clicked)
+        row = get_store().state["views"][dest.id]
+        assert (row["message_id"], row["channel_id"]) == ("7001", "555")
+
 
 class TestNavigationState:
     """get_nav_state / restore_nav_state carry a view's selection across pop.
@@ -2088,6 +2129,437 @@ class TestNavigationOnLoad:
         await root.push(_Sub, rebuild=_rebuild)
 
         assert order == ["on_load", "rebuild"]
+
+
+class TestAFailedPopSaysHowItRebuilds:
+    """pop() constructs a new parent from its keywords and runs its on_load(),
+    so a card built after construction is gone. The error said nothing of the
+    rebuild: an empty parent was told to fix a build_ui() it never wrote, and
+    a build_ui() reading data set after construction raised a bare TypeError."""
+
+    @staticmethod
+    def _note(error, caplog):
+        """The rebuild note: on the error from Python 3.11, in the log on 3.10."""
+        if hasattr(error, "add_note"):
+            return "\n".join(getattr(error, "__notes__", []))
+        return caplog.text
+
+    @staticmethod
+    async def _pushed_from(hub_cls, prepare=None):
+        from cascadeui import card
+
+        class _Page(StatefulLayoutView):
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(card("page"))
+
+        hub = hub_cls(interaction=_make_interaction())
+        if prepare is not None:
+            await prepare(hub)
+        await hub.send()
+        return await hub.push(_Page)
+
+    async def test_a_card_added_after_construction_names_the_rebuild(self, caplog):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            async def load_card(self):
+                self.add_item(card("Wins: 3"))
+
+        page = await self._pushed_from(Hub, prepare=Hub.load_card)
+
+        with pytest.raises(ValueError, match="no top-level components") as held:
+            await page.pop()
+
+        fix = str(held.value).split("Fix: ", 1)[1]
+        assert "on_load()" in fix
+        assert "build_ui() must" not in fix
+        note = self._note(held.value, caplog)
+        assert "pop() rebuilt Hub" in note
+        assert "get_nav_state()" in note
+
+    async def test_build_ui_reading_data_set_after_construction_keeps_its_error(self, caplog):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.stats = None
+
+            async def fetch_stats(self):
+                self.stats = {"wins": 3}
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card(f"Wins: {self.stats['wins']}"))
+
+        page = await self._pushed_from(Hub, prepare=Hub.fetch_stats)
+
+        with pytest.raises(TypeError, match="not subscriptable") as held:
+            await page.pop()
+
+        assert "pop() rebuilt Hub" in self._note(held.value, caplog)
+        # The rollback kept the screen the user was on.
+        assert not page.is_finished()
+
+    async def test_without_notes_the_rebuild_is_logged_once_per_class(self, caplog):
+        """Python 3.10 has no add_note(): the same text goes to the log, once."""
+        from cascadeui import card
+
+        class NoNotes(Exception):
+            def __getattribute__(self, name):
+                if name == "add_note":
+                    raise AttributeError(name)
+                return super().__getattribute__(name)
+
+        class Hub(StatefulLayoutView):
+            def build_ui(self):
+                raise NoNotes("stats not loaded")
+
+        async def drawn(hub):
+            hub.add_item(card("Wins: 3"))
+
+        caplog.set_level(logging.WARNING, logger="cascadeui.views._navigation")
+        for _ in range(2):
+            page = await self._pushed_from(Hub, prepare=drawn)
+            with pytest.raises(NoNotes, match="stats not loaded"):
+                await page.pop()
+
+        logged = [r for r in caplog.records if "pop() rebuilt Hub" in r.getMessage()]
+        assert len(logged) == 1
+        assert "NoNotes: stats not loaded" in logged[0].getMessage()
+
+    async def test_a_card_built_in_on_load_comes_back(self):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(card("Wins: 3"))
+
+        page = await self._pushed_from(Hub)
+
+        back = await page.pop()
+
+        assert "Wins: 3" in _tree_text(back)
+
+    async def test_a_failed_push_carries_no_pop_note(self, caplog):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(card("hub"))
+
+        class Broken(StatefulLayoutView):
+            async def on_load(self):
+                raise KeyError("missing")
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+
+        with pytest.raises(KeyError, match="missing") as held:
+            await hub.push(Broken)
+
+        assert "pop()" not in self._note(held.value, caplog)
+
+
+class TestOnReturnHandsAResultBack:
+    """pop(result=) reaches the rebuilt view's on_return() before its on_load(),
+    once: the next return without a result gets None."""
+
+    @staticmethod
+    def _hub_class(calls):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.tier = "none"
+
+            def restore_nav_state(self, state):
+                calls.append("restore")
+
+            async def on_return(self, result):
+                calls.append(("return", result))
+                if result is not None:
+                    self.tier = result
+
+            async def on_load(self):
+                calls.append("load")
+                self.clear_items()
+                self.add_item(card(f"Tier: {self.tier}"))
+
+            def get_nav_state(self):
+                return {"kept": True}
+
+        return Hub
+
+    async def test_the_result_reaches_on_return_before_on_load(self):
+        calls = []
+        hub = self._hub_class(calls)(interaction=_make_interaction())
+        await hub.send()
+        page = await hub.push(RenderableLayoutView)
+        calls.clear()
+
+        back = await page.pop(result="gold")
+
+        assert calls == ["restore", ("return", "gold"), "load"]
+        assert "Tier: gold" in _tree_text(back)
+
+    async def test_a_return_without_a_result_gets_none_and_a_push_none_at_all(self):
+        calls = []
+        hub = self._hub_class(calls)(interaction=_make_interaction())
+        await hub.send()
+        page = await hub.push(RenderableLayoutView)
+        hub = await page.pop(result="gold")
+        page = await hub.push(RenderableLayoutView)
+
+        back = await page.pop()
+
+        returns = [c for c in calls if isinstance(c, tuple)]
+        assert returns == [("return", "gold"), ("return", None)]
+        assert "Tier: none" in _tree_text(back)
+
+    async def test_a_sync_on_return_runs(self):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            def on_return(self, result):
+                self.add_item(card(f"Got {result}"))
+
+        hub = Hub(interaction=_make_interaction())
+        hub.add_item(card("hub"))
+        await hub.send()
+        page = await hub.push(RenderableLayoutView)
+
+        back = await page.pop(result=3)
+
+        assert "Got 3" in _tree_text(back)
+
+    async def test_a_raising_on_return_rolls_the_pop_back(self):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            async def on_return(self, result):
+                raise LookupError("no such tier")
+
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(card("hub"))
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        page = await hub.push(RenderableLayoutView)
+
+        with pytest.raises(LookupError, match="no such tier"):
+            await page.pop(result="gold")
+
+        assert not page.is_finished()
+
+    @pytest.mark.parametrize("call", ["push", "pop", "reload", "exit"])
+    async def test_navigating_from_on_return_raises(self, call):
+        from cascadeui import card
+
+        class Hub(StatefulLayoutView):
+            async def on_return(self, result):
+                if call == "push":
+                    await self.push(RenderableLayoutView)
+                else:
+                    await getattr(self, call)()
+
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(card("hub"))
+
+        hub = Hub(interaction=_make_interaction())
+        await hub.send()
+        middle = await hub.push(Hub)
+        page = await middle.push(RenderableLayoutView)
+
+        with pytest.raises(RuntimeError, match=rf"{call}\(\) .*Hub.* on_return\(\)"):
+            await page.pop()
+
+        assert not page.is_finished()
+
+
+class TestARebuildHookAddsToTheViewsOwnContent:
+    """A rebuild= hook replaced the destination's own content hook, so one that
+    returned nothing left the previous screen's embed on a V1 message. The
+    hook runs first, then the view's own content, and the hook's dict replaces
+    what it names."""
+
+    class Hub(StatefulView):
+        def build_ui(self):
+            return {"embed": discord.Embed(title="HUB"), "content": "hub"}
+
+    class Child(StatefulView):
+        def build_ui(self):
+            return {"embed": discord.Embed(title="CHILD")}
+
+    async def _pop(self, rebuild):
+        from cascadeui.testing import pushed, stub_interaction
+
+        hub = self.Hub(interaction=stub_interaction())
+        await hub.send()
+        child = await pushed(hub, self.Child)
+        click = stub_interaction(type=discord.InteractionType.component, message=child.message)
+        await child.pop(click, rebuild=rebuild)
+        return (click.edits or child.message.edits)[-1]
+
+    async def test_a_hook_returning_nothing_keeps_the_parents_embed(self):
+        async def side_task(view):
+            view.side = True
+
+        edit = await self._pop(side_task)
+
+        assert edit["embed"].title == "HUB"
+
+    @pytest.mark.parametrize("key", ["embed", "embeds"])
+    async def test_what_the_hook_names_replaces_the_views_own(self, key):
+        given = discord.Embed(title="GIVEN")
+
+        edit = await self._pop(lambda view: {key: given if key == "embed" else [given]})
+
+        assert edit[key] in (given, [given])
+        assert {"embed", "embeds"} & set(edit) == {key}
+        assert edit["content"] == "hub"
+
+    async def test_the_hook_sets_up_what_the_views_own_content_reads(self):
+        """The view's own build_ui() ran before the hook, so a push whose hook
+        set the item build_ui() draws raised AttributeError and rolled back; it
+        pushed on 4.1.0, where the hook replaced the view's content."""
+        from cascadeui.testing import pushed, stub_interaction
+
+        drawn = []
+
+        class Detail(StatefulView):
+            def build_ui(self):
+                drawn.append(self.item)
+                return {"embed": discord.Embed(title=f"item {self.item}")}
+
+        def setup(view):
+            view.item = 7
+
+        hub = self.Hub(interaction=stub_interaction())
+        await hub.send()
+        detail = await pushed(hub, Detail, rebuild=setup)
+
+        assert hub.current_view is detail
+        assert drawn == [7]
+
+
+class TestAV1ScreenShowsOnlyItsOwnContent:
+    """An edit keeps the fields it does not name, so a V1 screen reached by push
+    or pop showed the other screen's text or embed beside its own, and a header
+    passed to send() survived Back only when the child set no text."""
+
+    @staticmethod
+    def _hubs():
+        from cascadeui import FormView, MenuView, PaginatedView, TabView, WizardView
+
+        def embed(title):
+            return lambda: discord.Embed(title=title)
+
+        return [
+            ("tabs", lambda **kw: TabView(tabs={"A": embed("tab A")}, **kw), "tab A"),
+            (
+                "form",
+                lambda **kw: FormView(fields=[{"id": "a", "label": "A", "type": "text"}], **kw),
+                "Form",
+            ),
+            (
+                "wizard",
+                lambda **kw: WizardView(steps=[{"name": "S", "builder": embed("step")}], **kw),
+                "step",
+            ),
+            (
+                "menu",
+                lambda **kw: MenuView(categories=[{"label": "X", "view": PaginatedView}], **kw),
+                "Menu",
+            ),
+        ]
+
+    @pytest.mark.parametrize("name", ["tabs", "form", "wizard", "menu"])
+    async def test_each_screen_shows_its_own_and_back_brings_the_header_back(self, name):
+        from cascadeui import PaginatedView
+        from cascadeui.testing import pushed, stub_interaction
+
+        make, title = next(
+            (make, title) for hub_name, make, title in self._hubs() if hub_name == name
+        )
+        hub = make(interaction=stub_interaction())
+        await hub.send(content="Header")
+        message = hub.message
+
+        child = await pushed(hub, PaginatedView, pages=["page text"])
+        shown_by_child = (message.content, [e.title for e in message.embeds])
+        await child.pop(stub_interaction(type=discord.InteractionType.component, message=message))
+
+        assert shown_by_child == ("page text", [])
+        assert (message.content, [e.title for e in message.embeds]) == ("Header", [title])
+
+
+class TestAScreenMustTakeTheLibrarysKeywords:
+    """push(), pop(), and replace() build a screen with interaction, user_id,
+    guild_id, session_id, and state_store beside the caller's keywords. An
+    __init__ naming only its own raised Python's bare "unexpected keyword
+    argument 'interaction'"."""
+
+    @staticmethod
+    async def _hub():
+        from cascadeui import card
+
+        hub = StatefulLayoutView(interaction=_make_interaction())
+        hub.add_item(card("hub"))
+        await hub.send()
+        return hub
+
+    @pytest.mark.parametrize("call", ["push", "replace"])
+    async def test_a_push_names_the_keywords_and_leaves_the_panel_working(self, call):
+        class Narrow(StatefulLayoutView):
+            def __init__(self, db):
+                super().__init__()
+                self.db = db
+
+        hub = await self._hub()
+
+        with pytest.raises(
+            TypeError, match=rf"Narrow.__init__ cannot take the keywords {call}\(\)"
+        ):
+            await getattr(hub, call)(Narrow, _make_interaction(), db=1)
+
+        assert not hub.is_finished() and not hub._closing and hub.nav_depth == 0
+
+    async def test_a_pop_to_a_root_taking_only_interaction_is_named_without_a_rebuild_note(self):
+        from cascadeui import card
+
+        class Root(StatefulLayoutView):
+            def __init__(self, interaction):
+                super().__init__(interaction=interaction)
+                self.add_item(card("root"))
+
+        root = Root(interaction=_make_interaction())
+        await root.send()
+        page = await root.push(RenderableLayoutView, _make_interaction())
+
+        with pytest.raises(TypeError, match=r"cannot take the keywords pop\(\)") as held:
+            await page.pop(_make_interaction())
+
+        assert "pop() rebuilt" not in "\n".join(getattr(held.value, "__notes__", []))
+        assert not page.is_finished()
+
+    async def test_an_error_its_own_init_raises_passes_through(self):
+        class Broken(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                raise TypeError("its own")
+
+        hub = await self._hub()
+
+        with pytest.raises(TypeError, match="^its own$"):
+            await hub.push(Broken, _make_interaction())
 
 
 class TestNavigationFastPath:
@@ -8854,7 +9326,7 @@ class TestNavigationTransaction:
             await asyncio.sleep(0)
 
         version["n"] = 2
-        await source.refresh_content()
+        await source.redraw()
         assert landed == [], "nothing edits the message while the push is in flight"
         gate.set()
         await push

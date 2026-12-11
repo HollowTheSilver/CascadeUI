@@ -80,7 +80,7 @@ For entries the board reads itself, override `get_entries()`. It returns the sam
 
 ## Rows { #override-hooks_1 }
 
-Each row reads `rank name -- stats`. Four small hooks draw its parts, so an override replaces only the part it
+Each row reads `rank name • stats`. Four small hooks draw its parts, so an override replaces only the part it
 changes:
 
 | Hook | Draws | Default |
@@ -90,7 +90,7 @@ changes:
 | `format_stats(user_id, stats)` | The stats. | `12W / 20G`, from `wins` and `games` (0 when missing). |
 | `format_accessory(user_id, stats)` | A tag after the stats. | Nothing. |
 
-`format_entry(rank, user_id, stats)` joins them, with `entry_separator` (default `" -- "`) between the name and the
+`format_entry(rank, user_id, stats)` joins them, with `entry_separator` (default `" • "`) between the name and the
 stats. Override it for a row of another shape. The four part hooks run inside it, so they are plain `def`s: an
 `async def` one is refused when the class is defined. `format_entry` itself may be `async`.
 

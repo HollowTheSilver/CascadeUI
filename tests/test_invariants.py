@@ -1038,3 +1038,91 @@ class TestEveryRenderSeamNamesItsView:
         )
 
         assert found == [4, 6, 8]
+
+
+# // ========================================( Property backing names )======================================== // #
+
+
+def _stored_names(func) -> set:
+    """The names a function stores on ``self``, as attributes or through ``self.__dict__``."""
+    names = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                if target.value.id == "self":
+                    names.add(target.attr)
+            elif (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Attribute)
+                and target.value.attr == "__dict__"
+                and isinstance(target.slice, ast.Constant)
+            ):
+                names.add(target.slice.value)
+    return names
+
+
+def _plain_backed_properties(source: str) -> list:
+    """``(class, property)`` for each property setter that stores its value as ``_<property>``."""
+    found = []
+    for cls in (n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ClassDef)):
+        for func in cls.body:
+            setter = isinstance(func, ast.FunctionDef) and any(
+                isinstance(d, ast.Attribute) and d.attr == "setter" for d in func.decorator_list
+            )
+            if setter and f"_{func.name}" in _stored_names(func):
+                found.append((cls.name, func.name))
+    return found
+
+
+class TestPropertiesKeepTheirValuesApartFromSubclassData:
+    """A subclass keeps its own data under the names a plain discord.py class leaves free.
+    A property storing its value as ``_<name>`` has it replaced, past the setter's checks,
+    when a subclass writes that name for itself: a subclass's ``self._user_id = "x"`` became
+    the view's owner. The library's backing names carry ``_cascadeui_``. ``message`` stores
+    into ``_message``, itself a property that keeps the deleted-message index, and ``bot``
+    into ``_bot``, which the docs reserve for the bot."""
+
+    _ALLOWED = {
+        ("cascadeui/views/base.py", "_StatefulMixin", "message"),
+        ("cascadeui/views/base.py", "_StatefulMixin", "bot"),
+    }
+
+    def test_no_property_stores_its_value_under_its_plain_private_name(self):
+        offenders = [
+            f"{_rel(path)}: {cls}.{name} stores into _{name}"
+            for path in _python_sources()
+            for cls, name in _plain_backed_properties(path.read_text(encoding="utf-8"))
+            if (_rel(path), cls, name) not in self._ALLOWED
+        ]
+
+        assert not offenders, (
+            "These properties keep their value under the plain private name a subclass would pick "
+            f"for its own data. Store it as _cascadeui_<name>: {offenders}"
+        )
+
+    def test_the_check_reads_attributes_and_the_instance_dict(self):
+        found = _plain_backed_properties(
+            "class View:\n"
+            "    @property\n"
+            "    def owner(self):\n"
+            "        return self._owner\n"
+            "    @owner.setter\n"
+            "    def owner(self, value):\n"
+            "        self._owner = value\n"
+            "    @guild.setter\n"
+            "    def guild(self, value):\n"
+            '        self.__dict__["_guild"] = value\n'
+            "    @team.setter\n"
+            "    def team(self, value):\n"
+            "        self._cascadeui_team = value\n"
+            "    def plain(self, value):\n"
+            "        self._plain = value\n"
+        )
+
+        assert found == [("View", "owner"), ("View", "guild")]

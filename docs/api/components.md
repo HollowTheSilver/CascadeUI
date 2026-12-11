@@ -501,7 +501,8 @@ teaches it.
 Returns `True` when the submission was accepted and the callback ran, `False` when a validator refused it.
 
 Raises `ValueError` for a key naming no input (listing the ones that exist), a choice value no option has, and a
-list that names an option twice, or names more options than the control's `max_values`, as Discord never sends either, and
+list that names an option twice, more options than the control's `max_values`, or some but fewer than its
+`min_values`, as Discord never sends any of these (it does send an optional control left empty), and
 `TypeError` for a choice value that is not text, or not a list of text for a select or a checkbox group. Raises `RuntimeError` when an input has
 no storage behind its value (discord.py moved the attribute), and when the pipeline never ran: an `on_submit()`
 override must `await super().on_submit(interaction)`. It starts at `on_submit`, so an `interaction_check` override
@@ -1189,8 +1190,8 @@ edit does not land, the index goes back to the page on screen.
 Raises `RuntimeError`, moving nothing, before `controls()` gave the region a view: seek with `set_page()` then. The
 render waits for a reload or a state render the view is already running in another task, unless it runs inside
 that one (in the view's `on_load()` or `on_state_changed()`, or a task either started, such as
-`asyncio.gather(region.show_page(n))`). A view with neither `build_ui()` nor tabs renders by running `on_load()`
-again, so inside its own `on_load()` the call raises `RuntimeError` and the page goes back: call `set_page()`
+`asyncio.gather(region.show_page(n))`). A view that overrides [`redraw()`](views.md#redraw) renders through it. A view
+with neither that, `build_ui()`, nor tabs renders by running `on_load()` again, so inside its own `on_load()` the call raises `RuntimeError` and the page goes back: call `set_page()`
 before the tree is built there.
 
 #### `set_page(index)` { #set_page }

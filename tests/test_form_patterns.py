@@ -2563,6 +2563,321 @@ class TestFormErrorSetters:
         assert "boom" not in self._tree_text(view)
 
 
+class TestUpdateField:
+    """update_field() changes one field, checked as the constructor checks it; a
+    form's fields used to be changed by writing into self.fields' dicts, which
+    nothing checked and the caller's own dicts shared."""
+
+    @staticmethod
+    def _fields():
+        return [
+            {"id": "name", "label": "Name", "type": "text", "placeholder": "Your name"},
+            {
+                "id": "plan",
+                "label": "Plan",
+                "type": "select",
+                "options": [{"label": "Free", "value": "free"}, {"label": "Pro", "value": "pro"}],
+            },
+        ]
+
+    @staticmethod
+    def _shown(view):
+        """What the plan control offers: a select's values, or a V2 form's buttons."""
+        for item in view.walk_children():
+            if isinstance(item, discord.ui.Select):
+                return [o.value for o in item.options]
+        return [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)]
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView])
+    async def test_new_options_are_drawn_and_a_pick_they_drop_is_cleared(self, cls):
+        from cascadeui.testing import stub_interaction
+
+        given = self._fields()
+        view = cls(interaction=stub_interaction(), fields=given)
+        await view.send()
+        view.values["plan"] = "pro"
+
+        view.update_field(
+            "plan", options=[{"label": "Free", "value": "free"}, {"label": "Team", "value": "team"}]
+        )
+        await view.redraw()
+
+        shown = self._shown(view)
+        assert ("team" in shown or "Team" in shown) and "pro" not in shown and "Pro" not in shown
+        assert "plan" not in view.values
+        assert given[1]["options"][1]["value"] == "pro"
+
+    async def test_options_given_without_values_keep_the_pick(self):
+        """Options without a value read their label, as every other reader of
+        them does; reading value alone dropped every pick on any change."""
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            fields=[
+                {"id": "plan", "type": "select", "options": [{"label": "Free"}, {"label": "Pro"}]}
+            ],
+        )
+        view.values["plan"] = "Pro"
+
+        view.update_field("plan", label="Tier")
+
+        assert view.values["plan"] == "Pro"
+
+    @pytest.mark.parametrize(
+        "field, held, changes, kept",
+        [
+            (
+                {
+                    "id": "f",
+                    "type": "multi_select",
+                    "options": [{"label": "A", "value": "a"}, {"label": "B", "value": "b"}],
+                },
+                ["a", "b"],
+                {"max_values": 1},
+                ["a"],
+            ),
+            ({"id": "f", "type": "integer"}, 50, {"max_value": 10}, None),
+            ({"id": "f", "type": "integer"}, 5, {"max_value": 10}, 5),
+        ],
+    )
+    async def test_a_held_answer_the_new_settings_refuse_is_dropped(
+        self, field, held, changes, kept
+    ):
+        from cascadeui.testing import stub_interaction
+
+        view = FormLayoutView(interaction=stub_interaction(), fields=[field])
+        await view.send()
+        view.values["f"] = held
+
+        view.update_field("f", **changes)
+
+        assert view.values.get("f") == kept
+        from cascadeui import RenderOutcome
+
+        # Drawn, or skipped when the panel already shows the field so.
+        assert await view.redraw() in (RenderOutcome.RENDERED, RenderOutcome.SKIPPED)
+
+    async def test_a_new_default_fills_an_unanswered_field(self):
+        view = FormLayoutView(
+            interaction=_make_interaction(), fields=[{"id": "age", "type": "integer"}]
+        )
+
+        view.update_field("age", default="7")
+
+        assert view.values["age"] == 7
+
+    async def test_a_refused_change_leaves_the_field_as_it_was(self):
+        view = FormLayoutView(interaction=_make_interaction(), fields=self._fields())
+        before = [dict(f) for f in view.fields]
+
+        with pytest.raises(ValueError, match="placeholder is 101 characters"):
+            view.update_field("name", placeholder="x" * 101)
+
+        assert view.fields == before
+
+    @pytest.mark.parametrize(
+        "field_id, changes, error, match",
+        [
+            ("nope", {"label": "x"}, ValueError, "no field has the id 'nope'"),
+            ("name", {"type": "boolean"}, ValueError, "cannot change type of 'name'"),
+            ("name", {"placeholdr": "x"}, TypeError, r"update_field\('name'\) has the key"),
+        ],
+    )
+    async def test_what_it_refuses(self, field_id, changes, error, match):
+        view = FormLayoutView(interaction=_make_interaction(), fields=self._fields())
+
+        with pytest.raises(error, match=match):
+            view.update_field(field_id, **changes)
+
+    @staticmethod
+    def _cities(*values):
+        return [{"label": value.title(), "value": value} for value in values]
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView])
+    async def test_a_new_default_fills_the_answer_the_change_dropped(self, cls):
+        """The new default was seeded only for a field that had no answer before
+        the call, so the answer the change dropped left the field empty."""
+        field = {"id": "city", "type": "select", "options": self._cities("paris", "lyon")}
+        view = cls(interaction=_make_interaction(), fields=[{**field, "default": "paris"}])
+
+        view.update_field("city", options=self._cities("london", "leeds"), default="london")
+
+        assert view.values["city"] == "london"
+
+    async def test_a_declared_default_the_new_options_refuse_is_dropped(self):
+        """Changing the options alone raised the constructor's error for the old
+        default, whose fix named nothing about the call that made it stale."""
+        field = {"id": "city", "type": "select", "options": self._cities("paris", "lyon")}
+        view = FormLayoutView(
+            interaction=_make_interaction(), fields=[{**field, "default": "paris"}]
+        )
+
+        view.update_field("city", options=self._cities("london", "leeds"))
+
+        assert view.fields[0].get("default") is None
+        assert "city" not in view.values
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView])
+    async def test_an_edit_dialog_opened_before_a_change_is_checked_against_it(self, cls):
+        """The dialog parsed its answers against the fields as they were when it
+        opened, so it stored a number and a pick the form no longer allowed, and
+        Submit passed them."""
+        from cascadeui.testing import stub_interaction
+
+        view = cls(
+            interaction=_make_interaction(),
+            fields=[{"id": "age", "label": "Age", "type": "integer", "max_value": 100}],
+        )
+        modal = _build_form_modal(view, "Edit")
+
+        view.update_field("age", max_value=10)
+        await modal.submit(stub_interaction(), {"Age": "50"})
+
+        assert view.values.get("age") is None
+        assert view._field_errors["age"] == ["Must be at most 10."]
+
+    async def test_a_pick_from_the_panel_as_it_was_keeps_the_answer(self):
+        """A dropdown drawn before the change still offered the old option, and
+        picking it stored an answer the field no longer offers."""
+        from cascadeui.testing import pick
+
+        view = FormView(interaction=_make_interaction(), fields=self._fields())
+        await view.send()
+        view.values["plan"] = "free"
+        drawn = next(i for i in view.children if isinstance(i, discord.ui.Select))
+
+        view.update_field("plan", options=[{"label": "Free", "value": "free"}])
+        await pick(view, drawn, ["pro"])
+
+        assert view.values["plan"] == "free"
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView])
+    async def test_a_pop_back_offers_what_the_form_offered(self, cls):
+        """The rebuilt form had its constructor's options again while the pick
+        of a changed option came back with it, so Submit passed a value the
+        form never showed."""
+        from cascadeui import StatefulLayoutView, StatefulView, card
+        from cascadeui.testing import pushed, stub_interaction, stub_message
+
+        class Help(StatefulLayoutView if cls is FormLayoutView else StatefulView):
+            def build_ui(self):
+                if self._is_layout():
+                    self.clear_items()
+                    self.add_item(card("help"))
+                    return None
+                return {"embed": discord.Embed(title="help")}
+
+        view = cls(user_id=1, fields=self._fields())
+        view.message = stub_message()
+        view.update_field(
+            "plan", options=[{"label": "Free", "value": "free"}, {"label": "Z", "value": "z"}]
+        )
+        view.values["plan"] = "z"
+
+        child = await pushed(view, Help)
+        back = await child.pop(
+            stub_interaction(type=discord.InteractionType.component, message=view.message)
+        )
+
+        assert [o["value"] for o in back.fields[1]["options"]] == ["free", "z"]
+        assert back.values["plan"] == "z"
+
+    async def test_clearing_an_optional_multi_select_is_kept(self):
+        """The check that held a pick to the field read an empty pick as nothing
+        still offered, so deselecting every option left the old answer."""
+        from cascadeui.testing import pick
+
+        view = FormView(
+            interaction=_make_interaction(),
+            fields=[
+                {
+                    "id": "tags",
+                    "label": "Tags",
+                    "type": "multi_select",
+                    "options": [{"label": "A", "value": "a"}, {"label": "B", "value": "b"}],
+                }
+            ],
+        )
+        await view.send()
+        view.values["tags"] = ["a"]
+        select = next(i for i in view.children if isinstance(i, discord.ui.Select))
+
+        await pick(view, select, [])
+
+        assert view.values["tags"] == []
+
+    async def test_a_restored_answer_the_fields_refuse_is_dropped(self):
+        """restore_nav_state() kept any value whose field id the form still
+        declared, so a form rebuilt with other options took a pick none of them
+        offers, and Submit passed it."""
+        view = FormLayoutView(interaction=_make_interaction(), fields=self._fields())
+
+        view.restore_nav_state({"values": {"plan": "gone", "name": "Ada"}})
+
+        assert "plan" not in view.values
+        assert view.values["name"] == "Ada"
+
+
+class TestOnReturnShowsWhatItSet:
+    """A form's restored answers were drawn before on_return() ran, so an answer
+    it set showed on neither version: V2 drew the field unanswered, V1 marked
+    the old option beside the new answer in the embed."""
+
+    @staticmethod
+    def _fields():
+        return [
+            {
+                "id": "city",
+                "label": "City",
+                "type": "select",
+                "options": [
+                    {"label": "Paris", "value": "paris"},
+                    {"label": "Lyon", "value": "lyon"},
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize("layout", [False, True], ids=["v1", "v2"])
+    async def test_an_answer_on_return_sets_is_shown(self, layout):
+        from cascadeui import StatefulLayoutView, StatefulView, card
+        from cascadeui.testing import pushed, stub_interaction, stub_message
+
+        base = FormLayoutView if layout else FormView
+
+        class Form(base):
+            async def on_return(self, result):
+                if result is not None:
+                    self.values["city"] = result
+
+        class Picker(StatefulLayoutView if layout else StatefulView):
+            def build_ui(self):
+                if self._is_layout():
+                    self.clear_items()
+                    self.add_item(card("pick a city"))
+                    return None
+                return {"embed": discord.Embed(title="pick a city")}
+
+        view = Form(user_id=1, fields=self._fields())
+        view.message = stub_message()
+        child = await pushed(view, Picker)
+        back = await child.pop(
+            stub_interaction(type=discord.InteractionType.component, message=view.message),
+            result="lyon",
+        )
+
+        if layout:
+            # Two short options draw as a row of buttons, the picked one highlighted.
+            styles = {
+                item.label: item.style
+                for item in back.walk_children()
+                if isinstance(item, discord.ui.Button) and item.label in ("Paris", "Lyon")
+            }
+            assert styles["Lyon"] != styles["Paris"]
+            assert styles["Lyon"] == discord.ButtonStyle.primary
+        else:
+            select = next(i for i in back.children if isinstance(i, discord.ui.Select))
+            assert [o.value for o in select.options if o.default] == ["lyon"]
+
+
 class TestOnSubmitCrossFieldReject:
     """on_submit rejects a cross-field rule via set_form_error / set_field_error
     and keeps the form open. The submit flow no longer auto-exits after on_submit
