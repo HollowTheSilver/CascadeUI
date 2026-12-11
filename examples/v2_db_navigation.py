@@ -166,8 +166,9 @@ class TaskListView(StatefulLayoutView):
         super().__init__(*args, **kwargs)
 
     async def on_return(self, result) -> None:
-        # Runs on the rebuilt list before on_load(): result is what the detail
-        # passed to pop(result=...), or None when nothing was handed back (Back).
+        # Runs on the rebuilt list before on_load(), only for a pop given
+        # result=: the detail's delete passes the title (None when the task was
+        # already gone). Back passes no result, so this does not run.
         self.deleted_title = result
 
     async def on_load(self) -> None:

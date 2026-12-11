@@ -696,7 +696,7 @@ Raises:
 A push made while the view is still being sent waits for the send. [While a Navigation
 Runs](../guide/views/navigation.md#how-it-works) lists what waits and what raises.
 
-#### `pop(interaction=None, *, rebuild=None, result=None)` *(async)* { #pop }
+#### `pop(interaction=None, *, rebuild=None, result=...)` *(async)* { #pop }
 
 <a id="popinteraction-rebuildnone"></a>
 
@@ -704,7 +704,8 @@ Shows the view below this one on the stack, built again from its constructor key
 returns `None` when the stack is empty. It hands the message over as `push()` does and raises where `push()`
 does. What the view had selected comes back only through [`get_nav_state()`](#get_nav_state).
 
-`result` goes to the rebuilt view's [`on_return()`](#on_return), for this pop only.
+`result` goes to the rebuilt view's [`on_return()`](#on_return), for this pop only. Any value counts, `None`
+included; leave it out and `on_return()` is not called.
 [What Comes Back on pop()](../guide/views/navigation.md#what-a-pop-restores-and-what-it-does-not) explains it.
 
 #### `replace(view_or_class, interaction=None, **kwargs)` *(async)* { #replace }
@@ -789,16 +790,16 @@ def restore_nav_state(self, state):
 
 #### `on_return(result)` *(async, override)* { #on_return }
 
-Runs on the view `pop()` built, on every return to it: a `pop()` from code, the Back button, and a pushed
-screen's timeout returning to its panel. `result` is what `pop(result=...)` passed, or `None`. It runs after
-`restore_nav_state()` and before `on_load()`, so the load reads what it set and a pattern's first draw shows it. The default
-does nothing; an override may be sync or async, and one that cannot take `result` is refused when its class is
-defined.
+Runs on the view `pop()` built when that `pop()` was given `result=`, with what it passed (`None` included, for
+a screen that hands back "nothing chosen"). A return without one, such as the Back button, a plain `pop()`, or a
+pushed screen's timeout returning to its panel, does not call it; `on_load()` runs on every return either way. It
+runs after `restore_nav_state()` and before `on_load()`, so the load reads what it set and a pattern's first draw
+shows it. The default does nothing; an override may be sync or async, and one that cannot take `result` is
+refused when its class is defined.
 
 ```python
 async def on_return(self, result):
-    if result is not None:
-        self.tier = result["tier"]
+    self.tier = result
 ```
 
 It runs inside the navigation, so `push()`, `pop()`, `reload()`, and `exit()` from it raise `RuntimeError`. An

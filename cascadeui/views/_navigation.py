@@ -11,6 +11,7 @@ import discord
 from ..components.base import StatefulButton
 from ..state.actions import ActionCreators
 from ..utils.errors import _explain
+from ..utils.guards import _UNSET
 from ..utils.hooks import _read_signature, await_maybe
 from ..utils.identity import _holds
 from ..utils.responses import (
@@ -536,7 +537,7 @@ class _NavigationMixin:
             build, interaction, rebuild, prepare=prepare, inherit_handoff=True
         )
 
-    async def pop(self, interaction=None, *, rebuild=None, result=None):
+    async def pop(self, interaction=None, *, rebuild=None, result=_UNSET):
         """Pop the current view and return to the previous one on the nav stack.
 
         Returns the reconstructed previous view, or None if the stack is empty.
@@ -551,7 +552,8 @@ class _NavigationMixin:
                 ``rebuild`` is supplied.
             result: Handed to the restored view's :meth:`on_return` before
                 its ``on_load()`` runs. Held for this pop only, never saved
-                or kept in the session, so it may be any object.
+                or kept in the session, so it may be any object, ``None``
+                included. Left out, ``on_return()`` is not called.
 
         Raises:
             RuntimeError: This view already navigated away with ``push()``
@@ -571,7 +573,7 @@ class _NavigationMixin:
 
         return await self._pop_to(len(self._nav_stack) - 1, interaction, rebuild, result)
 
-    async def _pop_to(self, depth: int, interaction, rebuild, result=None):
+    async def _pop_to(self, depth: int, interaction, rebuild, result=_UNSET):
         """Return to the navigation entry at ``depth``, dropping every entry above it.
 
         ``pop()`` is ``depth = len(self._nav_stack) - 1``. The caller has
@@ -619,7 +621,8 @@ class _NavigationMixin:
             new_view._add_auto_back_button()
             # Read once by _edit_to_destination, which runs on_return() under
             # the destination's reload turn, just before its on_load().
-            new_view._returned_with = (result,)
+            if result is not _UNSET:
+                new_view._returned_with = (result,)
 
         return await self._navigate_in_place(
             build,
@@ -1985,16 +1988,15 @@ class _NavigationMixin:
     async def on_return(self, result) -> None:
         """Called on the view :meth:`pop` rebuilt, with the value the screen above passed back.
 
-        Runs on every return to this view: a ``pop()`` from code, the Back
-        button, and a pushed screen's timeout returning to its panel.
-        ``result`` is the ``result=`` given to ``pop()``, or ``None`` when
-        none was (the Back button passes none). It runs after
-        :meth:`restore_nav_state` and before :meth:`on_load`, so the load
-        reads what it set::
+        Runs only when the ``pop()`` was given ``result=``, ``None`` included,
+        so a screen can hand back "nothing chosen". A return without one (the
+        Back button, a plain ``pop()``, a pushed screen's timeout returning to
+        its panel) does not call it, and ``on_load()`` runs on every return
+        either way. It runs after :meth:`restore_nav_state` and before
+        :meth:`on_load`, so the load reads what it set::
 
             async def on_return(self, result):
-                if result is not None:
-                    self.tier = result["tier"]
+                self.tier = result
 
         Sync or async. It runs inside the navigation, so ``push()``,
         ``pop()``, ``reload()``, and ``exit()`` from it raise ``RuntimeError``.
@@ -2003,7 +2005,7 @@ class _NavigationMixin:
         click). ``push()`` never calls it. Default does nothing.
 
         Args:
-            result: The value passed to ``pop(result=...)``, or ``None``.
+            result: The value passed to ``pop(result=...)``.
         """
         return
 
