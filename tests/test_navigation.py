@@ -2267,7 +2267,8 @@ class TestAFailedPopSaysHowItRebuilds:
 
 class TestOnReturnHandsAResultBack:
     """pop(result=) reaches the rebuilt view's on_return() before its on_load(),
-    once: the next return without a result gets None."""
+    once; a return without result= does not call it, so a plain assignment in
+    the hook keeps what restore_nav_state() brought back."""
 
     @staticmethod
     def _hub_class(calls):
@@ -2308,7 +2309,7 @@ class TestOnReturnHandsAResultBack:
         assert calls == ["restore", ("return", "gold"), "load"]
         assert "Tier: gold" in _tree_text(back)
 
-    async def test_a_return_without_a_result_gets_none_and_a_push_none_at_all(self):
+    async def test_a_return_without_a_result_and_a_push_do_not_call_it(self):
         calls = []
         hub = self._hub_class(calls)(interaction=_make_interaction())
         await hub.send()
@@ -2316,11 +2317,67 @@ class TestOnReturnHandsAResultBack:
         hub = await page.pop(result="gold")
         page = await hub.push(RenderableLayoutView)
 
-        back = await page.pop()
+        await page.pop()
 
         returns = [c for c in calls if isinstance(c, tuple)]
-        assert returns == [("return", "gold"), ("return", None)]
-        assert "Tier: none" in _tree_text(back)
+        assert returns == [("return", "gold")]
+
+    async def test_result_none_is_handed_back(self):
+        """A screen can hand back "nothing chosen"; only a pop that leaves
+        result= out skips the hook."""
+        calls = []
+        hub = self._hub_class(calls)(interaction=_make_interaction())
+        await hub.send()
+        page = await hub.push(RenderableLayoutView)
+
+        await page.pop(result=None)
+
+        assert [c for c in calls if isinstance(c, tuple)] == [("return", None)]
+
+    async def test_the_back_button_keeps_what_restore_nav_state_brought_back(self):
+        """4.2.0 called on_return(None) on Back, so the natural one-line hook
+        replaced a pick restore_nav_state() had just restored with None."""
+        from cascadeui import card
+        from cascadeui.testing import click, pushed, stub_interaction, stub_message
+
+        class Hub(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.tier = "free"
+
+            def get_nav_state(self):
+                return {"tier": self.tier}
+
+            def restore_nav_state(self, state):
+                self.tier = state["tier"]
+
+            async def on_return(self, result):
+                self.tier = result
+
+            async def on_load(self):
+                self.clear_items()
+                self.add_item(card(f"Tier: {self.tier}"))
+
+        class Picker(StatefulLayoutView):
+            auto_back_button = True
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card("pick"))
+
+        hub = Hub(user_id=1)
+        hub.message = stub_message()
+        picker = await pushed(hub, Picker)
+        hub = await picker.pop(
+            stub_interaction(type=discord.InteractionType.component, message=hub.message),
+            result="pro",
+        )
+        picker = await pushed(hub, Picker)
+
+        await click(picker, "Back")
+
+        assert picker.current_view.tier == "pro"
+        assert "Tier: pro" in _tree_text(picker.current_view)
 
     async def test_a_sync_on_return_runs(self):
         from cascadeui import card
@@ -2379,7 +2436,7 @@ class TestOnReturnHandsAResultBack:
         page = await middle.push(RenderableLayoutView)
 
         with pytest.raises(RuntimeError, match=rf"{call}\(\) .*Hub.* on_return\(\)"):
-            await page.pop()
+            await page.pop(result="done")
 
         assert not page.is_finished()
 

@@ -215,8 +215,7 @@ class ProfileView(StatefulLayoutView):
         self.tier = "free"
 
     async def on_return(self, result):
-        if result is not None:
-            self.tier = result
+        self.tier = result
 
     def get_nav_state(self):  # (2)!
         return {"tier": self.tier}
@@ -245,7 +244,10 @@ class ProfileView(StatefulLayoutView):
    Naming it here keeps it.
 3. A keyword of your own reaches the new screen's `__init__`, beside the ones the library passes.
 
-`on_return()` runs on every return, so the Back button calls it too, with `None`, and the tier stays as it was.
+`on_return()` runs only when `pop()` is given `result=`, so the Back button leaves the tier as
+`restore_nav_state()` brought it back. `pop(result=None)` still calls it, for a screen that hands back "nothing
+chosen".
+
 The library holds the result for that one pop only. A value meant for a single draw, such as a "Deleted" notice,
 is cleared where `on_load()` reads it, because `on_load()` also runs on every `reload()`.
 [v2_db_navigation.py](../../examples.md#v2_db_navigationpy) does this.

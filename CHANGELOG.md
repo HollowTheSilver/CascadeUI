@@ -19,6 +19,16 @@ defines what is public and how a public name is retired.
 ---
 
 <!-- New release entries go below this line, where the docs site's copy starts: --8<-- [start:released] -->
+## [4.2.1] - 2026-12-11
+
+### Fixed
+
+- **`on_return()` runs only when `pop()` is given `result=`**, `None` included, so the Back button no longer calls
+  it with `None` and replaces what `restore_nav_state()` brought back. Work meant for every return belongs in
+  `on_load()`.
+
+---
+
 ## [4.2.0] - 2026-12-11
 
 ### Breaking
