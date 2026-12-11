@@ -304,6 +304,141 @@ class TestUserIdLockOutWarning:
         assert len(self._warn_records(caplog)) == 1
 
 
+class TestQuietMistakesAreNamed:
+    """Three mistakes whose log named no fix: a state_selector that hears no
+    action and a view handed to discord.py's own send (both logged nothing),
+    and a reply through interaction.response after the library acknowledged
+    the click (logged without the fix)."""
+
+    @staticmethod
+    def _logged(caplog, text):
+        return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
+    async def test_a_selector_that_hears_nothing_is_named_at_send(self, caplog):
+        from cascadeui.testing import stub_interaction
+
+        class Counter(StatefulLayoutView):
+            def state_selector(self, state):
+                return state.get("application", {}).get("count")
+
+        view = Counter(interaction=stub_interaction())
+        view.add_item(discord.ui.TextDisplay("count"))
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view.send()
+
+        (message,) = self._logged(caplog, "defines state_selector()")
+        assert "Counter" in message and "subscribed_actions" in message
+
+    async def test_a_pushed_screen_that_hears_nothing_is_named_too(self, caplog):
+        from cascadeui.testing import stub_interaction
+
+        class Hub(StatefulLayoutView):
+            pass
+
+        class Screen(StatefulLayoutView):
+            def state_selector(self, state):
+                return state.get("application", {}).get("count")
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(discord.ui.TextDisplay("screen"))
+
+        hub = Hub(interaction=stub_interaction())
+        hub.add_item(discord.ui.TextDisplay("hub"))
+        await hub.send()
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await hub.push(Screen, stub_interaction())
+
+        assert any("Screen defines state_selector()" in m for m in self._logged(caplog, "Screen"))
+
+    @pytest.mark.parametrize("given", ["class", "instance", "undo"])
+    async def test_a_selector_with_something_to_hear_is_silent(self, caplog, given):
+        from cascadeui.testing import stub_interaction
+
+        def state_selector(self, state):
+            return state.get("application", {}).get("count")
+
+        # Declared in the class body, so the definition-time checks read them.
+        body = {"state_selector": state_selector}
+        if given == "class":
+            body["subscribed_actions"] = {"COUNT_ADDED"}
+        elif given == "undo":
+            body["enable_undo"] = True
+        Counter = type("Counter", (StatefulLayoutView,), body)
+        view = Counter(interaction=stub_interaction())
+        if given == "instance":
+            view.set_class_attribute("subscribed_actions", {"COUNT_ADDED"})
+        view.add_item(discord.ui.TextDisplay("count"))
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view.send()
+
+        assert not self._logged(caplog, "defines state_selector()")
+
+    @staticmethod
+    def _clickable(cls_name):
+        from cascadeui import StatefulButton
+
+        async def go(interaction):
+            pass
+
+        view_cls = type(cls_name, (StatefulLayoutView,), {})
+        return view_cls, discord.ui.ActionRow(StatefulButton(label="Go", callback=go))
+
+    async def test_a_click_on_a_view_discord_py_sent_names_send(self, caplog):
+        from cascadeui.testing import stub_interaction
+
+        view_cls, row = self._clickable("HandedOver")
+        sent_by = stub_interaction(type=discord.InteractionType.application_command)
+        view = view_cls(interaction=sent_by)
+        view.add_item(row)
+        await sent_by.response.send_message(view=view)
+        button = row.children[0]
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await view._scheduled_task(
+                button, stub_interaction(type=discord.InteractionType.component)
+            )
+
+        (message,) = self._logged(caplog, "never sent through its own send()")
+        assert "HandedOver" in message
+
+    async def test_a_click_on_a_view_sent_through_send_is_silent(self, caplog):
+        from cascadeui.testing import click, stub_interaction
+
+        view_cls, row = self._clickable("SentProperly")
+        view = view_cls(interaction=stub_interaction())
+        view.add_item(row)
+        await view.send()
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await click(view, "Go")
+
+        assert not self._logged(caplog, "never sent through its own send()")
+
+    @pytest.mark.parametrize("raw_reply", [True, False])
+    async def test_a_reply_after_the_ack_names_respond(self, caplog, raw_reply):
+        from cascadeui import StatefulButton
+        from cascadeui.testing import click, stub_interaction
+
+        class Slow(StatefulLayoutView):
+            ack_first = True
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.add_item(discord.ui.ActionRow(StatefulButton(label="Go", callback=self.go)))
+
+            async def go(self, interaction):
+                if raw_reply:
+                    await interaction.response.send_message("done")
+                raise ValueError("broken")
+
+        view = Slow(interaction=stub_interaction())
+        await view.send()
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await click(view, "Go", raise_errors=False)
+
+        (message,) = self._logged(caplog, "of view Slow")
+        assert ("respond()" in message) is raw_reply
+
+
 class TestInitKwargs:
     """_init_kwargs captures reconstructible kwargs and excludes internal keys."""
 
@@ -961,6 +1096,35 @@ def _definition_warnings(build):
         warnings.simplefilter("always")
         build()
     return [w for w in seen if issubclass(w.category, PrivateNameWarning)]
+
+
+class TestNamesASubclassKeepsForItself:
+    """A subclass may keep its own data under the names a plain discord.py view leaves free."""
+
+    async def test_own_data_under_the_identity_names_leaves_the_view_alone(self):
+        """The owner, guild, allowed users, and participants keep their own backing names, so a
+        subclass storing its data as _user_id, _guild_id, _allowed_users, or _participants changes
+        none of them. Writing those names replaced the owner and the allowed users past their
+        checks, and a list under _participants broke register_participant()."""
+
+        class GameView(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.allowed_users = {100, 300}
+                self._user_id = "challenger"
+                self._guild_id = "home"
+                self._allowed_users = ["anyone"]
+                self._participants = ["red", "blue"]
+                self.add_item(discord.ui.TextDisplay("Game"))
+
+        view = GameView(interaction=_make_interaction(user_id=100, guild_id=200))
+
+        assert (view.user_id, view.guild_id) == (100, 200)
+        assert view.allowed_users == frozenset({100, 300})
+        assert view.participants == frozenset()
+        assert await view.register_participant(300) is True
+        assert view.participants == frozenset({300})
+        assert view._participants == ["red", "blue"]
 
 
 class TestPrivateNamesAClassReplaces:

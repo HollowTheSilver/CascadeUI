@@ -43,8 +43,7 @@ class CounterView(StatefulLayoutView):
 
     async def increment(self, interaction: discord.Interaction):
         self.count += 1
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. Seconds without a click before the view closes on its own.

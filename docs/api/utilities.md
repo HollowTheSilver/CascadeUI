@@ -383,12 +383,11 @@ class BoardView(StatefulLayoutView):
     @cascade_component("reroll")
     async def reroll(self, interaction):
         self._board = new_board()
-        self.build_ui()       # compose the new board
-        await self.refresh()  # then send it
+        await self.redraw()  # draw the new board and send it
 ```
 
-The dispatch runs before the body, so a view that renders from `on_state_changed()` renders from the old state, and
-`refresh()` sends the tree the view already holds. The body composes the new render itself, as above.
+The dispatch runs before the body, so a view that renders from `on_state_changed()` renders from the old state.
+The body draws the new board itself after changing it, as above.
 
 ### `register_component(name, component_class)` / `get_component(name)` { #register_component }
 

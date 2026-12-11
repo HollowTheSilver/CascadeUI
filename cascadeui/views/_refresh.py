@@ -107,8 +107,8 @@ class _RefreshMixin:
         :attr:`refresh_degraded` when the caller changed something before
         the render that should not stand if the render never landed.
 
-        This does **not** rebuild components -- call your rebuild method
-        (e.g. ``build_ui()``) before calling ``refresh()``.
+        This does **not** rebuild components: :meth:`redraw` runs
+        ``build_ui()`` and then this.
 
         On a stopped view (exited, timed out, or ``stop()``) the edit still
         ships, showing the controls as the close left them: disabled, with
@@ -1076,7 +1076,7 @@ class _RefreshMixin:
                 ):
                     # First: it renders the view as it is. The render after it
                     # waits out the window its edit starts.
-                    await self._redraw(redraw)
+                    await self._send_current_render(redraw)
                 if self._reload_pending:
                     self._reload_pending = False
                     kwargs = self._pending_reload_kwargs
@@ -1085,7 +1085,7 @@ class _RefreshMixin:
                 elif from_state:
                     # That redraw is a state render: made now, it is the
                     # window's state render too, with the redraw's fallback.
-                    await self._at_window_end(None if self._closed() else self._redraw)
+                    await self._at_window_end(None if self._closed() else self._send_current_render)
                 else:
                     # Through the notification entry, so a render landing while
                     # another task loads the view waits for it, and one landing
@@ -1276,8 +1276,7 @@ class _RefreshMixin:
 
             with self.restore_on_dropped_render("_confirming", rebuild=self.build_ui):
                 self._confirming = True
-                self.build_ui()
-                await self.refresh()
+                await self.redraw()
 
         Without it the attribute goes back and the tree does not, so the two
         describe different states: a V2 tree IS the content, so the next

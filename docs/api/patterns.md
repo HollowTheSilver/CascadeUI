@@ -45,7 +45,7 @@ Each pattern's [`on_state_changed(state)`](views.md#on_state_changed) redraws wh
 | Pattern | A state change the view receives | What comes back on `pop()` |
 |---|---|---|
 | Menu | builds the menu again (`build_ui()`) | nothing: the menu has no place to keep |
-| Form | draws the form again | `values` and anything typed that has not parsed yet, for fields the form still has. Errors are cleared |
+| Form | draws the form again | `values` and anything typed that has not parsed yet, for fields the form still has, and the settings `update_field()` changed. Errors are cleared |
 | Wizard | builds the current step again, no `on_step_entered` | the current step and `answers`, `answers` first so a step's `condition` reads them |
 | Tabs | builds the open tab again, no `on_tab_switched` | the open tab, kept inside the tab count |
 | Paginated | draws the current page again | `current_page`, kept inside the page count |
@@ -110,6 +110,9 @@ one, and gets a `DeprecationWarning` when it is defined. The old names go in 5.0
 | `_build_progress_header()` | `build_progress_header()` |
 | `_extract_page()` | `page_kwargs()` (V1 paginator) |
 
+The tab and wizard views' `refresh_content()` is the old name of [`redraw()`](views.md#redraw), deprecated in
+4.2.0 and removed in 5.0.0.
+
 ---
 
 ## Menu { #menu }
@@ -149,8 +152,8 @@ A `"rebuild"` that is not callable or cannot take the view raises `TypeError` th
 <a id="properties"></a>
 
 `categories` reads back the list the menu was built with. `build_ui()` draws the menu (header, card, footer) and
-runs again on each state change. A push draws the new screen with the category's `"rebuild"`, else the
-screen's own [`nav_rebuild`](views.md#nav_rebuild), else its `build_ui()`
+runs again on each state change. A push runs the category's `"rebuild"` first, then the screen's own drawing
+(its [`nav_rebuild`](views.md#nav_rebuild), else its `build_ui()`), and what the `"rebuild"` dict names wins
 ([What a Screen Shows](../guide/patterns/menu.md#default-rebuild-behavior)).
 
 <a id="override-hooks_1"></a>
@@ -201,8 +204,9 @@ menu is built.
   titled "Menu". Any other return raises `TypeError` naming the hook
 - `build_category_button(category, index)` *(override)*: builds one category's button
 - `build_extra_items()` *(override)*: called on every `build_ui()`, after the category buttons
-- A push draws the new screen with the category's `"rebuild"`, else the screen's own `nav_rebuild`, else the
-  embed its `build_embed()` returns
+- A push runs the category's `"rebuild"` first, then the screen's own `nav_rebuild`, and what the `"rebuild"`
+  dict names wins. A category with no `"rebuild"` opening a screen with no `nav_rebuild` draws the embed its
+  `build_embed()` returns
 
 ---
 
@@ -275,6 +279,28 @@ Shows `message` under the form's title, inside its card, and redraws. `None` cle
 
 Shows the messages under one field and redraws. No messages clear the field's errors. Raises `ValueError` for an
 `id` the form does not have, and `TypeError` for a message that is not a str, before anything is stored.
+
+#### `update_field(field_id, **changes)` { #update_field }
+
+Changes one field's settings, such as its `label`, `placeholder`, or `options`, without redrawing. It takes the
+keys a [`FormField`](#formfield) is declared with, and checks the field as the constructor checks it before
+anything changes. The change shows from the next render: inside `on_field_changed()` the render that follows shows
+it, and elsewhere [`redraw()`](views.md#redraw) does.
+
+A held answer the new settings refuse is dropped: a pick the options no longer offer, picks past `max_values`, a
+number outside new bounds. A declared `default` they refuse is dropped the same way, unless the call gives a new
+one, and a new `default` fills a field left with no answer. An answer from an edit dialog opened before the
+change, or a pick from the panel as it was drawn, is checked against the field as it stands now.
+
+```python
+async def on_field_changed(self, field_name, old, new):
+    if field_name == "country":
+        self.update_field("email", placeholder=f"you@example.{new}")
+```
+
+Raises `ValueError` for an `id` the form does not have, and for `id` or `type`, which the form's values and
+controls are keyed by. Otherwise it raises what the constructor raises for the same field. A `pop()` back to the form
+applies the changes again, so it offers what it offered when it pushed.
 
 #### `on_submit(interaction, values)` *(async, override)* { #on_submit }
 
@@ -397,8 +423,8 @@ for:
 
 <a id="await-refresh_content_1"></a>
 
-Builds the current step again in place, after a callback changed what its builder reads
-([Redrawing a Step](../guide/patterns/wizard.md#properties)). A redraw made while a `reload()` runs waits for it.
+Deprecated name of [`redraw()`](views.md#redraw), removed in 5.0.0: it warns and runs the wizard's own `redraw()`
+([Redrawing a Step](../guide/patterns/wizard.md#properties)).
 
 #### `on_step_entered(step_index)` *(async, override)* { #on_step_entered }
 
@@ -528,8 +554,8 @@ not have.
 
 <a id="await-refresh_content"></a>
 
-Builds the open tab again in place, after a callback changed what its builder reads
-([Redrawing a Tab](../guide/patterns/tabs.md#properties-and-methods)).
+Deprecated name of [`redraw()`](views.md#redraw), removed in 5.0.0: it warns and runs the tab view's own
+`redraw()` ([Redrawing a Tab](../guide/patterns/tabs.md#properties-and-methods)).
 
 #### `on_tab_switched(index)` *(async, override)* { #on_tab_switched }
 
@@ -706,6 +732,9 @@ rest load as they are visited). Pass
 `new_total` when the count changed: the page list resizes, the jump buttons follow the new count, a page past the
 end moves to the last, and `0` shows the "No pages." card. Waits for a `reload()` already fetching.
 
+A [`reload()`](views.md#reload) on a `from_cursor()` view does the same with no count. On a `from_data()` view
+it runs `on_load()`, and new items go through `refresh_data()`.
+
 Raises `RuntimeError` on a view `from_data()` built, `TypeError` for a `new_total` that is not an int, and
 `ValueError` for a negative one, or for a count whose page buttons a V1 view has no room for on row 0 beside its
 other items there. A refused count changes nothing, and the view keeps the pages it had.
@@ -784,7 +813,7 @@ row that is not two items, `TypeError` for anything else, such as stats that are
 | `leaderboard_empty_message` | `"No entries recorded yet."` | The text with no entries |
 | `entry_layout` | `"lines"` | `"lines"` puts the rows in one text block, and `"sections"` gives each row a `Section` with an avatar |
 | `podium_emojis` | `{1: "🥇", 2: "🥈", 3: "🥉"}` | The glyph `format_rank()` shows for each rank |
-| `entry_separator` | `" -- "` | Between the name and the stats in a row |
+| `entry_separator` | `" • "` | Between the name and the stats in a row |
 | `card_color` | `None` | The card's color. `None` takes the theme's |
 | `show_title_divider` | `True` | A line below the title |
 | `avatar_backfill` | `False` | Sections only. Draws default avatars at once, reads the real ones afterwards, then redraws ([Loading Avatars Later](../guide/patterns/leaderboard.md#avatar-backfill)) |
@@ -843,7 +872,8 @@ entry come from `get_entries()`. `bot` reads the bot the board was given ([`bot`
 
 #### `rebuild_pages(*, force=False)` *(async)* { #rebuild_pages }
 
-Reads the entries again and builds the pages, without editing the message. It runs on every state change and
+Reads the entries again and builds the pages, without editing the message. [`redraw()`](views.md#redraw) runs it
+and then draws the current page. It runs on every state change and
 skips the build when the entries match the last ones read. `force=True` builds anyway, for a change outside the
 entries (a filter, or a select a frame hook reads).
 

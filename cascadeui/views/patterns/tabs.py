@@ -506,24 +506,25 @@ class _BaseTabMixin:
             await self._call_hook_safe(self.on_tab_switched, index)
         await self._refresh_tabs(previous_tab=previous)
 
-    async def refresh_content(self) -> None:
-        """Re-render the current tab's content in place.
+    async def redraw(self) -> Optional[RenderOutcome]:
+        """Build the open tab again and show it.
 
-        The public re-render for a subclass callback that mutated data and
-        needs the active tab redrawn. V1 rebuilds the embed, V2 recomposes the
-        tree. Distinct from ``reload()``, which re-runs ``on_load()`` (a data
-        re-fetch) before re-rendering.
+        The open tab's builder runs again: V1 rebuilds the embed, V2 the
+        tree. The tab stays open, so ``on_tab_switched`` is not called.
+        :meth:`reload` runs ``on_load()`` first, for a change to the data
+        source.
         """
-        await self._refresh_tabs()
+        return await self._refresh_tabs(lineage=True)
+
+    refresh_content = renamed_from("redraw")
 
     async def on_state_changed(self, state):
         """Build the open tab again, so a dispatched change shows on it.
 
-        The builder runs on each state change the view receives: the actions
-        in ``subscribed_actions``, and undo or redo. The tab stays open, so
-        ``on_tab_switched`` is not called.
+        Runs :meth:`redraw` on each state change the view receives: the
+        actions in ``subscribed_actions``, and undo or redo.
         """
-        await self._refresh_tabs()
+        await await_maybe(self.redraw())
 
     async def _refresh_tabs(self, *, previous_tab: Optional[int] = None, lineage: bool = False):
         """Render the active tab under the view's reload turn.

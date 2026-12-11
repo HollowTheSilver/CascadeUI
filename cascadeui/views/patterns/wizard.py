@@ -666,33 +666,35 @@ class _BaseWizardMixin:
     def step_count(self) -> int:
         return len(self._steps)
 
-    async def refresh_content(self) -> None:
-        """Re-render the current step's content in place.
+    async def redraw(self) -> Optional[RenderOutcome]:
+        """Build the current step again and show it.
 
-        The public re-render for a subclass callback that mutated data and
-        needs the active step redrawn. V1 rebuilds the embed, V2 recomposes the
-        tree. Distinct from ``reload()``, which re-runs ``on_load()`` (a data
-        re-fetch) before re-rendering.
+        The current step's builder runs again: V1 rebuilds the embed, V2 the
+        tree. The step stays the same, so ``on_step_entered`` is not called.
+        :meth:`reload` runs ``on_load()`` first, for a change to the data
+        source.
         """
-        await self._refresh_wizard()
+        return await self._refresh_wizard(lineage=True)
+
+    refresh_content = renamed_from("redraw")
 
     async def on_state_changed(self, state):
         """Build the current step again, so a dispatched change shows on it.
 
-        The builder runs on each state change the view receives: the actions
-        in ``subscribed_actions``, and undo or redo. The step stays the same,
-        so ``on_step_entered`` is not called.
+        Runs :meth:`redraw` on each state change the view receives: the
+        actions in ``subscribed_actions``, and undo or redo.
         """
-        await self._refresh_wizard()
+        await await_maybe(self.redraw())
 
-    async def _refresh_wizard(self, *, previous_step: Optional[int] = None):
+    async def _refresh_wizard(self, *, previous_step: Optional[int] = None, lineage: bool = False):
         """Render the current step under the view's reload turn.
 
         A step builder is awaited while the view's content is being rebuilt,
         so a reload running at the same time would interleave its own
-        rebuild and ship duplicated components.
+        rebuild and ship duplicated components. ``lineage`` joins a turn held
+        by the task that started this one, for a redraw a load awaits.
         """
-        async with self._within_reload_turn("a wizard render"):
+        async with self._within_reload_turn("a wizard render", lineage=lineage):
             declined = self._declined_render()
             if declined is not None:
                 return declined

@@ -162,7 +162,7 @@ Two things to know before you change one of them:
 
 ## Where a Click Goes { #where-a-click-goes }
 
-![Animation: Kael clicks +1 on the counter, which shows 2. discord.py's ViewStore.dispatch_view finds the view holding the button. In views/_interaction.py, _scheduled_task starts the 2.5-second backstop. views/_access.py's interaction_check checks who may click. _run_click_callback runs the click inside the view's lock, and components/base.py's stateful_callback binds the click and calls the button's callback. Your increment() calls dispatch_scoped(), which hands a SCOPED_UPDATE action to the store. state/store.py runs the middleware and then the reducer, and _notify_subscribers renders the clicked view at once. views/_loading.py's on_state_changed calls your build_ui() and then refresh(), and views/_refresh.py sends the edit as the click's answer, in one request. The counter shows 3.](../assets/contribute/codemap.svg)
+![Animation: Kael clicks +1 on the counter, which shows 2. discord.py's ViewStore.dispatch_view finds the view holding the button. In views/_interaction.py, _scheduled_task starts the 2.5-second backstop. views/_access.py's interaction_check checks who may click. _run_click_callback runs the click inside the view's lock, and components/base.py's stateful_callback binds the click and calls the button's callback. Your increment() calls dispatch_scoped(), which hands a SCOPED_UPDATE action to the store. state/store.py runs the middleware and then the reducer, and _notify_subscribers renders the clicked view at once. views/_loading.py's on_state_changed calls redraw(), which runs your build_ui() and then refresh(), and views/_refresh.py sends the edit as the click's answer, in one request. The counter shows 3.](../assets/contribute/codemap.svg)
 
 The click is Kael's +1 on the counter from [Adding Shared State](../learn/shared-state.md), recorded as it ran.
 
@@ -176,9 +176,9 @@ The click is Kael's +1 on the counter from [Adding Shared State](../learn/shared
 5. Your callback dispatches. `dispatch()` (`views/base.py`) hands the action to `StateStore.dispatch`
    (`state/store.py`), which runs the middleware and then the reducer.
 6. `_notify_subscribers` renders the clicked view at once and gives every other listening view a task of its own.
-7. The view's `on_state_changed()` (`views/_loading.py`) calls `build_ui()` and then `refresh()`
-   (`views/_refresh.py`), which sends the edit with `interaction.response.edit_message`: the edit is the click's
-   answer, in one request.
+7. The view's `on_state_changed()` (`views/_loading.py`) calls `redraw()`, which runs `build_ui()` and then
+   `refresh()` (`views/_refresh.py`), which sends the edit with `interaction.response.edit_message`: the edit is
+   the click's answer, in one request.
 
 To watch the same path on a running bot, turn on `setup_logging(level="DEBUG")`: the log shows each dispatch
 and each dropped click, and `/cascadeui trace on` adds each click discord.py routes

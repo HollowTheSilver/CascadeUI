@@ -298,14 +298,21 @@ class _TreeMixin:
         self._children[:] = [*rest[:at], *items, *rest[at:]]
 
     def _overrides_load(self) -> bool:
-        """Whether the class overrides a pattern's ``on_load()``, which may load what the hooks read."""
+        """Whether user code runs before a pattern's load and may change what the hooks read.
+
+        An ``on_load()`` override does, and so does an ``on_return()``
+        override, which runs after a pop rebuilt the view and before its load.
+        """
+        from ._navigation import _NavigationMixin
         from .base import _is_library_load
 
         for klass in type(self).__mro__:
             load = klass.__dict__.get("on_load")
             if load is not None:
-                return not _is_library_load(load)
-        return False
+                if not _is_library_load(load):
+                    return True
+                break
+        return getattr(type(self), "on_return", None) is not _NavigationMixin.on_return
 
     def _note_drawn(self) -> None:
         """Record what a pattern's draw shows, for :meth:`_redraw_if_changed`."""

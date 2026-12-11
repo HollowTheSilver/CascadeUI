@@ -130,10 +130,9 @@ class SettingsView(StatefulView):
     lasts for this navigation session and disappears on timeout or exit.
 
     Subscribing to ``SESSION_UPDATED`` triggers ``on_state_changed()``
-    after each toggle, which calls ``build_ui()`` and ``refresh()``.
-    The ``build_ui()`` dict-return pattern lets the default
-    ``on_state_changed()`` splat the embed into ``refresh()``
-    automatically -- no manual override needed.
+    after each toggle, which calls ``redraw()``. The ``build_ui()``
+    dict-return pattern lets ``redraw()`` send the embed with the edit,
+    so no manual override is needed.
     """
 
     owner_only = True
@@ -198,14 +197,13 @@ class SettingsView(StatefulView):
         )
 
     def build_ui(self):
-        """V1 dict-return: splatted into ``refresh()`` by the default
-        ``on_state_changed()`` implementation."""
+        """V1 dict-return: ``redraw()`` sends it with the edit."""
         return {"embed": self.build_embed()}
 
     async def toggle_dark(self, interaction):
         dark = self.shared_data.get("dark_mode", False)
         # update_session() dispatches SESSION_UPDATED, which triggers
-        # on_state_changed() -> build_ui() -> refresh() automatically.
+        # on_state_changed() -> redraw() automatically.
         await self.update_session(dark_mode=not dark)
 
     async def go_nested(self, interaction):

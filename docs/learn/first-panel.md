@@ -75,15 +75,14 @@ class CounterView(StatefulLayoutView):
 
     async def increment(self, interaction: discord.Interaction):
         self.count += 1
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
-The callback receives the click's `interaction`. It changes the data, redraws the panel, and calls
-[`refresh()`](../api/views.md#refresh), which sends the new panel to Discord.
+The callback receives the click's `interaction`. It changes the data and calls
+[`redraw()`](../api/views.md#redraw), which runs `build_ui()` again and sends the new panel to Discord.
 
-There is no `interaction.response` call. Discord expects an answer to every click within 3 seconds, and
-`refresh()` is that answer: it edits the message and answers the click in one request.
+There is no `interaction.response` call. Discord expects an answer to every click within 3 seconds, and the
+edit `redraw()` sends is that answer: it changes the message and answers the click in one request.
 [Responding to Clicks](../guide/views/responding.md) covers callbacks that need to say something.
 
 ## Send It From a Command { #send-it-from-a-command }
@@ -148,8 +147,7 @@ class CounterView(StatefulLayoutView):
 
     async def increment(self, interaction: discord.Interaction):
         self.count += 1
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
 
 @bot.tree.command(description="Open a counter")
@@ -185,7 +183,7 @@ bot.run("YOUR_BOT_TOKEN")
 
 Each step above ran behavior you did not write:
 
-- **Every click was answered in time.** `refresh()` answered the clicks, and a callback too slow for that
+- **Every click was answered in time.** `redraw()` answered the clicks, and a callback too slow for that
   would have had its click acknowledged before the 3 seconds ran out. See
   [Responding to Clicks](../guide/views/responding.md).
 - **Only you could click.** A view takes clicks only from the person who opened it, unless you change

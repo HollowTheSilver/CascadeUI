@@ -55,8 +55,8 @@ class CounterView(StatefulLayoutView):
    count is written this way.
 
 The callback no longer redraws the panel. The store takes the write and tells every view that listens, and a
-view's default [`on_state_changed()`](../api/views.md#on_state_changed) calls [`build_ui()`](../api/views.md#build_ui) and then [`refresh()`](../api/views.md#refresh). That refresh answers the click, in one
-request, as before.
+view's default [`on_state_changed()`](../api/views.md#on_state_changed) calls [`redraw()`](../api/views.md#redraw), as your callback did on Your First Panel. That edit answers the
+click, in one request, as before.
 
 <a id="the-data-flow"></a>
 [How CascadeUI Thinks](how-it-thinks.md#data-flow) follows one click through each of those steps.

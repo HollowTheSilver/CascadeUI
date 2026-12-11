@@ -15,6 +15,7 @@ from discord.ui import Item
 from discord.ui.select import BaseSelect
 
 from ..state.store import _CURRENT_INTERACTION
+from ..utils.errors import _note_click_error
 from ..utils.hooks import await_maybe
 from ..utils.identity import _WeakIdentitySet
 from ..utils.responses import (
@@ -52,6 +53,9 @@ _ANSWER_WAIT_SECONDS = 30.0
 # class defined per command call is not kept alive by it, and matched by identity, since
 # a class whose metaclass defines __eq__ alone is unhashable.
 _PICK_UNDONE_WARNED = _WeakIdentitySet()
+
+# View classes already warned that a click reached a view never sent; held the same way.
+_NEVER_SENT_WARNED = _WeakIdentitySet()
 
 # The arrival number of the click being handled, or None outside a click.
 _CLICK_ORDER: ContextVar[Optional[int]] = ContextVar("cascadeui_click_order", default=None)
@@ -413,6 +417,29 @@ class _InteractionMixin:
 
     # // ==================( Auto-Defer Safety Net )================== // #
 
+    def _warn_if_never_sent(self) -> None:
+        """Warn once per class when a click reaches a view its own ``send()`` never sent.
+
+        A discord.py send of the view (``interaction.response.send_message``,
+        a followup, a channel) stores it and routes its clicks, but skips the
+        send pipeline: the view is never registered and has no message, so
+        every render it makes edits nothing. A pushed, popped, or restored
+        view registers through its own seam and is not caught here.
+        """
+        if self.__dict__.get("_registered", True) or self._message is not None:
+            return
+        cls = type(self)
+        if cls in _NEVER_SENT_WARNED:
+            return
+        _NEVER_SENT_WARNED.add(cls)
+        logger.warning(
+            f"{cls.__name__} received a click but was never sent through its own send(), "
+            f"so it has no message and its renders edit nothing. "
+            f"Fix: await {cls.__name__}(..., interaction=interaction).send() rather than "
+            f"passing the view to a discord.py send (send_message(view=...), "
+            f"followup.send(view=...), channel.send(view=...))."
+        )
+
     async def _scheduled_task(self, item: Item, interaction: Interaction):
         """Override discord.py's internal dispatch to add auto-defer and serialization.
 
@@ -466,6 +493,7 @@ class _InteractionMixin:
         # queued behind another from one sent after it finished.
         self._clicks_received += 1
         order = _CLICK_ORDER.set(self._clicks_received)
+        self._warn_if_never_sent()
         self._note_click_arrived(interaction)
         repeated = self._note_press(item, interaction)
         # A dropped click ran no callback of the user's that could answer it.
@@ -802,7 +830,7 @@ class _InteractionMixin:
                 if backstop is not None and backstop.done():
                     # The baseline matches the tree; the message does not.
                     self._last_tree_digest = None
-                    await self._redraw()
+                    await self._send_current_render()
                 else:
                     await self._run_click_callback(item, interaction, run=self._redraw_for_click)
             except Exception:
@@ -818,7 +846,7 @@ class _InteractionMixin:
         token = _CURRENT_INTERACTION.set(interaction)
         answering = _ANSWERING_WITH_RENDER.set((self, asyncio.current_task(), running))
         try:
-            await self._redraw()
+            await self._send_current_render()
         finally:
             if _destroyed():
                 raise
@@ -826,7 +854,7 @@ class _InteractionMixin:
             _ANSWERING_WITH_RENDER.reset(answering)
             _CURRENT_INTERACTION.reset(token)
 
-    async def _redraw(self, number: Optional[int] = None) -> None:
+    async def _send_current_render(self, number: Optional[int] = None) -> None:
         """Send the view's current render to its message.
 
         A redraw that cannot go out now is owed whole and runs again with what
@@ -971,7 +999,7 @@ class _InteractionMixin:
                 return
             self._last_tree_digest = None
             try:
-                await self._redraw()
+                await self._send_current_render()
             except Exception:
                 logger.warning(
                     f"Could not send the current render of {type(self).__name__} over an "
@@ -1193,7 +1221,7 @@ class _InteractionMixin:
                 return
             token = _CURRENT_INTERACTION.set(interaction)
             try:
-                await self._redraw()
+                await self._send_current_render()
             finally:
                 if _destroyed():
                     raise
@@ -1400,7 +1428,11 @@ class _InteractionMixin:
         ends. One still asleep is cancelled. One awake is let finish: its
         defer may be on the wire, and a cancel there leaves ``is_done()``
         False on an interaction Discord may already have acknowledged, so
-        the callback's own reply would fail.
+        the callback's own reply would fail. ``woke`` tells the two apart,
+        not the loop's clock: asyncio wakes a sleep up to one clock
+        resolution before it is due (15.6 ms on Windows before Python
+        3.13), so a backstop whose due time is still ahead may already
+        have woken and started its defer.
         """
         if woke is None or timer is None or timer.done():
             return
@@ -1740,7 +1772,19 @@ class _InteractionMixin:
         description.  Override for fully custom UX (different embed
         layout, DM the bot owner, conditional logging, etc.).
         """
-        logger.error(f"Error in {item!r} of view {self.__class__.__name__}: {error}", exc_info=True)
+        # A reply through interaction.response after the library's acknowledgement
+        # works in development and fails under load, so the log names the fix.
+        fix = ""
+        if _answered_too_late(error, interaction):
+            fix = (
+                f" The library had already acknowledged the click, as it does once a click "
+                f"has had no answer for auto_defer_delay ({self.auto_defer_delay}s) or at once "
+                f"under ack_first. Fix: reply through respond(), which sends a followup once "
+                f"the click is acknowledged."
+            )
+        logger.error(
+            f"Error in {item!r} of view {self.__class__.__name__}: {error}{fix}", exc_info=True
+        )
         await self._send_error_reply(interaction)
 
     async def _send_error_reply(self, interaction: Interaction) -> None:
@@ -1768,6 +1812,7 @@ class _InteractionMixin:
         warning naming ``respond()``. Any other failure propagates, as in
         discord.py, including a second answer the override made itself.
         """
+        _note_click_error(error)
         replied: set = set()
         try:
             with _collect_replies(replied):

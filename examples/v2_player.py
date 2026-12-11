@@ -6,8 +6,9 @@ A music player card that moves on its own: the progress bar fills and the
 clock runs with no click, and Back, Pause, Skip, and Up Next answer the
 person who opened it. Demonstrates:
 
-    - ``create_task()`` for a timer the view owns, cancelled when it closes
-    - ``refresh()`` from that timer, which sends nothing while the card is
+    - ``create_task(key=)`` for a timer the view owns, cancelled when it closes,
+      and kept to one timer however often ``on_load()`` runs
+    - ``redraw()`` from that timer, which sends nothing while the card is
       unchanged (a paused player)
     - ``Collapsible`` for a queue that opens inside the card
     - ``render_progress()``, ``gallery()``, and ``button_row()`` with
@@ -92,7 +93,6 @@ class NowPlaying(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.index, self.started, self.paused_at = 0, time.monotonic(), None
-        self.ticker = None
         # Built once; each redraw, the timer's included, renders this same queue.
         self.queue = Collapsible(label="Up Next", expanded_label="Hide", reveal=self.up_next)
         self.build_ui()
@@ -103,10 +103,9 @@ class NowPlaying(StatefulLayoutView):
         return min(int(now - self.started), TRACKS[self.index][2])
 
     async def on_load(self):
-        # Owned by the view, so exit() and a timeout cancel it. on_load() also
-        # runs on reload() and a Continue, so the timer starts only once.
-        if self.ticker is None or self.ticker.done():
-            self.ticker = self.create_task(self.keep_time())
+        # Owned by the view, so exit() and a timeout cancel it. on_load() runs
+        # again on reload(), and the key keeps one timer: each call replaces the last.
+        self.create_task(self.keep_time(), key="ticker")
 
     async def keep_time(self):
         while True:
@@ -117,9 +116,8 @@ class NowPlaying(StatefulLayoutView):
                 # After the last song the card waits on the first, paused.
                 await self.play(self.index + 1, paused=self.index + 1 == len(TRACKS))
             else:
-                self.build_ui()
                 # Sends nothing while the card is unchanged, as when paused.
-                await self.refresh()
+                await self.redraw()
 
     def build_ui(self):
         title, artist, length, cover = TRACKS[self.index]
@@ -169,15 +167,13 @@ class NowPlaying(StatefulLayoutView):
     async def pause(self, interaction):
         if self.paused_at is None:
             self.paused_at = time.monotonic()
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
 
     async def resume(self, interaction):
         if self.paused_at is not None:
             self.started += time.monotonic() - self.paused_at
             self.paused_at = None
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
 
     async def skip(self, interaction):
         await self.play(self.index + 1)
@@ -188,8 +184,7 @@ class NowPlaying(StatefulLayoutView):
     async def play(self, index, paused=False):
         now = time.monotonic()
         self.index, self.started, self.paused_at = index % len(TRACKS), now, now if paused else None
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
 
 # // ========================================( Cog )======================================== // #

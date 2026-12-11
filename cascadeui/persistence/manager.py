@@ -63,6 +63,7 @@ from ..exceptions import (
 from ..state._batching import _ACTIVE_BATCHES
 from ..state.actions import ActionCreators
 from ..utils.deprecation import refuse_removed
+from ..utils.errors import _explain
 from ..utils.guards import _called_too_soon, _require_int
 from ..utils.hooks import await_maybe
 from ..utils.overrides import check_private_names
@@ -186,6 +187,13 @@ def _restorable_kwargs(init_kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in init_kwargs.items() if k not in _NON_PERSISTABLE_KWARGS}
 
 
+# Classes already warned, on Python 3.10, that a restore's draw of them failed.
+_restore_draw_warned: set = set()
+
+# Classes already warned that a restore left them with no components.
+_restore_empty_warned: set = set()
+
+
 async def _ready_as_restored(
     view: Any, *, user_id: Optional[int] = None, guild_id: Optional[int] = None
 ) -> None:
@@ -204,7 +212,30 @@ async def _ready_as_restored(
         view.user_id = user_id
     if guild_id is not None:
         view.guild_id = guild_id
-    await view._draw_if_empty()
+    try:
+        await view._draw_if_empty()
+    except Exception as error:
+        name = type(view).__name__
+        _explain(
+            error,
+            f"This was raised while a restore drew {name} from build_ui(). A restore runs no "
+            f"on_load(), so build_ui() sees only what __init__ set. Draw the controls from what "
+            f"__init__ sets, and load data in on_restore(), for example with await self.load().",
+            warned=_restore_draw_warned,
+            key=f"{type(view).__module__}.{type(view).__qualname__}",
+            log=logger,
+        )
+        raise
+    # A V2 panel drawn only in on_load() comes back with nothing to route clicks to.
+    key = f"{type(view).__module__}.{type(view).__qualname__}"
+    if view._is_layout() and not view.children and key not in _restore_empty_warned:
+        _restore_empty_warned.add(key)
+        logger.warning(
+            f"{type(view).__name__} was restored with no components: a restore runs no on_load(), "
+            f"and nothing drew the panel, so its message's clicks reach nothing until something "
+            f"draws it. Fix: draw the controls in __init__ or build_ui(), and load data in "
+            f"on_restore()."
+        )
     view._validate_custom_ids()
 
 

@@ -323,7 +323,7 @@ class TestParticipantLimitVsInstanceLimit:
         for uid in [200, 300, 400]:
             assert await v.register_participant(uid) is True
 
-        assert len(v._participants) == 3
+        assert len(v._cascadeui_participants) == 3
 
 
 # // ========================================( Session Continuity Polarity )======================================== // #

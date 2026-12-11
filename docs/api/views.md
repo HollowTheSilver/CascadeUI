@@ -215,13 +215,12 @@ if view.content_length() + count_characters(card) > MAX_MESSAGE_CHARACTERS:
 #### `refresh(**kwargs) -> RenderOutcome` *(async)* { #refresh }
 
 Edits the view's message to show the view as it stands, and returns a [`RenderOutcome`](#renderoutcome). It does
-not rebuild the tree, so call `build_ui()` first. A `StatefulLayoutView` passes nothing, and a `StatefulView` passes
-its content again: `await self.refresh(**self.build_ui())`. [Redrawing](../guide/views/building.md#redrawing)
-explains it.
+not rebuild the tree: [`redraw()`](#redraw) runs `build_ui()` and then this, and is what a callback that changed
+the view's data calls. [Redrawing](../guide/views/building.md#redrawing) explains it.
 
 - `kwargs`: `content`, `embed`, `embeds`, `attachments`, and `allowed_mentions`. `refresh()` picks between the
   interaction, webhook, and channel endpoints at run time, so any other keyword (`suppress`, `delete_after`)
-  raises `TypeError` rather than working only on some. Edit `view.message` directly for one
+  raises `TypeError` rather than working only on some. Edit `view.message` directly for an edit that needs one.
 
 A deleted message makes the view close, as Discord's report of the deletion does: `on_message_gone()` runs,
 then `on_message_delete()`. A request that never reaches Discord is not raised: the edit is dropped,
@@ -240,7 +239,7 @@ keywords are dropped.
 
 #### `RenderOutcome` { #renderoutcome }
 
-What `refresh()` and `reload()` report. Its members compare equal to their string values (`outcome ==
+What `refresh()`, `redraw()`, and `reload()` report. Its members compare equal to their string values (`outcome ==
 "deferred"`). Exported from the package root.
 
 - `RENDERED`: the edit reached Discord
@@ -266,10 +265,35 @@ as success, and listing the successes counts it as failure. A test that pins the
 A click, pick, or submission the callback leaves unanswered can be answered with the view's current render
 instead: [A Callback That Answers Nothing](../guide/views/responding.md#a-callback-that-answers-nothing).
 
+#### `redraw() -> RenderOutcome | None` *(async)* { #redraw }
+
+Draws the panel again from the view's data and shows it, for a callback that changed what the view shows. It runs
+`build_ui()` and then `refresh()`, and a `StatefulView`'s `build_ui()` dict goes with the edit. A view with no
+`build_ui()` sends its tree as it stands.
+
+The patterns answer with their own render: the open tab, the current wizard step, the current page (a
+leaderboard reads its entries again first), the form.
+`redraw()` loads nothing; `reload()` runs `on_load()` first.
+
+```python
+async def add(self, interaction):
+    self.count += 1
+    await self.redraw()
+```
+
+The default [`on_state_changed()`](#on_state_changed) runs it, so overriding `redraw()` changes how the view
+draws after a state change too. An override may be a plain `def`; one that requires an argument is refused when
+its class is defined. Returns what `refresh()` returned, or `None` from a render that reports nothing.
+
+It waits for a `reload()` already running. On a closed view the base builds and ships as `build_ui()` then
+`refresh()` do, with the controls as the close left them, so a closing card `build_ui()` draws still shows. The
+tab, wizard, paginator, leaderboard, and form views draw nothing there.
+
 #### `reload(**kwargs) -> RenderOutcome | None` *(async)* { #reload }
 
-Runs `on_load()` and then `refresh()`: for a Refresh button, or a callback that changed the data the view
-shows. Returns a [`RenderOutcome`](#renderoutcome). [Loading Data](../guide/views/building.md#loading-data)
+Runs `on_load()` and then `refresh()`: for a Refresh button, or a callback that changed data `on_load()`
+fetches, such as a row in your database. A change to the view's own attributes needs only [`redraw()`](#redraw).
+Returns a [`RenderOutcome`](#renderoutcome). [Loading Data](../guide/views/building.md#loading-data)
 explains it.
 
 - `kwargs`: keywords a subclass's own `reload()` reads, such as a leaderboard's `force=True`. Inside a cooldown
@@ -291,7 +315,7 @@ its Continue button, the outcome is the button's render.
 Raises `RuntimeError`:
 
 - from inside the view's own `on_load()`
-- from a `rebuild=` or `nav_rebuild` hook on a navigation to it
+- from `on_return()` or a `rebuild=` or `nav_rebuild` hook on a navigation to it
 - when two views' `on_load()` would each wait on the other's reload
 
 A cycle routed through `asyncio.gather()` or a task is not caught and logs a warning after 30 seconds.
@@ -328,10 +352,10 @@ view's theme, so `card()` takes the theme's accent.
 
 The base classes define none, and the library calls the one you write in four places:
 
-- the default [`on_state_changed()`](#on_state_changed), before its `refresh()`
+- [`redraw()`](#redraw), which the default [`on_state_changed()`](#on_state_changed) runs
 - a `StatefulLayoutView` still empty at its first render (the send, a push or pop, a restore)
 - a `StatefulView`'s first send, for the content the call leaves out
-- a `StatefulView`'s push or pop with no `rebuild=` or `nav_rebuild`
+- a `StatefulView`'s push or pop with no `nav_rebuild` (a `rebuild=` dict then replaces what it names)
 
 [Drawing the Panel](../guide/views/building.md#drawing-the-panel) explains it.
 
@@ -363,9 +387,9 @@ async def on_load(self):
 
 <a id="on_state_changedstate-override"></a>
 
-Runs when an action the view listens to changes what its `state_selector()` returns. The default calls `build_ui()`
-(sync or async) and then `refresh()`, passing on the dict a V1 `build_ui()` returns, and the patterns redraw their
-page, tab, step, or fields.
+Runs when an action the view listens to changes what its `state_selector()` returns. The default calls
+[`redraw()`](#redraw): `build_ui()` (sync or async) and then `refresh()`, passing on the dict a V1 `build_ui()`
+returns, and the patterns redraw their page, tab, step, or fields.
 
 A second change that arrives while one runs makes it run once more with the newest state. An override, sync or
 async, takes `(self, state)`, and one that cannot raises `TypeError` when its class is defined. It runs in the
@@ -385,6 +409,10 @@ way.
 Returns the part of the state the view shows, so `on_state_changed()` runs only when it changes. A theme from
 `get_theme()` joins the comparison, so a theme switch redraws. Must be synchronous and take `(state)`: an
 `async def`, or one that cannot be called so, raises `TypeError` when the class is defined.
+
+It runs only for the actions [`subscribed_actions`](#shared-class-attributes) lets through (every action when it is
+`None`). A view whose `subscribed_actions` is empty, the default, logs a warning when it is first shown, unless
+`enable_undo` is on, since that view still hears its own undo.
 [Selectors](../guide/state/subscribers-slots.md#selectors) explains it.
 
 #### `get_files()` *(override)* { #get_files }
@@ -404,7 +432,7 @@ import io
 
 import discord
 
-from cascadeui import gallery
+from cascadeui import card, gallery
 
 
 async def on_load(self):
@@ -437,8 +465,7 @@ one whose `refresh()` the block waits on. Raises `TypeError` when `rebuild` is n
 ```python
 with self.restore_on_dropped_render("confirming", rebuild=self.build_ui):
     self.confirming = True
-    self.build_ui()
-    await self.refresh()
+    await self.redraw()
 ```
 
 #### `refresh_degraded` { #refresh_degraded }
@@ -572,7 +599,7 @@ except asyncio.TimeoutError:
     await self.respond(interaction, "No reply came in time.", ephemeral=True)
     return
 self.answer = reply.content
-await self.refresh()
+await self.redraw()
 ```
 
 - Other clicks draw the view while the turn is given up: leave it whole before the block and change it after.
@@ -622,7 +649,8 @@ ephemeral, its `{permissions}` naming them, or nothing when it is `None`. A late
 Runs when a component callback, or a check before it, raises. It runs before the library acknowledges the
 click, in the click's turn, so with `serialize_interactions` on the view's next click waits for it. An answer
 through `interaction.response` works until the click's timer answers. `respond()` works either way, and one
-through `interaction.response` that comes too late is replaced by the default reply with a warning.
+through `interaction.response` that comes too late is replaced by the default reply, with a warning naming
+`respond()`.
 
 The default logs the error with its traceback and sends an ephemeral embed of `error_message`. The persistence
 layer's [`register_hook("on_error", ...)`](persistence.md#register_hookname-callback) is a different hook.
@@ -643,8 +671,9 @@ Puts the view on the navigation stack and shows another on its message, returnin
   `TypeError`), such as one from `from_data()`. A view goes on one message once
 - `interaction` (`discord.Interaction`): the click driving it. Without one, or with one from another message,
   the edit goes through the channel
-- `rebuild`: a callable, sync or async, run on the new view before the edit. A returned dict joins the edit's
-  keywords. Without it the new view's [`nav_rebuild`](#nav_rebuild) applies
+- `rebuild`: a callable, sync or async, run on the new view before the edit and before its own content
+  ([`nav_rebuild`](#nav_rebuild), or a V1 view's `build_ui()` dict), so that content can read what it set up.
+  What its returned dict names replaces that content in the edit's keywords
 - `kwargs`: the new view's constructor keywords, kept so `pop()` can build it again
 
 The new view's `on_load()` runs before the edit, and while the edit is in flight the current view's renders are
@@ -656,21 +685,26 @@ Raises:
 - `TypeError` between a V1 and a V2 view
 - `RuntimeError` on a view that has closed or handed its panel on
 - `RuntimeError` for a view built already that has been sent, pushed, or closed
-- `RuntimeError` from inside a navigation or a send the view takes part in (the new view's `on_load()`, a rebuild
-  hook, `on_pre_send()`)
+- `TypeError`, before anything changes, for a class whose `__init__` cannot take the keywords the library builds
+  it with (`interaction`, `user_id`, `guild_id`, `session_id`, `state_store`): give it `**kwargs` and pass them to
+  `super().__init__()`
+- `RuntimeError` from inside a navigation or a send the view takes part in (the new view's `on_return()` or
+  `on_load()`, a rebuild hook, `on_pre_send()`)
 - `discord.HTTPException` when Discord refuses the new view's contents (code 50035), once the current view has
   the message back
 
 A push made while the view is still being sent waits for the send. [While a Navigation
 Runs](../guide/views/navigation.md#how-it-works) lists what waits and what raises.
 
-#### `pop(interaction=None, *, rebuild=None)` *(async)* { #pop }
+#### `pop(interaction=None, *, rebuild=None, result=None)` *(async)* { #pop }
 
 <a id="popinteraction-rebuildnone"></a>
 
 Shows the view below this one on the stack, built again from its constructor keywords, and returns it, or
 returns `None` when the stack is empty. It hands the message over as `push()` does and raises where `push()`
 does. What the view had selected comes back only through [`get_nav_state()`](#get_nav_state).
+
+`result` goes to the rebuilt view's [`on_return()`](#on_return), for this pop only.
 [What Comes Back on pop()](../guide/views/navigation.md#what-a-pop-restores-and-what-it-does-not) explains it.
 
 #### `replace(view_or_class, interaction=None, **kwargs)` *(async)* { #replace }
@@ -681,7 +715,9 @@ Closes this view as its `exit()` would and returns another to send, with no stac
 `kwargs` as for `push()`. The returned view has no message yet, so call its `send()`. A failed `replace()`
 leaves the current view working.
 
-Raises `RuntimeError` on a view that handed its panel on and on the view a failed push or pop returned. A closed
+Raises `TypeError`, before anything changes, for a class whose `__init__` cannot take the library's keywords, as
+`push()` does, and `RuntimeError` on a view that handed its panel on and on the view a failed push or pop
+returned. A closed
 view can still be replaced, which is how an `on_timeout()` override swaps its panel for a new message.
 [Replacing the Panel](../guide/views/navigation.md#push-vs-replace) explains it.
 
@@ -703,13 +739,14 @@ steps `undo()` and `redo()` can take. `nav_depth` is already right inside `on_lo
 
 #### `nav_rebuild` *(class attribute)* { #nav_rebuild }
 
-The content this view's navigation edits carry when the caller passes no `rebuild=`: a callable taking the view,
-whose returned dict joins the edit. `None` by default. A V2 view leaves it `None`, since its tree is its
-content.
+The content this view's navigation edits carry: a callable taking the view, whose returned dict joins the edit. A
+caller's `rebuild=` runs before it, and what its dict names replaces this one's. A field neither names shows
+what the view's `send()` was given, or is cleared. It is `None` by default, and a V2 view leaves it so, since
+its tree is its content.
 
 A V1 view without one is drawn from the dict its `build_ui()` returns, and one whose embed comes from anywhere
-else names it here. A first `send()` given no content of its own, whose `build_ui()` gives none, takes this dict
-too. The V1 patterns set one. [What the Screen Shows](../guide/views/navigation.md#the-rebuild-callback)
+else names it here. A first `send()` given no content of its own, whose `build_ui()` gives none, takes this
+dict too. The V1 patterns set one. [What the Screen Shows](../guide/views/navigation.md#the-rebuild-callback)
 explains it.
 
 ```python
@@ -749,6 +786,26 @@ navigation.
 def restore_nav_state(self, state):
     self._severity = state.get("severity", self._severity)
 ```
+
+#### `on_return(result)` *(async, override)* { #on_return }
+
+Runs on the view `pop()` built, on every return to it: a `pop()` from code, the Back button, and a pushed
+screen's timeout returning to its panel. `result` is what `pop(result=...)` passed, or `None`. It runs after
+`restore_nav_state()` and before `on_load()`, so the load reads what it set and a pattern's first draw shows it. The default
+does nothing; an override may be sync or async, and one that cannot take `result` is refused when its class is
+defined.
+
+```python
+async def on_return(self, result):
+    if result is not None:
+        self.tier = result["tier"]
+```
+
+It runs inside the navigation, so `push()`, `pop()`, `reload()`, and `exit()` from it raise `RuntimeError`. An
+exception it raises rolls the pop back, as one from `on_load()` does. `push()` never calls it.
+
+A value it stores lasts until the next `pop()` back to this view, which builds the view again: name it in
+[`get_nav_state()`](#get_nav_state) to keep it.
 
 #### `make_back_button(label="Back", style=ButtonStyle.secondary, emoji="◀", custom_id=None, row=None)` { #make_back_button }
 
@@ -865,8 +922,8 @@ up. A task that starts its own successor under its key runs on. A timer that mus
 checks its own task instead (`if self.ticker is None or self.ticker.done()`), since a key restarts it.
 
 The task runs outside any render, as a click callback does, even when `on_load()` or `build_ui()` starts it:
-[`get_current_theme()`](theming.md#get_current_theme) returns `None` there. To draw, it calls `build_ui()` then
-`refresh()`, or `reload()`, which build in the view's theme. Started from a click callback, it does not carry the click: its
+[`get_current_theme()`](theming.md#get_current_theme) returns `None` there. To draw, it calls `redraw()` or
+`reload()`, which build in the view's theme. Started from a click callback, it does not carry the click: its
 refreshes keep the view's `refresh_cooldown_ms`.
 
 #### `cancel_task(key) -> bool` { #cancel_task }
@@ -1500,7 +1557,9 @@ Through on_bind](../guide/persistence/panels.md#runtime-dependencies-via-on_bind
 Runs after the panel is restored onto its message: at startup, after `reattach()`, and when the unreachable
 sweep finds its message again, so it can run while the bot is up. It runs once `bot.wait_until_ready()` returns,
 so the cache is warm, and after the panel already answers clicks. `exit()` here closes the panel and retires its
-registration. [What a Restart Does](../guide/persistence/panels.md#what-a-restart-does) explains it.
+registration.
+
+A restore runs no `on_load()`, so a panel that loads its data there calls `await self.load()` here. [What a Restart Does](../guide/persistence/panels.md#what-a-restart-does) explains it.
 
 ---
 

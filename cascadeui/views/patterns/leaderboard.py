@@ -332,7 +332,7 @@ class _BaseLeaderboardMixin:
     }
 
     # Between the name and stat columns in format_entry ("lines" mode).
-    entry_separator: str = " -- "
+    entry_separator: str = " \N{BULLET} "
 
     # The rankings card's accent; None falls through to the theme.
     card_color: Optional[discord.Color] = None
@@ -991,14 +991,14 @@ class _BaseLeaderboardMixin:
         """
         return [card(TextDisplay(self.leaderboard_empty_message), color=self.card_color)]
 
-    async def on_state_changed(self, state):
-        """Re-fetch entries and rebuild pages before the paginated refresh.
+    async def redraw(self) -> Optional[RenderOutcome]:
+        """Read the entries again and draw the current page, so a recorded score shows.
 
         Live-data subclasses (typically persistent boards subscribed to
         ``SCOPED_UPDATE`` or a custom action) override ``get_entries()``
-        to read the current state. This hook runs ``rebuild_pages()``
-        first so the paginated ``_update_page()`` call picks up the new
-        entry set instead of rendering from a stale ``self.pages``.
+        to read the current state. This runs ``rebuild_pages()`` first so
+        the page is drawn from the new entry set instead of a stale
+        ``self.pages``.
 
         ``rebuild_pages`` short-circuits when the entry signature has
         not changed, so button-click dispatches that do not mutate
@@ -1008,9 +1008,17 @@ class _BaseLeaderboardMixin:
         reload already fetching rather than beside it: an older fetch
         finishing last would otherwise overwrite the newer one.
         """
-        async with self._within_reload_turn("rebuild_pages()"):
+        async with self._within_reload_turn("rebuild_pages()", lineage=True):
+            # A closed board reads no entries: nothing it reads would be shown.
+            declined = self._declined_render()
+            if declined is not None:
+                return declined
             await self.rebuild_pages()
-        await super().on_state_changed(state)
+        return await super().redraw()
+
+    async def on_state_changed(self, state):
+        """Draw the board again from its current entries: runs :meth:`redraw`."""
+        await await_maybe(self.redraw())
 
     async def _build_leaderboard_pages(self, entries=None) -> list:
         """Convert entries into a list of V2 component lists for pagination.

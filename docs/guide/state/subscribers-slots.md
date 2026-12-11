@@ -28,7 +28,7 @@ Kael's counter is in server 22 and shows 5. Three actions arrive:
 
 - `GREETING_SET` is not in [`subscribed_actions`](../../api/views.md#shared-class-attributes), so nothing runs.
 - `COUNT_ADDED` for server 22 makes it 6. [`state_selector()`](../../api/views.md#state_selector) returns 6, so the view's [`on_state_changed()`](../../api/views.md#on_state_changed) runs,
-  and by default it calls [`build_ui()`](../../api/views.md#build_ui) and [`refresh()`](../../api/views.md#refresh).
+  and by default it calls [`redraw()`](../../api/views.md#redraw): [`build_ui()`](../../api/views.md#build_ui), then [`refresh()`](../../api/views.md#refresh).
 - `COUNT_ADDED` for server 33 is heard too, but `state_selector()` still returns 6, so nothing runs.
 
 `subscribed_actions` is empty by default, so a view hears only an undo or redo of its own history, and a type it
@@ -52,6 +52,8 @@ returns with what it returned last time, using `==`. When the two are equal, not
 shows and nothing more: a change to anything else in the return value redraws the panel for nothing.
 
 - With no `state_selector()`, every action the view lists redraws it.
+- A view with a `state_selector()`, nothing in `subscribed_actions`, and `enable_undo` off never calls it, and a
+  warning naming the view is logged when it is first shown.
 - The first action a view hears runs `on_state_changed()` even when nothing changed, and a redraw that comes out
   the same as the panel on screen sends no edit. A view that hears its own send's actions
   (`subscribed_actions = None`, or a list naming [`VIEW_CREATED`](../../api/actions.md#view_created) or [`SESSION_CREATED`](../../api/actions.md#session_created)) hears them during the

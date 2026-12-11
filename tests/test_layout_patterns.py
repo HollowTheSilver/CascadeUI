@@ -1172,7 +1172,7 @@ class TestOverridesSurviveARebuild:
 
 class TestPatternHooksArePublic:
     """The pattern hooks the guides taught under private names are public; the
-    old names keep working with a DeprecationWarning until 4.0.0."""
+    old names keep working with a DeprecationWarning until 5.0.0."""
 
     HOOKS = [
         ("PaginatedView", "_build_extra_items", "build_extra_items"),
@@ -1187,6 +1187,10 @@ class TestPatternHooksArePublic:
         ("MenuLayoutView", "_build_category_item", "build_category_item"),
         ("MenuLayoutView", "_build_category_card", "build_menu_card"),
         ("StatefulLayoutView", "_freeze_components", "freeze_components"),
+        ("TabView", "refresh_content", "redraw"),
+        ("TabLayoutView", "refresh_content", "redraw"),
+        ("WizardView", "refresh_content", "redraw"),
+        ("WizardLayoutView", "refresh_content", "redraw"),
     ]
 
     @pytest.mark.parametrize("base_name, old, new", HOOKS)

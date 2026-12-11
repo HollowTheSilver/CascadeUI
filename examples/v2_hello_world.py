@@ -16,8 +16,8 @@ Class attributes like ``owner_only``, ``instance_limit``, and
 view needs -- ownership checks, duplicate prevention, and graceful
 replacement. The store drives rebuilds: ``_increment`` dispatches
 a scoped write, the selector picks up the new value, and the default
-``on_state_changed()`` calls ``build_ui()`` + ``refresh()`` with no
-callback glue in user code.
+``on_state_changed()`` calls ``redraw()`` (``build_ui()`` then
+``refresh()``) with no callback glue in user code.
 
 Commands:
     /hello   Open the counter
@@ -32,7 +32,7 @@ Usage:
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
-from discord.ui import ActionRow, TextDisplay
+from discord.ui import ActionRow
 
 from cascadeui import StatefulButton, StatefulLayoutView, StateStore, card
 
@@ -76,15 +76,16 @@ class CounterView(StatefulLayoutView):
     # At the state-tree level, the ``dispatch_scoped()`` write in ``_increment``
     # lands at ``state["application"]["scoped"]["user:<id>"]["count"]``.
     # Other shapes: "guild" -> "guild:<id>", "user_guild" -> "user_guild:<uid>:<gid>",
-    # "global" -> "global". See docs/guide/state/scoped.md for the full scope model.
+    # "global" -> "global". The full scope model:
+    # https://hollowthesilver.github.io/CascadeUI/guide/state/scoped/
     state_scope = "user"
 
     # -- Reactivity --
     # Subscribe to SCOPED_UPDATE so the view notices its own writes,
     # and return the count from state_selector so the store only
     # rebuilds when the number actually changes. The default
-    # on_state_changed() calls build_ui() then refresh(), so no
-    # callback override is needed.
+    # on_state_changed() calls redraw(), which runs build_ui() then
+    # refresh(), so no callback override is needed.
     subscribed_actions = {"SCOPED_UPDATE"}
 
     def state_selector(self, state):
@@ -104,7 +105,7 @@ class CounterView(StatefulLayoutView):
         self.clear_items()
         count = self.scoped_state.get("count", 0)
 
-        self.add_item(card(TextDisplay(f"Count: **{count}**")))
+        self.add_item(card(f"Count: **{count}**"))
         self.add_item(
             ActionRow(
                 StatefulButton(

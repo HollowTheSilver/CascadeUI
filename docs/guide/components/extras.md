@@ -28,8 +28,7 @@ class Inventory(StatefulLayoutView):
 
     async def clear(self, interaction):
         self.items.clear()
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
         await self.respond(interaction, "Inventory cleared.", ephemeral=True)
 ```
 
@@ -63,7 +62,7 @@ once, and its `on_cancel` waits its turn the same way; on a closed panel it stil
 be owed.
 
 The callback receives the Yes click, which has already been answered by the change to the prompt, so a
-[`self.respond()`](../../api/views.md#respond) in it replies as a follow-up, and a [`self.refresh()`](../../api/views.md#refresh) edits the panel.
+[`self.respond()`](../../api/views.md#respond) in it replies as a follow-up, and a [`self.redraw()`](../../api/views.md#redraw) draws the panel again.
 
 `confirm_label`, `cancel_label`, `confirm_style`, `cancel_style`, and `color` change the prompt's look. A link
 or premium style is refused, since those buttons send the bot no click.

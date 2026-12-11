@@ -114,8 +114,9 @@ A click first runs the screen's [`on_load()`](../views/building.md#loading-data)
 A screen that reads a database loads in `on_load()`, which runs each time the screen opens, so every visit
 shows fresh data (see [Screens That Load From a Database](../views/navigation.md#navigating-database-backed-views)).
 
-A category's `rebuild` takes the place of that drawing step. The menu calls it with the new screen after the
-screen's `on_load()`, so one screen class can open differently from two categories:
+A category's `rebuild` runs before that drawing step, after the screen's `on_load()`. A screen with a
+`nav_rebuild`, or a `StatefulView` with a `build_ui()`, still draws itself after it, and what the `rebuild` dict
+names wins, so one screen class can open differently from two categories:
 
 ```python
 {"label": "This Week", "view": StatsView, "rebuild": lambda v: v.show("week")},

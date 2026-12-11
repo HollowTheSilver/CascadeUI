@@ -4271,6 +4271,354 @@ class TestReloadDisposition:
         assert view._deferred_refresh_task is None
 
 
+class TestRedraw:
+    """``redraw()`` draws the panel again from the view's data and shows it:
+    ``build_ui()`` then ``refresh()`` on a plain view, the pattern's own
+    render on a pattern. A state change runs it through the default
+    ``on_state_changed()``."""
+
+    @staticmethod
+    def _texts(view):
+        return [i.content for i in view.walk_children() if isinstance(i, TextDisplay)]
+
+    async def test_a_changed_value_is_drawn_and_sent(self):
+        from cascadeui.testing import stub_interaction
+
+        class Counter(StatefulLayoutView):
+            count = 0
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay(f"count={self.count}"))
+
+        view = Counter(interaction=stub_interaction())
+        message = await view.send()
+        view.count = 3
+
+        assert await view.redraw() is RenderOutcome.RENDERED
+        assert self._texts(view) == ["count=3"]
+        assert message.edits
+
+    async def test_a_v1_view_sends_the_embed_build_ui_returns(self):
+        from cascadeui.testing import stub_interaction
+        from cascadeui.views.view import StatefulView
+
+        class Hub(StatefulView):
+            heading = "one"
+
+            def build_ui(self):
+                return {"embed": discord.Embed(title=self.heading)}
+
+        view = Hub(interaction=stub_interaction())
+        message = await view.send()
+        view.heading = "two"
+
+        await view.redraw()
+
+        assert message.edits[-1]["embed"].title == "two"
+
+    async def test_overriding_redraw_changes_what_a_state_change_does(self):
+        from cascadeui.testing import flush_notifications, stub_interaction
+
+        drawn = []
+
+        class Own(StatefulLayoutView):
+            subscribed_actions = {"PING"}
+
+            async def redraw(self):
+                drawn.append("redraw")
+
+        view = Own(interaction=stub_interaction())
+        view.add_item(TextDisplay("x"))
+        await view.send()
+        await view.dispatch("PING")
+        await flush_notifications()
+
+        assert drawn == ["redraw"]
+
+    async def test_a_tab_view_builds_its_open_tab_again(self):
+        from cascadeui import TabLayoutView
+        from cascadeui.testing import stub_interaction
+
+        built = []
+
+        async def tab():
+            built.append(1)
+            return [Container(TextDisplay(f"built {len(built)}"))]
+
+        view = TabLayoutView(interaction=stub_interaction(), tabs={"One": tab, "Two": tab})
+        await view.send()
+        before = len(built)
+
+        await view.redraw()
+
+        assert len(built) == before + 1
+        assert f"built {len(built)}" in self._texts(view)
+
+    async def test_a_paginator_draws_its_page_again(self):
+        from cascadeui import PaginatedLayoutView
+        from cascadeui.testing import stub_interaction
+
+        drawn = []
+
+        def page():
+            drawn.append(1)
+            return [Container(TextDisplay(f"drawn {len(drawn)}"))]
+
+        view = PaginatedLayoutView(interaction=stub_interaction(), pages=[page])
+        await view.send()
+        before = len(drawn)
+
+        await view.redraw()
+
+        assert len(drawn) == before + 1
+        assert f"drawn {len(drawn)}" in self._texts(view)
+
+    async def test_a_wizard_builds_its_step_again(self):
+        from cascadeui import WizardLayoutView
+        from cascadeui.testing import stub_interaction
+
+        built = []
+
+        def step():
+            built.append(1)
+            return [Container(TextDisplay(f"step {len(built)}"))]
+
+        view = WizardLayoutView(
+            interaction=stub_interaction(), steps=[{"name": "One", "builder": step}]
+        )
+        await view.send()
+        before = len(built)
+
+        await view.redraw()
+        outcome = await view.redraw()
+
+        assert len(built) == before + 2
+        assert outcome is RenderOutcome.RENDERED
+
+    async def test_a_form_shows_a_value_set_since_its_send(self):
+        from cascadeui import FormLayoutView
+        from cascadeui.testing import stub_interaction
+
+        view = FormLayoutView(
+            interaction=stub_interaction(), fields=[{"id": "name", "label": "Name", "type": "text"}]
+        )
+        await view.send()
+        view.values["name"] = "Ada"
+
+        await view.redraw()
+
+        assert any("Ada" in text for text in self._texts(view))
+
+    async def test_a_leaderboard_reads_its_entries_again(self):
+        """It inherits the paginator's page render, which draws the pages it
+        already built: redraw() must rebuild them from get_entries() first, as
+        its state render does."""
+        from cascadeui import LeaderboardLayoutView
+        from cascadeui.testing import stub_interaction
+
+        entries = [(1, {"score": 3})]
+
+        class Board(LeaderboardLayoutView):
+            def get_entries(self):
+                return list(entries)
+
+        view = Board(interaction=stub_interaction())
+        await view.send()
+        entries.append((2, {"score": 9}))
+
+        await view.redraw()
+
+        assert len(view.ranked_entries) == 2
+
+    async def test_a_redraw_waits_for_a_reload_already_running(self):
+        """The base redraw() built outside the reload turn, so a redraw during
+        a reload's fetch interleaved both builds and shipped a panel of both."""
+        from cascadeui.testing import stub_interaction
+
+        loading, release, order = asyncio.Event(), asyncio.Event(), []
+
+        class Panel(StatefulLayoutView):
+            async def on_load(self):
+                if self.message is None:
+                    return
+                self.clear_items()
+                loading.set()
+                await release.wait()
+                order.append("load")
+                self.add_item(TextDisplay("loaded"))
+
+            def build_ui(self):
+                order.append("build")
+                self.clear_items()
+                self.add_item(TextDisplay("drawn"))
+
+        view = Panel(interaction=stub_interaction())
+        await view.send()
+        order.clear()
+        reload = asyncio.create_task(view.reload())
+        await asyncio.wait_for(loading.wait(), 5)
+        redraw = asyncio.create_task(view.redraw())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(reload, redraw), 5)
+
+        assert order == ["load", "build"]
+        assert self._texts(view) == ["drawn"]
+
+    @pytest.mark.parametrize("kind", ["plain", "tabs", "wizard", "pages", "form", "board"])
+    async def test_a_redraw_its_own_load_awaits_does_not_wait_on_itself(self, kind):
+        """redraw() took the reload turn as any task does, so one an on_load()
+        awaited through gather() waited for the turn its own caller held, and the
+        reload never ended; build_ui() then refresh() there worked on 4.1.0."""
+        from cascadeui import (
+            FormLayoutView,
+            LeaderboardLayoutView,
+            PaginatedLayoutView,
+            TabLayoutView,
+            WizardLayoutView,
+        )
+        from cascadeui.testing import stub_interaction
+
+        made = {
+            "plain": lambda: (StatefulLayoutView, {}),
+            "tabs": lambda: (TabLayoutView, {"tabs": {"A": lambda: [TextDisplay("a")]}}),
+            "wizard": lambda: (
+                WizardLayoutView,
+                {"steps": [{"name": "S", "builder": lambda: [TextDisplay("s")]}]},
+            ),
+            "pages": lambda: (PaginatedLayoutView, {"pages": [[TextDisplay("p")]]}),
+            "form": lambda: (
+                FormLayoutView,
+                {"fields": [{"id": "a", "label": "A", "type": "text"}]},
+            ),
+            "board": lambda: (LeaderboardLayoutView, {"entries": [(1, {"score": 1})]}),
+        }
+        base, kwargs = made[kind]()
+
+        class Loads(base):
+            async def on_load(self):
+                await super().on_load()
+                if self.message is not None:
+                    await asyncio.gather(self.redraw())
+
+        view = Loads(interaction=stub_interaction(), **kwargs)
+        if kind == "plain":
+            view.add_item(TextDisplay("x"))
+        await view.send()
+
+        await asyncio.wait_for(view.reload(), 5)
+
+    async def test_an_override_of_another_shape_is_refused_when_its_class_is_defined(self):
+        """A view's own redraw(interaction) or on_return(self), which the library
+        now calls, would raise at every state render or pop, so the class is
+        refused when defined."""
+        with pytest.raises(TypeError, match=r"Fix: async def redraw\(self\)"):
+
+            class Drawn(StatefulLayoutView):
+                async def redraw(self, interaction):
+                    pass
+
+        with pytest.raises(TypeError, match=r"Fix: async def on_return\(self, result\)"):
+
+            class Returned(StatefulLayoutView):
+                async def on_return(self):
+                    pass
+
+    async def test_a_plain_def_redraw_runs_on_a_state_change(self, caplog):
+        """The state render awaited what redraw() returned, so a plain def ran and
+        then failed the render with "'NoneType' object can't be awaited"."""
+        from cascadeui.testing import stub_interaction
+
+        ran = []
+
+        class Panel(StatefulLayoutView):
+            subscribed_actions = {"PLAIN_REDRAW_BUMPED"}
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("x"))
+
+            def redraw(self):
+                ran.append(True)
+
+        view = Panel(interaction=stub_interaction())
+        await view.send()
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await view.dispatch("PLAIN_REDRAW_BUMPED")
+            await view.state_store._flush_notifications()
+
+        assert ran == [True]
+        assert not [r for r in caplog.records if r.name.startswith("cascadeui")]
+
+    async def test_refresh_content_is_the_deprecated_name_of_redraw(self):
+        """It was a second public name for the same render, and a subclass
+        redraw() calling it, correct against 4.1.0, recursed forever once it
+        called self.redraw()."""
+        from cascadeui import CascadeUIDeprecationWarning, TabLayoutView
+        from cascadeui.testing import stub_interaction
+
+        class Tabs(TabLayoutView):
+            async def redraw(self):
+                return await self.refresh_content()
+
+        view = Tabs(interaction=stub_interaction(), tabs={"A": lambda: [TextDisplay("a")]})
+        await view.send()
+
+        with pytest.warns(CascadeUIDeprecationWarning, match="call redraw"):
+            outcome = await view.redraw()
+
+        # The open tab drawn again: nothing changed, so the edit is skipped.
+        assert outcome is RenderOutcome.SKIPPED
+
+    async def test_a_form_and_a_board_draw_nothing_once_closed(self):
+        """The form shipped a rebuilt panel after its close, and the board read
+        its entries for a render it then declined, as the other patterns did not."""
+        from cascadeui import FormLayoutView, LeaderboardLayoutView
+        from cascadeui.testing import stub_interaction
+
+        reads = []
+
+        class Board(LeaderboardLayoutView):
+            def get_entries(self):
+                reads.append(1)
+                return [(1, {"score": 3})]
+
+        form = FormLayoutView(
+            interaction=stub_interaction(), fields=[{"id": "name", "label": "Name", "type": "text"}]
+        )
+        board = Board(interaction=stub_interaction())
+        for view in (form, board):
+            await view.send()
+            await view.exit()
+        edits, read = len(form.message.edits), len(reads)
+
+        assert await form.redraw() is RenderOutcome.CLOSED
+        assert await board.redraw() is RenderOutcome.CLOSED
+        assert len(form.message.edits) == edits
+        assert len(reads) == read
+
+    @pytest.mark.parametrize("layout", [False, True], ids=["v1", "v2"])
+    async def test_a_paginator_with_no_pages_left_shows_that(self, layout):
+        """redraw() edited nothing, so the last page stayed on screen."""
+        from cascadeui import PaginatedLayoutView, PaginatedView
+        from cascadeui.testing import stub_interaction
+
+        cls = PaginatedLayoutView if layout else PaginatedView
+        page = [TextDisplay("only page")] if layout else "only page"
+        view = cls(interaction=stub_interaction(), pages=[page])
+        await view.send()
+        view.pages = []
+
+        assert await view.redraw() is RenderOutcome.RENDERED
+        if layout:
+            assert "only page" not in self._texts(view)
+        else:
+            assert view.message.edits[-1].get("content") != "only page"
+
+
 class TestOnLoadDurationWarning:
     """A slow on_load (over auto_defer_delay) logs a one-per-class warning so a
     render-path preload that competes with interaction acks becomes visible. The
@@ -19852,19 +20200,24 @@ class TestTheFirstRenderDrawsAnEmptyView:
         assert view.interaction.response.send_message.await_args.kwargs["embed"].title == "Board"
 
     async def test_a_view_with_no_build_ui_is_still_refused(self):
+        """Its Fix line named build_ui(), a hook the view never wrote."""
         view = StatefulLayoutView(interaction=_make_interaction())
 
-        with pytest.raises(ValueError, match="no top-level components"):
+        with pytest.raises(ValueError, match="no top-level components") as held:
             await view.send()
         view.interaction.response.send_message.assert_not_awaited()
+        fix = str(held.value).split("Fix: ", 1)[1]
+        assert "on_load()" in fix
+        assert "build_ui() must" not in fix
 
     async def test_a_view_whose_build_ui_draws_nothing_is_still_refused(self):
         class Blank(StatefulLayoutView):
             def build_ui(self):
                 self.clear_items()
 
-        with pytest.raises(ValueError, match="no top-level components"):
+        with pytest.raises(ValueError, match="no top-level components") as held:
             await Blank(interaction=_make_interaction()).send()
+        assert "Fix: build_ui() must add" in str(held.value)
 
     async def test_a_screen_with_auto_back_is_drawn_above_its_back_button(self):
         """A push or pop adds the auto Back before the first draw, and a tree

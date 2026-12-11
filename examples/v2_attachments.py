@@ -36,11 +36,12 @@ no external host or local files needed. ``ctx.author.display_avatar.url``
 and ``ctx.bot.user.display_avatar.url`` resolve indefinitely against
 Discord's CDN.
 
-See ``docs/guide/components/files.md`` for the
-conceptual reference.
+The conceptual reference is Files and Media:
+https://hollowthesilver.github.io/CascadeUI/guide/components/files/
 
 Usage:
-    Load this cog in your bot. Requires aiohttp (transitive via discord.py).
+    Load this cog in your bot. Requires: pip install pycascadeui discord.py
+    (aiohttp comes with discord.py).
 """
 
 # // ========================================( Modules )======================================== // #

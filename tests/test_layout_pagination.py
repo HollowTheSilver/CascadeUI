@@ -474,14 +474,36 @@ class TestEmptyingThePages:
         view._message.edit.assert_called_once()
         assert _tree_text(view) == "No pages."
 
-    async def test_a_state_change_on_an_empty_view_edits_nothing(self):
-        view = PaginatedLayoutView(pages=[], interaction=_make_interaction())
-        view._message = MagicMock(id=1)
-        view._message.edit = AsyncMock()
+    async def test_a_setting_changed_on_a_sent_empty_v1_view_still_ships(self):
+        """The record that the message already says "No pages." skipped the
+        render before the controls were matched, so an Exit button turned on
+        never appeared."""
+        from cascadeui import PaginatedView, RenderOutcome
+        from cascadeui.testing import stub_interaction
+
+        view = PaginatedView(pages=[], interaction=stub_interaction())
+        await view.send()
+        view.set_class_attribute("auto_exit_button", True)
+
+        assert await view.redraw() is RenderOutcome.RENDERED
+        assert "Exit" in [getattr(item, "label", None) for item in view.children]
+
+    @pytest.mark.parametrize("layout", [False, True], ids=["v1", "v2"])
+    async def test_a_state_change_on_a_sent_empty_view_edits_nothing(self, layout):
+        """The empty state is drawn once: V2 by the tree's digest, V1 by its
+        record, since a V1 edit carries its text, which no digest skips."""
+        from cascadeui import PaginatedView
+        from cascadeui.testing import stub_interaction
+
+        cls = PaginatedLayoutView if layout else PaginatedView
+        view = cls(pages=[], interaction=stub_interaction())
+        await view.send()
+        edits = len(view.message.edits)
 
         await view.on_state_changed(view.state_store.state)
+        await view.on_state_changed(view.state_store.state)
 
-        view._message.edit.assert_not_called()
+        assert len(view.message.edits) == edits
 
 
 class TestArrowEmoji:

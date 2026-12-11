@@ -194,13 +194,17 @@ class PollView(StatefulLayoutView):
     serialize_interactions = True
 
     # Subscribe to POLL_VOTE so the view rebuilds when anyone votes.
-    # The default ``on_state_changed()`` calls ``build_ui()`` then
-    # ``refresh()`` -- no override needed for this pattern.
+    # The default ``on_state_changed()`` calls ``redraw()``, which runs
+    # ``build_ui()`` then ``refresh()``: no override needed for this pattern.
     subscribed_actions = {"POLL_VOTE"}
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.build_ui()
+
+    def state_selector(self, state):
+        # This server's votes alone, so a vote in another server rebuilds nothing here.
+        return read_slot(state, "poll", self.guild_id)
 
     def build_ui(self):
         self.clear_items()
@@ -267,8 +271,7 @@ class PollView(StatefulLayoutView):
         ``dispatch("POLL_VOTE")`` fires the custom reducer, which
         updates application state. All PollView instances subscribed
         to ``POLL_VOTE`` rebuild automatically via the default
-        ``on_state_changed()`` -> ``build_ui()`` -> ``refresh()``
-        chain.
+        ``on_state_changed()`` -> ``redraw()`` chain.
         """
 
         async def callback(interaction):

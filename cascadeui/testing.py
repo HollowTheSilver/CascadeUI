@@ -1,6 +1,7 @@
 # // ========================================( Modules )======================================== // #
 
 
+import contextlib
 import datetime
 import inspect
 import itertools
@@ -13,9 +14,12 @@ from discord.components import _component_factory
 from discord.ui.select import BaseSelect
 from discord.ui.view import BaseView
 
+from .utils.errors import _CLICK_ERRORS, _ClickErrors
 from .utils.guards import _MESSAGE_MAX_EMBEDS
+from .utils.identity import _WeakIdentityMap
 from .utils.overrides import check_private_names
 from .utils.responses import _INTERACTION_TOKEN_SECONDS
+from .utils.tasks import _destroyed, _reset_var
 
 __all__ = [
     "StubClient",
@@ -212,7 +216,10 @@ class StubClient(discord.Client):
     library's own cache-miss branch resolves a default-avatar URL from it.
     The composed tree is therefore node-for-node the one a live bot sends.
 
-    Construction opens no connection and needs no token.
+    Construction opens no connection and needs no token. It sends nothing
+    to Discord: ``fetch_channel()`` answers from the cache, and any other
+    request, or a read from Discord's CDN, raises ``RuntimeError`` naming
+    what it asked for.
     """
 
     def __init_subclass__(cls, **kwargs):
@@ -223,6 +230,42 @@ class StubClient(discord.Client):
         # discord.py warns on every client built without the guilds intent;
         # nothing connects, so the intent costs nothing here.
         super().__init__(intents=discord.Intents(guilds=True))
+        # A client that never logged in has no HTTP session, and discord.py
+        # fails inside it with an AttributeError that names nothing.
+        self.http.request = self._refuse_request
+        # Asset.read(), Attachment.read(), and a restored banner read here, past request().
+        self.http.get_from_cdn = self._refuse_cdn_read
+
+    async def _refuse_request(self, route, **kwargs):
+        if route.method == "GET":
+            fix = (
+                "Read the object from the cache instead (pick() caches the channels it "
+                "picks), or replace this call in the test."
+            )
+        else:
+            fix = "Replace this call in the test, with an AsyncMock on the object it is made on."
+        raise RuntimeError(
+            f"A StubClient sends nothing to Discord, so {route.method} {route.path} has no "
+            f"answer. {fix}"
+        )
+
+    async def _refuse_cdn_read(self, url, **kwargs):
+        raise RuntimeError(
+            f"A StubClient reads nothing from Discord's CDN, so {url} has no answer. Give "
+            f"the test the file it reads, or replace this read in the test."
+        )
+
+    async def fetch_channel(self, channel_id: int):
+        """The channel from the cache, as Discord returns one the bot can see.
+
+        :func:`pick` caches the channels it picks, so the ``resolve()`` or
+        ``fetch()`` of a picked channel finds it. Raises ``discord.NotFound``,
+        as Discord does, for one the cache does not hold.
+        """
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            raise discord.NotFound(_MissingMessage(), {"code": 10003, "message": "Unknown Channel"})
+        return channel
 
 
 class StubResponse:
@@ -388,8 +431,11 @@ class StubInteraction:
 
     ``id`` differs between doubles, as a real interaction's does. There is
     no guild cache offline, so ``guild`` is ``None`` unless one is given,
-    and ``guild_id`` carries the id. ``client`` is ``None`` unless given:
-    pass the bot a check reads (``interaction.client.is_owner()``). ``type`` is a modal submission and
+    and ``guild_id`` carries the id. ``permissions`` is what the person
+    holds in the channel, none unless given, and ``app_permissions`` what
+    the bot holds, every permission unless given. ``client`` is ``None``
+    unless given: pass the bot a check reads
+    (``interaction.client.is_owner()``). ``type`` is a modal submission and
     ``message`` is ``None`` unless given, the shape of a modal opened from a
     slash command; give a component ``type`` and a view's message to stand
     in for a click on it. ``channel_id`` is the given message's channel id.
@@ -417,17 +463,19 @@ class StubInteraction:
         guild=None,
         permissions: Optional[discord.Permissions] = None,
         client=None,
+        app_permissions: Optional[discord.Permissions] = None,
     ) -> None:
         if not isinstance(type, discord.InteractionType):
             raise TypeError(
                 f"StubInteraction type must be a discord.InteractionType, got {type!r}: "
                 f"pass discord.InteractionType.component for a click."
             )
-        if permissions is not None and not isinstance(permissions, discord.Permissions):
-            raise TypeError(
-                f"permissions= must be a discord.Permissions or None, got "
-                f"{permissions!r}: pass discord.Permissions(manage_guild=True)."
-            )
+        for name, value in (("permissions", permissions), ("app_permissions", app_permissions)):
+            if value is not None and not isinstance(value, discord.Permissions):
+                raise TypeError(
+                    f"{name}= must be a discord.Permissions or None, got "
+                    f"{value!r}: pass discord.Permissions(manage_guild=True)."
+                )
         if client is not None and not isinstance(client, discord.Client):
             raise TypeError(
                 f"client= must be a discord.Client or None, got "
@@ -457,6 +505,11 @@ class StubInteraction:
         # What Discord resolved for the person in the channel; none by default,
         # as in a direct message.
         self.permissions = discord.Permissions.none() if permissions is None else permissions
+        # The bot's own permissions, which Discord sends with every interaction.
+        # Every permission by default, so a guard on them passes until a test sets them.
+        self.app_permissions = (
+            discord.Permissions.all() if app_permissions is None else app_permissions
+        )
         self.data: dict = {}
         self.created_at = discord.utils.utcnow()
         self.replies: list = []
@@ -660,6 +713,7 @@ def stub_interaction(
     guild=None,
     permissions: Optional[discord.Permissions] = None,
     client=None,
+    app_permissions: Optional[discord.Permissions] = None,
 ) -> StubInteraction:
     """Return a :class:`StubInteraction` for driving a seam offline.
 
@@ -681,13 +735,15 @@ def stub_interaction(
     ``permissions`` is what Discord resolved for the person
     (``interaction.permissions``), which ``required_permissions`` reads;
     left out, none, as in a direct message; with ``administrator`` set,
-    every permission, as Discord sends an administrator's. ``client`` is the
-    bot the interaction carries (``interaction.client``); left out, ``None``.
+    every permission, as Discord sends an administrator's.
+    ``app_permissions`` is the bot's own (``interaction.app_permissions``);
+    left out, every permission. ``client`` is the bot the interaction
+    carries (``interaction.client``); left out, ``None``.
 
     Raises:
         TypeError: ``type`` is not a ``discord.InteractionType``,
-            ``permissions`` is not a ``discord.Permissions``, or ``client``
-            is not a ``discord.Client``.
+            ``permissions`` or ``app_permissions`` is not a
+            ``discord.Permissions``, or ``client`` is not a ``discord.Client``.
         ValueError: ``guild`` has an id other than ``guild_id``.
     """
     return StubInteraction(
@@ -698,6 +754,7 @@ def stub_interaction(
         guild=guild,
         permissions=permissions,
         client=client,
+        app_permissions=app_permissions,
     )
 
 
@@ -814,7 +871,9 @@ def _button_of(item):
     return item.item if isinstance(item, discord.ui.DynamicItem) else item
 
 
-def _click_interaction(view, item, user_id, permissions, client, data) -> StubInteraction:
+def _click_interaction(
+    view, item, user_id, permissions, client, data, app_permissions
+) -> StubInteraction:
     """The interaction Discord sends for a click on ``item``, carrying the client that received it."""
     if user_id is None:
         user_id = 1 if view.user_id is None else view.user_id
@@ -825,6 +884,7 @@ def _click_interaction(view, item, user_id, permissions, client, data) -> StubIn
         message=view._message,
         permissions=permissions,
         client=client,
+        app_permissions=app_permissions,
     )
     if client is None:
         # The view's own client, unchecked: a test may have handed the view a
@@ -834,6 +894,22 @@ def _click_interaction(view, item, user_id, permissions, client, data) -> StubIn
     return interaction
 
 
+@contextlib.contextmanager
+def _read_by_discord_py(what: str):
+    """Turn a key the installed discord.py reads and the stub left out into an error naming it."""
+    try:
+        yield
+    except KeyError as error:
+        raise RuntimeError(
+            f"pick() built {what} with data this discord.py cannot read (missing {error})."
+        ) from error
+
+
+def _check_raise_errors(helper: str, raise_errors) -> None:
+    if not isinstance(raise_errors, bool):
+        raise TypeError(f"{helper}() raise_errors must be True or False, got {raise_errors!r}.")
+
+
 def _in_a_server(view) -> bool:
     """Whether a click on ``view`` comes from a server: the view's, else its message's."""
     if view.guild_id is not None:
@@ -841,17 +917,48 @@ def _in_a_server(view) -> bool:
     return isinstance(getattr(getattr(view._message, "guild", None), "id", None), int)
 
 
-async def _deliver_click(view, item, interaction) -> StubInteraction:
-    """Deliver a click as discord.py does, and wait for it and what it notified to finish."""
-    if isinstance(item, discord.ui.DynamicItem):
-        await _deliver_dynamic_click(item, interaction)
-    else:
-        # discord.py's own entry from the view store: a stopped view takes no
-        # click, and the click runs on a task of its own, as on Discord.
-        task = view._dispatch_item(item, interaction)
-        if task is not None:
-            await task
-    await view.state_store._flush_notifications()
+async def _deliver_click(view, item, interaction, raise_errors: bool) -> StubInteraction:
+    """Deliver a click as discord.py does, and wait for it and what it notified to finish.
+
+    With ``raise_errors``, the first error the click caused is raised once
+    everything has run: one its callback or check raised (after
+    ``on_error()``), or one a reducer, a store hook, a post-event hook, or a
+    state render it set off raised. An error that escaped the click itself,
+    one ``on_error()`` raised, is raised either way, after the other views'
+    renders have run: the reply a ``raise_errors=False`` test reads never went.
+    """
+    collector = _ClickErrors()
+    token = _CLICK_ERRORS.set((collector,))
+    escaped = None
+    try:
+        try:
+            if isinstance(item, discord.ui.DynamicItem):
+                await _deliver_dynamic_click(item, interaction)
+            else:
+                # discord.py's own entry from the view store: a stopped view takes no
+                # click, and the click runs on a task of its own, as on Discord.
+                task = view._dispatch_item(item, interaction)
+                if task is not None:
+                    await task
+        except Exception as error:
+            escaped = error
+        await view.state_store._flush_notifications()
+    finally:
+        if _destroyed():
+            raise
+        # A task the click started can outlive it; what it raises later is no
+        # part of this click.
+        collector.open = False
+        _reset_var(_CLICK_ERRORS, token)
+    if escaped is not None:
+        raise escaped
+    errors = collector.errors
+    if errors and raise_errors:
+        first = errors[0]
+        others = sum(1 for error in errors if error is not first)
+        if others and hasattr(first, "add_note"):
+            first.add_note(f"The click caused {others} more error(s) after this one.")
+        raise first
     return interaction
 
 
@@ -929,6 +1036,8 @@ async def click(
     user_id: Optional[int] = None,
     permissions: Optional[discord.Permissions] = None,
     client=None,
+    app_permissions: Optional[discord.Permissions] = None,
+    raise_errors: bool = True,
 ) -> StubInteraction:
     """Click a button on ``view``, as a person's click arrives.
 
@@ -960,13 +1069,32 @@ async def click(
     unanswered. Timing is real: a callback that outlasts
     ``auto_defer_delay`` meets the acknowledgement it would meet on Discord.
     Two clicks that overlap (a double-click) need the first started as a
-    task with a callback still running.
+    task with a callback still running. ``app_permissions`` is the bot's own
+    (``interaction.app_permissions``), every permission when left out.
+
+    An error the click caused is raised here once everything has run: one
+    its callback or the view's check raised (after ``on_error()`` has
+    answered it, as on Discord), or one raised by what it set off: a
+    reducer, a ``store.on()`` hook, a hook such as ``on_page_changed()``, or a
+    state render. When one render shows the changes of two overlapping
+    clicks, both get its error. What runs after the call returns is not waited for: a
+    render held behind a ``reload()`` the test is still running, or a task
+    the callback started without awaiting it; their errors are logged. A
+    test of the error reply itself passes ``raise_errors=False`` and reads
+    the interaction that comes back::
+
+        interaction = await click(view, "Save", raise_errors=False)
+        assert interaction.answered
 
     Raises:
+        Exception: the first error the click caused, unless
+            ``raise_errors`` is False; an error ``on_error()`` itself
+            raised either way, since the reply it was to send never went.
         TypeError: ``view`` is not a CascadeUI view, ``control`` is not an
             item or a str, the control is not a button, or it is a link or
-            premium button, which sends the bot no click; or ``permissions``
-            or ``client`` is not what :func:`stub_interaction` takes.
+            premium button, which sends the bot no click; ``permissions``,
+            ``app_permissions``, or ``client`` is not what
+            :func:`stub_interaction` takes; or ``raise_errors`` is not a bool.
         ValueError: no control on the view matches ``control``, more than
             one control carries it, it is one control's ``custom_id`` and
             another button's label, or the item given is not on the view.
@@ -975,6 +1103,7 @@ async def click(
             (``await view.refresh()`` puts it there), or a dynamic button
             shows disabled there.
     """
+    _check_raise_errors("click", raise_errors)
     item = _control_for("click", view, control)
     button = _button_of(item)
     if not isinstance(button, discord.ui.Button):
@@ -996,8 +1125,10 @@ async def click(
             f"Discord offers no click on a disabled button."
         )
     data = {"component_type": discord.ComponentType.button.value}
-    interaction = _click_interaction(view, item, user_id, permissions, client, data)
-    return await _deliver_click(view, item, interaction)
+    interaction = _click_interaction(
+        view, item, user_id, permissions, client, data, app_permissions
+    )
+    return await _deliver_click(view, item, interaction, raise_errors)
 
 
 # Each typed select and the kinds of object Discord resolves its picks into.
@@ -1017,6 +1148,8 @@ async def pick(
     user_id: Optional[int] = None,
     permissions: Optional[discord.Permissions] = None,
     client=None,
+    app_permissions: Optional[discord.Permissions] = None,
+    raise_errors: bool = True,
 ) -> StubInteraction:
     """Pick ``values`` from a select on ``view``, as a person's pick arrives.
 
@@ -1045,7 +1178,26 @@ async def pick(
     a screen drawn with other options or bounds carries them, and the
     library answers them as on Discord.
 
+    A picked channel is also cached in the server the pick came from, as a
+    bot with the ``guilds`` intent would hold it: ``values[0].resolve()``
+    returns it and ``fetch()`` finds it, whichever client the click
+    carries. That server holds the bot's own member as ``guild.me``, with
+    ``app_permissions`` (every permission when left out), so a check on the
+    bot's permissions in the channel runs as written. A client with no user
+    of its own is given one for it, "Stub Bot" (``client.user``), as a
+    logged-in bot has::
+
+        # in the callback
+        channel = values[0].resolve() or await values[0].fetch()
+        if not channel.permissions_for(interaction.guild.me).send_messages:
+            ...
+
+        # in the test
+        await pick(view, select, [1234], app_permissions=discord.Permissions.none())
+
     Raises:
+        Exception: the first error the pick caused, as :func:`click`
+            describes, unless ``raise_errors`` is False.
         TypeError: ``values`` is a str or not a list or tuple, a string
             select's value is not a str, a typed select's value is neither
             an object nor an id or is of a kind the select does not offer,
@@ -1056,6 +1208,7 @@ async def pick(
         RuntimeError: the installed discord.py cannot read the picks this
             helper builds, or as :func:`click` raises.
     """
+    _check_raise_errors("pick", raise_errors)
     if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
         raise TypeError(
             f"pick() values must be a list or tuple, got {type(values).__name__}; "
@@ -1084,10 +1237,12 @@ async def pick(
         raise ValueError(
             f"pick() values name a value twice ({list(values)!r}); Discord never does."
         )
-    interaction = _click_interaction(view, item, user_id, permissions, client, data)
+    interaction = _click_interaction(
+        view, item, user_id, permissions, client, data, app_permissions
+    )
     if kinds is not None:
         _resolve_picks(interaction, item, values, kinds, _in_a_server(view))
-    return await _deliver_click(view, item, interaction)
+    return await _deliver_click(view, item, interaction, raise_errors)
 
 
 def _picked_id(value):
@@ -1099,14 +1254,37 @@ def _picked_id(value):
     return getattr(value, "id", value)
 
 
+# The StubClient a pick resolves into for each other client a click carries.
+_RESOLVING_CLIENTS = _WeakIdentityMap()
+
+
+def _resolving_client(client) -> StubClient:
+    """The client whose cache a pick resolves into.
+
+    The click's own when it is a :class:`StubClient`. Any other client (a
+    ``commands.Bot`` a test built for ``is_owner()``) never connected, so its
+    ``fetch_channel()`` fails inside discord.py: a stub kept for it holds the
+    cache instead, while ``interaction.client`` stays the test's own.
+    """
+    if isinstance(client, StubClient):
+        return client
+    if client is None:
+        return StubClient()
+    kept = _RESOLVING_CLIENTS.get(client)
+    if kept is None:
+        kept = _RESOLVING_CLIENTS.setdefault(client, StubClient())
+    return kept
+
+
 def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
     """Give ``interaction`` the resolved data Discord sends with a typed select's pick."""
-    client = interaction.client if isinstance(interaction.client, discord.Client) else StubClient()
+    client = _resolving_client(interaction.client)
     state = client._connection
     interaction._state = state
     guild = interaction.guild
     if interaction.guild_id is not None and not isinstance(guild, discord.Guild):
-        guild = _stub_guild(state, interaction.guild_id)
+        with _read_by_discord_py("the server the pick came from"):
+            guild = _cached_server(state, interaction.guild_id, interaction.app_permissions)
         interaction.guild = guild
     resolved: dict = {}
     for value in values:
@@ -1168,7 +1346,7 @@ def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
             }
             if channel_type in (10, 11, 12):
                 payload.update(
-                    parent_id=str(getattr(value, "parent_id", None) or 0),
+                    parent_id=str(getattr(value, "parent_id", None) or _STUB_PARENT_ID),
                     owner_id=str(getattr(value, "owner_id", None) or 0),
                     member_count=getattr(value, "member_count", None) or 0,
                     message_count=getattr(value, "message_count", None) or 0,
@@ -1180,6 +1358,12 @@ def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
                     },
                 )
             resolved.setdefault("channels", {})[snowflake] = payload
+            if guild is not None:
+                # A bot with the guilds intent has the channel cached, so resolve()
+                # finds it, as on Discord; StubClient.fetch_channel() answers fetch()
+                # from the same cache.
+                with _read_by_discord_py("the picked channel"):
+                    _cache_channel(state, guild, value, payload)
     interaction.data["values"] = [str(_picked_id(v)) for v in values]
     interaction.data["resolved"] = resolved
     # discord.py reads this inside an `except KeyError` that quietly hands the
@@ -1282,27 +1466,153 @@ def _kind_of(item, value, kinds, in_server: bool) -> str:
     return kind
 
 
-def _stub_guild(state, guild_id: int) -> discord.Guild:
-    """A server with nothing cached, which the members and roles of a pick belong to."""
-    return discord.Guild(
-        data={
-            "id": str(guild_id),
-            "name": "Stub Server",
-            "roles": [],
-            "emojis": [],
-            "stickers": [],
-            "features": [],
-            "verification_level": 0,
-            "default_message_notifications": 0,
-            "explicit_content_filter": 0,
-            "mfa_level": 0,
-            "nsfw_level": 0,
-            "premium_tier": 0,
-            "preferred_locale": "en-US",
-            "owner_id": "0",
-        },
-        state=state,
-    )
+# The bot's own user and the role holding its permissions, in every stub server.
+_STUB_BOT_ID = 900000000000000001
+_STUB_BOT_ROLE_ID = 900000000000000002
+# The channel a picked thread sits in when the test names none.
+_STUB_PARENT_ID = 900000000000000003
+
+# What discord.py reads off a guild channel beyond its id, type, and name.
+_CHANNEL_DEFAULTS = {
+    "position": 0,
+    "permission_overwrites": [],
+    "nsfw": False,
+    "parent_id": None,
+    "topic": None,
+    "last_message_id": None,
+    "rate_limit_per_user": 0,
+    "bitrate": 64000,
+    "user_limit": 0,
+    "rtc_region": None,
+    "video_quality_mode": 1,
+    "flags": 0,
+    "available_tags": [],
+    "default_reaction_emoji": None,
+    "default_sort_order": None,
+    "default_forum_layout": 0,
+    "default_thread_rate_limit_per_user": 0,
+    "default_auto_archive_duration": 60,
+}
+
+
+def _role_data(role_id: int, name: str, permissions: discord.Permissions) -> dict:
+    return {
+        "id": str(role_id),
+        "name": name,
+        "color": 0,
+        "colors": {"primary_color": 0},
+        "hoist": False,
+        "position": 0 if name == "@everyone" else 1,
+        "permissions": str(permissions.value),
+        "managed": False,
+        "mentionable": False,
+        "flags": 0,
+    }
+
+
+def _cached_server(state, guild_id: int, app_permissions: discord.Permissions) -> discord.Guild:
+    """The server a pick came from, in the client's cache, as a bot's cache holds it.
+
+    The server has its ``@everyone`` role with no permissions, and the bot's
+    own member (``guild.me``) holding a role with ``app_permissions``, so
+    ``channel.permissions_for(guild.me)`` answers as Discord does for those
+    permissions. A server already cached is kept, its bot role given
+    ``app_permissions``.
+    """
+    guild = state._get_guild(guild_id)
+    if guild is None:
+        guild = discord.Guild(
+            data={
+                "id": str(guild_id),
+                "name": "Stub Server",
+                "roles": [_role_data(guild_id, "@everyone", discord.Permissions.none())],
+                "emojis": [],
+                "stickers": [],
+                "features": [],
+                "verification_level": 0,
+                "default_message_notifications": 0,
+                "explicit_content_filter": 0,
+                "mfa_level": 0,
+                "nsfw_level": 0,
+                "premium_tier": 0,
+                "preferred_locale": "en-US",
+                "owner_id": "0",
+            },
+            state=state,
+        )
+        state._add_guild(guild)
+    if state.user is None:
+        state.user = discord.ClientUser(
+            state=state,
+            data={
+                "id": str(_STUB_BOT_ID),
+                "username": "Stub Bot",
+                "discriminator": "0",
+                "avatar": None,
+                "bot": True,
+            },
+        )
+    role = guild.get_role(_STUB_BOT_ROLE_ID)
+    if role is None:
+        role = discord.Role(
+            guild=guild,
+            state=state,
+            data=_role_data(_STUB_BOT_ROLE_ID, "Stub Bot", app_permissions),
+        )
+        guild._add_role(role)
+    else:
+        role._permissions = app_permissions.value
+    if guild.get_member(state.self_id) is None:
+        guild._add_member(
+            discord.Member(
+                data={
+                    "user": {
+                        "id": str(state.self_id),
+                        "username": state.user.name,
+                        "discriminator": "0",
+                        "avatar": None,
+                        "bot": True,
+                    },
+                    "roles": [str(_STUB_BOT_ROLE_ID)],
+                    "joined_at": None,
+                    "deaf": False,
+                    "mute": False,
+                    "flags": 0,
+                },
+                guild=guild,
+                state=state,
+            )
+        )
+    return guild
+
+
+def _cache_channel(state, guild: discord.Guild, value, payload: dict) -> None:
+    """Put a picked channel in guild's cache: the object a test passed, else one built from payload.
+
+    A thread's parent is cached with it, as a bot holding the thread holds
+    the channel it sits in; permissions_for() reads the parent's.
+    """
+    channel_id = int(payload["id"])
+    if guild.get_channel_or_thread(channel_id) is not None:
+        return
+    if isinstance(value, (discord.Thread, discord.abc.GuildChannel)) and value.guild is guild:
+        if isinstance(value, discord.Thread):
+            guild._add_thread(value)
+        else:
+            guild._add_channel(value)
+        return
+    if payload["type"] in (10, 11, 12):
+        parent_id = int(payload["parent_id"])
+        if guild.get_channel(parent_id) is None:
+            parent = {"id": str(parent_id), "type": 0, "name": f"channel{parent_id}"}
+            _cache_channel(state, guild, None, parent)
+        guild._add_thread(
+            discord.Thread(guild=guild, state=state, data={**payload, "guild_id": str(guild.id)})
+        )
+        return
+    cls, _ = discord.channel._guild_channel_factory(payload["type"])
+    data = {**_CHANNEL_DEFAULTS, **payload, "guild_id": str(guild.id)}
+    guild._add_channel(cls(state=state, guild=guild, data=data))
 
 
 async def pushed(parent, view_or_class, *, rebuild=None, **kwargs):

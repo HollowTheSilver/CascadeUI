@@ -687,7 +687,7 @@ class TestDestroyView:
             instance_scope="user",
             user_id=None,
             guild_id=None,
-            _participants=set(),
+            _cascadeui_participants=set(),
         )
 
     async def test_happy_path_removes_from_both_registries(self):

@@ -47,6 +47,18 @@ since disabled or removed, or the view had closed. A counter that misses quick c
 `allow_double_click=True`.
 [Where to Look](devtools.md#debugging-tips) shows how to follow a click further.
 
+### The Panel Does Not Change After a Click { #the-panel-does-not-change }
+
+The callback ran and the click was answered, but the panel looks the same:
+
+- The callback changed the view's data and called `refresh()`, which sends the panel as it stands. Call
+  [`redraw()`](../api/views.md#redraw), which runs `build_ui()` first.
+- The callback dispatched an action the view does not list in
+  [`subscribed_actions`](../api/views.md#shared-class-attributes), so the view did not redraw.
+- The view went out through discord.py's own `send_message(view=...)`, a followup, or `channel.send(view=...)`
+  instead of its own `send()`, so it has no message to edit. The first click on such a view logs a warning
+  naming its class (once per class).
+
 ### "You cannot interact with this." { #you-cannot-interact-with-this }
 
 The panel answers only its owner ([`owner_only`](../api/views.md#shared-class-attributes), on by default) or the people in [`allowed_users`](../api/views.md#shared-class-attributes). Set
@@ -178,9 +190,41 @@ says when starts wait.
 every later click, here one waiting on `bot.wait_for()`, a dialog, or another view. Wrap that wait in
 `async with self.release_turn():`, or give it a timeout. See [Clicks Take Turns](views/responding.md#clicks-take-turns).
 
+### `<Class> received a click but was never sent through its own send() ...` { #never-sent-through-its-own-send }
+
+`WARNING`, once per view class. Send the view with `await View(..., interaction=interaction).send()`. See
+[The Panel Does Not Change After a Click](#the-panel-does-not-change).
+
+### `<Class> defines state_selector() but subscribed_actions is empty ...` { #selector-hears-nothing }
+
+`WARNING` when the view is first shown (sent, pushed or popped to, or restored), once per view class. The view
+hears no action, so its selector never runs. List the actions
+it redraws for in `subscribed_actions`, or set it to `None` to hear every action. See
+[Selectors](state/subscribers-slots.md#selectors).
+
+### `This was raised while pop() rebuilt <Class> ...` { #raised-while-pop-rebuilt }
+
+A note on an error, printed with its traceback from Python 3.11, and on 3.10 a `WARNING` once per class. `pop()`
+built the view below again, and something in that build raised. See
+[What Comes Back on pop()](views/navigation.md#what-a-pop-restores-and-what-it-does-not).
+
+### `<Class> was restored with no components ...` { #restored-with-no-components }
+
+`WARNING`, once per view class. The panel draws only in `on_load()`, which a restore does not run, so its message's
+buttons reach nothing until something draws it. Draw the controls in `__init__` or `build_ui()`. See
+[What a Restart Does](persistence/panels.md#what-a-restart-does).
+
+### `This was raised while a restore drew <Class> from build_ui() ...` { #raised-while-a-restore-drew }
+
+A note on an error, printed with its traceback from Python 3.11, and on 3.10 a `WARNING` once per class. A
+restore draws a panel from `build_ui()` before anything loads it, and this `build_ui()` read data only
+`on_load()` fetches. See [What a Restart Does](persistence/panels.md#what-a-restart-does).
+
 ### `Error in <item> of view <Class>: ...` { #error-in-item-of-view }
 
-`ERROR`, with the traceback. See ["Something went wrong"](#something-went-wrong).
+`ERROR`, with the traceback. See ["Something went wrong"](#something-went-wrong). When the line goes on to say the
+library had already acknowledged the click, the callback replied through `interaction.response` too late:
+reply through [`respond()`](views/responding.md#replying-respond) instead.
 
 ## In Your Code { #in-your-code }
 
@@ -193,6 +237,13 @@ message names the class, the attribute, and the fix. See [Wrong Input](../api/er
 
 The panel's component tree breaks one of Discord's rules, and the library refused it before anything was sent. The
 message names the component and the fix. See [When a Tree Is Refused](components/layout-rules.md#when-a-tree-is-refused).
+
+### `TypeError: <Class>.__init__ cannot take the keywords push() builds it with` { #init-cannot-take-the-keywords }
+
+`push()`, `pop()`, and `replace()` build a screen with the library's own keywords (`interaction`, `user_id`,
+`guild_id`, `session_id`, `state_store`) beside yours, and this screen's `__init__` names only its own. Give it `**kwargs` and
+pass them to `super().__init__()`. Nothing has changed when it is raised. See
+[Opening a Screen and Going Back](views/navigation.md#navigation-stack).
 
 ### `RuntimeError` From a Call { #runtimeerror-from-a-call }
 

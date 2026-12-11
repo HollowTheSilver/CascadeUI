@@ -356,7 +356,7 @@ class InspectorView(TabLayoutView):
     async def _on_refresh_click(self, interaction):
         # No pre-defer, which would cost the one-request fast path; the action
         # buttons and select handlers below ack first with safe_defer.
-        await self._refresh_tabs()
+        await self.redraw()
 
     @staticmethod
     def _truncate(items, max_len=200):
@@ -520,7 +520,7 @@ class InspectorView(TabLayoutView):
         """
         await self.safe_defer(interaction)
         await self.dispatch("INSPECTOR_PURGED_STALE", {"inspector_id": self.id})
-        await self._refresh_tabs()
+        await self.redraw()
 
     async def _flush_to_disk(self, interaction):
         """Force an immediate persistence write."""
@@ -529,14 +529,14 @@ class InspectorView(TabLayoutView):
         if manager is not None:
             await manager.flush_all()
             logger.info("Inspector: forced persistence flush")
-        await self._refresh_tabs()
+        await self.redraw()
 
     async def _clear_history(self, interaction):
         """Clear the action history buffer."""
         # No pre-defer (light callback; see _on_refresh_click).
         self.state_store.history.clear()
         logger.info("Inspector: cleared action history")
-        await self._refresh_tabs()
+        await self.redraw()
 
     # // ==================( Views Tab )================== // #
 
@@ -649,7 +649,7 @@ class InspectorView(TabLayoutView):
         await self.safe_defer(interaction)
         view_id = getattr(self, "_selected_view_id", None)
         if not view_id:
-            return await self._refresh_tabs()
+            return await self.redraw()
 
         active = self._filtered_active_views()
         if view_id in active:
@@ -663,7 +663,7 @@ class InspectorView(TabLayoutView):
             logger.info(f"Inspector: cleaned ghost view {view_id[:8]}...")
 
         self._selected_view_id = None
-        await self._refresh_tabs()
+        await self.redraw()
 
     async def _exit_all_views(self, interaction):
         """Exit the views the tab lists: those in scope, no inspector among them."""
@@ -693,7 +693,7 @@ class InspectorView(TabLayoutView):
                 exited += 1
 
         logger.info(f"Inspector: exited {exited} view(s)")
-        await self._refresh_tabs()
+        await self.redraw()
 
     # // ==================( Sessions Tab )================== // #
 
@@ -779,13 +779,13 @@ class InspectorView(TabLayoutView):
         await self.safe_defer(interaction)
         session_id = getattr(self, "_selected_session_id", None)
         if not session_id:
-            return await self._refresh_tabs()
+            return await self.redraw()
 
         sessions = self._filtered_sessions()
         session_data = sessions.get(session_id)
         if not session_data:
             self._selected_session_id = None
-            return await self._refresh_tabs()
+            return await self.redraw()
 
         active = _live_views(self.state_store)
         exited = 0
@@ -802,7 +802,7 @@ class InspectorView(TabLayoutView):
 
         logger.info(f"Inspector: cleared session {session_id} ({exited} view(s) exited)")
         self._selected_session_id = None
-        await self._refresh_tabs()
+        await self.redraw()
 
     # // ==================( History Tab )================== // #
 
@@ -941,13 +941,13 @@ class InspectorView(TabLayoutView):
         else:
             store.enable_perf()
         # No pre-defer (light callback; see _on_refresh_click).
-        await self._refresh_tabs()
+        await self.redraw()
 
     async def _perf_clear(self, interaction):
         """Drop every recorded sample (dispatch + refresh)."""
         # No pre-defer (light callback; see _on_refresh_click).
         self.state_store.clear_perf()
-        await self._refresh_tabs()
+        await self.redraw()
 
     async def _perf_export(self, interaction):
         """Snapshot every sample buffer and send as an ephemeral file.

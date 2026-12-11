@@ -38,8 +38,7 @@ class Board(StatefulLayoutView):
 
     async def mark(self, row, col, interaction):  # (2)!
         self.cells[row][col] = MARK
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. Called once for each cell, with its row and column, to make that cell's button.
@@ -125,8 +124,7 @@ class Chest(StatefulLayoutView):
 
     async def pick(self, row, col, interaction):
         self.opened.append((row, col))
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. An opened cell shows its prize, an emoji and a number, on a green button that cannot be clicked again.

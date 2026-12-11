@@ -263,7 +263,8 @@ to set your own.
     **Channel selects return partial channels.** A `ChannelSelect` callback receives discord.py's
     `AppCommandChannel` and `AppCommandThread`, which have no `permissions_for()`. Their `.permissions` is
     the person's permissions in that channel, not the bot's. Call `.resolve()`, or `await .fetch()` when
-    the cache may miss, before checking what the bot may do there.
+    the cache may miss, before checking what the bot may do there. Under [`pick()`](../../api/testing.md#pick)
+    both find the channel, and `app_permissions=` sets what the bot holds.
 
     **Picks the library does not answer with the panel.** A pick the view's own [`owner_only`](../../api/views.md#shared-class-attributes) or
     [`allowed_users`](../../api/views.md#shared-class-attributes) refuses gets the refusal's words alone, as in discord.py, so the person keeps seeing

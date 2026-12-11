@@ -7,6 +7,7 @@ import discord
 import pytest
 from discord.ui import TextDisplay
 from helpers import make_interaction as _make_interaction
+from helpers import until
 
 from cascadeui import RenderOutcome
 from cascadeui.state.singleton import get_store
@@ -1068,8 +1069,13 @@ class TestPageFieldsOfTheLastPage:
 
     @staticmethod
     async def _sent(pages, send_kwargs=None):
+        from cascadeui.views._sending import _given_fields
+
         view = PaginatedView(pages=pages, interaction=_make_interaction())
-        await view._preload_send_content(send_kwargs if send_kwargs is not None else {})
+        send_kwargs = send_kwargs if send_kwargs is not None else {}
+        # As the send pipeline records it, just before the view's content fills the rest.
+        view._sent_fields = _given_fields(send_kwargs)
+        await view._preload_send_content(send_kwargs)
         view._message = MagicMock()
         view._message.edit = AsyncMock()
         return view
@@ -2058,3 +2064,112 @@ class TestSendKwargsPropagation:
 
         sent = again.response.send_message.call_args.kwargs
         assert sent["embed"] is pages[1], "the re-send posted another page's embed"
+
+
+class TestOnReturnMovesThePage:
+    """A V2 paginator drew the restored page before on_return() ran, so one that
+    moved current_page showed page one under a cursor on page three."""
+
+    async def test_the_page_on_return_moves_to_is_drawn(self):
+        from cascadeui import StatefulLayoutView, card
+        from cascadeui.testing import pushed, stub_interaction, stub_message
+
+        class Book(PaginatedLayoutView):
+            async def on_return(self, result):
+                if result is not None:
+                    self.current_page = result
+
+        class Index(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card("index"))
+
+        view = Book(user_id=1, pages=[[TextDisplay(f"page {n}")] for n in (1, 2, 3)])
+        view.message = stub_message()
+        child = await pushed(view, Index)
+        back = await child.pop(
+            stub_interaction(type=discord.InteractionType.component, message=view.message), result=2
+        )
+
+        shown = [i.content for i in back.walk_children() if isinstance(i, TextDisplay)]
+        labels = [i.label for i in back.walk_children() if isinstance(i, discord.ui.Button)]
+        assert "page 3" in shown and "page 1" not in shown
+        assert "Page 3/3" in labels
+
+
+class TestAPaginatorReloadFetchesAgain:
+    """reload() on a cursor paginator read its cache and returned SKIPPED, so a
+    Refresh button written from the guide did nothing; it fetches the page on
+    screen again and drops the other cached pages."""
+
+    @pytest.mark.parametrize("cls", [PaginatedView, PaginatedLayoutView])
+    async def test_the_page_on_screen_is_fetched_again(self, cls):
+        from cascadeui.testing import stub_interaction
+
+        rows = {0: "a", 1: "b"}
+        calls = []
+
+        async def fetch(offset, limit):
+            calls.append(offset)
+            return [rows[offset]]
+
+        if cls is PaginatedView:
+
+            def show(chunk):
+                return discord.Embed(title=chunk[0])
+
+            def text(page):
+                return page.title
+
+        else:
+
+            def show(chunk):
+                return TextDisplay(chunk[0])
+
+            def text(page):
+                return page.content
+
+        view = cls.from_cursor(
+            fetch, total=2, per_page=1, formatter=show, interaction=stub_interaction()
+        )
+        await view.send()
+        await view.set_page(1)
+        rows[1] = "b, edited"
+
+        outcome = await view.reload()
+
+        assert outcome is RenderOutcome.RENDERED
+        assert calls == [0, 1, 1]
+        assert text(view.pages[1]) == "b, edited"
+        assert view.pages[0] is None
+
+    async def test_a_reload_queued_behind_another_still_fetches(self):
+        """The request is taken inside the reload turn, so a reload asked
+        while another fetches gets a fetch of its own."""
+        from cascadeui.testing import stub_interaction
+
+        calls = []
+        release = asyncio.Event()
+
+        async def fetch(offset, limit):
+            calls.append(offset)
+            if len(calls) == 2:
+                await release.wait()
+            return [offset]
+
+        view = PaginatedLayoutView.from_cursor(
+            fetch,
+            total=1,
+            per_page=1,
+            formatter=lambda chunk: TextDisplay(str(chunk)),
+            interaction=stub_interaction(),
+        )
+        await view.send()
+        first = asyncio.ensure_future(view.reload())
+        await until(lambda: len(calls) >= 2)
+        second = asyncio.ensure_future(view.reload())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        assert calls == [0, 0, 0]

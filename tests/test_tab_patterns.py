@@ -771,11 +771,11 @@ class TestTabViewInitialRender:
         assert embed.title == "Caller"
 
 
-# // ========================================( refresh_content (public re-render) )======================================== // #
+# // ========================================( redraw (public re-render) )======================================== // #
 
 
-class TestRefreshContent:
-    """refresh_content() re-renders in place: V1 ships the embed, V2 the tree."""
+class TestTabRedraw:
+    """redraw() re-renders in place: V1 ships the embed, V2 the tree."""
 
     @pytest.mark.parametrize("delete", [False, True], ids=["freeze", "delete"])
     async def test_a_reload_whose_tab_finishes_after_the_view_exits(self, delete):
@@ -838,7 +838,7 @@ class TestRefreshContent:
             tabs={"A": embed_builder, "B": embed_builder},
         )
         view.refresh = AsyncMock()
-        await view.refresh_content()
+        await view.redraw()
         embed = view.refresh.call_args.kwargs.get("embed")
         assert embed is not None
         assert embed.title == "V1 content"
@@ -855,7 +855,7 @@ class TestRefreshContent:
         )
         view.refresh = AsyncMock()
         state["text"] = "after"
-        await view.refresh_content()
+        await view.redraw()
         tree = " ".join(
             getattr(t, "content", "") for t in view.walk_children() if isinstance(t, TextDisplay)
         )
@@ -900,7 +900,7 @@ class TestRefreshContent:
 
         reloading = asyncio.create_task(view.reload())
         await asyncio.sleep(0)  # the reload has cleared and awaits the builder
-        rendering = asyncio.create_task(view.refresh_content())
+        rendering = asyncio.create_task(view.redraw())
         await asyncio.wait_for(asyncio.gather(reloading, rendering), timeout=3)
 
         ids = [c.custom_id for c in view.walk_children() if getattr(c, "custom_id", None)]
@@ -935,9 +935,9 @@ class TestRefreshContent:
         view = cls(interaction=_make_interaction(), tabs={"A": tab_a, "B": tab_b})
         await view.send()
         message = view._message
-        in_flight = asyncio.create_task(view.refresh_content())
+        in_flight = asyncio.create_task(view.redraw())
         await asyncio.sleep(0)
-        queued = asyncio.create_task(view.refresh_content())
+        queued = asyncio.create_task(view.redraw())
         await asyncio.sleep(0)
         await view.exit()
         shipped = _snapshot_edits(view)
@@ -965,7 +965,7 @@ class TestRefreshContent:
         await view._arm_refresh_button()
         armed_tree = [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
 
-        await view.refresh_content()
+        await view.redraw()
 
         assert [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)] == (
             armed_tree
@@ -1031,7 +1031,7 @@ class TestRefreshContent:
                 return state["application"].get("count")
 
             async def on_state_changed(self, state):
-                await self.refresh_content()
+                await self.redraw()
 
             async def on_pre_send(self, interaction):
                 await asyncio.sleep(0.01)  # a permission check against a database
@@ -1214,7 +1214,7 @@ class TestATabRenderThatOutlastsAClose:
         view = cls(interaction=_make_interaction(), tabs={"A": tab_a, "B": tab_a})
         await view.send()
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         if before_close is not None:
             await before_close(view)
@@ -1307,7 +1307,7 @@ class TestATabRenderThatOutlastsAClose:
 
         view._message.edit = AsyncMock(side_effect=edit)
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         owe_redraw(view)
         closing = asyncio.create_task(view.exit(delete_message=False))
@@ -1350,7 +1350,7 @@ class TestATabRenderThatOutlastsAClose:
         view.nav_rebuild = redraw
         view._teardown_edit_target = lambda **_: None
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         owe_redraw(view)
         await getattr(view, close)()
@@ -1410,7 +1410,7 @@ class TestATabRenderThatOutlastsAClose:
         button = StatefulButton(label="Place", custom_id="place", callback=place)
         view.add_item(button)
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         shipped = _snapshot_edits(view)
         click = _make_interaction(message=MagicMock(id=view._message.id))
@@ -1514,7 +1514,7 @@ class TestATabRenderThatOutlastsAClose:
         child._message.delete = AsyncMock(side_effect=slow_close)
         shipped = _snapshot_edits(view)
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         await view.refresh(embed=discord.Embed(title="Goodbye"))
         closing = asyncio.create_task(view.exit(delete_message=False))
@@ -1550,7 +1550,7 @@ class TestATabRenderThatOutlastsAClose:
         child._message.delete = AsyncMock(side_effect=slow_close)
         shipped = _snapshot_edits(view)
         slow.append(True)
-        render = asyncio.create_task(view.refresh_content())
+        render = asyncio.create_task(view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         view.clear_items()
         view.add_item(TextDisplay("Goodbye"))
@@ -1611,7 +1611,7 @@ class TestATabRenderShowsTheTabItBuilt:
     it had built: a live panel showed the mismatch for one edit, and a
     panel that closed meanwhile kept it."""
 
-    @pytest.mark.parametrize("mode", ["reload", "refresh_content", "close"])
+    @pytest.mark.parametrize("mode", ["reload", "redraw", "close"])
     async def test_every_edit_highlights_the_tab_it_shows(self, mode):
         building, release = asyncio.Event(), asyncio.Event()
         slow = []
@@ -1644,7 +1644,7 @@ class TestATabRenderShowsTheTabItBuilt:
 
         view._message.edit = AsyncMock(side_effect=edit)
         slow.append(True)
-        first = asyncio.create_task(view.reload() if mode == "reload" else view.refresh_content())
+        first = asyncio.create_task(view.reload() if mode == "reload" else view.redraw())
         await asyncio.wait_for(building.wait(), 2)
         click = asyncio.create_task(view._make_switch_callback(1)(_make_interaction()))
         for _ in range(10):

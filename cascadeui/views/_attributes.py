@@ -90,7 +90,7 @@ class _AttributesMixin:
     # register_participant, never settable through set_class_attribute (each
     # lives as instance state, not class-level policy).
     _INSTANCE_DATA_ATTRS: ClassVar[frozenset] = frozenset(
-        {"user_id", "guild_id", "allowed_users", "_participants"}
+        {"user_id", "guild_id", "allowed_users", "_cascadeui_participants"}
     )
     # Read from the class, not the instance: at class definition, inside
     # __init__, or from a classmethod with no instance. A per-instance value
@@ -100,11 +100,12 @@ class _AttributesMixin:
         "persistent_slots",
         "session_class_key",
     )
-    # Hooks whose raise the library logs and goes on past (call_hook_safe, a
-    # state notification, the cleanup of a deleted message), mapped to the
-    # arguments the library passes. Patterns add their own; the tables are
-    # unioned over the MRO.
+    # Methods the library calls with fixed arguments, mapped to them, so an
+    # override that cannot take them is refused at class definition. Patterns
+    # add their own; unioned over the MRO.
     _HOOK_CALLS: ClassVar[dict] = {
+        "redraw": "",
+        "on_return": "result",
         "on_replaced": "",
         "on_session_ended": "interaction",
         "on_state_changed": "state",

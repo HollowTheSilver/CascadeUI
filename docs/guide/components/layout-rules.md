@@ -65,8 +65,7 @@ class Filters(StatefulLayoutView):
 
     async def pick(self, interaction, league):
         self.league = league
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 ```
 
 1. The More Filters button, and the filters it reveals when opened, inside the card.

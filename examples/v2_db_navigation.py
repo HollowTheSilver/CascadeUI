@@ -22,11 +22,16 @@ Reload-on-render payoff:
     The detail view deletes a task and ``pop()``s. The root view's
     ``on_load`` runs on the way back, re-reads the repo, and shows the
     list without the deleted task, with no manual refresh of the root and
-    nothing declared on the navigation call. Compare ``navigation.py``
+    no ``rebuild=`` on the navigation call. Compare ``navigation.py``
     (V1), where each destination names a ``nav_rebuild`` so the push has
     something to rebuild it with: a V1 view carries an embed the edit has
     to be handed. A V2 view is its own content, and ``on_load`` runs on
-    the way back, so neither the call nor the class declares anything.
+    the way back, so neither the call nor the class names a rebuild.
+
+Handing a result back:
+    The delete's ``pop(result=...)`` passes the task's title to the root's
+    ``on_return()``, which runs before its ``on_load``, so the list shows
+    which task went. Back hands back ``None``.
 
 Also shown: a ``PaginatedRegion`` pages the row list inside the root view.
 ``on_load`` feeds it the current rows and renders one page's slice, so a
@@ -118,8 +123,9 @@ class _TaskRepo:
             self._tasks[task_id]["done"] = not self._tasks[task_id]["done"]
 
     async def delete_task(self, task_id):
+        # Returns the row it removed, as DELETE ... RETURNING does, or None.
         await asyncio.sleep(0)
-        self._tasks.pop(task_id, None)
+        return self._tasks.pop(task_id, None)
 
 
 # // ========================================( Views )======================================== // #
@@ -155,20 +161,33 @@ class TaskListView(StatefulLayoutView):
         # rows; controls(self) returns the Prev/Next row (first/last + goto
         # appear automatically once the page count reaches jump_threshold).
         self.tasks_pager = PaginatedRegion(per_page=4)
+        # The title of a task just deleted on the detail screen, shown once.
+        self.deleted_title = None
         super().__init__(*args, **kwargs)
+
+    async def on_return(self, result) -> None:
+        # Runs on the rebuilt list before on_load(): result is what the detail
+        # passed to pop(result=...), or None when nothing was handed back (Back).
+        self.deleted_title = result
 
     async def on_load(self) -> None:
         # Runs before the first send and on every navigation edit back to this
         # view; clear_items() resets the tree before each rebuild.
         tasks = await self.db.list_tasks()
         self.clear_items()
+        # Read once, so a page turn after the return draws the list alone.
+        deleted, self.deleted_title = self.deleted_title, None
+        # Titles are typed by users, so each is escaped wherever it shows:
+        # a * or _ in one cannot break the formatting around it.
+        notice = [f'*Deleted "{discord.utils.escape_markdown(deleted)}".*'] if deleted else []
 
         # The pager owns the page index; a page turn re-runs on_load (via
         # reload()) and re-slices the list automatically.
         self.tasks_pager.items = tasks
         rows = [
             action_section(
-                f"{_DONE_BOX if task['done'] else _TODO_BOX} **{task['title']}**",
+                f"{_DONE_BOX if task['done'] else _TODO_BOX} "
+                f"**{discord.utils.escape_markdown(task['title'])}**",
                 label="Open",
                 callback=self._make_open(task_id),
             )
@@ -180,6 +199,7 @@ class TaskListView(StatefulLayoutView):
         self.add_item(
             card(
                 "## Tasks",
+                *notice,
                 *(rows or ["*No tasks yet -- add one below.*"]),
                 *self.tasks_pager.controls(self),
             )
@@ -276,7 +296,8 @@ class TaskDetailView(StatefulLayoutView):
         status = (
             "\N{WHITE HEAVY CHECK MARK} Done" if task["done"] else "\N{WHITE LARGE SQUARE} Not done"
         )
-        self.add_item(card(f"## {task['title']}", key_value({"Status": status})))
+        title = discord.utils.escape_markdown(task["title"])
+        self.add_item(card(f"## {title}", key_value({"Status": status})))
         self.add_item(
             ActionRow(
                 StatefulButton(
@@ -300,10 +321,12 @@ class TaskDetailView(StatefulLayoutView):
         await self.reload()  # re-fetch this task and re-render in place
 
     async def _delete(self, interaction):
-        await self.db.delete_task(self.task_id)
-        # pop() runs the root's on_load on the way back -- the list reappears
-        # without the deleted task, no manual refresh needed.
-        await self.pop(interaction)
+        # None when another user deleted the task first: the repo is shared,
+        # and this screen still showed it.
+        task = await self.db.delete_task(self.task_id)
+        # pop() runs the root's on_load on the way back, so the list reappears
+        # without the deleted task. result= hands the title to its on_return().
+        await self.pop(interaction, result=task["title"] if task else None)
 
 
 # // ========================================( Cog )======================================== // #

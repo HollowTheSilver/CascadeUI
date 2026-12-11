@@ -142,8 +142,7 @@ class FleetPanel(StatefulLayoutView):
             return
         with self.restore_on_dropped_render("confirming", rebuild=self.build_ui):  # (2)!
             self.confirming = True
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
 ```
 
 1. The second click does the work.

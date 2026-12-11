@@ -152,8 +152,7 @@ class DailyChestView(StatefulLayoutView):
 
     async def pick(self, row: int, col: int, interaction: discord.Interaction) -> None:
         self.opened.append((row, col))
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
 
 # // ========================================( Helpers )======================================== // #
@@ -487,7 +486,8 @@ class V2GridsExample(commands.Cog, name="v2_grids_example"):
         ``UnfurledMediaItem``) and coerce a ``discord.Asset`` through its
         ``.url``; this showcase uses URL strings so the example runs
         without local file assets. For the ``discord.File`` form plus ``view.send(files=[...])``
-        pairing, see ``docs/guide/components/files.md#uploading-a-file``.
+        pairing, see
+        https://hollowthesilver.github.io/CascadeUI/guide/components/files/#uploading-a-file
         """
         invoker_url = context.author.display_avatar.url
         bot_user = context.bot.user

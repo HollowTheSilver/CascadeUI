@@ -603,11 +603,7 @@ class SettingsMenuExample(commands.Cog, name="settings_menu_example"):
         # Flipping it to "reject" routes rejection through on_instance_limit,
         # which sends an ephemeral default message without a try/except.
         view = SettingsHubView(context=context)
-        # send() returns None when no live panel came of it: a rejection, or
-        # a close during the send, such as a second /settings replacing this
-        # one while Discord is slow.
-        if await view.send() is None:
-            return
+        await view.send()
 
 
 async def setup(bot) -> None:

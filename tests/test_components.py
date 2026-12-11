@@ -1302,8 +1302,8 @@ class TestButtonOwnerOnly:
         view.dispatch.assert_not_called()
 
     async def test_default_owner_only_false_preserves_existing_behavior(self):
-        """Backward compat: omitting owner_only or passing False
-        keeps the pre-v3.2.0 callback contract intact."""
+        """Omitting owner_only, or passing False, runs the callback for any
+        user, as a plain button does."""
         callback_calls = []
 
         async def user_cb(interaction):

@@ -180,11 +180,12 @@ again, and [`replace()`](../api/views.md#replace) swaps the panel for a new mess
 | Property or method | What it does |
 |---|---|
 | [`push(view_or_class, interaction=None, *, rebuild=None, **kwargs)`](views/navigation.md#navigation-stack) | Shows another screen on the same message |
-| [`pop(interaction=None, *, rebuild=None)`](views/navigation.md#navigation-stack) | Builds the screen before this one again |
+| [`pop(interaction=None, *, rebuild=None, result=None)`](views/navigation.md#navigation-stack) | Builds the screen before this one again, handing `result` to its `on_return()` |
 | [`replace(view_or_class, interaction=None, **kwargs)`](views/navigation.md#push-vs-replace) | Closes this view and sends a new one, with no way back |
 | [`nav_depth`](views/navigation.md#navigation-stack) | How many screens sit below this one, `0` on a view that was sent |
 | [`current_view`](views/navigation.md#one-view-owns-the-message) | The view now on the panel: this one, or the screen it handed the panel to |
 | [`get_nav_state()`, `restore_nav_state(state)`](views/navigation.md#what-a-pop-restores-and-what-it-does-not) | What a screen names to come back on `pop()` |
+| [`on_return(result)`](views/navigation.md#handing-a-result-back) | Runs on the view a `pop()` rebuilt, with what `pop(result=...)` passed |
 | [`make_back_button()`, `make_nav_row()`](views/navigation.md#auto-back-button) | A Back button, or a row of Back and Exit (`make_nav_row()` on `StatefulLayoutView` only) |
 
 ## State { #state }
@@ -204,7 +205,7 @@ The store's state tree is drawn on [How CascadeUI Thinks](../learn/how-it-thinks
 | Hook | What it does |
 |---|---|
 | [`state_selector(state)`](state/subscribers-slots.md#selectors) | The part of the state the view redraws for |
-| [`on_state_changed(state)`](views/building.md#redrawing-when-state-changes) | Runs for an action the view hears and its selector lets through. By default [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh) |
+| [`on_state_changed(state)`](views/building.md#redrawing-when-state-changes) | Runs for an action the view hears and its selector lets through. By default [`redraw()`](../api/views.md#redraw): [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh) |
 | [`seed_initial_state(state)`](state/subscribers-slots.md#application-slots) | Writes the view's starting state, once, during its send |
 
 ## Combining Pillars { #pillar-orthogonality }

@@ -410,3 +410,96 @@ class TestBuildAsRestored:
 
         with pytest.raises(TypeError, match="takes a persistent view class"):
             await build_as_restored(StatefulLayoutView, "restored:4")
+
+
+class TestARestoreSaysItRunsNoOnLoad:
+    """A restore draws a panel from build_ui() before anything loads it. A
+    build_ui() reading what on_load() fetches failed with a bare TypeError
+    naming neither the restore nor where the data belongs."""
+
+    @staticmethod
+    def _panel(reads_loaded):
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import StatefulButton
+
+        class Board(PersistentLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.rows = None if reads_loaded else ["a"]
+
+            async def on_load(self):
+                self.rows = ["a", "b"]
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay(f"first: {self.rows[0]}"))
+                self.add_item(ActionRow(StatefulButton(label="Go", custom_id="board_go")))
+
+        return Board
+
+    async def test_a_build_ui_reading_loaded_data_names_the_restore(self):
+        from cascadeui.testing import build_as_restored
+
+        with pytest.raises(TypeError, match="not subscriptable") as held:
+            await build_as_restored(self._panel(reads_loaded=True), "board:1")
+
+        if hasattr(held.value, "add_note"):
+            note = "\n".join(held.value.__notes__)
+            assert "a restore drew Board from build_ui()" in note
+            assert "on_restore()" in note
+
+    async def test_a_build_ui_drawn_from_init_restores(self):
+        from cascadeui.testing import build_as_restored
+
+        view = await build_as_restored(self._panel(reads_loaded=False), "board:2")
+
+        assert view.children
+
+    async def test_without_notes_the_restore_draw_is_logged_once_per_class(self, caplog):
+        """Python 3.10 has no add_note(): the same text goes to the log, once."""
+        import logging
+
+        from discord.ui import TextDisplay
+
+        from cascadeui.testing import build_as_restored
+
+        class NoNotes(Exception):
+            def __getattribute__(self, name):
+                if name == "add_note":
+                    raise AttributeError(name)
+                return super().__getattribute__(name)
+
+        class Panel(PersistentLayoutView):
+            def build_ui(self):
+                raise NoNotes("rows not loaded")
+
+        caplog.set_level(logging.WARNING, logger="cascadeui.persistence.manager")
+        for n in range(2):
+            with pytest.raises(NoNotes, match="rows not loaded"):
+                await build_as_restored(Panel, f"nonotes:{n}")
+
+        logged = [r for r in caplog.records if "a restore drew Panel" in r.getMessage()]
+        assert len(logged) == 1
+        assert "NoNotes: rows not loaded" in logged[0].getMessage()
+
+    async def test_a_panel_drawn_only_in_on_load_is_named_at_restore(self, caplog):
+        """Restored with nothing drawn, its message's clicks reached nothing and
+        nothing was logged."""
+        import logging
+
+        from discord.ui import TextDisplay
+
+        from cascadeui.testing import build_as_restored
+
+        class OnlyOnLoad(PersistentLayoutView):
+            async def on_load(self):
+                self.add_item(TextDisplay("rows"))
+
+        caplog.set_level(logging.WARNING, logger="cascadeui.persistence.manager")
+        view = await build_as_restored(OnlyOnLoad, "onlyonload:1")
+
+        assert not view.children
+        assert any(
+            "OnlyOnLoad was restored with no components" in r.getMessage() for r in caplog.records
+        )

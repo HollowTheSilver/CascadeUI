@@ -125,7 +125,10 @@ class _ClosingMixin:
             self.id, spare=() if delete_message else self._deliveries
         )
 
-        # Stop this view (also repairs the dynamic-item registry, see stop())
+        # Stop this view (also repairs the dynamic-item registry, see stop()).
+        # Only after the children have closed, and with nothing awaited before
+        # the unsubscribe below: stop() resolves View.wait(), and a waiter
+        # that opens the panel again must find the instance slot free.
         self.stop()
 
         # Unsubscribe before tearing down so the view's own subscriber does
@@ -945,6 +948,9 @@ class _ClosingMixin:
         if self._view_store() is not None:
             self._BaseView__timeout_expiry = now + self.timeout
         elif self._idle_timer is None:
+            # The view's own loop handle, not a TaskManager timer: the
+            # ephemeral handoff cancels the view's TaskManager timers when it
+            # schedules its own.
             self._idle_timer = asyncio.get_running_loop().call_later(
                 self.timeout, self._time_out_unstored
             )

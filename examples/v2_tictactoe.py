@@ -163,6 +163,7 @@ class TicTacToeChallengeView(StatefulLayoutView):
     instance_policy = "replace"
     replace_policy = "delete"  # the evicted prompt's message goes with it
     exit_policy = "delete"  # disposable prompt -- never freeze
+    timeout = CHALLENGE_TIMEOUT
 
     def __init__(
         self,
@@ -173,7 +174,6 @@ class TicTacToeChallengeView(StatefulLayoutView):
         win_length: int,
         **kwargs,
     ):
-        kwargs.setdefault("timeout", CHALLENGE_TIMEOUT)
         super().__init__(*args, **kwargs)
         self.challenger_id = challenger_id
         self.opponent = opponent
@@ -309,8 +309,8 @@ class TicTacToeView(StatefulLayoutView):
     # observed by this view.
     subscribed_actions = set()
     # Two checks, two domains: allowed_users decides who may click,
-    # participant_limit caps how many players occupy the board. See
-    # "Choosing a Shape" in docs/guide/views/access.md.
+    # participant_limit caps how many players occupy the board. See Choosing a Shape:
+    # https://hollowthesilver.github.io/CascadeUI/guide/views/access/#choosing-a-shape
     participant_limit = 2
     auto_register_participants = True
     # Close freezes the finished board in place as a record, matching the
@@ -507,8 +507,7 @@ class TicTacToeView(StatefulLayoutView):
             else:
                 self.turn = "O" if self.turn == "X" else "X"
 
-            self.build_ui()
-            await self.refresh()
+            await self.redraw()
 
         return callback
 
@@ -587,8 +586,7 @@ class TicTacToeView(StatefulLayoutView):
         # Determine winner based on who clicked, not whose turn it is
         self.winner = "O" if interaction.user.id == self.player_x else "X"
         await self._finish_game()
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
     async def _rematch(self, interaction: discord.Interaction):
         """Vote for a rematch. Resets the board when both players agree."""
@@ -607,8 +605,7 @@ class TicTacToeView(StatefulLayoutView):
             self._forfeited_by = None
             self._rematch_votes = set()
 
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
 
 # // ========================================( Cog )======================================== // #

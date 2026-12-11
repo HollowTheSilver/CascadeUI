@@ -19,6 +19,64 @@ defines what is public and how a public name is retired.
 ---
 
 <!-- New release entries go below this line, where the docs site's copy starts: --8<-- [start:released] -->
+## [4.2.0] - 2026-12-11
+
+### Breaking
+
+- **`click()` and `pick()` raise the error a click caused**, from its callback, its check, or what it set off (a
+  reducer, a `store.on()` hook, a hook such as `on_page_changed()`, a state render), so a test no longer passes
+  over a crash. A test of the error reply itself passes `raise_errors=False` to get the interaction back as before.
+- **`Modal.submit()` refuses some picks under a choice's `min_values`**, which Discord's client never sends. No
+  picks on an optional choice still submit, as on Discord.
+- **The library now calls a view's `redraw()` (the default `on_state_changed()` runs it, as does a
+  `PaginatedRegion` page turn or `Collapsible` toggle on the view) and `on_return()` (on every `pop()`)**: a
+  method of either name a view already had runs there, so rename one that means something else; one that cannot be called as the library calls it is refused when its class is defined, naming the fix.
+
+### Added
+
+- **`redraw()`** draws a view again from its data and shows it, in place of `build_ui()` then `refresh()`; a
+  pattern redraws its open tab, step, page, or form. See [Building and Sending](https://hollowthesilver.github.io/CascadeUI/guide/views/building/#drawing-the-panel).
+- **`pop(result=...)` and `on_return(result)`** hand a choice back to the view below, before its `on_load()`.
+  See [Handing a Result Back](https://hollowthesilver.github.io/CascadeUI/guide/views/navigation/#handing-a-result-back).
+- **`update_field(field_id, **changes)`** changes one form field's settings, checked as the constructor checks
+  them, and a `pop()` back to the form keeps the change. See [When a Field Changes](https://hollowthesilver.github.io/CascadeUI/guide/patterns/form/#on_field_changedfield_name-old-new).
+- **`app_permissions=`** on `stub_interaction()`, `click()`, and `pick()` sets the bot's own permissions in a test
+  (every permission when left out). See [Testing](https://hollowthesilver.github.io/CascadeUI/api/testing/#stub_interaction).
+
+### Changed
+
+- **A leaderboard row's default `entry_separator` is `" • "`** in place of `" -- "`; set it on the class to keep
+  the old text.
+- **A `rebuild=` hook on `push()` or `pop()`, or a menu category's `"rebuild"`, now adds to the new view's own
+  content**: it runs first and replaces only what its dict names, so a V1 hook that returns nothing keeps the
+  view's embed.
+- **A `pop()` that cannot rebuild the view below now says why**: the error notes that `pop()` builds a new view
+  and runs its `on_load()`. See [What Comes Back on pop()](https://hollowthesilver.github.io/CascadeUI/guide/views/navigation/#what-a-pop-restores-and-what-it-does-not).
+- **More mistakes name their fix**: a screen whose `__init__` cannot take the library's keywords, a restore that
+  draws an empty panel, and four more. See [Troubleshooting](https://hollowthesilver.github.io/CascadeUI/guide/troubleshooting/).
+
+### Deprecated
+
+- **`refresh_content()`** on tab and wizard views is the old name of `redraw()`, removed in 5.0.0.
+
+### Fixed
+
+- **A V1 screen with content of its own, reached by `push()` or `pop()`, no longer shows the other screen's text
+  or embed beside it**, and a header passed to `send(content=...)` comes back with Back.
+- **A screen pushed from a view that was never sent keeps the message it was drawn on**, so its later renders
+  reach it and its state names the message.
+- **A subclass can keep its own data as `_user_id`, `_guild_id`, `_allowed_users`, or `_participants`, and a
+  `PaginatedRegion` subclass as `_items`.** Writing those names no longer changes the view's owner, guild, allowed
+  users, or participants, or the region's items.
+- **`reload()` on a `from_cursor()` paginator fetches the page on screen again**, as `refresh_pages()` does; it
+  read its cache and showed nothing new.
+- **A restore runs no `on_load()`, and `reload()` shows the panel as `on_load()` left it**: the guides said
+  otherwise.
+- **A channel picked with `pick()` resolves**: `resolve()`, `fetch()`, and `permissions_for(interaction.guild.me)`
+  work in a test, and a `StubClient` names any request it cannot send.
+
+---
+
 ## [4.1.0] - 2026-12-07
 
 ### Breaking

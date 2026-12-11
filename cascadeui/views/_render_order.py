@@ -5,7 +5,8 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Dict, Optional, Tuple
 
-from ..utils.tasks import _destroyed
+from ..utils.errors import _CLICK_ERRORS, _note_click_error, _with_asking_clicks
+from ..utils.tasks import _destroyed, _reset_var
 from ._common import _CONTENT_EDIT_FIELDS, _RENDER_ORIGIN, RenderOutcome, _newer_render
 from ._tree import _with_own_files
 
@@ -104,6 +105,7 @@ class _RenderOrderMixin:
     def _replay_when_built(self) -> None:
         """Owe the replay that runs once another task's build ends: at its turn's release, or after its state render."""
         self._render_after_turn = True
+        self._replay_click_errors = _with_asking_clicks(self._replay_click_errors)
         render = self._render_task
         if render is not None and render is not asyncio.current_task():
             self._replay_after_render = True
@@ -126,6 +128,7 @@ class _RenderOrderMixin:
         if after_turn:
             self._render_after_turn = True
         self._deferred_origin = max(self._deferred_origin, origin)
+        self._replay_click_errors = _with_asking_clicks(self._replay_click_errors)
 
     def _edit_held(self, kwargs: Dict[str, Any], seq: int, resending: bool = False) -> bool:
         """Whether an edit of this view's message waits for a push or pop.
@@ -172,6 +175,7 @@ class _RenderOrderMixin:
         layout = self._is_layout()
         explicit = kwargs.get("allowed_mentions")
         kwargs = _with_own_files(kwargs)
+        self._replay_click_errors = _with_asking_clicks(self._replay_click_errors)
         pieces: Dict[str, Dict[str, Any]] = {}
         for key, value in kwargs.items():
             part = _CONTENT_EDIT_FIELDS.get(key)
@@ -287,6 +291,19 @@ class _RenderOrderMixin:
             # this, against the message it posts, or the one it stays on.
             self._render_after_turn = True
             return
+        # The task copies the releasing task's context; an error the replay
+        # raises belongs to the clicks that asked for what it runs.
+        asking, self._replay_click_errors = self._replay_click_errors, ()
+        token = _CLICK_ERRORS.set(asking)
+        try:
+            await self._run_replay()
+        finally:
+            if _destroyed():
+                raise
+            _reset_var(_CLICK_ERRORS, token)
+
+    async def _run_replay(self) -> None:
+        """The body of :meth:`_replay_render`, under the clicks that asked for it."""
         held, self._held = self._held, {}
         origin, self._deferred_origin = self._deferred_origin, 0
         redraw, self._redraw_owed = self._redraw_owed, None
@@ -305,7 +322,7 @@ class _RenderOrderMixin:
             # First: it renders the view as it is, and a part a render asked
             # for later sets again is dropped from it as older.
             try:
-                await self._redraw(redraw)
+                await self._send_current_render(redraw)
             except Exception as e:
                 self._log_render_failure(e)
         await self._run_deferred(origin, held)
@@ -407,6 +424,7 @@ class _RenderOrderMixin:
                 f"Error notifying subscriber {self.id} ({type(self).__name__}): {error}",
                 exc_info=error,
             )
+            _note_click_error(error)
 
     # // ==================( Render Numbers )================== // #
 

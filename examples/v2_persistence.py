@@ -300,8 +300,7 @@ class HelpDeskPanel(PersistentLayoutView):
         from a warm cache. Until this redraw the message shows the panel as
         it was before the restart, member count included.
         """
-        self.build_ui()
-        await self.refresh()
+        await self.redraw()
 
         # ``self.bot`` and the ``bot`` parameter are the same object here; a
         # later render reads ``self.bot`` the same way.
@@ -544,11 +543,7 @@ class V2PersistenceExample(commands.Cog, name="v2_persistence_example"):
         class attribute. Restart the bot, re-run the command, and the
         count is still there.
         """
-        view = PersonalVisitsView(
-            context=context,
-            user_id=context.author.id,
-            guild_id=context.guild.id if context.guild else None,
-        )
+        view = PersonalVisitsView(context=context)
         await view.send(ephemeral=True)
 
 

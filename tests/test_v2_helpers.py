@@ -2632,6 +2632,65 @@ class TestPaginatedRegionNavigation:
 
         assert host.region.page == 2
 
+    def test_a_subclass_keeps_its_own_items_apart_from_the_regions(self):
+        """A subclass's own ``self._items`` replaced the region's item list past its setter, so the
+        list went unchecked and the page count and page items read the subclass's data."""
+
+        class _Notes(PaginatedRegion):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self._items = ["a note of its own"]
+
+        region = _Notes(items=[TextDisplay(f"row {i}") for i in range(9)], per_page=3)
+
+        assert region.page_count == 3
+        assert [item.content for item in region.page_items] == ["row 0", "row 1", "row 2"]
+        assert region._items == ["a note of its own"]
+
+    @pytest.mark.parametrize("from_load", [False, True], ids=["click", "gathered_from_load"])
+    async def test_a_page_turn_runs_the_hosts_own_redraw(self, from_load):
+        """A host overriding redraw() has it run by a page turn, as a state change runs it. It was
+        skipped, so whatever the override added to the panel was missing after every page turn. Its
+        super() call joins a page turn gathered from the host's own on_load() instead of waiting."""
+
+        class _OwnRedrawHost(RenderableLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.region = PaginatedRegion(
+                    items=[TextDisplay(f"row {i}") for i in range(9)], per_page=3
+                )
+                self.redrawn = []
+                self.jump = False
+
+            def build_ui(self):
+                self.clear_items()
+                for item in self.region.page_items:
+                    self.add_item(item)
+                for item in self.region.controls(self):
+                    self.add_item(item)
+
+            async def on_load(self):
+                self.build_ui()
+                if self.jump:
+                    await asyncio.gather(self.region.show_page(2))
+
+            async def redraw(self):
+                self.redrawn.append(self.region.page)
+                return await super().redraw()
+
+        host = _OwnRedrawHost(interaction=make_interaction(), user_id=1, guild_id=2)
+        await host.send()
+        if from_load:
+            host.jump = True
+            await asyncio.wait_for(host.reload(), 2)
+        else:
+            await asyncio.wait_for(host.region.show_page(2), 2)
+
+        assert host.region.page == 2
+        assert host.redrawn == [2]
+        shown = [c.content for c in host.walk_children() if isinstance(c, TextDisplay)]
+        assert shown == ["row 6", "row 7", "row 8"]
+
     @pytest.mark.parametrize("spawn", ["gather", "task"])
     async def test_a_page_turn_from_a_state_renders_child_task_does_not_wait_for_it(self, spawn):
         """The page turn waited for the state render to finish, and the render

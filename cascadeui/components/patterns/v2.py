@@ -36,6 +36,7 @@ from discord.ui import (
     Thumbnail,
 )
 
+from ...utils.deprecation import _in_library
 from ...utils.guards import (
     _ACTION_ROW_MAX_ITEMS,
     _ATTACHMENT_SCHEME,
@@ -1616,7 +1617,7 @@ def choice_row(
     The builder is stateless: it reads ``selected`` at build time and
     renders the active option(s) from it. The host view owns the selection:
     the ``on_select`` callback stores the new value and rebuilds the row
-    (``build_ui()`` then ``refresh()``, or a state dispatch) so the next
+    (``redraw()``, or a state dispatch) so the next
     render reflects the pick. Without a rebuild the buttons keep showing the
     build-time ``selected``, and a dropdown goes back to it when the pick is
     answered.
@@ -2596,6 +2597,14 @@ def tab_nav(
 # // ========================================( Pagination )======================================== // #
 
 
+def _redraw_of_its_own(view):
+    """The host's ``redraw()`` when a class outside the library defines it, else ``None``."""
+    for klass in type(view).__mro__:
+        if "redraw" in vars(klass):
+            return None if _in_library(klass.__module__) else view.redraw
+    return None
+
+
 async def _rerender_host(view, slot: Optional[tuple] = None) -> Optional[str]:
     """Re-run a host view's render path, then ship the edit.
 
@@ -2607,6 +2616,8 @@ async def _rerender_host(view, slot: Optional[tuple] = None) -> Optional[str]:
     the items it kept from ``__init__``. Host views rebuild through different
     seams, and the probe matches each in turn:
 
+    - A host whose class overrides ``redraw()`` runs it, as a state change
+      does; a ``super().redraw()`` inside joins the render this one is part of.
     - ``build_ui``-based views rebuild the tree from already-loaded data
       (cheap, no refetch), then ``refresh``.
     - ``TabLayoutView`` rebuilds the active tab through ``_refresh_tabs``,
@@ -2629,6 +2640,9 @@ async def _rerender_host(view, slot: Optional[tuple] = None) -> Optional[str]:
         return None
     if slot is not None and slot in vars(view).get("_cascadeui_extras_slots", ()):
         vars(view)["_cascadeui_redraw_extras"] = True
+    redraw = _redraw_of_its_own(view)
+    if redraw is not None:
+        return await await_maybe(redraw())
     build = getattr(view, "build_ui", None)
     if build is not None:
         # Under the host's reload turn, as a tab or wizard step render runs:
@@ -3023,7 +3037,7 @@ class PaginatedRegion:
             f"characters",
         )
 
-        self._items: List[Any] = []
+        self._cascadeui_items: List[Any] = []
         self._per_page = per_page
         self._key = key
 
@@ -3082,11 +3096,11 @@ class PaginatedRegion:
     @property
     def items(self) -> List[Any]:
         """The full item list the region paginates."""
-        return self._items
+        return self._cascadeui_items
 
     @items.setter
     def items(self, value: Sequence[Any]) -> None:
-        self._items = self._item_list(value)
+        self._cascadeui_items = self._item_list(value)
         if self._from_end is not None:
             # Resolved against these items' count: the old count would show the
             # second-to-last page when the list grew across a per_page boundary.
@@ -3102,14 +3116,14 @@ class PaginatedRegion:
     @property
     def page_count(self) -> int:
         """Total number of pages for the current item list (minimum 1)."""
-        return max(1, (len(self._items) + self._per_page - 1) // self._per_page)
+        return max(1, (len(self._cascadeui_items) + self._per_page - 1) // self._per_page)
 
     @property
     def page_items(self) -> List[Any]:
         """The slice of items on the current page."""
         self._clamp()
         start = self._page * self._per_page
-        return self._items[start : start + self._per_page]
+        return self._cascadeui_items[start : start + self._per_page]
 
     @property
     def host(self) -> Optional[Any]:
@@ -3191,7 +3205,7 @@ class PaginatedRegion:
         if index < 0:
             index += self.page_count
         self._page = max(0, index)
-        if self._items:
+        if self._cascadeui_items:
             self._clamp()
         _note_stated(self._slot)
 
@@ -3603,8 +3617,7 @@ class Collapsible:
             async def _pick_league(self, interaction, value):
                 self.league = value
                 self.league_picker.collapse()   # collapse after the pick
-                self.build_ui()
-                await self.refresh()
+                await self.redraw()
 
     A click toggles the state and re-runs the host's render path (the same
     ``build_ui``-or-``reload`` seam ``PaginatedRegion`` uses). Collapse
