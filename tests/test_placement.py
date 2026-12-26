@@ -14,6 +14,7 @@ from discord.ui import (
     Label,
     LayoutView,
     MediaGallery,
+    Modal,
     RadioGroup,
     Section,
     Select,
@@ -27,6 +28,7 @@ from discord.ui import (
 from helpers import RenderableLayoutView, make_interaction
 
 from cascadeui import (
+    PersistentLayoutView,
     StatefulButton,
     StatefulLayoutView,
     StatefulSelect,
@@ -47,6 +49,7 @@ from cascadeui import (
     stats_card,
     tab_nav,
     toggle_section,
+    validate_view,
 )
 from cascadeui.views._placement import (
     validate_button_faces,
@@ -230,32 +233,32 @@ class TestModalOnlyTypeRejections:
 
     def test_label_at_top_level_rejected(self):
         v = _view_with(Label(text="Field", component=Checkbox(custom_id="cb")))
-        with pytest.raises(ValueError, match="Label is a Modal-only component"):
+        with pytest.raises(ValueError, match="Label is a modal-only component"):
             validate_placement(v)
 
     def test_radiogroup_at_top_level_rejected(self):
         v = _view_with(RadioGroup(options=[]))
-        with pytest.raises(ValueError, match="RadioGroup is a Modal-only component"):
+        with pytest.raises(ValueError, match="RadioGroup is a modal-only component"):
             validate_placement(v)
 
     def test_checkboxgroup_at_top_level_rejected(self):
         v = _view_with(CheckboxGroup(options=[]))
-        with pytest.raises(ValueError, match="CheckboxGroup is a Modal-only component"):
+        with pytest.raises(ValueError, match="CheckboxGroup is a modal-only component"):
             validate_placement(v)
 
     def test_checkbox_at_top_level_rejected(self):
         v = _view_with(Checkbox(custom_id="cb"))
-        with pytest.raises(ValueError, match="Checkbox is a Modal-only component"):
+        with pytest.raises(ValueError, match="Checkbox is a modal-only component"):
             validate_placement(v)
 
     def test_fileupload_at_top_level_rejected(self):
         v = _view_with(FileUpload())
-        with pytest.raises(ValueError, match="FileUpload is a Modal-only component"):
+        with pytest.raises(ValueError, match="FileUpload is a modal-only component"):
             validate_placement(v)
 
     def test_textinput_at_top_level_rejected(self):
         v = _view_with(TextInput(label="Name"))
-        with pytest.raises(ValueError, match="TextInput is a Modal-only component"):
+        with pytest.raises(ValueError, match="TextInput is a modal-only component"):
             validate_placement(v)
 
     def test_textinput_in_an_action_row_rejected(self):
@@ -265,12 +268,12 @@ class TestModalOnlyTypeRejections:
 
     def test_label_in_container_rejected(self):
         v = _view_with(Container(Label(text="Field", component=Checkbox(custom_id="cb2"))))
-        with pytest.raises(ValueError, match="Label is a Modal-only component"):
+        with pytest.raises(ValueError, match="Label is a modal-only component"):
             validate_placement(v)
 
     def test_radiogroup_in_container_rejected(self):
         v = _view_with(Container(RadioGroup(options=[])))
-        with pytest.raises(ValueError, match="RadioGroup is a Modal-only component"):
+        with pytest.raises(ValueError, match="RadioGroup is a modal-only component"):
             validate_placement(v)
 
 
@@ -548,7 +551,7 @@ class TestBuildersPassClean:
         validate_placement(v)
 
     def test_card_with_toggle_section(self):
-        v = _view_with(card(toggle_section("Module", active=True, callback=_noop)))
+        v = _view_with(card(toggle_section("Module", active=True, on_toggle=_noop)))
         validate_placement(v)
 
     def test_card_with_confirm_section(self):
@@ -1898,3 +1901,70 @@ class TestAStringSelectsMarkedDefaults:
 
     def test_fewer_defaults_than_min_values_pass(self):
         validate_select_bounds(_v1_with(self._select("A", min_values=3, max_values=3)))
+
+
+class TestValidateView:
+    """``validate_view()`` runs the send checks on a view that gets none of its own."""
+
+    @staticmethod
+    def _plain(*items):
+        view = LayoutView()
+        for item in items:
+            view.add_item(item)
+        return view
+
+    def test_a_plain_view_that_fits_passes(self):
+        validate_view(self._plain(TextDisplay("a" * 2000), Container(TextDisplay("b" * 2000))))
+        validate_view(_v1_with(Button(label="Go", custom_id="b")))
+
+    @pytest.mark.parametrize(
+        "items, message",
+        [
+            ((), "has no top-level components"),
+            ((TextDisplay("a" * 2001), TextDisplay("b" * 2000)), "holds 4001 characters across 2"),
+            ((TextDisplay("a" * 4001),), "TextDisplay content is 4001 characters"),
+            ((Container(Container(TextDisplay("a"))),), "Containers cannot nest"),
+        ],
+        ids=["empty", "text total", "one text", "placement"],
+    )
+    def test_a_plain_layout_view_is_checked_as_a_library_one(self, items, message):
+        with pytest.raises(ValueError, match=message):
+            validate_view(self._plain(*items))
+
+    def test_a_plain_v1_view_is_checked(self):
+        with pytest.raises(ValueError, match="Button label is 81 characters"):
+            validate_view(_v1_with(Button(label="a" * 81, custom_id="b")))
+
+    def test_a_dialog_is_checked_as_its_opening_checks_it(self):
+        dialog = Modal(title="Rules")
+        dialog.add_item(TextDisplay("a" * 2200))
+        dialog.add_item(TextDisplay("b" * 2200))
+        with pytest.raises(ValueError, match="Modal 'Rules' holds 4400 .* 400 over .* one modal"):
+            validate_view(dialog)
+        dialog.children[1].content = "b" * 1800
+        validate_view(dialog)
+
+    def test_a_library_view_keeps_its_own_rules(self):
+        """Its ``validate_placement = False`` holds, and a persistent panel's id rule runs."""
+
+        class Off(StatefulLayoutView):
+            validate_placement = False
+
+        view = Off()
+        view.add_item(Container(Container(TextDisplay("a"))))
+        validate_view(view)
+
+        class Panel(PersistentLayoutView):
+            pass
+
+        panel = Panel(persistence_key="validate-view")
+        panel.add_item(ActionRow(StatefulButton(label="Go", callback=_noop)))
+        with pytest.raises(ValueError, match="custom_id"):
+            validate_view(panel)
+
+    @pytest.mark.parametrize(
+        "given, named", [(TextDisplay("a"), "TextDisplay"), (LayoutView, "the class LayoutView")]
+    )
+    def test_anything_but_a_built_view_is_refused(self, given, named):
+        with pytest.raises(TypeError, match=f"expects a view or a modal, got {named}"):
+            validate_view(given)

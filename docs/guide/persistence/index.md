@@ -1,11 +1,11 @@
 # Persistence
 
 A restart starts a bot with nothing in memory. These pages cover what can be brought back and how: a value kept in
-a slot, a panel posted once, and a button whose id says which record it is for. The drawing shows what each leaves
+the [state store](../state/index.md), a panel posted once, and a button whose id says which record it is for. The drawing shows what each leaves
 behind while the bot is down. [Choosing an Approach](choosing.md) says which one fits, and
 [Setup and Shutdown](setup.md) turns persistence on.
 
-![Diagram: three things a restart can bring back, on one bot with one SQLite file. Kael's count, a saved slot, is kept as a row in cascadeui_application_slots, scoped with Kael's count of 3, and after the restart it is read back: Kael's count is 3. The support desk, a persistent panel, is kept as a row in cascadeui_persistent_views, desk:22, TicketDesk, message 7001, and after the restart it is back on message 7001 and its buttons answer. Close on a ticket, a dynamic button, has no row in the database: its id on the message, ticket:close:4521, is all that is kept, and after the restart Mira's click builds CloseTicket(channel_id=4521).](../../assets/guide/persistence/index/map.svg)
+![Diagram: what a restart brings back, with one SQLite file. Kael's count is a saved slot: its row is read back as 3. The support desk is a persistent panel: its row names message 7001, and its buttons answer there again. Close Ticket is a dynamic button with no row: the id on the button, ticket:close:4521, is enough to build it.](../../assets/guide/persistence/index/map.svg)
 
 ## Pages { #pages }
 

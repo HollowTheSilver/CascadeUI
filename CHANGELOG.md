@@ -19,6 +19,284 @@ defines what is public and how a public name is retired.
 ---
 
 <!-- New release entries go below this line, where the docs site's copy starts: --8<-- [start:released] -->
+## [4.3.0] - 2026-12-26
+
+### Security
+
+- **A modal no longer lets someone act after their access was taken away.** One opened before
+  `allowed_users` or `required_permissions` changed could still be submitted; it is now refused as a click
+  is (see Breaking).
+- **A form's `secret` number or date no longer shows what was typed when it is refused.** The line under the field
+  quoted it, on a panel everyone in the channel can read.
+
+### Breaking
+
+- **If your bot saves data, back up its database first**: the first start moves that data to a new layout, which
+  older releases refuse. On PostgreSQL that start needs the role that owns the tables. See
+  [Upgrading to 4.3](https://hollowthesilver.github.io/CascadeUI/upgrading/#to-4-3).
+- **A custom backend must keep a saved slot's row per `(slot_name, slot_key)`**: in fixed columns, add a text column
+  `slot_key` (`''` by default) and make both the primary key. The start checks, and says what to add. See
+  [Writing a Backend](https://hollowthesilver.github.io/CascadeUI/guide/persistence/custom-backends/#writing-a-custom-backend).
+- **`reload()` runs `on_load()` and then `redraw()`**, so a Refresh shows what the load fetched; it sent the panel
+  as `on_load()` left it. `build_ui()` now runs on every reload, and an item `on_load()` adds outside `build_ui()`
+  is gone after one, as after any redraw. Patterns draw as before. See
+  [Loading Data](https://hollowthesilver.github.io/CascadeUI/guide/views/building/#loading-data).
+- **When a hook raises, the page, tab, step, section, or answer goes back, and the person is told**:
+  `on_page_changed()`, `on_tab_switched()`, `on_step_entered()`, `on_step_exited()`, `on_toggle()`, and
+  `on_field_changed()`. The error was only logged before, so a page whose load failed showed the last
+  page's data. Catch errors that should not stop the person. See [Raised or
+  Logged](https://hollowthesilver.github.io/CascadeUI/api/errors/#raised-or-logged).
+- **After it goes back, the hook runs again for what is still on screen** (all but `on_step_exited()`), so
+  the data it loads matches. A hook that counts moves counts both. See [Pages, Steps, and Tabs Step
+  Back](https://hollowthesilver.github.io/CascadeUI/guide/known-limitations/#pages-steps-and-tabs-step-back).
+- **A modal takes its turn with the clicks on the panel that opened it**: a Cancel clicked while the
+  modal's callback is saving runs once the save is done, and a change made meanwhile is no longer lost.
+  Wrap a callback's long wait in `release_turn()`. See [Clicks Take
+  Turns](https://hollowthesilver.github.io/CascadeUI/guide/views/responding/#clicks-take-turns).
+- **A modal opened from a panel or a dynamic button is checked again when it is submitted**, so someone
+  who lost access is refused, as on a click. This runs your `interaction_check()` too: if yours limits how
+  often someone clicks, let a submission through. See [Your Own
+  Rule](https://hollowthesilver.github.io/CascadeUI/guide/views/access/#your-own-rule).
+- **A plain `discord.ui.Modal` opened with `open_modal()` now works like the library's own**: it is checked, waits its
+  turn with the panel's clicks, is acknowledged after 2.5 seconds, and gets an error reply when its code fails. Reply
+  with the view's `respond()`, not `interaction.response`.
+- **A V2 form's panel pings no one by default**, even when someone types `@everyone` and the bot's own rules allow it.
+  Set `allowed_mentions` on the form to let it ping.
+- **A leaderboard's `pages` holds `None` for a page not shown yet**, since each is built when first shown. Read
+  `ranked_entries` or `page_count` instead. A hook that raises for one page now raises at the turn to it.
+- **`DISCORD_CALL_ERRORS` also holds `ConnectionError`**, so a connection reset during a Discord call no longer
+  escapes it or raises from `refresh()`. Keep database calls, which can raise it too, out of the same `try`. See
+  [Discord Call Failures](https://hollowthesilver.github.io/CascadeUI/api/errors/#discord-call-failures).
+- **The library now uses a few names your classes may have**: `on_closed()` and `timeout_policy` on a view, `container`
+  on a `DisplayLayoutView`, and `on_error()` and `error_message` on a dynamic button. Rename yours if it means something
+  else.
+- **More mistakes are refused when a class is defined**: a hook that cannot take what the library passes it, such as
+  `on_submit(self, values)`, an `async def get_theme()`, and a message attribute that is not text, such as an embed.
+  Each failed later, often in front of the person who clicked. The error names the fix.
+
+### Added
+
+- **`on_closed(reason)` runs once when a view closes**, by `exit()`, a timeout, a newer panel, or a deleted message:
+  one place for cleanup that took two overrides. See
+  [Cleanup When a Panel Closes](https://hollowthesilver.github.io/CascadeUI/guide/views/lifecycle/#on-closed).
+- **`timeout_policy = "delete"`** deletes a panel's message when it times out; `exit_policy` covers only `exit()`. See
+  [Timeout](https://hollowthesilver.github.io/CascadeUI/guide/views/lifecycle/#when-the-timeout-ends).
+- **`WizardView.show_step()`** jumps to a step by index or name and draws it, the wizard's counterpart to
+  `show_page()` and `show_tab()`. See [Jumping to a Step](https://hollowthesilver.github.io/CascadeUI/guide/patterns/wizard/#show_step).
+- **A wizard step's validator may return a `ValidationResult`**, as a field validator does; its message is the
+  reply.
+- **`show_tab()` takes a tab's index as well as its name**, the number `on_tab_switched` reports.
+- **`current_tab`, `tab_count`, and a paginator's `page_count`** read where a panel is and how far it goes, as a
+  wizard's `current_step` and `step_count` do.
+- **`show_page()`, `refresh_data()`, `refresh_pages()`, `show_tab()`, `set_form_error()`, and
+  `set_field_error()` return a [`RenderOutcome`](https://hollowthesilver.github.io/CascadeUI/api/views/#renderoutcome)**,
+  as `redraw()` does, so code can tell a page that reached the message from one held back.
+- **`Modal.from_fields()`** builds a modal from the field list a `FormView` takes, and hands its callback
+  the answers keyed by field id and read by type. See
+  [Modals](https://hollowthesilver.github.io/CascadeUI/guide/components/modals/#from-fields).
+- **Modal inputs take `key=`**, and the callback's `values` holds each keyed input's answer under it, so a
+  reworded label no longer changes the key. See [Modals](https://hollowthesilver.github.io/CascadeUI/guide/components/modals/#reading-what-was-submitted).
+- **`open_modal_safe()`** opens a modal from a slash command, which has no view: it sends `open_modal()`'s
+  fallback message when the modal cannot open, and refuses a submission from anyone else. See [Opening a
+  Modal](https://hollowthesilver.github.io/CascadeUI/guide/components/modals/#opening-a-modal).
+- **`Modal.release_turn()`** lets other clicks on the panel run while a modal's own long work waits.
+- **`DynamicPersistentButton.edit_message()`** edits the message the button is on, also once the click is
+  acknowledged or the button has replied. See
+  [What a Click Does](https://hollowthesilver.github.io/CascadeUI/guide/persistence/dynamic-buttons/#what-a-click-does).
+- **`toggle_button()` takes `disabled=`**, as `toggle_section()` does, to grey the button out.
+- **`DisplayLayoutView(container=)` takes text or a list too**, and assigning `view.container` changes what the next
+  `redraw()` shows. See [One-Off Cards](https://hollowthesilver.github.io/CascadeUI/guide/views/building/#one-off-cards).
+- **`is_way_out()`** tells your `interaction_check()` when the only person a view is for clicks Back, Exit, or
+  Continue, so your rule can let them leave. See [Your Own
+  Rule](https://hollowthesilver.github.io/CascadeUI/guide/views/access/#your-own-rule).
+- **`self.scoped_state_from(state)`** reads a view's own scoped entry in a `state_selector()`, so the scope is named
+  once. See [In Reducers and Selectors](https://hollowthesilver.github.io/CascadeUI/guide/state/scoped/#scoped-family-helpers).
+- **`restore_on_dropped_render()` says whether it put anything back**: `with ... as drop`, then `drop.restored`. An edit
+  that timed out leaves `refresh_degraded` `False`.
+- **`DirectWriteCheck`**, a middleware for development, logs an error when code changes the state without an action. See
+  [Finding Direct Writes](https://hollowthesilver.github.io/CascadeUI/guide/middleware/#direct-write-check).
+- **`validate_view()`** runs the library's send checks on a plain discord.py view or modal, so a test can hold a card at
+  its longest to Discord's limits. See
+  [Checking a Plain discord.py View](https://hollowthesilver.github.io/CascadeUI/guide/components/layout-rules/#plain-views).
+- **`Modal.submit()` takes `raise_errors=False`**, as `click()` does, for a test of the reply an error gets.
+- **`cascadeui.testing.pushed()` takes `permissions=`**, and raises when the view needs one the person lacks.
+- **A server setup example**, `examples/v2_server_setup.py`: an admin picks a channel and a role, saved for the server.
+
+### Changed
+
+- **Panels redraw a few at a time**, two per channel, so a change reaching thousands no longer stalls the bot or
+  loses edits to rate limits. A redraw that hangs gives up its turn after 30 seconds. See [When Changes Arrive Together](https://hollowthesilver.github.io/CascadeUI/guide/state/subscribers-slots/#concurrent-updates).
+- **Changes that reach a panel before its redraw starts share that redraw**, drawn from the newest state, instead
+  of one redraw each. The Performance tab counts the one run.
+- **A bot Discord has blocked for sending too many requests stops redrawing panels in the background** until the block
+  ends, instead of each panel trying and failing.
+- **A leaderboard builds each page when it is first shown**, so 5,000 ranked players redraw in 15 ms, not 275 ms
+  (see Breaking).
+- **A leaderboard reads only the entries it shows**, so an unchanged redraw takes the same time at 5,000 entries as
+  at 100, and a malformed entry `get_entries()` returns past `leaderboard_top_n` no longer stops the board from drawing.
+- **Drawing a panel is faster**: a button, select, or toggle builds in about a quarter of the time, which roughly halves
+  a form's redraw, and a wizard reads each step condition once per redraw instead of up to three times.
+- **On PostgreSQL, another process's change to one person's saved data is read back alone**: about 3 ms with
+  10,000 people in the slot, where reading the whole slot took about 30 before.
+- **A closed panel is not edited again** by a `refresh()` that changes nothing after the close.
+- **An error in a modal's callback or a dynamic button's `on_click()` is answered** with the private
+  "Something went wrong" reply a panel's click gets, through `error_message` and `on_error()`; it was only
+  logged. `error_message = None` sends nothing, now on views too.
+- **`restore_on_dropped_render()` also puts its attributes back when the block raises** before a redraw
+  lands, such as a choice stored ahead of a `reload()` that failed; the next click acted on it. See
+  [Two-Click Controls in Your Own
+  Code](https://hollowthesilver.github.io/CascadeUI/guide/known-limitations/#two-press-controls).
+- **A V2 message or a modal with over 4,000 characters of text in all raises `ValueError`** naming the total, before
+  Discord refuses it; it only logged a warning. See
+  [Discord Limits](https://hollowthesilver.github.io/CascadeUI/api/discord-limits/).
+- **`confirm_section()`'s Cancel button is grey**; its red cross could not be seen on red. Pass
+  `cancel_style=discord.ButtonStyle.danger` for the old look.
+- **Five default messages use plainer words**: the error card, the replies when a modal or a Continue fails, and the
+  hints for a wrong number or date. A text of your own is unchanged.
+- **An empty number box in a form shows the range it takes** (`13 to 120`); it suggested `0` on a field that refuses it.
+- **A form's error lines end without a period**, as a validator's do.
+- **An empty V1 paginator shows "No pages." below the text `send()` was given**, whether it was sent empty,
+  emptied later, or popped back to, and again after other text replaced it; it showed one or the other, or nothing.
+- **A deprecated name is removed after two minor releases or six months, whichever is later**, at a minor
+  release, where it waited for 5.0.0. Each warning names its release and the earliest removal. See
+  [Stability](https://hollowthesilver.github.io/CascadeUI/stability/#deprecations).
+- **`Modal.submit()` runs `on_error()` before it raises an error**, as `click()` and a real submission do.
+- **The examples and the guide's snippets let `send()` draw a panel's first message**, after `on_load()`, instead of
+  calling `build_ui()` in `__init__`, and a V1 page returns its embed from `build_ui()`.
+
+### Deprecated
+
+- **A paginator view's `set_page()` is now `show_page()`**, the name `PaginatedRegion` gives the same call. The
+  old name warns and still works until its deprecation window ends.
+- **A tab view's `switch_tab()` is now `show_tab()`**, beside `show_page()` and `show_step()`, with the same window.
+- **The Continue button's settings are now named after it**: `auto_continue_button`, `continue_button_label`, `_emoji`,
+  `_style`, `continue_warning_seconds`, `continue_failure_message`, `build_continue_button()`, and
+  `on_continue_failure()`. The old names warn and still work; see
+  [Stability](https://hollowthesilver.github.io/CascadeUI/stability/#deprecations).
+- **`PaginationControls(on_page_change=)` is now `on_page_changed=`**, as every other page hook is spelled.
+- **`toggle_section(callback=)` is now `toggle_section(on_toggle=)`**, the keyword `toggle_button()` takes.
+  `callback=` warns, and passing both raises `TypeError`.
+
+### Removed
+
+- **A leaderboard subclass defining `_build_leaderboard_pages()` or `_build_leaderboard_pages_inner()` is
+  refused**: pages are built one at a time now, and the error names the hooks to use.
+
+### Fixed
+
+- **Bot processes sharing a database no longer overwrite each other when they save different people's data**: each
+  entry of a saved slot has its own row, where a save used to replace the whole slot. See
+  [Several Processes](https://hollowthesilver.github.io/CascadeUI/guide/persistence/backends/#cross-process-invalidation).
+- **A value that cannot be saved no longer stops its whole slot from saving**: one person's `Member` in scoped data
+  kept everyone's changes off the disk. That entry keeps its last saved value, and the log names it.
+- **A click made just as the page turns no longer acts on the next page.** A button or dropdown that looks the same on
+  every page, tab, or step ran for the one that came after. Give one that does the same everywhere a `custom_id`. See
+  [Generated Ids](https://hollowthesilver.github.io/CascadeUI/guide/components/layout-rules/#when-the-page-turns).
+- **A dropdown with its own `custom_id` drops a choice the page shown does not offer**, and that page is
+  redrawn. Give options numbered `"0"`, `"1"` values that name them if their labels change.
+- **Yes on a `with_confirmation()` prompt no longer acts on another page's entry** when the page turned while the prompt
+  was open; it reads `cancelled_message`.
+- **A click on a persistent panel's `choice_row()` or `button_row()` button no longer runs the button that took its
+  place** when the page turned first.
+- **`push()` no longer traps a person on a screen they cannot use**: one only they could use, whose
+  `required_permissions` they lack, is not opened, and they are told why. A lost permission no longer blocks Back, Exit,
+  or Continue on a screen of one's own.
+- **A confirmed action that fails reaches the panel's `on_error()`**, as does a failing `on_cancel`, so the person is
+  told; they read "Confirmed." and nothing else.
+- **An `on_validation_failed()`, `on_session_ended()`, `on_continue_failure()`, or a dynamic button's
+  `on_unauthorized()` or `on_missing_permissions()` that raises reaches `on_error()`**, so
+  the person is told; the click ended with no word.
+- **An error reaches discord.py's log, which `bot.run()` shows, when the bot never called
+  `setup_logging()`**: a crash in a panel's callback, or a save that failed, left no trace. With
+  `setup_logging()`, a modal's and a dynamic button's errors reach the library's log too, where they went
+  to discord.py's alone.
+- **A hook, `get_nav_state()`, wizard `condition`, or selector that raises is logged as an error with its traceback**,
+  so it shows without `setup_logging()`; it was a warning.
+- **A `ToggleButton`, `toggle_button()`, `cycle_button()`, or `ToggleGroup` goes back when its callback raises**; it
+  stayed changed beside the error, so the next click saved the opposite.
+- **A list that shrinks under the page on screen tells `on_page_changed()`**: `refresh_data()`, `refresh_pages()`, a
+  leaderboard's reload, or fewer region `items` moved the page and drew it with the old page's data.
+- **A page an `on_load()` moved to before it failed is loaded at the next redraw**, which drew the new page number
+  over the old page's rows.
+- **A closed view moves nothing.** `show_page()` and `show_tab()` no longer move the cursor or call
+  the hook, and the form's error setters no longer edit the message.
+- **A form change made while `reload()` is loading waits for it**, as a page or tab click does, instead of drawing
+  the half-loaded form.
+- **A click that waited on a busy bot is acknowledged in time**: the backstop counts `auto_defer_delay` from when
+  Discord created the click, allowing for a host clock that runs ahead of Discord's.
+- **With `auto_defer = False`, a click that waited for an earlier click or a push keeps its acknowledgement**:
+  your callback still answers it, and the library acknowledges it `auto_defer_delay` after the click if it has not.
+- **A closed `discord.ui.Modal` a callback was waiting on no longer stops every later click on its
+  panel**, and one person's answers no longer reach another's modal when both share a fixed `custom_id`,
+  as with a `Modal`.
+- **A page the go-to modal cannot load gets the same error reply as one the Next button cannot**; the
+  modal closed with no reply.
+- **The reply to a modal submitted after its panel closed no longer sounds as if the answer were lost.** It says
+  "This panel had already closed when you sent your answer." A `session_ended_message` of your own is still sent.
+- **Markdown in typed text shows as typed** in a form's answers and the go-to modal's refusal:
+  `a*b*c@x.com` lost its asterisks, and a line starting `#` became a heading.
+- **`reload()` on a V1 menu shows its card again**; it shipped the buttons and left the old embed.
+- **Going back to a page opened from a V1 menu draws its buttons again.** A page with both a `build_ui()` and a
+  `build_embed()` came back with the buttons its `__init__` built.
+- **A V1 wizard popped back to shows the embed `send()` was given** on a step with no builder; the message was left
+  with none.
+- **A private `DisplayLayoutView` card with `timeout=None` keeps its text**; after 13.5 minutes a Continue button took
+  its place, on a card with nothing to click.
+- **A `DisplayLayoutView` card with nothing to click and `timeout=None` is let go** 15 minutes after its last edit, and
+  stays on screen; it was held until the bot restarted.
+- **A page region or collapsible on a tab, wizard, paginator, or form view draws through the view's own `redraw()`**,
+  answering its click at once instead of running `on_load()` again and waiting out a `refresh_cooldown_ms` window.
+- **A `Collapsible` or `PaginatedRegion` in a pattern's hook shows every change**: a click on a view with its own
+  `redraw()`, and `collapse()`, `set_page()`, or new `items` from your code. A leaderboard header or a paginator's
+  extras kept the old state.
+- **When the edit for a click on a `Collapsible` or `PaginatedRegion` never reaches Discord**, the next redraw no
+  longer shows the click as applied.
+- **A `ToggleGroup` click answers in one request**; it edited the message for the buttons and again for what
+  `on_select` drew. On a plain discord.py view its click no longer raises.
+- **A panel your code rebuilds while `send()` is waiting shows the change at its next refresh**; that refresh was
+  skipped, since the send had recorded the tree from before the wait.
+- **A panel sent again while an edit of its old message was still on the way draws on the new message** at its
+  next refresh; that refresh was skipped.
+- **Assigning another message to `view.message` shows the panel there at the next refresh**; that refresh
+  was skipped.
+- **A panel whose two edits were answered out of order sends its current screen again** once its clicks settle, so it
+  does not stay on the older one.
+- **A click's render that stalled is sent again when the view closes and its freeze fails**; the message kept the
+  screen from before the click.
+- **A view that closes itself while loading leaves no "thinking" message** when the load outlasted `auto_defer_delay`;
+  it stayed on screen until the command expired.
+- **A send a busy participant refuses writes nothing**: `seed_initial_state()` now runs once the participants are claimed,
+  so a match that never started is not left in the store.
+- **An `instance_limit` counted per person logs a warning on a view with no owner**, such as one sent to a channel,
+  where it counts nothing.
+- **A panel restored with no button to click logs a warning** when its message still shows some; only one restored
+  with nothing at all did.
+- **A view's `interaction_check()` and a modal's `interaction_check()`, `on_submit()`, and `on_error()`
+  may be a plain `def`**, as other hooks may; discord.py awaited the answer and raised.
+- **An `async def get_nav_state()` or `restore_nav_state()` now works**; what the view had selected was lost on `pop()`.
+- **Several mistakes are named where they happen**: a value that is no view given to `push()`, `replace()`, or
+  `attach_child()`, a modal class given to `open_modal()`, a backend passed first to `PersistenceMiddleware`, and
+  `refresh_pages()` on a paginator built with `pages=`.
+- **A form's `fields` or a paginator's `pages` set in the class body raises**, naming the constructor argument, as a
+  menu, tabs, and a wizard do. The panel came out empty.
+- **A form field's misspelled `"validate"` key raises**, as a wizard step's does; the field's checks never ran.
+- **Importing `SQLiteBackend` or `PostgresBackend` without its extra names the command that installs it**, where it was a
+  bare "cannot import name".
+- **`/cascadeui history` keeps the newest actions when they do not all fit**; it cut those off and kept the oldest.
+- **The inspector's Sessions tab redraws when session data gains or loses a key**, and its timing rows show a p50.
+- **`/cascadeui computed` cuts a long value to fit**, where Discord refused the reply.
+- **The inspector's Exit Selected has an icon that shows**; its red stop sign could not be seen on the red button.
+- **Click tracing logs a click whose `custom_id` no control has**, with the ids the message's controls do have.
+- **Lowering `store.history_limit` shortens the history at the next action**; a full list stayed at its old length.
+- **`Modal.submit()` refuses what a real submission refuses**: someone the modal was not opened for, and the modal's
+  own `interaction_check`.
+- **`cascadeui.testing.click()`, `pick()`, and `pushed()` carry the panel's server**, so a screen they open has one.
+- **A testing interaction's `user` is a `discord.User`, and `stub_interaction(channel_id=)` gives it a channel**, so a
+  callback that mentions either runs under test as it does live.
+- **Bugs in the examples are fixed.** If you started from one, compare it with the current version.
+
+---
+
 ## [4.2.1] - 2026-12-11
 
 ### Fixed

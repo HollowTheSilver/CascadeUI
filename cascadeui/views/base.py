@@ -2,6 +2,7 @@
 
 
 import asyncio
+import copy
 import functools
 import inspect
 import logging
@@ -32,7 +33,15 @@ from ..state.singleton import get_store
 from ..state.store import _SOURCE_VIEW, _unknown_scope
 from ..state.types import ScopedData
 from ..utils.coercion import _coerce_user_id, _coerce_user_ids, coerce_snowflake_id
-from ..utils.deprecation import REMOVED_IN, _in_library, refuse_removed, warn_deprecated
+from ..utils.deprecation import (
+    _in_library,
+    map_late_assignments,
+    map_renamed_attributes,
+    refuse_removed,
+    removal_note,
+    renamed_attribute,
+    warn_deprecated,
+)
 from ..utils.guards import _called_too_soon
 from ..utils.hooks import await_maybe, call_hook_safe, can_accept_positional, is_async_callable
 from ..utils.identity import _WeakIdentitySet
@@ -53,17 +62,19 @@ from ._common import (
 from ._handoff import _HandoffMixin
 from ._interaction import _InteractionMixin
 from ._loading import _LoadingMixin
+from ._moves import _MovesMixin
 from ._navigation import _NavigationMixin
 from ._refresh import _RefreshMixin
 from ._registration import _RegistrationMixin
 from ._render_order import _RenderOrderMixin
+from ._screen import _Screen
 from ._sending import _SendingMixin
 from ._session import _SessionMixin
 from ._tree import _TreeMixin
 
 logger = logging.getLogger(__name__)
 
-# View classes already warned that their state_selector hears no action; weak, and
+# View classes already warned that their state_selector is never called; weak, and
 # matched by identity, as the click-side warned sets are.
 _HEARS_NOTHING_WARNED = _WeakIdentitySet()
 
@@ -86,6 +97,7 @@ from ._common import (  # noqa: F401
     _MESSAGE_DELETE,
     _MESSAGE_FREEZE,
     _RENDER_ORIGIN,
+    _SESSION_ENDED,
     RenderOutcome,
     _HeldCancel,
     _newer_render,
@@ -131,18 +143,25 @@ _RENAMED_METHODS = (
     ("_build_category_card", "build_menu_card"),
     ("_extract_page", "page_kwargs"),
     ("refresh_content", "redraw"),
+    ("set_page", "show_page"),
+    ("switch_tab", "show_tab"),
+    ("build_refresh_button", "build_continue_button"),
+    ("on_reopen_failure", "on_continue_failure"),
 )
 
 # Old names removed after their deprecation, as (old name, public name, the
 # release that removed it). The library calls each under its public name, so
 # an override left under the old one would never run; such a class is refused.
 _REMOVED_METHODS = (
-    ("_build_refresh_button", "build_refresh_button", "4.0.0"),
+    ("_build_refresh_button", ("build_continue_button", "build_refresh_button"), "4.0.0"),
     ("_safe_defer", "safe_defer", "4.0.0"),
 )
 
 # No class in the chain declared a timeout, so discord.py's default applies.
 _NO_TIMEOUT = object()
+
+# Nothing in the chain declares a plain value for a name (see _declared_value).
+_UNDECLARED = object()
 
 
 def _default_or_fallback_theme():
@@ -169,11 +188,11 @@ def _checked_persistence_key(where, value):
     """
     if value is not None and not isinstance(value, str):
         raise TypeError(
-            f"{where} must be a str, got {type(value).__name__}. "
-            f'Fix: build it as a string, e.g. persistence_key=f"panel:{{guild_id}}".'
+            f"{where} must be a str, got {type(value).__name__}."
+            f'\n  Fix: build it as a string, e.g. persistence_key=f"panel:{{guild_id}}".'
         )
     if value == "":
-        raise ValueError(f"{where} must not be empty. Fix: pass a non-empty string.")
+        raise ValueError(f"{where} must not be empty.\n  Fix: pass a non-empty string.")
     return value
 
 
@@ -356,11 +375,326 @@ def _settle_private_names(cls) -> None:
         ("user_id", _StatefulMixin),
         ("guild_id", _StatefulMixin),
     ):
-        declared = next(k.__dict__[name] for k in cls.__mro__ if name in k.__dict__)
-        if not (callable(declared) or isinstance(declared, (property, classmethod, staticmethod))):
+        if _declared_value(cls, name) is not _UNDECLARED:
             setattr(cls, name, owner.__dict__[name])
     # After the put-backs, which are the library's own.
     check_private_names(cls)
+
+
+def _declared_value(cls, name):
+    """The plain value the class or a mixin declares for ``name``, else ``_UNDECLARED``.
+
+    Plain means what attribute lookup finds is no function, property, or
+    other descriptor, so it would hide the library's property of that name.
+    """
+    declared = next((k.__dict__[name] for k in cls.__mro__ if name in k.__dict__), _UNDECLARED)
+    if callable(declared) or isinstance(declared, (property, classmethod, staticmethod)):
+        return _UNDECLARED
+    return declared
+
+
+def _refuse_unusable_hooks(cls, declarations) -> None:
+    """Refuse a hook the view could never call as declared, and a removed name.
+
+    ``declarations`` holds what the class itself declares, a plain mixin's
+    declarations included. An async ``state_selector`` is refused here because
+    ``subscribe()`` sees only the lambda ``_build_selector`` wraps it in.
+    """
+    # Dispatch compares the selector inline and awaits nothing, so an async one
+    # returns a new coroutine each time and filters nothing.
+    own_selector = declarations.get("state_selector")
+    if own_selector is not None and is_async_callable(own_selector):
+        raise TypeError(
+            f"{cls.__name__}.state_selector must be synchronous; it is compared "
+            f"inline during dispatch, which cannot await it, so an async one is "
+            f"never resolved and the view is notified on every action."
+            f"\n  Fix: read the slice from the state argument and return it "
+            f"directly. Do async work in on_state_changed."
+        )
+    # A mixin listed after the view class supplies subscribed_actions, which
+    # attribute lookup never reaches, so the attribute checks miss it.
+    actions, source = cls._declared_subscribed_actions()
+    if source is not _StatefulMixin:
+        cls._validate_attribute_value("subscribed_actions", actions)
+    # The view calls self.state_selector(state); one that cannot take it
+    # would raise inside every dispatch, be logged once as a failed
+    # selector, and leave the view notified on every action.
+    if isinstance(own_selector, (staticmethod, classmethod)):
+        selector_fn = own_selector.__func__
+        takes = 1 if isinstance(own_selector, staticmethod) else 2
+    else:
+        selector_fn, takes = own_selector, 2
+    if inspect.isfunction(selector_fn) and can_accept_positional(selector_fn, takes) is False:
+        raise TypeError(
+            f"{cls.__name__}.state_selector cannot be called with (state), which "
+            f"the view passes it on every action."
+            f"\n  Fix: def state_selector(self, state): return the slice it renders."
+        )
+    own_files = declarations.get("get_files")
+    if own_files is not None and is_async_callable(own_files):
+        raise TypeError(
+            f"{cls.__name__}.get_files must be synchronous; it runs while a send "
+            f"or edit is prepared, which cannot await it."
+            f"\n  Fix: build the files in on_load() and return them here."
+        )
+    # An override on a plain mixin counts; the library's classes define only
+    # the new names, so they never match.
+    for old, new, removed_in in _REMOVED_METHODS:
+        refuse_removed(cls, old, removed_in, new=new)
+    refuse_removed(
+        cls,
+        "build_reopen_view",
+        "4.0.0",
+        instead=(
+            "the Continue button resumes this same view on its own message, running "
+            "on_load() and the state render"
+        ),
+        fix=(
+            "move the work into on_load(), which runs at every Continue: it can load fresh "
+            "data for the redraw, or call exit() to end the panel."
+        ),
+    )
+
+
+def _lift_declared_values(cls) -> None:
+    """Make a declared ``timeout``, ``allowed_users``, or ``persistence_key`` the default.
+
+    A value in the class body, or a mixin's, hides the property of that name.
+    For ``timeout`` that is the one discord.py and the library change a
+    running view's timers through, so a later assignment would reach neither;
+    for ``allowed_users`` the one that turns members into ids, so members
+    assigned later would be refused; for ``persistence_key`` the one every
+    registration reads, so a key passed to the constructor would never be
+    saved. Each declared value becomes the constructor's default, and the
+    property goes back in front of it.
+    """
+    declared = _declared_value(cls, "timeout")
+    if declared is not _UNDECLARED:
+        cls._declared_timeout = _checked_timeout(cls, declared)
+        cls.timeout = _ClosingMixin.__dict__["timeout"]
+    elif hasattr(cls, "_declared_timeout"):
+        # Lifted on a class above, which may not have been persistent.
+        _checked_timeout(cls, cls._declared_timeout)
+    declared = _declared_value(cls, "allowed_users")
+    if declared is not _UNDECLARED:
+        cls._cascadeui_allowed_users = (
+            None
+            if declared is None
+            else _coerce_user_ids(declared, f"{cls.__name__}.allowed_users")
+        )
+        cls.allowed_users = _AccessMixin.__dict__["allowed_users"]
+    declared = _declared_value(cls, "persistence_key")
+    if declared is not _UNDECLARED:
+        cls._declared_persistence_key = _checked_persistence_key(
+            f"{cls.__name__}.persistence_key", declared
+        )
+        cls.persistence_key = _StatefulMixin.__dict__["persistence_key"]
+
+
+def _map_renamed_methods(cls) -> None:
+    """Call an override of a renamed method's old name through the new one, with a warning.
+
+    An override is found the way Python finds a method, so one on a plain
+    mixin counts too; a view class above this one had its own definition
+    handled already. A pattern that took the new name without ever having the
+    old one keeps no alias, so a method of the old name there is the
+    subclass's own.
+    """
+    for old, new in _RENAMED_METHODS:
+        owner = next(
+            (k for k in cls.__mro__ if new in k.__dict__ or old in k.__dict__),
+            None,
+        )
+        legacy = owner.__dict__.get(old) if owner is not None else None
+        alias = next(
+            (
+                k.__dict__[old]
+                for k in cls.__mro__
+                if old in k.__dict__ and _in_library(k.__module__)
+            ),
+            None,
+        )
+        if (
+            legacy is not None
+            and not _in_library(owner.__module__)
+            and (owner is cls or not issubclass(owner, _StatefulMixin))
+            and alias is not None
+        ):
+            if new in owner.__dict__:
+                note = f"{owner.__qualname__}.{new}() is the one called"
+            else:
+                setattr(cls, new, legacy)
+                note = "it is called through the new name until then"
+            warn_deprecated(
+                f"{owner.__qualname__} overrides {old}(), which is "
+                f"{removal_note(alias._cascadeui_since)}: rename it {new}(); {note}."
+            )
+
+
+def _capture_init_kwargs(cls) -> None:
+    """Wrap ``__init__`` so it records the keywords ``pop()`` rebuilds the view from."""
+    # Keyed on whether a wrapper is inherited, not on cls.__dict__: a
+    # pattern can take __init__ from a plain mixin. Only the outermost captures.
+    resolved_init = cls.__init__
+    if _protocol_stand_in(resolved_init):
+        # A Protocol listed before the view base: typing finds the real
+        # __init__ at a class's first construction, which a wrapper around
+        # its stand-in would hide. Resolve it here instead.
+        resolved_init = next(
+            init
+            for klass in cls.__mro__
+            if (init := klass.__dict__.get("__init__")) is not None and not _protocol_stand_in(init)
+        )
+        cls.__init__ = resolved_init
+    if not getattr(resolved_init, "_cascadeui_captures_kwargs", False):
+        original_init = resolved_init
+
+        @functools.wraps(original_init)
+        def _capturing_init(self, *args, **kw):
+            outermost = not hasattr(self, "_pending_init_kwargs")
+            if outermost:
+                # Positional args (beyond *args pass-through) cannot be
+                # captured for push/pop reconstruction.  Fail fast so the
+                # error is obvious at construction time, not at pop() time.
+                if args:
+                    raise TypeError(
+                        f"{type(self).__name__}() got positional arguments {args!r}; "
+                        f"pop() rebuilds a view from its keywords alone.\n"
+                        f"  Fix: pass them as keyword arguments."
+                    )
+                self._pending_init_kwargs = {
+                    k: v for k, v in kw.items() if k not in _NON_RECONSTRUCTIBLE_KWARGS
+                }
+                # Read by _render_theme() for the renders the body runs.
+                self.__dict__["_constructing"] = True
+                # A view built while another draws is no part of that render, so
+                # the composites its body makes take nothing from the other view.
+                from ..theming.context import _current_view
+
+                rendering = _current_view.set(None)
+            try:
+                original_init(self, *args, **kw)
+            except BaseException:
+                # The view subscribed (and may have registered for undo)
+                # before a body that raised; left, both would keep a view
+                # no caller received alive. Both removals are idempotent.
+                view_id = getattr(self, "id", None)
+                store = getattr(self, "state_store", None)
+                if view_id is not None and store is not None:
+                    store._unsubscribe(view_id)
+                    store._undo_enabled_views.pop(view_id, None)
+                raise
+            finally:
+                if outermost:
+                    self.__dict__.pop("_constructing", None)
+                    _reset_var(_current_view, rendering)
+            # The library's __init__ consumes the capture, so one left
+            # here means it never ran and the view has no id or store.
+            if outermost and hasattr(self, "_pending_init_kwargs"):
+                del self._pending_init_kwargs
+                raise TypeError(_never_set_up(type(self)))
+
+        _capturing_init._cascadeui_captures_kwargs = True
+        cls.__init__ = _capturing_init
+
+
+def _theme_build_ui(cls, declarations) -> None:
+    """Run the class's ``build_ui`` inside the view's theme, then stabilize its ids."""
+    # card() and stats_card() read the theme. One from a plain mixin is
+    # wrapped on this class, which reads it first; a class below this one
+    # finds the wrapper here and is not wrapped again.
+    if "build_ui" in declarations:
+        original_build = cls.build_ui
+        call_build = _call_as_declared(declarations["build_ui"], original_build)
+
+        # The sync wrapper stays sync: three classes call build_ui() from
+        # __init__. iscoroutinefunction misses a callable instance, a partial
+        # around one, or a function returning a coroutine, so the sync branch
+        # checks the result: with a coroutine in hand nothing is built yet.
+        if inspect.iscoroutinefunction(original_build):
+
+            @functools.wraps(original_build)
+            async def _themed_build_ui(self, *args, **kw):
+                from ..theming.context import theme_context
+
+                with theme_context(self._render_theme(), view=self), self._tree_kept_on_raise():
+                    result = await call_build(self, *args, **kw)
+                    self._stabilize_custom_ids()
+                    return result
+
+        else:
+
+            @functools.wraps(original_build)
+            def _themed_build_ui(self, *args, **kw):
+                from ..theming.context import theme_context
+
+                build = self._tree_build()
+                with (
+                    theme_context(self._render_theme(), view=self),
+                    self._tree_kept_on_raise(build),
+                ):
+                    result = call_build(self, *args, **kw)
+                    if not inspect.isawaitable(result):
+                        self._stabilize_custom_ids()
+                        return result
+
+                # Re-enters the theme for the body rather than holding it
+                # across the await, which would leak it into whatever else
+                # the awaiting task runs.
+                async def _finish_themed_build():
+                    with (
+                        theme_context(self._render_theme(), view=self),
+                        self._tree_kept_on_raise(build),
+                    ):
+                        value = await result
+                        self._stabilize_custom_ids()
+                        return value
+
+                return _finish_themed_build()
+
+        cls.build_ui = _themed_build_ui
+
+
+def _theme_on_load(cls, declarations) -> None:
+    """Run the class's ``on_load`` inside the view's theme, then any pattern load it skipped."""
+    # It builds trees as build_ui does, and one that raises part way (a
+    # failed fetch) leaves the tree it found.
+    # Custom_id stabilization is not repeated here: send, navigation, and
+    # refresh() stabilize at their own seams.
+    if "on_load" in declarations:
+        original_load = cls.on_load
+        call_load = _call_as_declared(declarations["on_load"], original_load)
+        # The pattern load an override replaces, run after it when the
+        # override never reached it through super().
+        library_load = None
+        if not _is_library_load(original_load):
+            library_load = next(
+                (
+                    k.__dict__["on_load"]
+                    for k in cls.__mro__[1:]
+                    if _is_library_load(k.__dict__.get("on_load"))
+                ),
+                None,
+            )
+
+        @functools.wraps(original_load)
+        async def _themed_on_load(self, *args, **kw):
+            from ..theming.context import theme_context
+
+            with theme_context(self.get_theme(), view=self), self._tree_kept_on_raise():
+                # The wrapper is always a coroutine function because the
+                # library awaits ``on_load`` at three render seams, but the
+                # override it wraps need not be: a preload with no I/O
+                # reads naturally as a plain ``def``.
+                if library_load is None:
+                    return await await_maybe(call_load(self, *args, **kw))
+                self._library_load_ran = False
+                result = await await_maybe(call_load(self, *args, **kw))
+                if not self._library_load_ran:
+                    await library_load(self)
+                return result
+
+        cls.on_load = _themed_on_load
 
 
 # // ========================================( Mixin )======================================== // #
@@ -374,6 +708,7 @@ class _StatefulMixin(
     _LoadingMixin,
     _RenderOrderMixin,
     _RefreshMixin,
+    _MovesMixin,
     _TreeMixin,
     _ClosingMixin,
     _RegistrationMixin,
@@ -407,7 +742,7 @@ class _StatefulMixin(
 
     # Action types that trigger on_state_changed. Empty means none, apart from
     # an UNDO or REDO of this view's own history or of a step whose actions it
-    # hears. None means all.
+    # subscribes to. None means all.
     subscribed_actions: Optional[AbstractSet[str]] = frozenset()
 
     # Subclass config: enable undo/redo support
@@ -452,8 +787,9 @@ class _StatefulMixin(
     # Sent to a user the view admits who lacks required_permissions; {permissions}
     # names only what they lack, None sends nothing. Override on_missing_permissions for more.
     missing_permissions_message: Optional[str] = "You need {permissions} to use this."
-    # The description in on_error's default red embed. Override on_error for more.
-    error_message: str = "An unexpected error occurred while processing your interaction."
+    # The description in on_error's default red embed; None logs the error and
+    # sends nothing. Override on_error for more.
+    error_message: Optional[str] = "That didn't work because of an error in the bot."
 
     # Subclass config: auto-defer safety net
     auto_defer: bool = True
@@ -486,22 +822,28 @@ class _StatefulMixin(
     # Subclass config: add a Continue button before an ephemeral's 15-minute
     # token expires. ``None`` derives from ``timeout`` at each send (engaged
     # above 900s or with no timeout). The library never assigns it.
-    auto_refresh_ephemeral: Optional[bool] = None
+    auto_continue_button: Optional[bool] = None
+    auto_refresh_ephemeral = renamed_attribute("auto_continue_button", since="4.3.0")
     # How long before the message's newest token expires the view arms the
     # Continue button, or times out a view that declines it.
-    refresh_warning_seconds: int = 90
-    refresh_button_label: str = "Continue Session"
-    refresh_button_emoji: EmojiInput = "\U0001f504"  # 🔄
-    refresh_button_style: discord.ButtonStyle = discord.ButtonStyle.primary
+    continue_warning_seconds: int = 90
+    refresh_warning_seconds = renamed_attribute("continue_warning_seconds", since="4.3.0")
+    continue_button_label: str = "Continue Session"
+    continue_button_emoji: EmojiInput = "\U0001f504"  # 🔄
+    continue_button_style: discord.ButtonStyle = discord.ButtonStyle.primary
+    refresh_button_label = renamed_attribute("continue_button_label", since="4.3.0")
+    refresh_button_emoji = renamed_attribute("continue_button_emoji", since="4.3.0")
+    refresh_button_style = renamed_attribute("continue_button_style", since="4.3.0")
     # Sent when the Continue button cannot resume the panel; None sends
-    # nothing. Override on_reopen_failure for more.
-    reopen_failure_message: Optional[str] = (
-        "Could not refresh this view. Try again, or reopen it from the original command."
+    # nothing. Override on_continue_failure for more.
+    continue_failure_message: Optional[str] = (
+        "Could not continue this session. Try again, or reopen it from the original command."
     )
+    reopen_failure_message = renamed_attribute("continue_failure_message", since="4.3.0")
 
     # Sent when a modal is submitted after this view closed. ``None`` sends
     # nothing.
-    session_ended_message: Optional[str] = "This session has ended."
+    session_ended_message: Optional[str] = _SESSION_ENDED
 
     # What the instance limit's replacement does to the old view's message:
     # "delete", or "disable" (V2 freezes the components, V1 removes them).
@@ -512,9 +854,11 @@ class _StatefulMixin(
     replaced_message: Optional[str] = None
 
     # What exit() does to the message when no delete_message is passed, and
-    # how a view sent again closes the message it left. on_timeout() does not
-    # read it.
+    # how a view sent again closes the message it left. A timeout reads
+    # timeout_policy instead.
     exit_policy: str = "disable"
+    # What a timeout does to the message, with the same two values.
+    timeout_policy: str = "disable"
 
     # Mention rules for this view's message, on the send and every refresh.
     # ``None`` uses the client's. Unrelated to allowed_users.
@@ -533,140 +877,22 @@ class _StatefulMixin(
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         _settle_private_names(cls)
+        # Before anything reads the class's values, so a renamed attribute set
+        # under its old name is validated and used as the new one.
+        map_renamed_attributes(cls, cls._declarations())
         # Validated before the class is registered anywhere, so a definition
         # that is going to be refused is never left resolvable by a later
         # lookup. Subclass hooks further down the chain read the pin to key
         # their own registries, which is why its shape is settled first.
         cls._validate_session_class_key()
         cls._validate_class_attributes()
-
-        # A selector runs inline in dispatch, where nothing awaits it, so an
-        # async one returns a new coroutine every time and the view is
-        # notified on every action, filtering nothing. subscribe() only sees
-        # the lambda _build_selector wraps it in, so the check is made here,
-        # on the class that declares it. A plain mixin's declarations count as
-        # the class's own here and below, as they do for the attribute checks.
         declarations = cls._declarations()
-        own_selector = declarations.get("state_selector")
-        if own_selector is not None and is_async_callable(own_selector):
-            raise TypeError(
-                f"{cls.__name__}.state_selector must be synchronous; it is compared "
-                f"inline during dispatch, which cannot await it, so an async one is "
-                f"never resolved and the view is notified on every action."
-                f"\n  Fix: read the slice from the state argument and return it "
-                f"directly. Do async work in on_state_changed."
-            )
-        # A mixin listed after the view class supplies subscribed_actions, which
-        # attribute lookup never reaches, so the attribute checks above miss it.
-        actions, source = cls._declared_subscribed_actions()
-        if source is not _StatefulMixin:
-            cls._validate_attribute_value("subscribed_actions", actions)
-        # The view calls self.state_selector(state); one that cannot take it
-        # would raise inside every dispatch, be logged once as a failed
-        # selector, and leave the view notified on every action.
-        if isinstance(own_selector, (staticmethod, classmethod)):
-            selector_fn = own_selector.__func__
-            takes = 1 if isinstance(own_selector, staticmethod) else 2
-        else:
-            selector_fn, takes = own_selector, 2
-        if inspect.isfunction(selector_fn) and can_accept_positional(selector_fn, takes) is False:
-            raise TypeError(
-                f"{cls.__name__}.state_selector cannot be called with (state), which "
-                f"the view passes it on every action."
-                f"\n  Fix: def state_selector(self, state): return the slice it renders."
-            )
-        own_files = declarations.get("get_files")
-        if own_files is not None and is_async_callable(own_files):
-            raise TypeError(
-                f"{cls.__name__}.get_files must be synchronous; it runs while a send "
-                f"or edit is prepared, which cannot await it."
-                f"\n  Fix: build the files in on_load() and return them here."
-            )
-        # An override on a plain mixin counts; the library's classes define only
-        # the new names, so they never match.
-        for old, new, removed_in in _REMOVED_METHODS:
-            refuse_removed(cls, old, removed_in, new=new)
-        refuse_removed(
-            cls,
-            "build_reopen_view",
-            "4.0.0",
-            instead=(
-                "the Continue button resumes this same view on its own message, running "
-                "on_load() and the state render"
-            ),
-            fix=(
-                "move the work into on_load(), which runs at every Continue: it can load fresh "
-                "data for the redraw, or call exit() to end the panel."
-            ),
-        )
-
-        # A value in the class body, or a mixin's, hides the timeout property
-        # discord.py and the library change a running view's timers through,
-        # so a later assignment would reach neither; it becomes the
-        # constructor's default and the property is put back in front of it.
-        declared = next(
-            (k.__dict__["timeout"] for k in cls.__mro__ if "timeout" in k.__dict__), _NO_TIMEOUT
-        )
-        if declared is not _NO_TIMEOUT and not (
-            callable(declared) or isinstance(declared, (property, classmethod, staticmethod))
-        ):
-            cls._declared_timeout = _checked_timeout(cls, declared)
-            cls.timeout = _ClosingMixin.__dict__["timeout"]
-        elif hasattr(cls, "_declared_timeout"):
-            # Lifted on a class above, which may not have been persistent.
-            _checked_timeout(cls, cls._declared_timeout)
-        # A declared allowlist would hide the property that turns members into
-        # ids, and members assigned later would be refused, so the declared
-        # value becomes the default instead.
-        declared = next(
-            k.__dict__["allowed_users"] for k in cls.__mro__ if "allowed_users" in k.__dict__
-        )
-        if not (callable(declared) or isinstance(declared, (property, classmethod, staticmethod))):
-            cls._cascadeui_allowed_users = (
-                None
-                if declared is None
-                else _coerce_user_ids(declared, f"{cls.__name__}.allowed_users")
-            )
-            cls.allowed_users = _AccessMixin.__dict__["allowed_users"]
-        # A declared key would hide the property every registration reads, and
-        # a key passed to the constructor would never be saved, so the declared
-        # key becomes the constructor's default instead.
-        declared = next(
-            k.__dict__["persistence_key"] for k in cls.__mro__ if "persistence_key" in k.__dict__
-        )
-        if not (callable(declared) or isinstance(declared, (property, classmethod, staticmethod))):
-            cls._declared_persistence_key = _checked_persistence_key(
-                f"{cls.__name__}.persistence_key", declared
-            )
-            cls.persistence_key = _StatefulMixin.__dict__["persistence_key"]
+        _refuse_unusable_hooks(cls, declarations)
+        # Its warning is an error under -W error, so it too runs before the registration.
+        _map_renamed_methods(cls)
+        _lift_declared_values(cls)
+        # After every refusal, so a refused class is never left registered.
         _register_view_class(cls)
-
-        # An override of a renamed method's old name is found the way Python
-        # finds a method, so one on a plain mixin counts too; a view class
-        # above this one already had its own definition handled. A pattern that
-        # took the new name without ever having the old one keeps no alias, so
-        # a method of the old name there is the subclass's own.
-        for old, new in _RENAMED_METHODS:
-            owner = next(
-                (k for k in cls.__mro__ if new in k.__dict__ or old in k.__dict__),
-                None,
-            )
-            legacy = owner.__dict__.get(old) if owner is not None else None
-            if (
-                legacy is not None
-                and not _in_library(owner.__module__)
-                and (owner is cls or not issubclass(owner, _StatefulMixin))
-                and any(old in k.__dict__ and _in_library(k.__module__) for k in cls.__mro__)
-            ):
-                if new in owner.__dict__:
-                    note = f"{owner.__qualname__}.{new}() is the one called"
-                else:
-                    setattr(cls, new, legacy)
-                    note = "it is called through the new name until then"
-                warn_deprecated(
-                    f"{owner.__qualname__} overrides {old}(), which is deprecated and "
-                    f"will be removed in {REMOVED_IN}: rename it {new}(); {note}."
-                )
 
         # Register declared persistent slot names with the module-level
         # set the middleware checks. Sticky by design -- once any class
@@ -679,168 +905,12 @@ class _StatefulMixin(
             for slot_name in slots:
                 _PERSISTENT_SLOTS.add(slot_name)
 
-        # Wrap __init__ so pop() can rebuild the view from its kwargs. Keyed
-        # on whether a wrapper is inherited, not on cls.__dict__: a pattern
-        # can take __init__ from a plain mixin. Only the outermost captures.
-        resolved_init = cls.__init__
-        if _protocol_stand_in(resolved_init):
-            # A Protocol listed before the view base: typing finds the real
-            # __init__ at a class's first construction, which a wrapper around
-            # its stand-in would hide. Resolve it here instead.
-            resolved_init = next(
-                init
-                for klass in cls.__mro__
-                if (init := klass.__dict__.get("__init__")) is not None
-                and not _protocol_stand_in(init)
-            )
-            cls.__init__ = resolved_init
-        if not getattr(resolved_init, "_cascadeui_captures_kwargs", False):
-            original_init = resolved_init
-
-            @functools.wraps(original_init)
-            def _capturing_init(self, *args, **kw):
-                outermost = not hasattr(self, "_pending_init_kwargs")
-                if outermost:
-                    # Positional args (beyond *args pass-through) cannot be
-                    # captured for push/pop reconstruction.  Fail fast so the
-                    # error is obvious at construction time, not at pop() time.
-                    if args:
-                        raise TypeError(
-                            f"{type(self).__name__}.__init__() received positional "
-                            f"arguments {args!r} which cannot be captured for "
-                            f"push/pop reconstruction. Use keyword arguments instead."
-                        )
-                    self._pending_init_kwargs = {
-                        k: v for k, v in kw.items() if k not in _NON_RECONSTRUCTIBLE_KWARGS
-                    }
-                    # Read by _render_theme() for the renders the body runs.
-                    self.__dict__["_constructing"] = True
-                    # A view built while another draws is no part of that render, so
-                    # the composites its body makes take nothing from the other view.
-                    from ..theming.context import _current_view
-
-                    rendering = _current_view.set(None)
-                try:
-                    original_init(self, *args, **kw)
-                except BaseException:
-                    # The view subscribed (and may have registered for undo)
-                    # before a body that raised; left, both would keep a view
-                    # no caller received alive. Both removals are idempotent.
-                    view_id = getattr(self, "id", None)
-                    store = getattr(self, "state_store", None)
-                    if view_id is not None and store is not None:
-                        store._unsubscribe(view_id)
-                        store._undo_enabled_views.pop(view_id, None)
-                    raise
-                finally:
-                    if outermost:
-                        self.__dict__.pop("_constructing", None)
-                        _reset_var(_current_view, rendering)
-                # The library's __init__ consumes the capture, so one left
-                # here means it never ran and the view has no id or store.
-                if outermost and hasattr(self, "_pending_init_kwargs"):
-                    del self._pending_init_kwargs
-                    raise TypeError(_never_set_up(type(self)))
-
-            _capturing_init._cascadeui_captures_kwargs = True
-            cls.__init__ = _capturing_init
-
-        # build_ui runs inside the view's theme (card() and stats_card() read
-        # it) and its generated ids are stabilized once the tree is built. One
-        # from a plain mixin is wrapped on this class, which reads it first; a
-        # class below this one finds the wrapper here and is not wrapped again.
-        if "build_ui" in declarations:
-            original_build = cls.build_ui
-            call_build = _call_as_declared(declarations["build_ui"], original_build)
-
-            # The sync wrapper stays sync: three classes call build_ui() from
-            # __init__. iscoroutinefunction misses a callable instance, a
-            # partial around one, or a function returning a coroutine, so the sync branch
-            # checks the result: with a coroutine in hand nothing is built yet.
-            if inspect.iscoroutinefunction(original_build):
-
-                @functools.wraps(original_build)
-                async def _themed_build_ui(self, *args, **kw):
-                    from ..theming.context import theme_context
-
-                    with theme_context(self._render_theme(), view=self), self._tree_kept_on_raise():
-                        result = await call_build(self, *args, **kw)
-                        self._stabilize_custom_ids()
-                        return result
-
-            else:
-
-                @functools.wraps(original_build)
-                def _themed_build_ui(self, *args, **kw):
-                    from ..theming.context import theme_context
-
-                    build = self._tree_build()
-                    with (
-                        theme_context(self._render_theme(), view=self),
-                        self._tree_kept_on_raise(build),
-                    ):
-                        result = call_build(self, *args, **kw)
-                        if not inspect.isawaitable(result):
-                            self._stabilize_custom_ids()
-                            return result
-
-                    # Re-enters the theme for the body rather than holding it
-                    # across the await, which would leak it into whatever else
-                    # the awaiting task runs.
-                    async def _finish_themed_build():
-                        with (
-                            theme_context(self._render_theme(), view=self),
-                            self._tree_kept_on_raise(build),
-                        ):
-                            value = await result
-                            self._stabilize_custom_ids()
-                            return value
-
-                    return _finish_themed_build()
-
-            cls.build_ui = _themed_build_ui
-
-        # on_load is the modern preload seam and builds component trees
-        # the same way build_ui does, so it gets the same ambient theme, and
-        # one that raises part way (a failed fetch) leaves the tree it found.
-        # Custom_id stabilization is not repeated here: send, navigation, and
-        # refresh() stabilize at their own seams.
-        if "on_load" in declarations:
-            original_load = cls.on_load
-            call_load = _call_as_declared(declarations["on_load"], original_load)
-            # The pattern load an override replaces, run after it when the
-            # override never reached it through super().
-            library_load = None
-            if not _is_library_load(original_load):
-                library_load = next(
-                    (
-                        k.__dict__["on_load"]
-                        for k in cls.__mro__[1:]
-                        if _is_library_load(k.__dict__.get("on_load"))
-                    ),
-                    None,
-                )
-
-            @functools.wraps(original_load)
-            async def _themed_on_load(self, *args, **kw):
-                from ..theming.context import theme_context
-
-                with theme_context(self.get_theme(), view=self), self._tree_kept_on_raise():
-                    # The wrapper is always a coroutine function because the
-                    # library awaits ``on_load`` at three render seams, but the
-                    # override it wraps need not be: a preload with no I/O
-                    # reads naturally as a plain ``def``.
-                    if library_load is None:
-                        return await await_maybe(call_load(self, *args, **kw))
-                    self._library_load_ran = False
-                    result = await await_maybe(call_load(self, *args, **kw))
-                    if not self._library_load_ran:
-                        await library_load(self)
-                    return result
-
-            cls.on_load = _themed_on_load
+        _capture_init_kwargs(cls)
+        _theme_build_ui(cls, declarations)
+        _theme_on_load(cls, declarations)
 
     def __init__(self, *args, **kwargs):
+        map_late_assignments(type(self))
         # Extract custom arguments before passing to View/LayoutView
         self.state_store = kwargs.pop("state_store", None) or get_store()
         self.session_id = kwargs.pop("session_id", None)
@@ -935,7 +1005,7 @@ class _StatefulMixin(
         # followed still reports NO_MESSAGE (see _closed_outcome).
         self._message_deleted = False
         self._ephemeral = False
-        # When the Continue button arms (refresh_warning_seconds before the
+        # When the Continue button arms (continue_warning_seconds before the
         # send token's 900s window closes), so a re-schedule after a
         # rolled-back navigation sleeps only the time that remains.
         self._ephemeral_arm_deadline = None
@@ -943,16 +1013,16 @@ class _StatefulMixin(
         # to a channel or as a followup) is timed out by the library (_note_landed).
         self._idle_timer: Optional[asyncio.TimerHandle] = None
         self._last_landed = 0.0
-        # What auto_refresh_ephemeral=None resolved to (from timeout, or the
+        # What auto_continue_button=None resolved to (from timeout, or the
         # navigation source). An explicit declaration wins over it.
         self._refresh_handoff_resolved: Optional[bool] = None
 
-        # Digest of the tree last shipped; refresh() skips an edit whose tree
-        # matches. None: no baseline, so the next refresh ships.
-        self._last_tree_digest: Optional[int] = None
-        # True once any tree has landed on Discord; never reset, unlike the
-        # digest above. Read by _teardown_edit_target.
-        self._has_rendered: bool = False
+        # What the message is known to show (see views/_screen.py).
+        self._screen = _Screen()
+        # Two edits were answered out of order since the redraw that corrects it
+        # last looked, and whether that redraw is waiting or running.
+        self._swapped = False
+        self._swap_redraw = False
         # When a stalled one-request edit last logged at INFO; the stalls
         # within _STALL_INFO_SECONDS after it log at DEBUG.
         self._stall_reported_at: Optional[float] = None
@@ -972,6 +1042,8 @@ class _StatefulMixin(
         # marks replaced and its number, and the edit's outcome while in flight.
         self._redraw_marks: Optional[Tuple[Dict[str, int], int]] = None
         self._redraw_landing: Optional[asyncio.Future] = None
+        # Done once the latest close's freeze or strip has ended, however it ended.
+        self._close_landing: Optional[asyncio.Future] = None
         # V2: the mention rules of the newest render that changed the message,
         # its number, and what its tree showed. A V2 edit rebuilds mentions
         # from the whole tree, so every one carries these.
@@ -980,9 +1052,6 @@ class _StatefulMixin(
         # changed: the message's rules are behind its tree, so the next newer
         # render ships to set them even when the tree is unchanged.
         self._rules_behind: Optional[tuple] = None
-        # Digest of the tree __init__ produced, stamped only on persistence
-        # reattach. Read by _teardown_edit_target.
-        self._reattach_baseline_digest: Optional[int] = None
         # Set when refresh() swallowed a transport failure (refresh_degraded).
         self._refresh_degraded: bool = False
         # Set when an edit was cut off at edit_timeout; read by
@@ -1024,15 +1093,13 @@ class _StatefulMixin(
         # Back-pointer to the parent that called attach_child(self), if any.
         self._attached_to = None
 
-        self._refresh_armed: bool = False
+        self._continue_armed: bool = False
         # The top-level items the arming installed, which refresh() puts back;
         # the tree before it and the controls it disabled, which a send of the
         # armed view puts back as they were.
         self._armed_children: list = []
         self._armed_from: list = []
         self._armed_disabled: list = []
-        # One warning per view: the seams that check it run on every edit.
-        self._text_budget_warned: bool = False
 
         self.task_manager = get_task_manager()
 
@@ -1087,6 +1154,8 @@ class _StatefulMixin(
         # reentrancy raise.
         self._reload_lock = asyncio.Lock()
         self._reload_task: Optional[asyncio.Task] = None
+        # The task whose reload() is drawing through redraw() now.
+        self._reload_drawing: Optional[asyncio.Task] = None
         self._reload_label: Optional[str] = None
         self._reload_mark: Optional[object] = None
         # A render that could not run while another task held the reload
@@ -1145,6 +1214,10 @@ class _StatefulMixin(
         self._nav_edit_started = False
         self._navigation_destination = None
         self._nav_refused = None
+        # What the person pushing lacks for a destination only they could use,
+        # and on that destination, that its push was refused.
+        self._nav_denied = None
+        self._denied = False
         # The view a landed push or pop handed this view's message to.
         self._successor = None
         self._warned_handed_over = False
@@ -1182,6 +1255,8 @@ class _StatefulMixin(
         # from a render's first request to its last. A push or pop waits for
         # them before its own edit, so an older render cannot land last.
         self._edits_pending: Set[asyncio.Future] = set()
+        # The tree the newest of them carries.
+        self._sent_digest: Optional[int] = None
         # Those that answer an interaction, and stalled renders sent again,
         # each with a weak reference to the task sending it: a render made
         # meanwhile waits for them.
@@ -1236,6 +1311,12 @@ class _StatefulMixin(
         self._attached_before_send: frozenset = frozenset()
         # Stopped by its timer rather than stop(), so its on_timeout() decides.
         self._timed_out = False
+        # Why the view closes, for on_closed(), where the close itself cannot tell;
+        # whether a close has begun; and whether the hook has run.
+        self._close_reason: Optional[str] = None
+        self._close_began = False
+        self._session_data_at_close: Optional[Dict[str, Any]] = None
+        self._closed_told = False
         # Turn takers between entering _reload_turn and holding the lock. A
         # render does not start while there is one.
         self._turn_claims = 0
@@ -1436,6 +1517,13 @@ class _StatefulMixin(
         if store is not None:
             store._refile_shown(self)
 
+    def __copy__(self):
+        """A shallow copy whose screen record is its own, so its edits leave the original's alone."""
+        twin = type(self).__new__(type(self))
+        twin.__dict__.update(self.__dict__)
+        twin.__dict__["_screen"] = copy.copy(self._screen)
+        return twin
+
     @property
     def message(self):
         """Get the message associated with this view."""
@@ -1443,7 +1531,15 @@ class _StatefulMixin(
 
     @message.setter
     def message(self, value):
-        """Set the message associated with this view."""
+        """Set the message associated with this view.
+
+        A different message has never shown this view's tree, so the next
+        refresh sends it; a fetched copy of the same message keeps what the
+        view knows it shows.
+        """
+        previous = self._message
+        if value is not None and getattr(previous, "id", None) != getattr(value, "id", None):
+            self._screen.stale("bound to another message")
         self._message = value
         if value is not None:
             self._message_deleted = False
@@ -1621,7 +1717,7 @@ class _StatefulMixin(
 
         ``StateStore.batch()`` with this view as the acting view: the view
         redraws once, before the ``async with`` block returns, so its edit can
-        answer the click it is handling. Other listening views redraw on tasks
+        answer the click it is handling. Other subscribed views redraw on tasks
         of their own.
 
         Usage:
@@ -1636,12 +1732,12 @@ class _StatefulMixin(
         """Warn once per class when a ``state_selector`` can never be called.
 
         ``subscribed_actions`` filters before the selector runs, and its empty
-        default hears no action (the view's own dispatches included), so a
-        selector with nothing to hear never runs and the view never redraws
+        default subscribes to no action (the view's own dispatches included),
+        so the selector never runs and the view never redraws
         on a state change. Checked when the view is first registered (a send,
         a push or pop to it, a restore) rather than at class definition, since
         ``set_class_attribute()`` can give one instance its filter. An
-        ``enable_undo`` view still hears the undo of its own history, which
+        ``enable_undo`` view is still notified of an undo of its own history, which
         the selector may be written for, so it is left alone.
         """
         if type(self).state_selector is _StatefulMixin.state_selector:
@@ -1654,9 +1750,10 @@ class _StatefulMixin(
         _HEARS_NOTHING_WARNED.add(cls)
         logger.warning(
             f"{cls.__name__} defines state_selector() but subscribed_actions is empty, so "
-            f"it hears no action, its own dispatches included: the selector is never called "
-            f"and the view does not redraw on a state change. Fix: list the action types it "
-            f'redraws for (subscribed_actions = {{"MY_ACTION"}}), or None to hear every action.'
+            f"it subscribes to no action, its own dispatches included: the selector is never "
+            f"called and the view does not redraw on a state change.\n"
+            f"  Fix: name the action types it redraws for "
+            f'(subscribed_actions = {{"MY_ACTION"}}), or set None to subscribe to all.'
         )
 
     def state_selector(self, state):
@@ -1780,13 +1877,34 @@ class _StatefulMixin(
 
         Returns an empty dict if no state_scope is set or identifiers are missing.
         """
+        return self._scoped_entry(self.state_store.state)
+
+    def scoped_state_from(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Read this view's own scoped entry from the ``state`` given.
+
+        What :attr:`scoped_state` reads, for a ``state_selector()``, whose
+        argument is the state to read. It follows ``state_scope`` and
+        ``scoped_slot``, so a selector keeps watching the entry the view
+        writes when either changes::
+
+            def state_selector(self, state):
+                return self.scoped_state_from(state).get("count", 0)
+
+        Returns an empty dict if no ``state_scope`` is set or identifiers are
+        missing.
+        """
+        return self._scoped_entry(state)
+
+    def _scoped_entry(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """What :attr:`scoped_state` and :meth:`scoped_state_from` read."""
         if self.state_scope is None:
             return {}
         try:
             identifiers = self._resolve_scope_target()
         except ValueError:
             return {}
-        return self.state_store.get_scoped(
+        return self.state_store.get_scoped_from(
+            state,
             self.state_scope,
             slot_name=self._effective_scoped_slot,
             **identifiers,
@@ -1800,8 +1918,7 @@ class _StatefulMixin(
         ``guild_id``; pass explicit overrides to target a different user/guild.
 
         Useful for hub views that aggregate data from ``user``, ``user_guild``,
-        and ``global`` slices at the same time -- see ``examples/v2_settings.py``
-        for the canonical pattern.
+        and ``global`` slices at the same time.
 
         Args:
             scope: One of ``"user"``, ``"guild"``, ``"user_guild"``, ``"global"``.
@@ -1905,7 +2022,10 @@ class _StatefulMixin(
         """
         if scope is None:
             raise ValueError(
-                "Cannot dispatch scoped action: no scope given and view has no state_scope set"
+                f"{type(self).__name__} cannot dispatch a scoped action: no scope given, and "
+                f"the view sets no state_scope.\n"
+                f"  Fix: pass scope='user' (or 'guild', 'user_guild', 'global'), or set "
+                f"state_scope on the class."
             )
         if not isinstance(scope, str):
             raise TypeError(
@@ -2201,12 +2321,8 @@ class _StatefulMixin(
     # // ==================( Hooks )================== // #
 
     async def _call_hook_safe(self, hook, *args) -> None:
-        """Run a fire-and-forget user hook, logging any exception.
+        """Run a user hook whose failure nothing waits for, logging any exception.
 
-        An override that raises must never block the surrounding navigation,
-        rebuild, or lifecycle flow. Shared by every pattern that fires a
-        post-event hook (``on_page_changed``, ``on_tab_switched``,
-        ``on_step_entered`` / ``on_step_exited``, ``on_field_changed``,
-        ``on_replaced``).
+        That is ``on_replaced``. ``on_closed()`` is logged by its own caller.
         """
         await call_hook_safe(hook, *args, owner=type(self).__name__, log=logger)

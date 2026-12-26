@@ -19,6 +19,7 @@ from ..utils.guards import _called_too_soon
 from ..utils.hooks import is_async_callable
 from ..utils.identity import _same_items
 from ..utils.responses import (
+    _CONNECTION_ERRORS,
     DISCORD_CALL_ERRORS,
     _note_reply,
     _note_skipped_answer,
@@ -33,15 +34,25 @@ from ._common import (
     _CONTENT_EDIT_FIELDS,
     _LATE_RENDER,
     _MESSAGE_DELETE,
-    _MESSAGE_FREEZE,
     RenderOutcome,
     _newer_render,
 )
 from ._handoff import _ARMING_RETRY_SECONDS
 from ._interaction import _UNCHANGED_TREE, _answers_for, _TreeChanged
+from ._moves import _DRAWN_AGAIN
+from ._screen import _ScreenStatus
 from ._tree import _with_own_files
 
 logger = logging.getLogger(__name__)
+
+# What the skip test passes the mention rules when it read no digest.
+_UNREAD = object()
+
+
+def _stamped(stamp: list) -> Optional[int]:
+    """The generation an edit stamped as it serialized its tree, or None if it never got that far."""
+    return stamp[0] if stamp else None
+
 
 # After a stalled one-request edit logs at INFO, the view's stalls log at DEBUG
 # for this many seconds, so a long-lived panel still reports a later slowdown.
@@ -67,6 +78,15 @@ _HELD_RETRY_MAX_SECONDS = 300.0
 
 
 # // ========================================( Mixin )======================================== // #
+
+
+class _Restore:
+    """What a ``restore_on_dropped_render()`` block hands its body."""
+
+    __slots__ = ("restored",)
+
+    def __init__(self):
+        self.restored = False
 
 
 class _RefreshMixin:
@@ -151,6 +171,12 @@ class _RefreshMixin:
         # reintroduce, in miniature, the send-state-dependent behavior this
         # guard exists to remove.
         self._reject_non_portable_edit_kwargs(kwargs)
+        if _DRAWN_AGAIN.get() is not None:
+            self._stabilize_custom_ids()
+            self._apply_theme_defaults()
+            self._sync_back_buttons()
+            if self._shown_already(any(key in _CONTENT_EDIT_FIELDS for key in kwargs)):
+                return RenderOutcome.SKIPPED
         library_answer = _answers_for(self)
         # Ordered as the docstring states. A render of the view's own that
         # answers a click in one request spends its ack bound on these waits
@@ -227,7 +253,7 @@ class _RefreshMixin:
         # Ships the armed tree, not the caller's, so the button survives; the
         # render goes on in case the arming's own edit never landed.
         if (
-            self._refresh_armed
+            self._continue_armed
             and not self.is_finished()
             and not _same_items(self.children, self._armed_children)
         ):
@@ -260,6 +286,7 @@ class _RefreshMixin:
         perf_on = getattr(store, "_perf_enabled", False)
         t0 = time.perf_counter() if perf_on else 0.0
         skipped = False
+        shown = _UNREAD
         rendering = None
         # Set where the edit carrying what the window held failed in a way a
         # later attempt can fix, so the content is held for that attempt.
@@ -294,12 +321,17 @@ class _RefreshMixin:
                 not kwargs
                 and not (slot_open and library_answer)
                 and self._pick_owed is None
-                and self._last_tree_digest is not None
+                and self._screen.confirmed is not None
                 and not self._rules_owed(seq, resending)
             ):
-                current_digest = self._compute_tree_digest()
+                current_digest, shown = self._tree_digests()
                 # A file get_files() changed is a change the digest cannot see.
-                if current_digest == self._last_tree_digest and not self._files_owed():
+                # Nor is an edit of another tree on its way, which lands on the shown one.
+                if (
+                    self._screen.shows(current_digest)
+                    and not self._files_owed()
+                    and (not self._edits_pending or self._sent_digest == current_digest)
+                ):
                     if slot_open:
                         _note_skipped_answer(self, seq)
                     skipped = True
@@ -314,7 +346,7 @@ class _RefreshMixin:
             # After the digest skip, which requires empty kwargs.
             rules = kwargs.pop("allowed_mentions", None)
             if self._is_layout():
-                rules = self._layout_mention_rules(kwargs, rules, seq, resending)
+                rules = self._layout_mention_rules(kwargs, rules, seq, resending, shown)
             mentions = self._resolve_allowed_mentions(rules)
             if mentions is not None:
                 kwargs["allowed_mentions"] = mentions
@@ -343,18 +375,26 @@ class _RefreshMixin:
             if slot_open:
                 fast_path_timeout = self._answer_time_left(answer_by)
                 sent = dict(kwargs)
+                stamp: list = []
                 try:
                     shipped_digest = await _bounded_wait(
                         self._edit_and_digest(
                             lambda **kw: interaction.response.edit_message(view=self, **kw),
                             sent,
                             bound.id,
+                            stamp,
                         ),
                         timeout=fast_path_timeout,
                     )
-                    self._has_rendered = True
+                    self._note_edit(
+                        _ScreenStatus.LANDED,
+                        seq,
+                        digest=shipped_digest,
+                        generation=_stamped(stamp),
+                        message_id=bound.id,
+                        keeps_content=not _CONTENT_EDIT_FIELDS.keys() & sent.keys(),
+                    )
                     self._redrew_after_pick(seq)
-                    self._last_tree_digest = shipped_digest
                     if perf_on:
                         store._record_edit()
                     self._stamp_cooldown(acting=answering)
@@ -364,7 +404,9 @@ class _RefreshMixin:
                     return RenderOutcome.RENDERED
                 except asyncio.TimeoutError as e:
                     if isinstance(e, aiohttp.ClientError):
-                        self._note_transport_failure(e, where="Refresh")
+                        self._note_transport_failure(
+                            e, seq, where="Refresh", message_id=bound.id, generation=_stamped(stamp)
+                        )
                         return RenderOutcome.DROPPED
                     now = time.monotonic()
                     first = (
@@ -387,7 +429,12 @@ class _RefreshMixin:
                     # Whether Discord applied the cancelled edit is unknown,
                     # so the baseline is cleared, and the code that answered
                     # the interaction sends the render again once acked.
-                    self._last_tree_digest = None
+                    self._note_edit(
+                        _ScreenStatus.UNCONFIRMED,
+                        seq,
+                        generation=_stamped(stamp),
+                        message_id=bound.id,
+                    )
                     self._mark_render(sent, seq)
                     _note_stalled_render(self, _with_own_files(kwargs), seq)
                     return RenderOutcome.DROPPED
@@ -425,15 +472,22 @@ class _RefreshMixin:
                 # the message past the send's token.
                 self._adopt_handle(interaction)
             sent = dict(kwargs)
+            stamp = []
             try:
                 shipped_digest = await self._bounded(
                     self._edit_and_digest(
-                        functools.partial(self._message_edit(), view=self), sent, message.id
+                        functools.partial(self._message_edit(), view=self), sent, message.id, stamp
                     )
                 )
-                self._has_rendered = True
+                self._note_edit(
+                    _ScreenStatus.LANDED,
+                    seq,
+                    digest=shipped_digest,
+                    generation=_stamped(stamp),
+                    message_id=message.id,
+                    keeps_content=not _CONTENT_EDIT_FIELDS.keys() & sent.keys(),
+                )
                 self._redrew_after_pick(seq)
-                self._last_tree_digest = shipped_digest
                 if perf_on:
                     store._record_edit()
                 self._stamp_cooldown(acting=answering)
@@ -462,9 +516,13 @@ class _RefreshMixin:
                 return RenderOutcome.NO_MESSAGE
             except asyncio.TimeoutError as e:
                 if isinstance(e, aiohttp.ClientError):
-                    self._note_transport_failure(e, where="Refresh")
+                    self._note_transport_failure(
+                        e, seq, where="Refresh", message_id=message.id, generation=_stamped(stamp)
+                    )
                 else:
-                    self._note_stalled_edit(where="Edit")
+                    self._note_stalled_edit(
+                        seq, where="Edit", message_id=message.id, generation=_stamped(stamp)
+                    )
                 retry_merged = True
                 return RenderOutcome.DROPPED
             except DISCORD_CALL_ERRORS as e:
@@ -476,12 +534,15 @@ class _RefreshMixin:
                         f"Refresh skipped: ephemeral webhook token expired "
                         f"for {type(self).__name__}."
                     )
+                    self._render_unconfirmed = True
                     return RenderOutcome.NO_MESSAGE
-                elif isinstance(e, aiohttp.ClientError):
-                    # The request never reached Discord and the state is
+                elif isinstance(e, _CONNECTION_ERRORS):
+                    # Discord never answered and the state is
                     # committed, so the next refresh re-ships it. Raising would
                     # put on_error's failure card over a repaint.
-                    self._note_transport_failure(e, where="Refresh")
+                    self._note_transport_failure(
+                        e, seq, where="Refresh", message_id=message.id, generation=_stamped(stamp)
+                    )
                     retry_merged = True
                     return RenderOutcome.DROPPED
                 elif not self._handle_rate_limit(e):
@@ -530,7 +591,9 @@ class _RefreshMixin:
             and interaction.message.id == self._message.id
         )
 
-    async def _edit_and_digest(self, edit, kwargs=None, message_id=None) -> Optional[int]:
+    async def _edit_and_digest(
+        self, edit, kwargs=None, message_id=None, stamp: Optional[list] = None
+    ) -> Optional[int]:
         """Digest the tree, then start ``edit(**kwargs)`` in the same step; return the digest.
 
         An edit serializes the tree synchronously when its coroutine first
@@ -549,7 +612,8 @@ class _RefreshMixin:
         only with the tree it was checked against, so a change since then
         raises :class:`_TreeChanged` here and nothing is sent.
         """
-        digest = self._shipped_digest()
+        items: list = []
+        digest, _ = self._shipped_digests(items)
         unchanged = _UNCHANGED_TREE.get()
         if (
             unchanged is not None
@@ -558,7 +622,11 @@ class _RefreshMixin:
             and digest != unchanged[1]
         ):
             raise _TreeChanged
-        self._note_tree_sent()
+        self._note_tree_sent(items if digest is not None else None)
+        self._sent_digest = digest
+        if stamp is not None:
+            # The tree's place in the order it was sent, kept when the edit raises.
+            stamp.append(self._trees_sent)
         await self._ship_with_files(edit, {} if kwargs is None else kwargs, message_id)
         self._note_landed()
         return digest
@@ -576,7 +644,7 @@ class _RefreshMixin:
         return message is not None and message.id != bound.id
 
     def _layout_mention_rules(
-        self, kwargs: dict, explicit: Any, seq: int, resending: bool = False
+        self, kwargs: dict, explicit: Any, seq: int, resending: bool = False, shown: Any = _UNREAD
     ) -> Optional[discord.AllowedMentions]:
         """The mention rules for a V2 edit: the newest render's that changed the message.
 
@@ -594,14 +662,14 @@ class _RefreshMixin:
         newer render still ships once to set its own (:meth:`_rules_owed`).
         """
         rules, at, tree = self._mention_rules
+        digest = self._shown_digest() if shown is _UNREAD else shown
         if _newer_render(seq, at, resending):
-            digest = self._shown_digest()
             if kwargs or explicit is not None:
                 self._mention_rules = (explicit, seq, digest)
             elif digest != tree:
                 self._mention_rules = (None, seq, digest)
             self._rules_behind = None
-        elif self._shown_digest() != tree:
+        elif digest != tree:
             self._rules_behind = self._mention_rules
         return self._mention_rules[0]
 
@@ -759,7 +827,7 @@ class _RefreshMixin:
         Background edits answer to both windows. An *acting* edit (one made
         in direct response to a user's click on this view's own message)
         waives the library's cooldown but never Discord's rate limit: a user
-        who pressed a button is owed a response, while an endpoint returning
+        who clicked a button is owed a response, while an endpoint returning
         429 is owed silence regardless of who asked.
         """
         if acting:
@@ -1018,7 +1086,7 @@ class _RefreshMixin:
         stands, with the keywords it was called with.
 
         An armed view is the exception: its tree is deliberately frozen on
-        the refresh button, so the edit ships as-is with no rebuild.
+        the Continue button, so the edit ships as-is with no rebuild.
         ``_handle_state_notification`` enforces that freeze for notifications,
         but this path calls ``on_state_changed`` directly and would otherwise
         walk straight past it.
@@ -1049,10 +1117,10 @@ class _RefreshMixin:
                     None if kwargs is None else functools.partial(self.refresh, **kwargs)
                 )
                 return
-            if self._refresh_armed:
+            if self._continue_armed:
                 # Rebuilding here would clear the Continue button, and the
                 # armed flag then drops every notification that could put it
-                # back, leaving a stale panel with nothing to press once its
+                # back, leaving a stale panel with nothing to click once its
                 # token expires.
                 try:
                     await self._at_window_end(self.refresh)
@@ -1093,7 +1161,7 @@ class _RefreshMixin:
                     await self._at_window_end(self._render_from_state)
             if (
                 self._reload_pending
-                and not self._refresh_armed
+                and not self._continue_armed
                 and not self._torn_down()
                 and self._message
             ):
@@ -1129,7 +1197,7 @@ class _RefreshMixin:
 
         Three exception types reach here, since the shared catch-tuple covers
         transport failures, and only one of them carries the delay as an
-        attribute. An ``aiohttp.ClientError`` is never a rate limit, so it
+        attribute. A failed connection is never a rate limit, so it
         falls straight through to ``False`` and its caller degrades.
         ``discord.RateLimited`` exposes ``retry_after`` directly. It appears
         only when the client sets ``max_ratelimit_timeout``, and from either
@@ -1137,22 +1205,20 @@ class _RefreshMixin:
         refuse to send, or a real 429 can come back asking for longer than
         the ceiling allows. Either way the delay it carries is authoritative. It subclasses
         ``DiscordException`` rather than ``HTTPException``, so every seam
-        that calls this names it explicitly in its ``except``.
+        that calls this names it explicitly in its ``except``. It is one
+        bucket's wait (one route, usually one channel), so only this view
+        waits it out.
 
-        A 429 ``HTTPException`` carries no ``retry_after`` at all
+        A 429 ``HTTPException`` means the bot is blocked: discord.py absorbs
+        and retries every ordinary rate-limit itself, and raises one only when
+        the reply carries no ``Via`` header, its own test for a request
+        Cloudflare refused before Discord saw it. Every request fails until
+        the block ends, so the store's background renders pause too
+        (``_RenderScheduler.pause_for``). It carries no ``retry_after``
         (discord.py's parser keeps only ``code`` and ``message`` from the
-        body), so the delay is read from the ``Retry-After`` response
-        header instead.
-
-        Reaching this path at all narrows what the 429 can be, and the
-        answer is not "the view is busy" -- it is "the bot is banned".
-        discord.py absorbs and retries every ordinary rate-limit itself, and
-        raises only when the reply carries no ``Via`` header: its own test
-        for a request Cloudflare blocked before Discord saw it. The window
-        armed here therefore paces a bot that cannot reach Discord at all,
-        not one that is merely being told to slow down. A header-less ban
-        falls back to ``_CLOUDFLARE_BAN_BACKOFF``, which explains why that
-        value is minutes-scale and why no interactive latency rides on it.
+        body), so the delay is read from the ``Retry-After`` response header,
+        falling back to ``_CLOUDFLARE_BAN_BACKOFF``: minutes, since each
+        refused request counts toward the block.
         """
         if isinstance(error, discord.RateLimited):
             self._ratelimit_not_before = time.monotonic() + error.retry_after
@@ -1166,6 +1232,7 @@ class _RefreshMixin:
         except (TypeError, ValueError):
             retry = _CLOUDFLARE_BAN_BACKOFF
         self._ratelimit_not_before = time.monotonic() + retry
+        self.state_store._renders.pause_for(retry)
         self._schedule_backoff_retry()
         return True
 
@@ -1175,10 +1242,10 @@ class _RefreshMixin:
         Every seam that catches a 429 stamps the window and returns, so the
         edit in flight is dropped. Most views live through that: their next
         state notification renders whatever is current and the loss is
-        invisible. One view does not. ``_arm_refresh_button`` sets
-        ``_refresh_armed`` *before* its edit, and that flag then drops every
+        invisible. One view does not. ``_arm_continue_button`` sets
+        ``_continue_armed`` *before* its edit, and that flag then drops every
         notification that could repair it, so a 429 on the arming edit
-        leaves a frozen panel with no refresh button and nothing left to give
+        leaves a frozen panel with no Continue button and nothing left to give
         it one, which is exactly the outcome the 810s handoff exists to
         prevent.
 
@@ -1211,8 +1278,46 @@ class _RefreshMixin:
 
     # // ==================( Failed Edits )================== // #
 
-    def _note_transport_failure(self, error: BaseException, *, where: str) -> None:
-        """Record an edit that never reached Discord.
+    def _note_edit(
+        self,
+        outcome: _ScreenStatus,
+        number: int,
+        *,
+        digest: Optional[int] = None,
+        generation: Optional[int] = None,
+        message_id: Any = None,
+        keeps_content: bool = False,
+    ) -> None:
+        """Record how an edit of this view's tree ended, once the request has returned or failed.
+
+        ``outcome`` is ``LANDED``, ``UNCONFIRMED`` (a stall, or an edit cut off on
+        the wire) or ``MISSED`` (the connection failed before Discord answered).
+        ``digest`` is the one taken in the step that serialized the landed tree. An edit of
+        ``message_id``, a message the view has left since (a send moved it, or
+        it was given another), says nothing about the one it is on.
+        ``keeps_content`` says the edit carried no content, so a pattern's name
+        for what the message shows still holds.
+        """
+        if message_id is not None and getattr(self._message, "id", None) != message_id:
+            return
+        if self._screen.note(
+            outcome, number, digest=digest, generation=generation, keeps_content=keeps_content
+        ):
+            self._swapped = True
+            if not self._swap_redraw:
+                self._swap_redraw = True
+                self.task_manager.create_task(self.id, self._redraw_after_swap())
+
+    def _note_transport_failure(
+        self,
+        error: BaseException,
+        seq: int,
+        *,
+        where: str,
+        message_id: Any = None,
+        generation: Optional[int] = None,
+    ) -> None:
+        """Record an edit whose connection failed before Discord answered.
 
         Clears the render baseline so the next refresh ships unconditionally,
         and raises the flag :attr:`refresh_degraded` reports. Shared by every
@@ -1220,19 +1325,21 @@ class _RefreshMixin:
         connect and socket timeouts inherit BOTH ``ClientError`` and
         ``asyncio.TimeoutError``, so a timeout clause placed first sees them
         before the transport clause ever runs. A connect that never completed
-        is not the indeterminate case a cancelled bounded edit is -- the
-        request definitively never left the host.
+        sent nothing; a connection reset part way may have sent the edit, and
+        the next refresh ships either way.
         """
         logger.warning(
             f"{where} did not reach Discord for {type(self).__name__}: "
             f"{describe_discord_error(error)}. The next refresh re-ships."
         )
-        self._last_tree_digest = None
+        self._note_edit(_ScreenStatus.MISSED, seq, message_id=message_id, generation=generation)
         if not _answers_for(self):
             # The library's answer is not a render the caller made.
             self._refresh_degraded = True
 
-    def _note_stalled_edit(self, *, where: str) -> None:
+    def _note_stalled_edit(
+        self, seq: int, *, where: str, message_id: Any = None, generation: Optional[int] = None
+    ) -> None:
         """Record an edit cut off at ``edit_timeout``, which Discord may not have applied.
 
         Clears the render baseline so the next refresh ships, and records the
@@ -1243,7 +1350,9 @@ class _RefreshMixin:
             f"{where} stalled past {self.edit_timeout}s in "
             f"{type(self).__name__}; the next refresh re-ships."
         )
-        self._last_tree_digest = None
+        self._note_edit(
+            _ScreenStatus.UNCONFIRMED, seq, message_id=message_id, generation=generation
+        )
         if not _answers_for(self):
             self._render_unconfirmed = True
 
@@ -1256,22 +1365,22 @@ class _RefreshMixin:
         transport failure, so the attribute can move while the screen does
         not, and the next click reads a view the user never saw.
 
-        The sharp case is a control armed on one press and executed on the
+        The sharp case is a control armed on one click and executed on the
         next. If the arming render never reaches Discord, the button on
-        screen still looks unarmed, so the obvious response is to press it
-        again -- and that press executes, because the flag is already set. A
-        dropped packet turns a two-press confirmation into one, on exactly
+        screen still looks unarmed, so the obvious response is to click it
+        again -- and that click executes, because the flag is already set. A
+        dropped packet turns a two-click confirmation into one, on exactly
         the controls that ask for confirmation because they are destructive.
 
         Snapshots each named attribute on entry and rebinds it if the render
         was dropped: a transport failure, or an edit cut off at
         ``edit_timeout`` that Discord may not have applied. Rebinding after an
-        edit that did land costs one more press (the confirmation asks
+        edit that did land costs one more click (the confirmation asks
         again); keeping the write after one that did not would run the action
-        on a single press. A one-request edit answering a click that stalls is
+        on a single click. A one-request edit answering a click that stalls is
         not dropped here: it is sent again once the click is acknowledged.
         Pass ``rebuild`` to recompose the tree from the restored
-        values, which a V2 view needs and a V1 view carrying its body on an
+        values, after a drop or a raise alike, which a V2 view needs and a V1 view carrying its body on an
         ``embed`` kwarg does not::
 
             with self.restore_on_dropped_render("_confirming", rebuild=self.build_ui):
@@ -1281,7 +1390,7 @@ class _RefreshMixin:
         Without it the attribute goes back and the tree does not, so the two
         describe different states: a V2 tree IS the content, so the next
         ``refresh()`` that does not rebuild first ships a screen the restored
-        attribute no longer names. ``rebuild`` runs only on a drop, after the
+        attribute no longer names. ``rebuild`` runs only on a restore, after the
         attributes are back, and is not re-rendered -- the render that failed
         is the one being undone, and the next one ships the corrected tree.
 
@@ -1290,8 +1399,32 @@ class _RefreshMixin:
         Flags and cursors are what this is for; rebuild a collection from the
         restored cursor rather than editing it under the manager.
 
-        Nothing is restored when the render lands, nor when the block raises
-        -- an exception is its own signal and the caller owns the recovery.
+        The block's value says whether it put them back, for a caller with more
+        to undo (a timer to cancel, a filter to clear)::
+
+            with self.restore_on_dropped_render("filter") as drop:
+                self.filter = picked
+                await self.redraw()
+            if drop.restored:
+                self.cancel_task("filter_reset")
+
+        Read it rather than :attr:`refresh_degraded`, which stays ``False``
+        for an edit cut off at ``edit_timeout``.
+
+        A block that raises before any of its renders reached the message puts
+        them back too, and the error goes on to its caller: a choice stored
+        ahead of a ``reload()`` whose load failed would otherwise stay stored
+        while the screen shows the old one, and the next click would act on it.
+        Name what the load stores as well, since a redraw that never lands comes
+        after the load worked::
+
+            with self.restore_on_dropped_render("league", "rows", rebuild=self.build_ui):
+                self.league = int(values[0])
+                await self.reload()
+
+        Nothing is restored once a render landed, whatever the block raises
+        after it, since the screen then shows the new values, nor when the
+        block is cancelled while an edit is out, which may have landed.
         Entry clears what an earlier render left (:attr:`refresh_degraded`
         among it), so the answer on exit describes a render this block made
         rather than one already dropped before it.
@@ -1317,7 +1450,7 @@ class _RefreshMixin:
                 # leave the tree unrebuilt and say nothing.
                 raise TypeError(
                     f"restore_on_dropped_render rebuild must be synchronous; "
-                    f"{getattr(rebuild, '__qualname__', rebuild)} is async. Fix: rebuild "
+                    f"{getattr(rebuild, '__qualname__', rebuild)} is async.\n  Fix: rebuild "
                     f"after the block instead, when the attribute is back to its old value."
                 )
         snapshot = {name: getattr(self, name) for name in attributes}
@@ -1327,11 +1460,32 @@ class _RefreshMixin:
         # Seen with a body whose refresh sits behind a conditional that did not run.
         self._refresh_degraded = False
         self._render_unconfirmed = False
-        yield
+        answer = _Restore()
+        landed, sent = self._superseded_at["tree"], self._trees_sent
+
+        def put_back() -> None:
+            answer.restored = True
+            for name, value in snapshot.items():
+                setattr(self, name, value)
+
+        try:
+            yield answer
+        except GeneratorExit:
+            raise
+        except BaseException as error:
+            if isinstance(error, Exception):
+                unshown = self._superseded_at["tree"] == landed
+            else:
+                # Cancelled: an edit already out may land.
+                unshown = self._trees_sent == sent
+            if unshown:
+                put_back()
+                if rebuild is not None:
+                    self._rebuild_after(rebuild)
+            raise
         if not (self.refresh_degraded or self._render_unconfirmed):
             return
-        for name, value in snapshot.items():
-            setattr(self, name, value)
+        put_back()
         if rebuild is not None:
             result = rebuild()
             if inspect.isawaitable(result):
@@ -1343,7 +1497,7 @@ class _RefreshMixin:
                 raise TypeError(
                     f"restore_on_dropped_render rebuild returned an awaitable; the restore "
                     f"cannot await it, so the tree still renders the value that was rolled "
-                    f"back. Fix: pass a synchronous rebuild, or rebuild after the block "
+                    f"back.\n  Fix: pass a synchronous rebuild, or rebuild after the block "
                     f"when the attribute is back to its old value."
                 )
         if attributes:
@@ -1352,35 +1506,17 @@ class _RefreshMixin:
                 f"{', '.join(attributes)} to match the screen."
             )
 
-    def _edit_never_landed(
-        self, previous: Any, current: Any, *, cursor: str, raised: bool = False
-    ) -> bool:
-        """Whether a navigation cursor should rewind after an edit that did not land.
-
-        Every paging pattern moves its cursor before the repaint -- the page,
-        the wizard step, the active tab. Two render outcomes leave the screen
-        where it was: a dropped edit (a transport failure, reported through
-        :attr:`refresh_degraded`) and a render that raised (``raised``),
-        which failed before its edit or had the edit refused. Either leaves
-        the cursor pointing somewhere the screen never went, and the next
-        click navigates from a position the user never saw. A cancelled
-        render is neither: its edit may have landed.
-
-        Answers the question only; the caller owns the restore, because what
-        has to be rebuilt afterwards differs per pattern and per component
-        version. ``previous`` of ``None`` means the caller moved no cursor
-        (a data rebuild rather than a navigation), so nothing rewinds.
-        """
-        if previous is None or previous == current:
-            return False
-        if not raised and not self.refresh_degraded:
-            return False
-        outcome = "raised" if raised else "did not reach Discord"
-        logger.debug(
-            f"{cursor} change in {type(self).__name__} {outcome}; "
-            f"rewinding from {current} to {previous} to match the screen."
-        )
-        return True
+    def _rebuild_after(self, rebuild: Callable) -> None:
+        """Run a restore's ``rebuild`` for a block that raised, whose error is the one to report."""
+        try:
+            result = rebuild()
+            if inspect.isawaitable(result):
+                result.close()
+                raise TypeError("rebuild returned an awaitable, which a restore cannot await")
+        except Exception:
+            logger.exception(
+                f"restore_on_dropped_render() of {type(self).__name__} could not rebuild its tree"
+            )
 
     @property
     def refresh_degraded(self) -> bool:
@@ -1408,8 +1544,7 @@ class _RefreshMixin:
         content, so a pattern that already recomposed its tree for the new
         cursor has to recompose it back as well, or the next refresh ships
         the state the cursor no longer names.
-        ``_BasePaginatedMixin._update_page`` is the worked reference for
-        both shapes.
+        :meth:`restore_on_dropped_render` does both.
 
         Reset at the top of every ``refresh()``, so it always describes the
         most recent call. The render the library sends to answer an
@@ -1444,12 +1579,13 @@ class _RefreshMixin:
                 return
             kwargs = {k: v for k, v in kwargs.items() if k not in fields or k in owed}
             content = bool(owed)
-            # The view left the message (a push or pop landed), or a close
-            # edited it: the close shipped the final tree, but not content it
-            # did not carry. A stop() edits nothing, so its tree is still owed.
+            # A message the view left is owed nothing, and a close's freeze or strip
+            # on the wire will show the final tree, so only content it lacks goes out
+            # beside it. Once that edit ends, refresh() skips a tree it showed and
+            # sends one it failed to. After a delete refresh() sends nothing.
             if self._message is None:
                 return
-            if not content and self._message_closed >= _MESSAGE_FREEZE:
+            if not content and self._close_edit_in_flight():
                 return
             await self._render_late(self.refresh(**kwargs), seq, resending=True)
         finally:

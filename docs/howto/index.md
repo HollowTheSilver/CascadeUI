@@ -61,7 +61,7 @@ a screen through the real `push()`. Three more stand-ins cover the rest:
   [`stub_interaction()`](../api/testing.md#stub_interaction), which records the reply
   ([Testing a Modal Offline](../guide/components/modals.md#testing-a-modal-offline)).
 - A leaderboard draws avatars only with a client: pass [`stub_client()`](../api/testing.md#stub_client) as `bot=`.
-- When the callback dispatches an action other views listen for, `await`
+- When the callback dispatches an action other views subscribe to, `await`
   [`flush_notifications()`](../api/testing.md#flush_notifications) before checking them.
 
 ## Build an Emoji Picker { #recipe-an-emoji-input }
@@ -82,7 +82,6 @@ class IconView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.icon = "\N{TROPHY}"
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()

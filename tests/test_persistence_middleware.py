@@ -21,6 +21,7 @@ import logging
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -37,7 +38,9 @@ from helpers import (
     make_interaction,
     needs_eager_tasks,
     refused_by_closed_session,
+    slot_rows,
     until,
+    whole_slot_rows,
 )
 
 from cascadeui.components.base import (
@@ -57,6 +60,7 @@ from cascadeui.persistence import (
     RegistryPersistence,
     SlotPolicy,
 )
+from cascadeui.persistence.manager import _parse_slot_rows
 from cascadeui.persistence.schema import (
     CURRENT_SCHEMA_VERSIONS,
     TABLE_APPLICATION_SLOTS,
@@ -73,18 +77,6 @@ from cascadeui.views.layout import StatefulLayoutView
 from cascadeui.views.persistent import PersistentLayoutView
 
 # // ========================================( Fixtures )======================================== // #
-
-
-@pytest.fixture(autouse=True)
-def _reset_persistent_slots():
-    # _PERSISTENT_SLOTS is a sticky module-level set: once a slot name
-    # is marked persistent, future writes to the same name inherit the
-    # contract. That is correct production behavior but makes test
-    # ordering significant, so snapshot-and-restore around each test.
-    snapshot = set(_slots_module._PERSISTENT_SLOTS)
-    yield
-    _slots_module._PERSISTENT_SLOTS.clear()
-    _slots_module._PERSISTENT_SLOTS.update(snapshot)
 
 
 # A register/unregister or a routed write spawns a registry- or
@@ -232,16 +224,18 @@ class TestMiddlewareRoutesApplication:
 
         await middleware({"type": "SET_PREFS", "payload": {}}, state_before, mutate_app)
 
-        assert "prefs" in middleware._ns_application.dirty_rows
-        row = middleware._ns_application.dirty_rows["prefs"]
-        assert row["slot_name"] == "prefs"
-        assert json.loads(row["payload"]) == {"theme": "dark"}
+        # A dict slot is queued as its base row and a row per key.
+        queued = middleware._ns_application.dirty_rows
+        assert {key: json.loads(row["payload"]) for key, row in queued.items()} == {
+            ("prefs", ""): {},
+            ("prefs", "theme"): "dark",
+        }
 
         # Let the scheduled task fire and reach the backend.
         await asyncio.sleep(0.05)
         await _drain(middleware)
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert len(rows) == 1
         assert rows[0]["slot_name"] == "prefs"
 
@@ -257,7 +251,9 @@ class TestMiddlewareRoutesApplication:
             store.set_scoped("user", {"seeded": True}, user_id=7)
             await persistence._flush_all()
 
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "scoped"})
+            rows = whole_slot_rows(
+                await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "scoped"})
+            )
             assert json.loads(rows[0]["payload"]) == {"user:7": {"seeded": True}}
         finally:
             await persistence._flush_for_close()
@@ -279,6 +275,38 @@ class TestMiddlewareRoutesApplication:
         await middleware._flush_all()
         return middleware
 
+    async def _entries(self, middleware):
+        rows = await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        return {row["slot_key"]: json.loads(row["payload"]) for row in rows}
+
+    async def test_a_value_that_cannot_be_saved_costs_its_own_entry_alone(self, caplog):
+        """One person's Member in the scoped slot stopped every person's data from
+        being saved, at the close included."""
+        middleware = await self._write_slot({"kael": {"n": 1}, "mira": {"n": 1}})
+        caplog.clear()
+
+        async def commit(value):
+            async def write(action, state):
+                new = {**state, "application": {**state["application"], "scores": value}}
+                middleware._store.state = new
+                return new
+
+            store = middleware._store
+            await middleware({"type": "SET_SCORES", "payload": {}}, store.state, write)
+            await middleware._flush_all()
+            return await self._entries(middleware)
+
+        saved = await commit({"kael": {"n": object()}, "mira": {"n": 50}, "ren": {"n": object()}})
+
+        assert saved == {"": {}, "kael": {"n": 1}, "mira": {"n": 50}}
+        errors = [r.getMessage() for r in caplog.records if _library_error(r)]
+        assert len(errors) == 2
+        assert "Entry 'kael' of application slot 'scores' was not saved" in errors[0]
+        assert "last saved value stays" in errors[0] and "has no row" in errors[1]
+
+        # Put right, the entry saves again.
+        assert (await commit({"kael": {"n": 2}, "mira": {"n": 50}}))["kael"] == {"n": 2}
+
     async def test_int_key_logs_an_error_and_still_saves(self, caplog):
         """An int key reads back as a string after a restart, so it is named.
 
@@ -292,7 +320,9 @@ class TestMiddlewareRoutesApplication:
         assert "'scores'" in errors[0]
         assert "42" in errors[0] and "'42'" in errors[0]
         assert "str(user_id)" in errors[0]
-        rows = await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(
+            await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        )
         assert json.loads(rows[0]["payload"]) == {"42": {"wins": 3}, "7": {"wins": 1}}
 
     async def test_a_slot_holding_a_plain_number_is_written(self):
@@ -300,7 +330,9 @@ class TestMiddlewareRoutesApplication:
         the write, after the rows had been taken, so the write was lost."""
         middleware = await self._write_slot(5)
 
-        rows = await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(
+            await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        )
         assert [json.loads(row["payload"]) for row in rows] == [5]
 
     async def test_nested_non_string_key_is_named_with_its_path(self, caplog):
@@ -341,9 +373,10 @@ class TestMiddlewareRoutesApplication:
         assert len(errors) == 1
 
     async def test_a_slot_changed_many_times_is_checked_once_per_write(self, monkeypatch):
-        # The check walks the whole slot, and one scoped slot holds every
-        # user's data, so walking it at every commit made each scoped write
-        # cost more the more users the bot had.
+        # One scoped slot holds every user's data, so walking it at every
+        # commit made each scoped write cost more the more users the bot had.
+        # The check walks each row a write takes, once: the base row and the
+        # one entry, however many times it changed.
         from cascadeui.state.middleware import persistence as persistence_module
 
         middleware, mgr, backend = await _make_middleware()
@@ -367,7 +400,7 @@ class TestMiddlewareRoutesApplication:
 
             await middleware({"type": "SET_SCORES", "payload": {}}, store.state, mutate_app)
         await middleware._flush_all()
-        assert checked == ["scores"]
+        assert checked == ["scores", "scores['a']"]
 
     async def test_each_write_checks_only_the_slots_it_takes(self, monkeypatch):
         from cascadeui.state.middleware import persistence as persistence_module
@@ -393,7 +426,7 @@ class TestMiddlewareRoutesApplication:
             await middleware._flush_all()
             # A value left here would be serialized again at every later write.
             assert not middleware._ns_application.unchecked
-        assert checked == ["first", "second"]
+        assert checked == ["first", "first['a']", "second", "second['a']"]
 
     async def test_a_value_changed_in_place_after_it_was_queued_is_still_written(self):
         # The key check read the live value, which seed_initial_state or a
@@ -405,7 +438,7 @@ class TestMiddlewareRoutesApplication:
         store = middleware._store
         for slot in ("p", "q"):
             _slots_module._PERSISTENT_SLOTS.add(slot)
-        p_value = {"a": 1}
+        p_value = {"a": {"n": 1}}
 
         async def mutate_app(action, state):
             application = {**state.get("application", {}), "p": p_value, "q": {"b": 1}}
@@ -414,13 +447,15 @@ class TestMiddlewareRoutesApplication:
             return new
 
         await middleware({"type": "SET_BOTH", "payload": {}}, store.state, mutate_app)
+        # The slot's own keys and an entry are checked apart.
         p_value[(1, 2)] = "x"
+        p_value["a"][(1, 2)] = "x"
         await middleware._flush_all()
         rows = {
             row["slot_name"]: json.loads(row["payload"])
-            for row in await backend.row_select(TABLE_APPLICATION_SLOTS)
+            for row in whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         }
-        assert rows == {"p": {"a": 1}, "q": {"b": 1}}
+        assert rows == {"p": {"a": {"n": 1}}, "q": {"b": 1}}
 
     async def test_a_slot_removed_before_its_write_is_not_checked(self, caplog):
         # Only a value the write takes is checked; this one is never written.
@@ -456,7 +491,9 @@ class TestMiddlewareRoutesApplication:
         middleware = await self._write_slot({"42": {"wins": 3}, "nested": {"a": [{"b": 1}]}})
 
         assert not [r for r in caplog.records if _library_error(r)]
-        rows = await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(
+            await middleware._ns_application.backend.row_select(TABLE_APPLICATION_SLOTS)
+        )
         assert [row["slot_name"] for row in rows] == ["scores"]
 
     async def test_config_declared_policy_slot_queues_upsert(self):
@@ -495,12 +532,12 @@ class TestMiddlewareRoutesApplication:
 
         await middleware({"type": "SET_PREFS", "payload": {}}, state_before, mutate_app)
 
-        assert "user_preferences" in middleware._ns_application.dirty_rows
+        assert "user_preferences" in _queued(middleware._ns_application)
 
         await asyncio.sleep(0.05)
         await _drain(middleware)
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [r["slot_name"] for r in rows] == ["user_preferences"]
 
     async def test_slot_set_to_none_queues_delete(self):
@@ -549,7 +586,7 @@ class TestMiddlewareRoutesApplication:
 
         await middleware({"type": "BUMP_SCRATCH", "payload": {}}, store.state, bump)
 
-        assert "scratch" not in middleware._ns_application.dirty_rows
+        assert "scratch" not in _queued(middleware._ns_application)
 
     async def test_persistent_slot_queues_upsert(self):
         # The positive counterpart: a slot declared persistent=True
@@ -570,7 +607,7 @@ class TestMiddlewareRoutesApplication:
 
         await middleware({"type": "UPDATE_PREFS", "payload": {}}, store.state, write)
 
-        assert "user_prefs" in middleware._ns_application.dirty_rows
+        assert "user_prefs" in _queued(middleware._ns_application)
 
 
 # // ========================================( Routing: unchanged slots )======================================== // #
@@ -603,7 +640,7 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         real = backend.row_upsert_many
 
         async def counting(table, rows, key_columns):
-            writes.append(sorted(row["slot_name"] for row in rows))
+            writes.append(sorted({row["slot_name"] for row in rows}))
             return await real(table, rows, key_columns)
 
         backend.row_upsert_many = counting
@@ -613,7 +650,7 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         return middleware, backend, writes
 
     async def _stored(self, backend, slot):
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         return next((row for row in rows if row["slot_name"] == slot), None)
 
     async def test_an_action_that_leaves_saved_slots_alone_writes_nothing(self):
@@ -667,16 +704,20 @@ class TestUnchangedSlotsAreNotWrittenAgain:
                 TABLE_APPLICATION_SLOTS,
                 {
                     "slot_name": slot,
+                    "slot_key": "",
                     "payload": json.dumps(value),
                     "schema_version": 1,
                     "updated_at": 1,
                     "expires_at": None,
                 },
-                ["slot_name"],
+                ["slot_name", "slot_key"],
             )
         _slots_module._PERSISTENT_SLOTS.update({"visits", "stats"})
         middleware, backend, writes = await self._middleware(backend)
         assert get_store().state["application"]["visits"] == {"count": 6}
+        # The start split each slot stored whole into its rows, once.
+        assert writes == [["visits"], ["stats"]]
+        writes.clear()
 
         _copying_reducer("TOUCH_UI_BOOT", _touch_ui)
         await get_store().dispatch("TOUCH_UI_BOOT", {"n": 1})
@@ -702,7 +743,7 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         backend.row_upsert_many = failing
         ns.retry_count = PersistenceMiddleware.MAX_RETRIES - 1
         await middleware._flush(ns)
-        assert "prefs" in ns.dirty_rows and ns.retry_count == 0
+        assert "prefs" in _queued(ns) and ns.retry_count == 0
         backend.row_upsert_many = real
 
         ns.interval = ns.max_age = 0.01
@@ -761,7 +802,7 @@ class TestASeedWrittenInPlaceIsSaved:
         real = backend.row_upsert_many
 
         async def counting(table, rows, key_columns):
-            writes.append(sorted(row["slot_name"] for row in rows))
+            writes.append(sorted({row["slot_name"] for row in rows}))
             return await real(table, rows, key_columns)
 
         backend.row_upsert_many = counting
@@ -771,7 +812,7 @@ class TestASeedWrittenInPlaceIsSaved:
         return middleware, backend, writes
 
     async def _stored(self, backend):
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         return {row["slot_name"]: json.loads(row["payload"]) for row in rows}
 
     async def test_a_slot_the_hook_creates_in_place_is_saved(self):
@@ -870,7 +911,7 @@ class TestAReloadDropsASlotThisProcessHolds:
         await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {**row, "updated_at": 1_800_000_000, "expires_at": None},
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         middleware = PersistenceMiddleware(backend=backend)
         await setup_middleware(middleware)
@@ -900,12 +941,13 @@ class TestAReloadDropsASlotThisProcessHolds:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "stats",
+                "slot_key": "",
                 "payload": json.dumps({"v": 1}),
                 "schema_version": 1,
                 "updated_at": 1_800_000_000,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
 
     async def test_a_slot_loaded_under_another_expiry_is_dropped(self):
@@ -960,7 +1002,7 @@ class TestPrunedSlotsLeaveTheRunningBot:
         return middleware, backend, clock
 
     async def _stored(self, backend, slot):
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         return next((row for row in rows if row["slot_name"] == slot), None)
 
     async def _seed(self, backend, slot, value, expires_at):
@@ -969,12 +1011,13 @@ class TestPrunedSlotsLeaveTheRunningBot:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": slot,
+                "slot_key": "",
                 "payload": json.dumps(value),
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": expires_at,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
 
     @pytest.mark.parametrize("prune", ["sweep", "older_than_days"])
@@ -1066,11 +1109,12 @@ class TestPrunedSlotsLeaveTheRunningBot:
         ns = middleware._ns_application
         ns.interval = ns.max_age = 60.0
         await _change_slot(middleware, "prefs", {"theme": "light"})
-        assert "prefs" in ns.dirty_rows
+        assert "prefs" in _queued(ns)
 
         await middleware._manager.prune_application(slot="prefs")
         await middleware._flush_all()
-        assert await self._stored(backend, "prefs") is None
+        # No row at all: an entry row left behind joins the slot when it is made again.
+        assert await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "prefs"}) == []
         assert "prefs" not in get_store().state["application"]
 
         await _change_slot(middleware, "prefs", {"theme": "light"})
@@ -1267,6 +1311,9 @@ class TestPrunedSlotsLeaveTheRunningBot:
         row = await self._stored(backend, "prefs")
         on_disk = json.loads(row["payload"]) if row else None
         assert on_disk == get_store().state["application"].get("prefs")
+        # A flush let in between writes the entry row with its base row gone, which
+        # reads as no slot; the table itself must hold none of the slot's rows.
+        assert await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "prefs"}) == []
 
     async def test_a_prune_during_a_failing_write_stays_pruned(self, monkeypatch):
         middleware, backend, clock = await self._middleware(monkeypatch, ttl=())
@@ -1325,7 +1372,7 @@ class TestPrunedSlotsLeaveTheRunningBot:
         finally:
             del backend.row_delete
         assert get_store().state["application"]["prefs"] == {"theme": "light"}
-        assert "prefs" in ns.dirty_rows
+        assert "prefs" in _queued(ns)
 
     async def test_a_prune_of_a_slot_not_in_memory_names_no_slot(self, monkeypatch):
         middleware, backend, clock = await self._middleware(monkeypatch, ttl=())
@@ -1371,12 +1418,13 @@ class TestPrunedSlotsLeaveTheRunningBot:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "cache",
+                "slot_key": "",
                 "payload": json.dumps({"q": "dragons"}),
                 "schema_version": 1,
                 "updated_at": int(clock[0]),
                 "expires_at": int(clock[0]) + old_ttl * 86400 if old_ttl else None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         middleware = PersistenceMiddleware(
             backend=backend,
@@ -1818,7 +1866,7 @@ class TestMiddlewareDebounce:
         await asyncio.sleep(0.1)
         await _drain(middleware)
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert len(rows) == 1
         assert json.loads(rows[0]["payload"]) == {"n": 3}
 
@@ -1855,7 +1903,7 @@ class TestMiddlewareDebounce:
             await middleware({"type": "TICK", "payload": {}}, store.state, write(n))
             n += 1
             await asyncio.sleep(0.01)
-            if await backend.row_select(TABLE_APPLICATION_SLOTS):
+            if whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS)):
                 written_during_traffic = True
                 break
         await middleware._flush_for_close()
@@ -1899,7 +1947,7 @@ class TestMiddlewareDebounce:
 
         assert outcomes[0] == "written"
         assert "cancelled" not in outcomes
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "light"}]
 
     @staticmethod
@@ -1960,7 +2008,7 @@ class TestMiddlewareDebounce:
                 release.set()
             await asyncio.wait_for(_drain(middleware), 5)
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"n": n}]
 
     @needs_eager_tasks
@@ -1990,7 +2038,7 @@ class TestMiddlewareDebounce:
             await asyncio.wait_for(_drain(middleware), 5)
 
         assert outcomes == ["written", "written"]
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"n": 2}]
 
     async def test_a_write_that_never_returns_is_retried(self, monkeypatch):
@@ -2010,7 +2058,7 @@ class TestMiddlewareDebounce:
         await _until(lambda: "written" in outcomes)
 
         assert outcomes[0] == "cancelled"
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
         await middleware._flush_for_close()
 
@@ -2034,7 +2082,7 @@ class TestMiddlewareDebounce:
             await close
         assert close in done
         assert outcomes == ["cancelled"]
-        assert "prefs" in middleware._ns_application.dirty_rows
+        assert "prefs" in _queued(middleware._ns_application)
 
     async def test_a_retry_replaces_a_flush_scheduled_during_the_write(self, monkeypatch):
         # A change during the write scheduled a flush, and the failure's retry
@@ -2104,7 +2152,7 @@ class TestMiddlewareRetryBackoff:
         # Let the first flush fail and bump retry_count.
         await asyncio.sleep(0.05)
         assert middleware._ns_application.retry_count >= 1
-        assert "pref" in middleware._ns_application.dirty_rows
+        assert "pref" in _queued(middleware._ns_application)
 
         # Restore backend and close middleware so any scheduled backoff
         # retry drains cleanly (close cancels pending tasks under the
@@ -2122,8 +2170,9 @@ class TestMiddlewareRetryBackoff:
             raise RuntimeError("boom")
 
         backend.row_upsert_many = failing  # type: ignore[method-assign]
-        ns.dirty_rows["pref"] = {
+        ns.dirty_rows[("pref", "")] = {
             "slot_name": "pref",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2165,7 +2214,7 @@ class TestMiddlewareRetryBackoff:
                 await _change_slot(middleware, "pref", {"n": n})
                 await asyncio.sleep(0.02)
             assert len(attempts) == 1
-            assert "pref" in ns.dirty_rows
+            assert "pref" in _queued(ns)
         finally:
             backend.row_upsert_many = real
             ns.dirty_rows.clear()
@@ -2240,10 +2289,11 @@ class TestMiddlewareRetryBackoff:
         reattach after restart).
         """
         middleware, mgr, backend = await _make_middleware()
-        ns = middleware._ns_application
+        ns = middleware._ns_registry
         key = "pref"
         row = {
             "slot_name": key,
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2286,10 +2336,11 @@ class TestMiddlewareRetryBackoff:
         the empty ``rows`` snapshot in the sibling never executes.
         """
         middleware, mgr, backend = await _make_middleware()
-        ns = middleware._ns_application
+        ns = middleware._ns_registry
         key = "pref"
         row = {
             "slot_name": key,
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2339,6 +2390,7 @@ class TestMiddlewareFlushCancellation:
     def _dirty_row(self, slot="pref"):
         return {
             "slot_name": slot,
+            "slot_key": "",
             "payload": '{"k": 1}',
             "schema_version": 1,
             "updated_at": 1,
@@ -2357,7 +2409,7 @@ class TestMiddlewareFlushCancellation:
             await asyncio.sleep(3600)
 
         backend.row_upsert_many = hangs  # type: ignore[method-assign]
-        ns.dirty_rows["pref"] = self._dirty_row()
+        ns.dirty_rows[("pref", "")] = self._dirty_row()
 
         task = asyncio.create_task(middleware._flush(ns))
         await asyncio.wait_for(started.wait(), 5)
@@ -2367,7 +2419,7 @@ class TestMiddlewareFlushCancellation:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert "pref" in ns.dirty_rows
+        assert "pref" in _queued(ns)
 
         # close() drains, so the hanging stand-in has to go first or the
         # requeued row parks the shutdown on it.
@@ -2393,7 +2445,7 @@ class TestMiddlewareFlushCancellation:
             return await original(table, rows, key_columns)
 
         backend.row_upsert_many = maybe_hangs  # type: ignore[method-assign]
-        ns.dirty_rows["pref"] = self._dirty_row()
+        ns.dirty_rows[("pref", "")] = self._dirty_row()
         ns.task = asyncio.ensure_future(middleware._flush(ns))
         middleware._tasks.add(ns.task)
         await asyncio.wait_for(started.wait(), 5)
@@ -2409,8 +2461,9 @@ class TestMiddlewareBatchedFlush:
 
     def _dirty(self, ns, names):
         for n in names:
-            ns.dirty_rows[n] = {
+            ns.dirty_rows[(n, "")] = {
                 "slot_name": n,
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
@@ -2473,7 +2526,7 @@ class TestMiddlewareBatchedFlush:
 
         # The whole batch re-enqueues and the retry counter advances.
         assert ns.retry_count == 1
-        assert set(ns.dirty_rows) == {"a", "b"}
+        assert _queued(ns) == {"a", "b"}
 
         # Clear the buffer and close so the scheduled backoff task drains.
         ns.dirty_rows.clear()
@@ -2500,8 +2553,9 @@ class TestMiddlewareObservabilityHooks:
 
         mgr.register_hook("on_flush", spreading)
         for flush in range(2):
-            ns.dirty_rows[f"s{flush}"] = {
+            ns.dirty_rows[(f"s{flush}", "")] = {
                 "slot_name": f"s{flush}",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
@@ -2512,8 +2566,9 @@ class TestMiddlewareObservabilityHooks:
 
     @staticmethod
     def _queue_row(ns, name):
-        ns.dirty_rows[name] = {
+        ns.dirty_rows[(name, "")] = {
             "slot_name": name,
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2717,8 +2772,9 @@ class TestMiddlewareObservabilityHooks:
 
         mgr.register_hook("on_flush", observer)
 
-        ns.dirty_rows["a"] = {
+        ns.dirty_rows[("a", "")] = {
             "slot_name": "a",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2745,8 +2801,9 @@ class TestMiddlewareObservabilityHooks:
             raise RuntimeError("disk full")
 
         backend.row_upsert_many = failing  # type: ignore[method-assign]
-        ns.dirty_rows["a"] = {
+        ns.dirty_rows[("a", "")] = {
             "slot_name": "a",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2769,8 +2826,9 @@ class TestMiddlewareObservabilityHooks:
             raise ValueError("observer exploded")
 
         mgr.register_hook("on_flush", bad_observer)
-        ns.dirty_rows["a"] = {
+        ns.dirty_rows[("a", "")] = {
             "slot_name": "a",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2779,7 +2837,7 @@ class TestMiddlewareObservabilityHooks:
 
         # Flush should complete despite the bad observer.
         await middleware._flush(ns)
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert len(rows) == 1
 
 
@@ -2812,8 +2870,9 @@ class TestAFlushStartedInsideTheCallersTransaction:
         ns.interval = 0.0
         try:
             async with backend.transaction():
-                ns.dirty_rows["prefs"] = {
+                ns.dirty_rows[("prefs", "")] = {
                     "slot_name": "prefs",
+                    "slot_key": "",
                     "payload": "{}",
                     "schema_version": 1,
                     "updated_at": 1,
@@ -2823,7 +2882,7 @@ class TestAFlushStartedInsideTheCallersTransaction:
                 await asyncio.sleep(0.05)
             await until(lambda: flushed, timeout=2)
 
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
             assert [r["slot_name"] for r in rows] == ["prefs"]
             assert errors == []
             assert not [r for r in caplog.records if _library_error(r)]
@@ -2841,8 +2900,9 @@ class TestMiddlewareShutdown:
         store = middleware._store
         store.state = {"application": {"pref": {"v": 1}}, "sessions": {}}
 
-        ns.dirty_rows["pref"] = {
+        ns.dirty_rows[("pref", "")] = {
             "slot_name": "pref",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -2853,7 +2913,7 @@ class TestMiddlewareShutdown:
 
         await middleware._flush_all()
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert len(rows) == 1
 
     async def test_close_blocks_further_routing(self):
@@ -2912,15 +2972,16 @@ class TestRemovedMiddlewareMethods:
         middleware, mgr, backend = await _make_middleware()
         middleware._ns_application.interval = 5.0
         middleware._store.state = {"application": {"pref": {"v": 1}}, "sessions": {}}
-        middleware._ns_application.dirty_rows["pref"] = {
+        middleware._ns_application.dirty_rows[("pref", "")] = {
             "slot_name": "pref",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
             "expires_at": None,
         }
         await mgr.flush_all()
-        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+        assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
         assert not middleware._closed
 
         await mgr.close()
@@ -3023,6 +3084,11 @@ def _gateway_closes_with(monkeypatch, *codes, on_connection=None):
     return codes
 
 
+def _queued(ns):
+    """The slots with a row waiting to be written in the application namespace ``ns``."""
+    return {slot_name for slot_name, _ in ns.dirty_rows}
+
+
 async def _set_slot(action, state):
     payload = action["payload"]
     application = {**state.get("application", {}), payload["slot"]: payload["value"]}
@@ -3044,7 +3110,7 @@ async def _route_batched_write(middleware, value=None):
     ns.max_age = 60.0
     _slots_module._PERSISTENT_SLOTS.add("prefs")
     await _change_slot(middleware, "prefs", value or {"theme": "dark"})
-    assert "prefs" in ns.dirty_rows
+    assert "prefs" in _queued(ns)
 
 
 def _warnings(caplog):
@@ -3233,9 +3299,9 @@ class TestPersistenceClosesWithTheBot:
             middleware = PersistenceMiddleware(backend=backend, bot=bot)
             await setup_middleware(middleware)
             await _route_batched_write(middleware)
-            assert await backend.row_select(TABLE_APPLICATION_SLOTS) == []
+            assert whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS)) == []
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
         assert backend.closed
         assert middleware._manager._closed
@@ -3255,7 +3321,7 @@ class TestPersistenceClosesWithTheBot:
             await setup_middleware(middleware)
             await bot.add_cog(_SavesOnUnload())
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
 
     async def test_a_close_override_runs_first_and_persistence_closes_when_it_raises(self):
@@ -3276,7 +3342,7 @@ class TestPersistenceClosesWithTheBot:
             await bot.close()
 
         assert order == ["bot", "persistence"]
-        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+        assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
 
     async def test_a_prebuilt_manager_closes_with_the_bot(self):
         backend = _RecordingBackend()
@@ -3293,7 +3359,7 @@ class TestPersistenceClosesWithTheBot:
 
         await bot.close()
 
-        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+        assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
         assert backend.closed
 
     async def test_a_hook_that_closes_the_bot_closes_persistence_once_the_hook_returns(self):
@@ -3316,7 +3382,7 @@ class TestPersistenceClosesWithTheBot:
         await until(lambda: backend.closed)
         assert went_on == ["application"]
         assert middleware._manager._closed
-        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+        assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
 
     async def test_a_hook_that_awaits_a_task_closing_the_bot_still_closes_persistence(self):
         """The close cancels the flush running the hook, which cancels the task
@@ -3353,7 +3419,7 @@ class TestPersistenceClosesWithTheBot:
             assert not backend.closed
             await _route_batched_write(middleware, {"theme": "light"})
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "light"}]
         assert backend.opened == 2
         assert backend.closed
@@ -3381,7 +3447,7 @@ class TestPersistenceClosesWithTheBot:
             assert store.persistence_manager is installed._manager
             await _route_batched_write(installed, {"theme": "light"})
 
-        rows = await backends[0].row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backends[0].row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "light"}]
         assert backends[1].opened == 0
 
@@ -3426,7 +3492,7 @@ class TestPersistenceClosesWithTheBot:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 5)
 
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
         assert backend.closed
         assert middleware._manager._closed
@@ -3457,7 +3523,7 @@ class TestPersistenceClosesWithTheBot:
         release.set()
 
         await until(lambda: backend.closed)
-        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+        assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
 
     async def test_a_restart_with_a_new_bot_object_closes_with_the_new_bot(self):
         # A supervisor that builds a new bot per run passes the new one in a
@@ -3519,14 +3585,14 @@ class TestPersistenceClosesWithTheBot:
         _slots_module._PERSISTENT_SLOTS.add("prefs")
         await _change_slot(middleware, "prefs", {"theme": "held"})
         await asyncio.sleep(0.05)
-        assert await backend.row_select(TABLE_APPLICATION_SLOTS) == []
+        assert whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS)) == []
 
         bot.clear()
         async with bot:
             await setup_middleware(middleware)
             await asyncio.sleep(0.05)
             await _drain(middleware)
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
             assert [json.loads(row["payload"]) for row in rows] == [{"theme": "held"}]
 
     async def test_a_reopen_waits_for_a_close_still_running_in_another_task(self):
@@ -3575,7 +3641,7 @@ class TestPersistenceClosesWithTheBot:
         async with bot:
             await setup_middleware(middleware)
             await _route_batched_write(middleware)
-        assert "prefs" in middleware._ns_application.dirty_rows
+        assert "prefs" in _queued(middleware._ns_application)
 
         backend.down = False
         bot.clear()
@@ -3585,7 +3651,7 @@ class TestPersistenceClosesWithTheBot:
             await setup_middleware(middleware)
             await asyncio.sleep(0.05)
             await _drain(middleware)
-            assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+            assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
 
     async def test_a_failed_final_flush_schedules_no_retry_after_close(self):
         # A retry would run against the backend the close shuts, and report
@@ -3598,14 +3664,16 @@ class TestPersistenceClosesWithTheBot:
                 raise RuntimeError("database down")
 
         bot = _real_bot()
-        middleware = PersistenceMiddleware(backend=_Down(), bot=bot)
+        backend = _RecordingBackend()
+        middleware = PersistenceMiddleware(backend=backend, bot=bot)
         await setup_middleware(middleware)
+        backend.__class__ = _Down
         await _route_batched_write(middleware)
 
         await bot.close()
 
         assert [task for task in middleware._tasks if not task.done()] == []
-        assert "prefs" in middleware._ns_application.dirty_rows
+        assert "prefs" in _queued(middleware._ns_application)
 
     async def test_a_change_while_closed_warns_once_per_close(self, caplog):
         _slots_module._PERSISTENT_SLOTS.add("prefs")
@@ -3620,7 +3688,7 @@ class TestPersistenceClosesWithTheBot:
         warned = _warnings(caplog)
         assert len(warned) == 1
         assert "'prefs'" in warned[0] and "setup_middleware()" in warned[0]
-        assert await backend.row_select(TABLE_APPLICATION_SLOTS) == []
+        assert whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS)) == []
 
         # Reopened and closed again, the next unsaved change is reported too.
         bot.clear()
@@ -3704,7 +3772,7 @@ class TestPersistenceClosesWithTheBot:
                 value = [value]
 
         await _change_slot(middleware, "prefs", value)
-        assert "prefs" not in middleware._ns_application.dirty_rows
+        assert "prefs" not in _queued(middleware._ns_application)
         assert _warnings(caplog) == []
 
     async def test_a_slot_changed_from_a_value_too_deep_to_save_is_held(self, caplog):
@@ -3719,7 +3787,7 @@ class TestPersistenceClosesWithTheBot:
         await _change_slot(middleware, "prefs", deep)
 
         await _change_slot(middleware, "prefs", {"theme": "dark"})
-        assert "prefs" in middleware._ns_application.dirty_rows
+        assert "prefs" in _queued(middleware._ns_application)
         warned = _warnings(caplog)
         assert len(warned) == 1 and "'prefs'" in warned[0]
 
@@ -3736,7 +3804,7 @@ class TestPersistenceClosesWithTheBot:
         access_slot(get_store().state, "prefs")["v"] = 3
         _copying_reducer("TOUCH_UI_CLOSED", _touch_ui)
         await get_store().dispatch("TOUCH_UI_CLOSED", {"n": 1})
-        assert "prefs" in middleware._ns_application.dirty_rows
+        assert "prefs" in _queued(middleware._ns_application)
         warned = _warnings(caplog)
         assert len(warned) == 1 and "'prefs'" in warned[0]
 
@@ -3757,6 +3825,31 @@ class TestPersistenceClosesWithTheBot:
             with pytest.raises(PersistenceSchemaError):
                 await setup_middleware(PersistenceMiddleware(backend=backend, bot=bot))
             assert backend.opened == 1
+        assert backend.closed
+
+    async def test_a_bot_closed_while_persistence_starts_closes_the_backends(self):
+        # The close waits for the read of the saved slots, then shuts what the
+        # start opened; the bot closes only once, so a later wrap never runs.
+        class _SlowRead(_RecordingBackend):
+            reading, answered = asyncio.Event(), asyncio.Event()
+
+            async def row_select(self, namespace, *args, **kwargs):
+                if namespace == TABLE_APPLICATION_SLOTS:
+                    self.reading.set()
+                    await self.answered.wait()
+                return await super().row_select(namespace, *args, **kwargs)
+
+        backend = _SlowRead()
+        await _at_current_versions(backend)
+        bot = _real_bot()
+        start = asyncio.create_task(
+            setup_middleware(PersistenceMiddleware(backend=backend, bot=bot))
+        )
+        await asyncio.wait_for(backend.reading.wait(), 5)
+        closing = asyncio.create_task(bot.close())
+        await asyncio.sleep(0)
+        backend.answered.set()
+        await asyncio.wait_for(asyncio.gather(start, closing), 5)
         assert backend.closed
 
     async def test_rows_a_flush_took_survive_a_cancel_in_the_error_hook(self):
@@ -3789,7 +3882,7 @@ class TestPersistenceClosesWithTheBot:
 
         backend.down = False
         await bot.close()
-        assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
+        assert len(whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))) == 1
 
     async def test_a_close_that_outlasts_a_restart_leaves_persistence_open(self):
         # A bot close() override still awaiting after super().close() (a pool
@@ -4077,7 +4170,7 @@ class TestPersistenceClosesWithTheBot:
             reader = SQLiteBackend(str(tmp_path / "loops.db"))
             await reader.initialize()
             try:
-                rows = await reader.row_select(TABLE_APPLICATION_SLOTS)
+                rows = whole_slot_rows(await reader.row_select(TABLE_APPLICATION_SLOTS))
                 return [json.loads(row["payload"]) for row in rows], await reader.kv_read("ns", "b")
             finally:
                 await reader.close()
@@ -4129,7 +4222,7 @@ class TestPersistenceClosesWithTheBot:
         backend = SQLiteBackend(str(db))
         await backend.initialize()
         try:
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         finally:
             await backend.close()
         assert [json.loads(row["payload"]) for row in rows] == [{"k": {"value": 42}}]
@@ -4175,7 +4268,7 @@ class TestPersistenceClosesWithTheBot:
         backend = SQLiteBackend(str(db))
         await backend.initialize()
         try:
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         finally:
             await backend.close()
         assert [json.loads(row["payload"]) for row in rows] == [{"k": {"value": 42}}]
@@ -4218,7 +4311,7 @@ class TestPersistenceClosesWithTheBot:
         backend = SQLiteBackend(str(db))
         await backend.initialize()
         try:
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         finally:
             await backend.close()
         assert [json.loads(row["payload"]) for row in rows] == [{"k": {"value": 2}}]
@@ -4271,7 +4364,7 @@ class TestPersistenceClosesOnSigterm:
         await middleware._sigterm_close
 
         assert bot.is_closed()
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
         assert backend.closed
 
@@ -4364,7 +4457,7 @@ class TestPersistenceClosesOnSigterm:
         backend = SQLiteBackend(str(db))
         await backend.initialize()
         try:
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         finally:
             await backend.close()
         return [json.loads(row["payload"]) for row in rows]
@@ -4760,7 +4853,7 @@ class TestPersistenceAndTheBotsConnect:
 
             assert signals.raised == [signal.SIGTERM]
             assert middleware._manager._closed
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
 
     async def test_a_restart_after_sigterm_is_left_to_a_handler_the_application_installed(
@@ -4866,7 +4959,7 @@ class TestPersistenceAndTheBotsConnect:
 
         assert signals.raised == []
         assert entered == [1]
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
         assert [json.loads(row["payload"]) for row in rows] == [{"theme": "dark"}]
 
     async def test_the_bots_close_leaves_a_handler_the_application_installed(self, monkeypatch):
@@ -5254,8 +5347,8 @@ class TestARestartReleasesTheViewsLeftBehind:
         # the view until it fired, so every restart kept the views it released.
         class _Handoff(self._Timed):
             enable_undo = True
-            auto_refresh_ephemeral = True
-            refresh_warning_seconds = 899
+            auto_continue_button = True
+            continue_warning_seconds = 899
 
         store = get_store()
         old = _real_bot()
@@ -5383,7 +5476,9 @@ class TestARestartReleasesTheViewsLeftBehind:
             await setup_middleware(PersistenceMiddleware(backend=backend, bot=old))
             assert store.state["application"]["bound_panels"] == ["b"]
 
-        saved = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "bound_panels"})
+        saved = whole_slot_rows(
+            await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "bound_panels"})
+        )
         assert len(saved) == 1
 
     async def test_a_send_cut_as_its_bot_closes_leaves_no_empty_session(self):
@@ -6499,7 +6594,9 @@ class TestUndoIsSaved:
             await store.dispatch(method, {"view_id": "a", "session_id": "s"}, source_id="a")
             assert store.state["application"]["prefs"] == {"theme": expected}
             await persistence._flush_all()
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "prefs"})
+            rows = whole_slot_rows(
+                await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "prefs"})
+            )
             assert json.loads(rows[0]["payload"]) == {"theme": expected}, method
 
 
@@ -6561,7 +6658,9 @@ class TestRoutesOnlyWhatCommitted:
         await persistence._flush_all()
         assert "k1" not in store.state.get("persistent_views", {})
         assert await backend.row_select(TABLE_PERSISTENT_VIEWS, {"persistence_key": "k1"}) == []
-        rows = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "slot"})
+        rows = whole_slot_rows(
+            await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "slot"})
+        )
         assert json.loads(rows[0]["payload"]) == {"j": 2}
 
     async def test_a_registration_a_middleware_rewrote_is_saved_as_reduced(self):
@@ -6646,7 +6745,10 @@ class TestRoutesOnlyWhatCommitted:
         with caplog.at_level("ERROR", logger="cascadeui"):
             await store.dispatch("SET_ALL", {})
         await persistence._flush_all()
-        rows = {row["slot_name"] for row in await backend.row_select(TABLE_APPLICATION_SLOTS)}
+        rows = {
+            row["slot_name"]
+            for row in whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
+        }
         assert set(names) <= rows
         assert "deep" in rows or "'deep' was not saved" in _library_log(caplog)
         assert "Commit callback failed" not in _library_log(caplog)
@@ -6656,22 +6758,19 @@ class TestRoutesOnlyWhatCommitted:
 
 
 async def _other_process_writes(backend, slot, value, *, payload=None, expires_at=None):
-    """Write a saved slot's row as another process sharing the database does."""
-    await backend.row_upsert(
-        TABLE_APPLICATION_SLOTS,
-        {
-            "slot_name": slot,
-            "payload": json.dumps(value) if payload is None else payload,
-            "schema_version": 1,
-            "updated_at": 1_800_000_000,
-            "expires_at": expires_at,
-        },
-        ["slot_name"],
-    )
+    """Write a saved slot's rows as another process sharing the database does.
+
+    ``payload`` is a base row's raw text, stored in place of ``value``.
+    """
+    rows = slot_rows(slot, value, expires_at=expires_at)
+    if payload is not None:
+        rows = [{**rows[0], "payload": payload}]
+    for row in rows:
+        await backend.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name", "slot_key"])
 
 
 async def _stored_value(backend, slot):
-    rows = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": slot})
+    rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": slot}))
     return json.loads(rows[0]["payload"]) if rows else None
 
 
@@ -6702,9 +6801,9 @@ class TestSlotsAnotherProcessChanged:
         await setup_middleware(middleware)
         return middleware, middleware._manager, backend
 
-    async def _notified(self, mgr, key):
-        """Tell the manager another process wrote ``key`` and wait for the read."""
-        mgr._on_slot_notification(TABLE_APPLICATION_SLOTS, key, False)
+    async def _notified(self, mgr, key, entry=None):
+        """Tell the manager another process wrote ``key`` (its ``entry`` row) and wait for the read."""
+        mgr._on_slot_notification(TABLE_APPLICATION_SLOTS, key, False, entry)
         assert mgr._reload_task is not None
         await _until(lambda: mgr._reload_task is None)
 
@@ -6744,23 +6843,24 @@ class TestSlotsAnotherProcessChanged:
         # the routing as a new object holding what is stored.
         _copying_reducer("TOUCH_UI_ONLY", _touch_ui)
         await get_store().dispatch("TOUCH_UI_ONLY", {"n": 1})
-        assert "stats" not in middleware._ns_application.dirty_rows
+        assert "stats" not in _queued(middleware._ns_application)
 
-    @pytest.mark.parametrize("key", ["stats", ""], ids=["named", "every_slot"])
-    async def test_a_slot_with_a_write_waiting_keeps_this_processs_value(self, key):
+    @pytest.mark.parametrize(
+        "key, entry", [("stats", "kael"), ("stats", None), ("", None)], ids=["entry", "slot", "all"]
+    )
+    async def test_an_entry_with_a_write_waiting_keeps_this_processs_value(self, key, entry):
         middleware, mgr, backend = await self._middleware("stats")
         ns = middleware._ns_application
         ns.interval = 60.0
         ns.max_age = 60.0
         await _change_slot(middleware, "stats", {"kael": 5})
-        assert "stats" in ns.dirty_rows
+        assert "stats" in _queued(ns)
         await _other_process_writes(backend, "stats", {"kael": 4})
         reads = _counting_reads(backend)
-        await self._notified(mgr, key)
+        await self._notified(mgr, key, entry)
         assert get_store().state["application"]["stats"] == {"kael": 5}
-        if key:
-            # A named slot with a write waiting is not read at all: on a busy
-            # scoped slot, every notification would parse the whole slot.
+        if entry:
+            # The one entry named has a write waiting, so nothing is read.
             assert reads == []
         await middleware._flush_all()
         assert await _stored_value(backend, "stats") == {"kael": 5}
@@ -6853,7 +6953,7 @@ class TestSlotsAnotherProcessChanged:
             store=get_store(), application=ApplicationPersistence(backend=backend)
         )
         mgr._on_slot_notification(TABLE_APPLICATION_SLOTS, "stats", False)
-        assert mgr._reload_task is None and mgr._reload_wanted == {"stats"}
+        assert mgr._reload_task is None and mgr._reload_wanted == {"stats": None}
         await _other_process_writes(backend, "stats", {"kael": 4})
         reads = _counting_reads(backend)
         await mgr.rehydrate()
@@ -6901,10 +7001,10 @@ class TestSlotsAnotherProcessChanged:
         await _other_process_writes(backend, "stats", {"kael": 4}, expires_at=1_800_086_400)
         await self._notified(mgr, "stats")
         assert get_store().state["application"]["stats"] == {"kael": 4}
-        assert mgr._slot_payloads.get("stats") is None
+        assert mgr._slot_payloads["stats"].whole is None
         _copying_reducer("TOUCH_UI_ONLY", _touch_ui)
         await get_store().dispatch("TOUCH_UI_ONLY", {"n": 1})
-        assert middleware._ns_application.dirty_rows["stats"]["expires_at"] is None
+        assert middleware._ns_application.dirty_rows[("stats", "")]["expires_at"] is None
 
     async def test_close_stops_a_read_in_flight(self):
         middleware, mgr, backend = await self._middleware("stats")
@@ -6949,3 +7049,794 @@ class TestSlotsAnotherProcessChanged:
         await _until(lambda: closed)
         assert closed == [True]
         assert ended
+
+
+# // ========================================( Slots written per key )======================================== // #
+
+
+def _rows_by_key(rows):
+    """Stored slot rows as ``{(slot_name, slot_key): value}``."""
+    return {(row["slot_name"], row["slot_key"]): json.loads(row["payload"]) for row in rows}
+
+
+class TestTwoProcessesShareTheSlotsTable:
+    """Two processes on one database each write the entries they changed, so a
+    write by one keeps the entries the other wrote. Before, each wrote the
+    whole slot from its own memory, and the later write dropped the other
+    process's people."""
+
+    async def _process(self, backend):
+        from cascadeui.state.store import StateStore
+
+        StateStore._instance = None
+        store = StateStore()
+        middleware = PersistenceMiddleware(backend=backend)
+        _pending_test_middleware.append(middleware)
+        await setup_middleware(middleware, store=store)
+        return store, middleware
+
+    async def _scoped(self, store, user_id, **data):
+        from cascadeui.state.actions import ActionCreators
+
+        await store.dispatch(
+            "SCOPED_UPDATE", ActionCreators.scoped_update("user", {"user_id": user_id}, data)
+        )
+
+    async def _stored(self, backend):
+        rows = whole_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
+        return {row["slot_name"]: json.loads(row["payload"]) for row in rows}
+
+    async def test_a_later_write_keeps_the_other_processs_person(self):
+        """As on SQLite: no process hears the other's write."""
+        _slots_module._PERSISTENT_SLOTS.add("scoped")
+        backend = InMemoryBackend()
+        first, first_mw = await self._process(backend)
+        second, second_mw = await self._process(backend)
+        await self._scoped(first, 111, theme="dark")
+        await first_mw._flush_all()
+        await self._scoped(second, 222, theme="light")
+        await second_mw._flush_all()
+
+        assert (await self._stored(backend))["scoped"] == {
+            "user:111": {"theme": "dark"},
+            "user:222": {"theme": "light"},
+        }
+
+    async def test_two_writes_waiting_at_once_both_land(self):
+        """Both processes hold a write in their window when the first lands."""
+        _slots_module._PERSISTENT_SLOTS.add("scoped")
+        backend = InMemoryBackend()
+        first, first_mw = await self._process(backend)
+        second, second_mw = await self._process(backend)
+        await self._scoped(first, 111, theme="dark")
+        await self._scoped(second, 222, theme="light")
+        await first_mw._flush_all()
+        await second_mw._flush_all()
+
+        assert (await self._stored(backend))["scoped"] == {
+            "user:111": {"theme": "dark"},
+            "user:222": {"theme": "light"},
+        }
+
+
+class TestASlotIsWrittenPerKey:
+    """A saved dict slot is written as its base row and one row per key, and a
+    change writes only the rows that changed."""
+
+    async def _middleware(self, *slots, policies=None):
+        backend = InMemoryBackend()
+        writes = []
+        real = backend.row_upsert_many
+
+        async def recording(table, rows, key_columns):
+            if table == TABLE_APPLICATION_SLOTS:
+                writes.append(sorted((row["slot_name"], row["slot_key"]) for row in rows))
+            return await real(table, rows, key_columns)
+
+        backend.row_upsert_many = recording
+        kwargs = {}
+        if policies:
+            kwargs["application"] = ApplicationPersistence(backend=backend, slots=policies)
+        middleware = PersistenceMiddleware(backend=backend, **kwargs)
+        _pending_test_middleware.append(middleware)
+        await setup_middleware(middleware)
+        _slots_module._PERSISTENT_SLOTS.update(slots)
+        return middleware, backend, writes
+
+    async def _save(self, middleware, slot, value):
+        await _change_slot(middleware, slot, value)
+        await middleware._flush_all()
+
+    async def _rows(self, backend):
+        return _rows_by_key(await backend.row_select(TABLE_APPLICATION_SLOTS))
+
+    async def test_a_change_to_one_entry_writes_that_entry(self):
+        middleware, backend, writes = await self._middleware("scores")
+        scores = {f"user:{n}": {"wins": n} for n in range(50)}
+        await self._save(middleware, "scores", scores)
+        writes.clear()
+
+        await self._save(middleware, "scores", {**scores, "user:7": {"wins": 70}})
+
+        assert writes == [[("scores", "user:7")]]
+        assert (await self._rows(backend))[("scores", "user:7")] == {"wins": 70}
+
+    async def test_a_removed_entry_loses_its_row(self):
+        middleware, backend, _ = await self._middleware("scores")
+        await self._save(middleware, "scores", {"a": 1, "b": 2})
+        await self._save(middleware, "scores", {"a": 1})
+
+        assert await self._rows(backend) == {("scores", ""): {}, ("scores", "a"): 1}
+
+    async def test_a_change_equality_cannot_see_is_written(self):
+        """``1 == True``, and the two serialize differently."""
+        middleware, backend, _ = await self._middleware("flags")
+        await self._save(middleware, "flags", {"on": 1})
+        await self._save(middleware, "flags", {"on": True})
+
+        assert (await self._rows(backend))[("flags", "on")] is True
+
+    async def test_the_empty_key_lives_in_the_base_row(self):
+        middleware, backend, _ = await self._middleware("prefs")
+        await self._save(middleware, "prefs", {"": "default", "user:1": "dark"})
+
+        assert await self._rows(backend) == {
+            ("prefs", ""): {"": "default"},
+            ("prefs", "user:1"): "dark",
+        }
+
+    async def test_a_dict_that_becomes_another_value_loses_its_entries(self):
+        middleware, backend, _ = await self._middleware("state")
+        await self._save(middleware, "state", {"a": 1, "b": 2})
+        await self._save(middleware, "state", 5)
+        assert await self._rows(backend) == {("state", ""): 5}
+
+        await self._save(middleware, "state", {"c": 3})
+        assert await self._rows(backend) == {("state", ""): {}, ("state", "c"): 3}
+
+    async def test_a_slot_removed_and_made_again_in_one_window_keeps_only_the_new_entries(self):
+        middleware, backend, _ = await self._middleware("state")
+        await self._save(middleware, "state", {"a": 1, "b": 2})
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        await _change_slot(middleware, "state", None)
+        await _change_slot(middleware, "state", {"c": 3})
+        await middleware._flush_all()
+
+        assert await self._rows(backend) == {("state", ""): {}, ("state", "c"): 3}
+
+    async def test_a_failed_write_lands_whole_with_the_next(self):
+        middleware, backend, _ = await self._middleware("state")
+        await self._save(middleware, "state", {"a": 1, "b": 2})
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        ns.retry_count = PersistenceMiddleware.MAX_RETRIES - 1
+        real = backend.row_upsert_many
+
+        async def failing(table, rows, key_columns):
+            raise RuntimeError("database down")
+
+        await _change_slot(middleware, "state", None)
+        await _change_slot(middleware, "state", {"c": 3})
+        backend.row_upsert_many = failing
+        await middleware._flush(ns)
+        backend.row_upsert_many = real
+        assert "state" in ns.deleted_keys and _queued(ns) == {"state"}
+
+        await middleware._flush(ns)
+        assert await self._rows(backend) == {("state", ""): {}, ("state", "c"): 3}
+
+    async def test_a_failed_slot_removal_runs_again_before_the_rows_after_it(self):
+        middleware, backend, _ = await self._middleware("state")
+        await self._save(middleware, "state", {"a": 1, "b": 2})
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        ns.retry_count = PersistenceMiddleware.MAX_RETRIES - 1
+
+        async def failing(table, where):
+            raise RuntimeError("database down")
+
+        await _change_slot(middleware, "state", None)
+        await _change_slot(middleware, "state", {"c": 3})
+        backend.row_delete = failing
+        await middleware._flush(ns)
+        del backend.row_delete
+
+        await middleware._flush(ns)
+        assert await self._rows(backend) == {("state", ""): {}, ("state", "c"): 3}
+
+    async def test_a_cancelled_write_lands_whole_with_the_next(self):
+        middleware, backend, _ = await self._middleware("scores")
+        await self._save(middleware, "scores", {"a": 1, "b": 2})
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        started = asyncio.Event()
+        real = backend.row_upsert_many
+
+        async def hangs(table, rows, key_columns):
+            started.set()
+            await asyncio.sleep(3600)
+
+        await _change_slot(middleware, "scores", {"a": 10})
+        backend.row_upsert_many = hangs
+        task = asyncio.create_task(middleware._flush(ns))
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        backend.row_upsert_many = real
+
+        await middleware._flush(ns)
+        assert await self._rows(backend) == {("scores", ""): {}, ("scores", "a"): 10}
+
+    async def test_a_slot_removed_during_a_failed_write_drops_its_rows(self):
+        """A removal routed while the write was out is the newer change."""
+        middleware, backend, _ = await self._middleware("state")
+        await self._save(middleware, "state", {"a": 1})
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        ns.retry_count = PersistenceMiddleware.MAX_RETRIES - 1
+        real = backend.row_upsert_many
+
+        async def failing(table, rows, key_columns):
+            await _change_slot(middleware, "state", None)
+            raise RuntimeError("database down")
+
+        await _change_slot(middleware, "state", {"a": 2})
+        backend.row_upsert_many = failing
+        await middleware._flush(ns)
+        backend.row_upsert_many = real
+        assert _queued(ns) == set() and "state" in ns.deleted_keys
+
+        await middleware._flush(ns)
+        assert await self._rows(backend) == {}
+
+    async def test_a_slot_with_an_expiry_writes_its_base_row_with_every_change(self):
+        """The base row carries the slot's expiry, so an active slot's moves on."""
+        middleware, backend, writes = await self._middleware(
+            "cache", "plain", policies={"cache": SlotPolicy(persistent=True, ttl_days=7)}
+        )
+        await self._save(middleware, "cache", {"a": 1})
+        await self._save(middleware, "plain", {"a": 1})
+        writes.clear()
+
+        await self._save(middleware, "cache", {"a": 2})
+        await self._save(middleware, "plain", {"a": 2})
+        assert writes == [[("cache", ""), ("cache", "a")], [("plain", "a")]]
+        stored = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        expiry = {(row["slot_name"], row["slot_key"]): row["expires_at"] for row in stored}
+        assert expiry[("cache", "")] is not None
+        assert expiry[("cache", "a")] is None
+
+    async def test_the_same_key_mistake_in_every_entry_is_logged_once(self, caplog):
+        middleware, _, _ = await self._middleware("scoped")
+        await self._save(middleware, "scoped", {f"user:{n}": {7: "x"} for n in range(3)})
+
+        errors = [r.getMessage() for r in caplog.records if _library_error(r)]
+        assert len(errors) == 1
+        assert "has the key 7 at scoped['user:0']" in errors[0]
+
+    @staticmethod
+    def _hold(middleware):
+        """Keep every change waiting until the test flushes."""
+        middleware._ns_application.interval = middleware._ns_application.max_age = 60.0
+
+    async def test_removing_a_slot_leaves_another_slots_waiting_change(self):
+        middleware, backend, _ = await self._middleware("cache", "scores")
+        self._hold(middleware)
+        await _change_slot(middleware, "cache", {"q": 1})
+        await _change_slot(middleware, "scores", {"ada": 1})
+        await _change_slot(middleware, "cache", None)
+        await middleware._flush_all()
+
+        assert await self._rows(backend) == {("scores", ""): {}, ("scores", "ada"): 1}
+
+    async def test_pruning_a_slot_leaves_another_slots_waiting_change(self):
+        middleware, backend, _ = await self._middleware("cache", "scores")
+        await self._save(middleware, "cache", {"q": 1})
+        self._hold(middleware)
+        await _change_slot(middleware, "scores", {"ada": 1})
+        await middleware._manager.prune_application(slot="cache")
+        await middleware._flush_all()
+
+        assert await self._rows(backend) == {("scores", ""): {}, ("scores", "ada"): 1}
+
+    async def test_a_slot_removed_while_its_change_waits_is_not_written_back(self):
+        middleware, backend, _ = await self._middleware("cache")
+        await self._save(middleware, "cache", {"q": 1})
+        self._hold(middleware)
+        await _change_slot(middleware, "cache", {"q": 2})
+        await _change_slot(middleware, "cache", None)
+        await middleware._flush_all()
+
+        assert await self._rows(backend) == {}
+
+    async def test_removing_the_empty_key_keeps_the_rest_of_the_slot(self):
+        """The base row holds the ``""`` entry, and the slot is gone without it."""
+        middleware, backend, _ = await self._middleware("scores")
+        await self._save(middleware, "scores", {"": "nobody", "ada": 1})
+        await self._save(middleware, "scores", {"ada": 1})
+
+        assert await self._rows(backend) == {("scores", ""): {}, ("scores", "ada"): 1}
+
+
+class TestASlotRemovedWhileAChangeWaits:
+    """A change is written as the entries it touched. When the slot had left
+    storage meanwhile, those rows belonged to no slot, and the next start deleted
+    them: everyone's saved data went, with nothing logged."""
+
+    PEOPLE = {"kael": {"wins": 1}, "mira": {"wins": 1}, "odd\ud83d": 5}
+
+    async def _waiting(self, *, ttl=None):
+        """A stored slot with one person's change waiting, and the backend holding it."""
+        backend = InMemoryBackend()
+        slots = {"stats": SlotPolicy(persistent=True, ttl_days=ttl)}
+        middleware = PersistenceMiddleware(
+            application=ApplicationPersistence(backend=backend, slots=slots)
+        )
+        _pending_test_middleware.append(middleware)
+        await setup_middleware(middleware)
+        await _change_slot(middleware, "stats", self.PEOPLE)
+        await middleware._flush_all()
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        return middleware, backend
+
+    async def _changed(self, middleware):
+        await _change_slot(middleware, "stats", {**self.PEOPLE, "kael": {"wins": 2}})
+        return get_store().state["application"]["stats"]
+
+    @pytest.mark.parametrize("heard", [False, True], ids=["quiet", "notified"])
+    @pytest.mark.parametrize("replaced", [False, True], ids=["removed", "replaced"])
+    async def test_a_slot_another_process_removed_is_stored_again_whole(self, heard, replaced):
+        middleware, backend = await self._waiting()
+        held = await self._changed(middleware)
+        await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})
+        if replaced:
+            row = {"slot_name": "stats", "slot_key": "", "payload": "[1]", "schema_version": 2}
+            row.update(updated_at=1_800_000_000, expires_at=None)
+            await backend.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name", "slot_key"])
+        if heard:
+            manager = middleware._manager
+            manager._on_slot_notification(TABLE_APPLICATION_SLOTS, "stats", False, None)
+            await _until(lambda: manager._reload_task is None)
+        await middleware._flush_all()
+
+        assert await _stored_value(backend, "stats") == held
+
+    @pytest.mark.parametrize("by", ["sweep", "prune"])
+    async def test_an_expired_slot_changed_before_the_delete_keeps_everyone(self, by):
+        middleware, backend = await self._waiting(ttl=7)
+        for row in await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_key": ""}):
+            old = {**row, "expires_at": int(time.time()) - 60}
+            await backend.row_upsert(TABLE_APPLICATION_SLOTS, old, ["slot_name", "slot_key"])
+        held = await self._changed(middleware)
+        if by == "sweep":
+            await middleware._manager._sweep_expired_slots()
+        else:
+            await middleware._manager.prune_application(older_than_days=0)
+        await middleware._flush_all()
+
+        assert await _stored_value(backend, "stats") == held
+        [base] = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_key": ""})
+        assert base["expires_at"] > time.time()
+
+    async def test_a_sweep_waits_for_a_write_under_way(self):
+        """Between the delete of a slot's base row and that of its entries, the write's own rows went too."""
+        middleware, backend = await self._waiting(ttl=7)
+        order = []
+        writing, finish = asyncio.Event(), asyncio.Event()
+        upsert, delete = backend.row_upsert_many, backend.row_delete_where_lt
+
+        async def slow(*args):
+            writing.set()
+            await finish.wait()
+            order.append("written")
+            return await upsert(*args)
+
+        async def swept(*args):
+            order.append("swept")
+            return await delete(*args)
+
+        backend.row_upsert_many, backend.row_delete_where_lt = slow, swept
+        await self._changed(middleware)
+        flushing = asyncio.create_task(middleware._flush_all())
+        await writing.wait()
+        sweeping = asyncio.create_task(middleware._manager._sweep_expired_slots())
+        for _ in range(10):
+            await asyncio.sleep(0)
+        finish.set()
+        await asyncio.gather(flushing, sweeping)
+
+        assert order == ["written", "swept"]
+
+    async def test_a_prune_by_age_from_a_persistence_hook_does_not_wait_for_itself(self):
+        middleware, backend = await self._waiting(ttl=7)
+        pruned = []
+
+        async def on_flush(name, upserts, deletes):
+            pruned.append(await middleware._manager.prune_application(older_than_days=0))
+
+        middleware._manager.register_hook("on_flush", on_flush)
+        await self._changed(middleware)
+        await asyncio.wait_for(middleware._flush_all(), timeout=5)
+
+        assert pruned == [0]
+
+    async def test_a_slot_removed_and_written_again_drops_what_the_other_process_removed(self):
+        """Read between the two, the slot looked gone and was kept; the entries then
+        announced were read alone, so the removed one stayed in this process for good."""
+        middleware, backend = await self._waiting()
+        await self._changed(middleware)
+        manager, hear = middleware._manager, TABLE_APPLICATION_SLOTS
+        await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})
+        manager._on_slot_notification(hear, "stats", False, None)
+        await _until(lambda: manager._reload_task is None)
+        for key, payload in (("", "{}"), ("zoe", "7")):
+            row = {"slot_name": "stats", "slot_key": key, "payload": payload}
+            row.update(schema_version=2, updated_at=1_800_000_000, expires_at=None)
+            await backend.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name", "slot_key"])
+            manager._on_slot_notification(hear, "stats", False, key)
+        await _until(lambda: manager._reload_task is None)
+        await middleware._flush_all()
+
+        # This process's own change stays; the rest is what the other one wrote.
+        expected = {"kael": {"wins": 2}, "zoe": 7}
+        assert get_store().state["application"]["stats"] == expected
+        assert await _stored_value(backend, "stats") == expected
+
+    @pytest.mark.parametrize("calls", [0, 1, 2, 3, 4])
+    @pytest.mark.parametrize("to", ["plain", "entries"])
+    async def test_a_process_killed_as_a_slot_changes_shape_leaves_one_of_the_two(self, to, calls):
+        """The old rows went before the new ones were written, so a kill between the
+        calls left neither value."""
+        middleware, backend = await self._waiting()
+        # One call per row, as on a backend with no row_upsert_many().
+        backend.row_upsert_many = None
+        values = [{"kael": 1, "mira": 2}, "closed"]
+        before, after = values if to == "plain" else reversed(values)
+        await _change_slot(middleware, "stats", before)
+        await middleware._flush_all()
+        left = calls
+        for name in ("row_upsert", "row_delete"):
+
+            async def dying(*args, real=getattr(backend, name)):
+                nonlocal left
+                if left == 0:
+                    raise ConnectionError("the process is gone")
+                left -= 1
+                return await real(*args)
+
+            setattr(backend, name, dying)
+        await _change_slot(middleware, "stats", after)
+        await middleware._flush_all()
+
+        parsed, _ = _parse_slot_rows(await backend.row_select(TABLE_APPLICATION_SLOTS))
+        assert [value for _, value, _ in parsed] in ([before], [after])
+
+    async def test_a_slot_changing_shape_clears_what_the_old_value_left(self):
+        middleware, backend = await self._waiting()
+
+        await _change_slot(middleware, "stats", "closed")
+        await middleware._flush_all()
+        [row] = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        assert (row["slot_key"], row["payload"]) == ("", '"closed"')
+
+        await _change_slot(middleware, "stats", {"zoe": 1})
+        await middleware._flush_all()
+        assert await _stored_value(backend, "stats") == {"zoe": 1}
+
+    async def test_a_slot_still_stored_is_written_as_the_entry_that_changed(self):
+        middleware, backend = await self._waiting()
+        await self._changed(middleware)
+        wrote = []
+        upsert = backend.row_upsert_many
+
+        async def recorded(table, rows, key_columns):
+            wrote.extend(row["slot_key"] for row in rows)
+            return await upsert(table, rows, key_columns)
+
+        backend.row_upsert_many = recorded
+        await middleware._flush_all()
+
+        assert wrote == ["kael"]
+
+
+class TestAnEntryAnotherProcessChangedIsReadBack:
+    """A notification names the slot's row written, and the read-back reads and
+    takes that entry; only an entry with this process's own write waiting is
+    left as it is."""
+
+    async def _middleware(self, *slots, policies=None):
+        backend = InMemoryBackend()
+        kwargs = {}
+        if policies:
+            kwargs["application"] = ApplicationPersistence(backend=backend, slots=policies)
+        middleware = PersistenceMiddleware(backend=backend, **kwargs)
+        _pending_test_middleware.append(middleware)
+        _slots_module._PERSISTENT_SLOTS.update(slots)
+        await setup_middleware(middleware)
+        return middleware, middleware._manager, backend
+
+    async def _notified(self, mgr, key, *entries):
+        """Tell the manager another process wrote ``entries`` of ``key``, then wait for the read."""
+        # They arrive together: an eager read of an in-memory backend never
+        # suspends, so it would finish each one before the next is told.
+        with lazy_tasks():
+            for entry in entries or (None,):
+                mgr._on_slot_notification(TABLE_APPLICATION_SLOTS, key, False, entry)
+        await _until(lambda: mgr._reload_task is None)
+
+    async def _another_writes_entry(self, backend, slot, key, value):
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": slot,
+                "slot_key": key,
+                "payload": json.dumps(value),
+                "schema_version": 2,
+                "updated_at": 1_800_000_000,
+                "expires_at": None,
+            },
+            ["slot_name", "slot_key"],
+        )
+
+    def _held(self, middleware):
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+
+    @pytest.mark.parametrize("entry", ["kael", None], ids=["entry", "slot"])
+    async def test_another_persons_entry_is_taken_while_this_process_waits(self, entry):
+        """Before, a slot with any write of this process waiting was skipped
+        whole, so another person's change stayed out of memory."""
+        middleware, mgr, backend = await self._middleware("stats")
+        await _change_slot(middleware, "stats", {"kael": 1, "mira": 1})
+        await middleware._flush_all()
+        self._held(middleware)
+        await _change_slot(middleware, "stats", {"kael": 1, "mira": 2})
+        await self._another_writes_entry(backend, "stats", "kael", 7)
+
+        await self._notified(mgr, "stats", entry)
+
+        assert get_store().state["application"]["stats"] == {"kael": 7, "mira": 2}
+        await middleware._flush_all()
+        assert await _stored_value(backend, "stats") == {"kael": 7, "mira": 2}
+
+    async def test_an_entry_named_is_read_alone(self):
+        middleware, mgr, backend = await self._middleware("stats")
+        await _change_slot(middleware, "stats", {f"user:{n}": n for n in range(20)})
+        await middleware._flush_all()
+        await self._another_writes_entry(backend, "stats", "user:3", 30)
+        reads = _counting_reads(backend)
+
+        await self._notified(mgr, "stats", "user:3")
+
+        assert reads == [(TABLE_APPLICATION_SLOTS, {"slot_name": "stats", "slot_key": "user:3"})]
+        assert get_store().state["application"]["stats"]["user:3"] == 30
+
+    async def test_an_entry_removed_elsewhere_leaves_memory(self):
+        middleware, mgr, backend = await self._middleware("stats")
+        await _change_slot(middleware, "stats", {"kael": 1, "mira": 1})
+        await middleware._flush_all()
+        await backend.row_delete(
+            TABLE_APPLICATION_SLOTS, {"slot_name": "stats", "slot_key": "kael"}
+        )
+
+        await self._notified(mgr, "stats", "kael")
+
+        assert get_store().state["application"]["stats"] == {"mira": 1}
+
+    async def test_many_entries_of_one_slot_are_read_as_the_slot(self):
+        from cascadeui.persistence import manager as manager_module
+
+        middleware, mgr, backend = await self._middleware("stats")
+        count = manager_module._ENTRY_READS_MAX + 1
+        await _change_slot(middleware, "stats", {f"user:{n}": 0 for n in range(count)})
+        await middleware._flush_all()
+        for n in range(count):
+            await self._another_writes_entry(backend, "stats", f"user:{n}", 1)
+        reads = _counting_reads(backend)
+
+        await self._notified(mgr, "stats", *(f"user:{n}" for n in range(count)))
+
+        assert reads == [(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})]
+        assert set(get_store().state["application"]["stats"].values()) == {1}
+
+    @pytest.mark.parametrize("waiting, whole", [(4, False), (5, True)])
+    async def test_a_larger_slot_reads_more_entries_one_by_one(self, monkeypatch, waiting, whole):
+        """One select each wins up to a share of the slot's entries: a fixed
+        cutoff read a large slot whole for a few dozen changes."""
+        from cascadeui.persistence import manager as manager_module
+
+        monkeypatch.setattr(manager_module, "_ENTRY_READS_MAX", 2)
+        monkeypatch.setattr(manager_module, "_ENTRY_READS_SHARE", 5)
+        middleware, mgr, backend = await self._middleware("stats")
+        await _change_slot(middleware, "stats", {f"user:{n}": 0 for n in range(20)})
+        await middleware._flush_all()
+        for n in range(waiting):
+            await self._another_writes_entry(backend, "stats", f"user:{n}", 1)
+        reads = _counting_reads(backend)
+
+        await self._notified(mgr, "stats", *(f"user:{n}" for n in range(waiting)))
+
+        whole_reads = [r for r in reads if r[1:] == ({"slot_name": "stats"},)]
+        assert len(whole_reads) == (1 if whole else 0)
+        assert len(reads) == (1 if whole else waiting)
+        assert get_store().state["application"]["stats"] == {
+            f"user:{n}": int(n < waiting) for n in range(20)
+        }
+
+    async def test_the_base_row_read_back_carries_the_empty_key_and_the_expiry(self):
+        middleware, mgr, backend = await self._middleware(
+            "cache", policies={"cache": SlotPolicy(persistent=True, ttl_days=7)}
+        )
+        await _change_slot(middleware, "cache", {"": "old", "q": 1})
+        await middleware._flush_all()
+        expires_at = 1_900_000_000
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "cache",
+                "slot_key": "",
+                "payload": json.dumps({"": "new"}),
+                "schema_version": 2,
+                "updated_at": expires_at - 7 * 86400,
+                "expires_at": expires_at,
+            },
+            ["slot_name", "slot_key"],
+        )
+
+        await self._notified(mgr, "cache", "")
+
+        assert get_store().state["application"]["cache"] == {"": "new", "q": 1}
+        assert mgr._slot_expiry["cache"] == expires_at
+
+    async def test_a_change_after_entries_were_taken_writes_its_own_entry(self):
+        """The slot's whole text is unknown once entries are taken, and the next
+        change is compared entry by entry."""
+        middleware, mgr, backend = await self._middleware("stats")
+        await _change_slot(middleware, "stats", {"kael": 1, "mira": 1})
+        await middleware._flush_all()
+        await self._another_writes_entry(backend, "stats", "kael", 7)
+        await self._notified(mgr, "stats", "kael")
+        writes = []
+        real = backend.row_upsert_many
+
+        async def recording(table, rows, key_columns):
+            writes.extend((row["slot_name"], row["slot_key"]) for row in rows)
+            return await real(table, rows, key_columns)
+
+        backend.row_upsert_many = recording
+        await _change_slot(
+            middleware, "stats", {**get_store().state["application"]["stats"], "mira": 3}
+        )
+        await middleware._flush_all()
+
+        assert writes == [("stats", "mira")]
+        assert await _stored_value(backend, "stats") == {"kael": 7, "mira": 3}
+
+    async def test_a_change_back_to_the_text_last_stored_is_written(self):
+        """After taking another process's entry, a change that brings the slot
+        back to what this process last stored is still a change."""
+        middleware, mgr, backend = await self._middleware("stats")
+        await _change_slot(middleware, "stats", {"kael": 1, "mira": 1})
+        await middleware._flush_all()
+        await self._another_writes_entry(backend, "stats", "kael", 7)
+        await self._notified(mgr, "stats", "kael")
+
+        await _change_slot(middleware, "stats", {"kael": 1, "mira": 1})
+        await middleware._flush_all()
+
+        assert await _stored_value(backend, "stats") == {"kael": 1, "mira": 1}
+
+    async def _saved(self, *slots, **values):
+        """A middleware holding ``values`` as saved, whose later writes wait for a flush."""
+        middleware, mgr, backend = await self._middleware(*(slots or values))
+        for slot, value in values.items():
+            await _change_slot(middleware, slot, value)
+        await middleware._flush_all()
+        middleware._ns_application.interval = middleware._ns_application.max_age = 60.0
+        return middleware, mgr, backend
+
+    @staticmethod
+    def _held(slot):
+        return get_store().state["application"].get(slot)
+
+    async def test_every_entry_named_is_taken(self):
+        _, mgr, backend = await self._saved(stats={"ada": 1, "bo": 1, "cy": 1})
+        await self._another_writes_entry(backend, "stats", "ada", 7)
+        await self._another_writes_entry(backend, "stats", "bo", 8)
+
+        await self._notified(mgr, "stats", "ada", "bo")
+
+        assert self._held("stats") == {"ada": 7, "bo": 8, "cy": 1}
+
+    async def test_an_entry_heard_while_its_slot_waits_to_be_read_whole_joins_that_read(self):
+        _, mgr, backend = await self._saved(stats={"ada": 1, "bo": 1})
+        await self._another_writes_entry(backend, "stats", "ada", 7)
+
+        await self._notified(mgr, "stats", None, "ada")
+
+        assert self._held("stats") == {"ada": 7, "bo": 1}
+
+    async def test_an_entry_removed_elsewhere_and_put_back_here_is_saved_again(self):
+        """The same value as before, which the record of what is stored would skip."""
+        middleware, mgr, backend = await self._saved(stats={"ada": 1, "bo": 1})
+        await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": "stats", "slot_key": "ada"})
+        await self._notified(mgr, "stats", "ada")
+        assert self._held("stats") == {"bo": 1}
+
+        await _change_slot(middleware, "stats", {"bo": 1, "ada": 1})
+        await middleware._flush_all()
+
+        assert await _stored_value(backend, "stats") == {"ada": 1, "bo": 1}
+
+    @pytest.mark.parametrize("entry", ["ada", None], ids=["entry", "whole"])
+    async def test_a_write_waiting_in_another_slot_holds_nothing_back(self, entry):
+        middleware, mgr, backend = await self._saved(stats={"ada": 1}, notes={"ada": 1})
+        await _change_slot(middleware, "notes", {"ada": 2})
+        await self._another_writes_entry(backend, "stats", "ada", 7)
+
+        await self._notified(mgr, "stats", entry)
+
+        assert self._held("stats") == {"ada": 7} and self._held("notes") == {"ada": 2}
+
+    @pytest.mark.parametrize("heard", ["entry", "whole", "everything"])
+    async def test_a_slot_removed_here_is_not_read_back(self, heard):
+        middleware, mgr, backend = await self._saved(stats={"ada": 1})
+        await _change_slot(middleware, "stats", None)
+        await self._another_writes_entry(backend, "stats", "ada", 7)
+
+        # A listener that reconnected names no slot, and every slot is read.
+        await self._notified(
+            mgr, "" if heard == "everything" else "stats", "ada" if heard == "entry" else None
+        )
+
+        assert self._held("stats") is None
+
+    @pytest.mark.parametrize("entry", ["ada", None], ids=["entry", "whole"])
+    async def test_a_slot_removed_here_during_the_read_stays_removed(self, entry):
+        middleware, mgr, backend = await self._saved(stats={"ada": 1})
+        await self._another_writes_entry(backend, "stats", "ada", 7)
+        select = backend.row_select
+
+        async def removed_meanwhile(table, where=None):
+            rows = await select(table, where)
+            await _change_slot(middleware, "stats", None)
+            return rows
+
+        backend.row_select = removed_meanwhile
+        await self._notified(mgr, "stats", entry)
+
+        assert self._held("stats") is None
+
+    async def test_entries_waiting_on_the_base_row_are_kept(self):
+        """A key no row can hold is saved in the base row, so its change waits there."""
+        cut = "cut\ud83d"
+        middleware, mgr, backend = await self._saved(stats={cut: "old", "ada": 1})
+        await _change_slot(middleware, "stats", {cut: "mine", "ada": 1})
+        await self._another_writes_entry(backend, "stats", "ada", 7)
+
+        await self._notified(mgr, "stats")
+
+        assert self._held("stats") == {cut: "mine", "ada": 7}
+
+    async def test_a_slot_another_process_replaced_or_removed_follows(self):
+        _, mgr, backend = await self._saved(stats={"ada": 1}, notes={"ada": 1})
+        for slot in ("stats", "notes"):
+            await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": slot})
+        await self._another_writes_entry(backend, "stats", "", 5)
+
+        await self._notified(mgr, "stats", "")
+        await self._notified(mgr, "notes", "")
+
+        assert self._held("stats") == 5
+        assert "notes" not in get_store().state["application"]
+
+    async def test_the_empty_key_removed_elsewhere_leaves_memory(self):
+        _, mgr, backend = await self._saved(stats={"": "nobody", "ada": 1})
+        await self._another_writes_entry(backend, "stats", "", {})
+
+        await self._notified(mgr, "stats", "")
+
+        assert self._held("stats") == {"ada": 1}

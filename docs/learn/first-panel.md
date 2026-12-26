@@ -31,7 +31,6 @@ class CounterView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)  # (2)!
         self.count = 0
-        self.build_ui()  # (3)!
 
     def build_ui(self):
         self.clear_items()
@@ -42,7 +41,7 @@ class CounterView(StatefulLayoutView):
                     label="+1",
                     style=discord.ButtonStyle.primary,
                     callback=self.increment,
-                    allow_double_click=True,  # (4)!
+                    allow_double_click=True,  # (3)!
                 )
             )
         )
@@ -51,14 +50,13 @@ class CounterView(StatefulLayoutView):
 1. One counter per person in each server. [What CascadeUI Did for You](#what-cascadeui-did-for-you)
    explains what happens to the old one.
 2. Pass the keywords on: they carry the command that opened the panel.
-3. Draws the first panel. Without this line, [`send()`](../api/views.md#send) would call [`build_ui()`](../api/views.md#build_ui) itself, since the view has
-   nothing to show yet.
-4. Counts every click, even two sent in quick succession. Without it, a person's second click on the button
+3. Counts every click, even two sent in quick succession. Without it, a person's second click on the button
    is dropped when it arrives before the first click has shown them anything (here, the new count). See
    [Double Clicks](../guide/views/responding.md#double-clicks).
 
-`build_ui()` draws the panel from the view's data. It removes the old components and adds new ones, so you
-can call it again whenever the data changes:
+[`build_ui()`](../api/views.md#build_ui) draws the panel from the view's data. You never call it here:
+[`send()`](../api/views.md#send) runs it for the first message, and each redraw runs it again. It removes the old
+components and adds new ones:
 
 - [`card()`](../api/components.md#cardchildren-colornone-spoilerfalse) makes a box of text. The text takes Discord's markdown.
 - [`StatefulButton`](../api/components.md#statefulbutton) is a button that runs the method you pass as
@@ -71,7 +69,7 @@ Add the callback to the class:
 
 ```python
 class CounterView(StatefulLayoutView):
-    # ... instance_limit, __init__, and build_ui, as above
+    # ... instance_limit, __init__(), and build_ui(), as above
 
     async def increment(self, interaction: discord.Interaction):
         self.count += 1
@@ -129,7 +127,6 @@ class CounterView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.count = 0
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -175,7 +172,7 @@ bot.run("YOUR_BOT_TOKEN")
     ![The reply only the other person sees: You cannot interact with this.](../assets/learn/first-panel/refused.png){ width="308" }
 
 4. Type `/counter` again. The first panel's message is deleted and a new counter starts at 0.
-5. Leave the panel alone for three minutes. Its button turns grey and stops responding:
+5. Leave the panel alone for three minutes. Its button dims and stops responding:
 
     ![The counter after three minutes without a click, its button disabled](../assets/learn/first-panel/idle.png){ width="246" }
 

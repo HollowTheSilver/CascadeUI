@@ -17,13 +17,14 @@ built from the values row_select returned).
 """
 
 import asyncio
+import json
 import logging
 import os
 import time
 
 import pytest
 
-from cascadeui.exceptions import PersistenceSchemaError
+from cascadeui.exceptions import PersistenceRehydrateError, PersistenceSchemaError
 from cascadeui.persistence import Capability, InMemoryBackend
 from cascadeui.persistence.config import ApplicationPersistence, RegistryPersistence
 from cascadeui.persistence.manager import PersistenceManager
@@ -136,7 +137,7 @@ class TestBackendProtocolConformance:
                 "row_upsert_many requires at least one key column",
             ),
             (
-                lambda b: b.row_upsert(TABLE_APPLICATION_SLOTS, {}, ["slot_name"]),
+                lambda b: b.row_upsert(TABLE_APPLICATION_SLOTS, {}, ["slot_name", "slot_key"]),
                 "row_upsert requires at least one column",
             ),
         ],
@@ -229,12 +230,13 @@ class TestBackendProtocolConformance:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "pref",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 100,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert len(rows) == 1
@@ -243,16 +245,17 @@ class TestBackendProtocolConformance:
     async def test_row_upsert_updates_on_conflict(self, backend):
         base = {
             "slot_name": "pref",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 100,
             "expires_at": None,
         }
-        await backend.row_upsert(TABLE_APPLICATION_SLOTS, base, ["slot_name"])
+        await backend.row_upsert(TABLE_APPLICATION_SLOTS, base, ["slot_name", "slot_key"])
         await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {**base, "payload": '{"v": 2}', "updated_at": 200},
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert len(rows) == 1
@@ -263,6 +266,7 @@ class TestBackendProtocolConformance:
         rows = [
             {
                 "slot_name": n,
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
@@ -270,26 +274,27 @@ class TestBackendProtocolConformance:
             }
             for n in ("a", "b", "c")
         ]
-        await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, rows, ["slot_name"])
+        await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, rows, ["slot_name", "slot_key"])
         got = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert {r["slot_name"] for r in got} == {"a", "b", "c"}
 
     async def test_row_upsert_many_mixes_insert_and_update(self, backend):
         base = {
             "slot_name": "pref",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
             "expires_at": None,
         }
-        await backend.row_upsert(TABLE_APPLICATION_SLOTS, base, ["slot_name"])
+        await backend.row_upsert(TABLE_APPLICATION_SLOTS, base, ["slot_name", "slot_key"])
         await backend.row_upsert_many(
             TABLE_APPLICATION_SLOTS,
             [
                 {**base, "payload": '{"v": 2}', "updated_at": 2},  # conflict -> update
                 {**base, "slot_name": "new"},  # insert
             ],
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         got = {r["slot_name"]: r for r in await backend.row_select(TABLE_APPLICATION_SLOTS)}
         assert got["pref"]["payload"] == '{"v": 2}'
@@ -297,19 +302,20 @@ class TestBackendProtocolConformance:
         assert "new" in got
 
     async def test_row_upsert_many_empty_is_noop(self, backend):
-        await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, [], ["slot_name"])
+        await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, [], ["slot_name", "slot_key"])
         assert await backend.row_select(TABLE_APPLICATION_SLOTS) == []
 
     async def test_row_upsert_many_copy_on_store(self, backend):
         # Mutating the caller's dict after the batch must not change the row.
         row = {
             "slot_name": "z",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
             "expires_at": None,
         }
-        await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, [row], ["slot_name"])
+        await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, [row], ["slot_name", "slot_key"])
         row["payload"] = "MUTATED"
         got = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert got[0]["payload"] == "{}"
@@ -320,12 +326,13 @@ class TestBackendProtocolConformance:
                 TABLE_APPLICATION_SLOTS,
                 {
                     "slot_name": name,
+                    "slot_key": "",
                     "payload": payload,
                     "schema_version": 1,
                     "updated_at": 1,
                     "expires_at": None,
                 },
-                ["slot_name"],
+                ["slot_name", "slot_key"],
             )
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "b"})
         assert len(rows) == 1
@@ -337,12 +344,13 @@ class TestBackendProtocolConformance:
                 TABLE_APPLICATION_SLOTS,
                 {
                     "slot_name": name,
+                    "slot_key": "",
                     "payload": "{}",
                     "schema_version": 1,
                     "updated_at": 1,
                     "expires_at": None,
                 },
-                ["slot_name"],
+                ["slot_name", "slot_key"],
             )
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert {r["slot_name"] for r in rows} == {"x", "y"}
@@ -353,12 +361,13 @@ class TestBackendProtocolConformance:
                 TABLE_APPLICATION_SLOTS,
                 {
                     "slot_name": name,
+                    "slot_key": "",
                     "payload": "{}",
                     "schema_version": 1,
                     "updated_at": 1,
                     "expires_at": None,
                 },
-                ["slot_name"],
+                ["slot_name", "slot_key"],
             )
         deleted = await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": "b"})
         assert deleted == 1
@@ -377,12 +386,13 @@ class TestBackendProtocolConformance:
                 TABLE_APPLICATION_SLOTS,
                 {
                     "slot_name": name,
+                    "slot_key": "",
                     "payload": "{}",
                     "schema_version": 1,
                     "updated_at": 1,
                     "expires_at": exp,
                 },
-                ["slot_name"],
+                ["slot_name", "slot_key"],
             )
         deleted = await backend.row_delete_where_lt(TABLE_APPLICATION_SLOTS, "expires_at", 150)
         assert deleted == 1
@@ -412,12 +422,13 @@ class TestBackendCopyOnStore:
     async def test_input_mutation_does_not_affect_storage(self, backend):
         row = {
             "slot_name": "pref",
+            "slot_key": "",
             "payload": '{"v": 1}',
             "schema_version": 1,
             "updated_at": 1,
             "expires_at": None,
         }
-        await backend.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name"])
+        await backend.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name", "slot_key"])
         row["payload"] = '{"v": 999}'  # caller mutation after store
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
         assert rows[0]["payload"] == '{"v": 1}'
@@ -427,12 +438,13 @@ class TestBackendCopyOnStore:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "pref",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         first = await backend.row_select(TABLE_APPLICATION_SLOTS)
         first[0]["payload"] = "mutated"
@@ -454,23 +466,25 @@ class TestBackendNullSafeTTLPrune:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "forever",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "expiring",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": 100,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         deleted = await backend.row_delete_where_lt(TABLE_APPLICATION_SLOTS, "expires_at", 10_000)
         assert deleted == 1
@@ -490,12 +504,13 @@ class TestPruneApplicationCutoffOnEveryBackend:
                 TABLE_APPLICATION_SLOTS,
                 {
                     "slot_name": f"{days}d",
+                    "slot_key": "",
                     "payload": "{}",
                     "schema_version": 1,
                     "updated_at": 1,
                     "expires_at": now - days * 86400,
                 },
-                ["slot_name"],
+                ["slot_name", "slot_key"],
             )
 
     def _mgr(self, backend):
@@ -597,12 +612,13 @@ class TestBackendDeleteMatchesWhatItRead:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "slot",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         read = (await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "slot"}))[0]
         where = {"slot_name": "slot", "expires_at": read["expires_at"]}
@@ -1016,12 +1032,13 @@ class TestSQLiteBackendPersistence:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "prefs",
+                "slot_key": "",
                 "payload": '{"k":1}',
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         await a.close()
 
@@ -1108,12 +1125,13 @@ class TestTablePrefix:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "prefs",
+                "slot_key": "",
                 "payload": '{"k":1}',
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
         await backend.kv_write("ns", "k", b"v")
@@ -1397,9 +1415,9 @@ async def _rewind_to_legacy(backend):
     if backend.placeholder_style == "qmark":
         boot_ddl = ALL_DDL
     else:
-        from cascadeui.persistence.schema_postgres import ALL_DDL_PG
+        from cascadeui.persistence.schema_postgres import DDL_OBJECTS_PG
 
-        boot_ddl = ALL_DDL_PG
+        boot_ddl = tuple(ddl for _, ddl in DDL_OBJECTS_PG)
     for stmt in boot_ddl:
         await backend.execute(apply_table_prefix(stmt, backend.table_prefix))
 
@@ -1433,12 +1451,13 @@ class TestLegacyTableRename:
         await _manager_for(first).apply_migrations()
         row = {
             "slot_name": "prefs",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
             "expires_at": None,
         }
-        await first.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name"])
+        await first.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name", "slot_key"])
         second = SQLiteBackend(path, table_prefix="cascadeui_")
         try:
             await second.initialize()
@@ -1502,7 +1521,7 @@ class TestLegacyTableRename:
 
         # The version record moved with the data; the old key reads unset.
         assert await sql_backend.get_schema_version(TABLE_PERSISTENT_VIEWS) == 2
-        assert await sql_backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 1
+        assert await sql_backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
         assert await sql_backend.get_schema_version("persistent_views") == 0
         assert await sql_backend.get_schema_version("application_slots") == 0
 
@@ -1824,6 +1843,1056 @@ class TestLegacyTableRename:
         assert any("'persistent_views_pkey'" in m and f"'{phys}_pkey'" in m for m in warned), warned
 
 
+# // ========================================( Slots table key )======================================== // #
+
+
+# The slots table as the releases before the two-column key created it.
+_SLOTS_V1_DDL = {
+    "qmark": """
+        CREATE TABLE {table} (
+            slot_name TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL,
+            expires_at INTEGER
+        )
+        """,
+    "numeric": """
+        CREATE TABLE {table} (
+            slot_name TEXT PRIMARY KEY,
+            payload JSONB NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            updated_at BIGINT NOT NULL,
+            expires_at BIGINT
+        )
+        """,
+}
+
+# Long enough that PostgreSQL shortens the primary key's name, short enough
+# that the table's own name fits its 63 bytes.
+_LONG_PREFIX = "a_fleet_of_bots_sharing_a_schema_"
+
+
+@pytest.fixture(params=_sql_backend_ids())
+async def sql_database(request, tmp_path):
+    """A SQL database a test opens its own backends on, each closed after it.
+
+    Yields ``open_backend(table_prefix="")``, which returns a backend that is
+    not initialized, so a test can start the library on a database an earlier
+    backend left in an older shape.
+    """
+    opened = []
+    if request.param == "PostgresBackend":
+        from tests._pg_helpers import postgres_test_db
+
+        container = request.getfixturevalue("postgres_container")
+        async with postgres_test_db(container) as dsn:
+
+            def open_backend(table_prefix=""):
+                opened.append(PostgresBackend(dsn, table_prefix=table_prefix))
+                return opened[-1]
+
+            try:
+                yield open_backend
+            finally:
+                for inst in opened:
+                    await inst.close()
+        return
+
+    path = str(tmp_path / "slots.db")
+
+    def open_backend(table_prefix=""):
+        opened.append(SQLiteBackend(path, table_prefix=table_prefix))
+        return opened[-1]
+
+    try:
+        yield open_backend
+    finally:
+        for inst in opened:
+            await inst.close()
+
+
+async def _slots_to_version_1(backend, rows=(), *, version=1):
+    """Put an initialized backend's slots table back in its version 1 shape.
+
+    ``rows`` are ``(slot_name, value, updated_at, expires_at)``. ``version`` is
+    the version recorded for the table, or ``None`` for no record at all.
+    """
+    numeric = backend.placeholder_style == "numeric"
+    table = physical_table(backend, TABLE_APPLICATION_SLOTS)
+    index = physical_table(backend, "idx_cascadeui_application_slots_expires")
+    await backend.execute(f"DROP TABLE {table}")
+    await backend.execute(_SLOTS_V1_DDL[backend.placeholder_style].format(table=table))
+    await backend.execute(f"CREATE INDEX {index} ON {table}(expires_at)")
+    values = "$1, $2::jsonb, $3, $4" if numeric else "?, ?, ?, ?"
+    for slot, value, updated_at, expires_at in rows:
+        await backend.execute(
+            f"INSERT INTO {table} (slot_name, payload, updated_at, expires_at) VALUES ({values})",
+            slot,
+            json.dumps(value),
+            updated_at,
+            expires_at,
+        )
+    meta = physical_table(backend, TABLE_SCHEMA_META)
+    await backend.execute(
+        f"DELETE FROM {meta} WHERE table_name = {'$1' if numeric else '?'}",
+        TABLE_APPLICATION_SLOTS,
+    )
+    if version is not None:
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, version)
+
+
+async def _slots_key(backend):
+    """The slots table's primary-key columns, in key order."""
+    table = physical_table(backend, TABLE_APPLICATION_SLOTS)
+    if backend.placeholder_style == "qmark":
+        rows = await backend.fetch("SELECT name, pk FROM pragma_table_info(?)", table)
+        keyed = sorted((row for row in rows if row["pk"]), key=lambda row: row["pk"])
+        return tuple(row["name"] for row in keyed)
+    rows = await backend.fetch(
+        "SELECT a.attname::text AS name FROM pg_index i "
+        "JOIN pg_class t ON t.oid = i.indrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey) "
+        "WHERE i.indisprimary AND t.relname = $1 AND n.nspname = current_schema() "
+        "ORDER BY array_position(i.indkey::int2[], a.attnum)",
+        table,
+    )
+    return tuple(row["name"] for row in rows)
+
+
+async def _slot_rows(backend):
+    """Every stored slot row as ``{(slot_name, slot_key): value}``."""
+    rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+    assert len({(row["slot_name"], row["slot_key"]) for row in rows}) == len(rows), rows
+    return {(row["slot_name"], row["slot_key"]): json.loads(row["payload"]) for row in rows}
+
+
+@pytest.mark.skipif(not sqlite_available, reason="aiosqlite not installed")
+class TestSlotsTableKey:
+    """The slots table is keyed by ``(slot_name, slot_key)``, and a database
+    from before the second column is moved to it at the next start.
+
+    Every row an earlier release wrote becomes its slot's base row, the one
+    under ``slot_key = ''``, which is also where a whole slot is written.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _restore_slot_marks(self):
+        from cascadeui.state.slots import _PERSISTENT_SLOTS
+
+        snapshot = set(_PERSISTENT_SLOTS)
+        yield
+        _PERSISTENT_SLOTS.clear()
+        _PERSISTENT_SLOTS.update(snapshot)
+
+    async def _start(self, backend, *slots):
+        """Start persistence on ``backend`` as a bot's ``setup_hook`` does."""
+        from cascadeui import PersistenceMiddleware, setup_middleware
+        from cascadeui.state.slots import _PERSISTENT_SLOTS
+
+        _PERSISTENT_SLOTS.update(slots)
+        middleware = PersistenceMiddleware(backend=backend)
+        await setup_middleware(middleware)
+        return middleware
+
+    async def _save(self, middleware, slot, value):
+        """Change a saved slot through a dispatch and write it."""
+        store = get_store()
+
+        async def set_slot(action, state):
+            payload = action["payload"]
+            application = {**state["application"], payload["slot"]: payload["value"]}
+            return {**state, "application": application}
+
+        if "SET_SLOT" not in store._custom_reducers:
+            store._register_reducer("SET_SLOT", set_slot)
+        await store.dispatch("SET_SLOT", {"slot": slot, "value": value})
+        await middleware._flush_all()
+
+    async def _version_1_database(self, sql_database, rows, *, prefix="", version=1):
+        """Leave a database as an earlier release closed it, and return a backend to start on."""
+        earlier = sql_database(prefix)
+        await earlier.initialize()
+        await _slots_to_version_1(earlier, rows, version=version)
+        await earlier.close()
+        return sql_database(prefix)
+
+    async def test_a_fresh_database_is_keyed_by_slot_and_key(self, sql_database):
+        backend = sql_database()
+        middleware = await self._start(backend, "prefs")
+        try:
+            assert await _slots_key(backend) == ("slot_name", "slot_key")
+            assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+
+            await self._save(middleware, "prefs", {"theme": "dark"})
+            await self._save(middleware, "prefs", {"theme": "light"})
+            assert await _slot_rows(backend) == {("prefs", ""): {}, ("prefs", "theme"): "light"}
+        finally:
+            await middleware._manager.close()
+
+    @pytest.mark.parametrize("prefix", ["", "staging_", _LONG_PREFIX])
+    async def test_a_version_1_database_keeps_its_slots_as_base_rows(self, sql_database, prefix):
+        """The long prefix is the one whose primary key PostgreSQL names
+        differently from ``<table>_pkey``."""
+        named = _LONG_PREFIX + TABLE_APPLICATION_SLOTS
+        assert len(named) <= 63 < len(named + "_pkey")
+        rows = [
+            ("prefs", {"theme": "dark"}, 1_700_000_000, None),
+            ("cache", {"user:1": {"q": "dragons"}, "user:2": {}}, 1_700_000_500, 4_000_000_000),
+        ]
+        backend = await self._version_1_database(sql_database, rows, prefix=prefix)
+        middleware = await self._start(backend, "prefs", "cache", "stats")
+        try:
+            assert await _slots_key(backend) == ("slot_name", "slot_key")
+            assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+            assert await _slot_rows(backend) == {
+                ("prefs", ""): {},
+                ("prefs", "theme"): "dark",
+                ("cache", ""): {},
+                ("cache", "user:1"): {"q": "dragons"},
+                ("cache", "user:2"): {},
+            }
+            stored = {
+                (row["slot_name"], row["slot_key"]): (row["updated_at"], row["expires_at"])
+                for row in await backend.row_select(TABLE_APPLICATION_SLOTS)
+            }
+            assert stored == {
+                ("prefs", ""): (1_700_000_000, None),
+                ("prefs", "theme"): (1_700_000_000, None),
+                ("cache", ""): (1_700_000_500, 4_000_000_000),
+                ("cache", "user:1"): (1_700_000_500, None),
+                ("cache", "user:2"): (1_700_000_500, None),
+            }
+            application = get_store().state["application"]
+            assert application["prefs"] == {"theme": "dark"}
+            assert application["cache"] == {"user:1": {"q": "dragons"}, "user:2": {}}
+            indexes = await _index_names(backend)
+            assert any(
+                name.startswith(f"{prefix}idx_cascadeui_application_slot") for name in indexes
+            )
+
+            await self._save(middleware, "prefs", {"theme": "light"})
+            await self._save(middleware, "stats", {"games": 2})
+            assert await _slot_rows(backend) == {
+                ("prefs", ""): {},
+                ("prefs", "theme"): "light",
+                ("cache", ""): {},
+                ("cache", "user:1"): {"q": "dragons"},
+                ("cache", "user:2"): {},
+                ("stats", ""): {},
+                ("stats", "games"): 2,
+            }
+        finally:
+            await middleware._manager.close()
+
+    async def test_the_rows_a_split_writes_record_version_2(self, sql_database):
+        """A save in version 2 writes 2 on its rows, so the move does too on
+        the rows it writes. A slot it leaves whole keeps the version it was
+        saved under."""
+        rows = [
+            ("cache", {"user:1": {"q": "dragons"}, "user:2": {}}, 1_700_000_500, None),
+            ("count", 7, 1_700_000_600, None),
+        ]
+        backend = await self._version_1_database(sql_database, rows)
+        middleware = await self._start(backend, "cache", "count")
+        try:
+            versions = {
+                (row["slot_name"], row["slot_key"]): row["schema_version"]
+                for row in await backend.row_select(TABLE_APPLICATION_SLOTS)
+            }
+            assert versions == {
+                ("cache", ""): 2,
+                ("cache", "user:1"): 2,
+                ("cache", "user:2"): 2,
+                ("count", ""): 1,
+            }
+        finally:
+            await middleware._manager.close()
+
+    async def test_an_empty_version_1_table_with_no_version_record_is_keyed(self, sql_database):
+        """A namespace first configured on a database an earlier release made
+        has its table and no version record for it. Read as a fresh install,
+        the table kept its one-column key and every write to it failed."""
+        backend = await self._version_1_database(sql_database, [], version=None)
+        middleware = await self._start(backend, "prefs")
+        try:
+            assert await _slots_key(backend) == ("slot_name", "slot_key")
+            assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+            await self._save(middleware, "prefs", {"theme": "dark"})
+            assert await _slot_rows(backend) == {("prefs", ""): {}, ("prefs", "theme"): "dark"}
+        finally:
+            await middleware._manager.close()
+
+    async def test_a_database_under_the_old_table_name_is_renamed_and_keyed(self, sql_backend):
+        await _rewind_to_legacy(sql_backend)
+        middleware = await self._start(sql_backend, "prefs")
+        try:
+            assert "application_slots" not in await _table_names(sql_backend)
+            assert await _slots_key(sql_backend) == ("slot_name", "slot_key")
+            assert await _slot_rows(sql_backend) == {("prefs", ""): {}}
+
+            await self._save(middleware, "prefs", {"theme": "dark"})
+            assert await _slot_rows(sql_backend) == {
+                ("prefs", ""): {},
+                ("prefs", "theme"): "dark",
+            }
+        finally:
+            await middleware._manager.close()
+
+    @pytest.mark.skipif(not postgres_available, reason="asyncpg not installed")
+    async def test_a_primary_key_left_under_the_old_table_name_is_replaced(self, postgres_dsn):
+        """Renaming a table leaves its primary key's name alone, and the
+        repair that follows the rename only warns when it cannot run."""
+        from cascadeui.persistence.migrations import get_schema_migrator
+
+        backend = PostgresBackend(postgres_dsn)
+        await backend.initialize()
+        try:
+            await _slots_to_version_1(backend, [("prefs", {"theme": "dark"}, 5, None)])
+            await backend.execute(
+                f"ALTER TABLE {TABLE_APPLICATION_SLOTS} "
+                f"RENAME CONSTRAINT {TABLE_APPLICATION_SLOTS}_pkey TO application_slots_pkey"
+            )
+
+            await get_schema_migrator(TABLE_APPLICATION_SLOTS, 1)(backend)
+
+            assert await _slots_key(backend) == ("slot_name", "slot_key")
+            name = f"{TABLE_APPLICATION_SLOTS}_pkey"
+            assert await _pg_pkey(backend, TABLE_APPLICATION_SLOTS) == (name, name)
+            assert await _slot_rows(backend) == {("prefs", ""): {}, ("prefs", "theme"): "dark"}
+        finally:
+            await backend.close()
+
+    async def test_the_step_run_again_changes_nothing(self, sql_database):
+        """The version is recorded after the step returns, so a start cut off
+        between the two runs the step against the table it already keyed.
+        The second key row stands for the rows a keyed table can hold."""
+        backend = await self._version_1_database(sql_database, [("prefs", {"a": 1}, 5, None)])
+        await backend.initialize()
+        await _manager_for(backend).apply_migrations()
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "prefs",
+                "slot_key": '"user:1"',
+                "payload": "{}",
+                "schema_version": 2,
+                "updated_at": 6,
+                "expires_at": None,
+            },
+            ["slot_name", "slot_key"],
+        )
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, 1)
+
+        sent = []
+        execute = backend.execute
+
+        async def recording(sql, *params):
+            sent.append(" ".join(sql.split()))
+            return await execute(sql, *params)
+
+        backend.execute = recording
+        try:
+            await _manager_for(backend).apply_migrations()
+        finally:
+            del backend.execute
+
+        assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+        assert await _slot_rows(backend) == {
+            ("prefs", ""): {},
+            ("prefs", "a"): 1,
+            ("prefs", '"user:1"'): {},
+        }
+        changes = [sql for sql in sent if sql.split()[0] in ("ALTER", "CREATE", "DROP", "INSERT")]
+        assert changes == []
+
+    async def test_two_starts_at_once_both_key_the_table(self, sql_database):
+        """Each start's read of the table's key is held until both have read
+        it, or for a second. A start that read before it took the table's
+        lock then changes a table the other has already changed: SQLite
+        refuses its write, and PostgreSQL finds the key's old name gone.
+        The step is run directly, since a start first renames a PostgreSQL
+        key left under the old table name whenever it can."""
+        from cascadeui.persistence.migrations import get_schema_migrator
+
+        step = get_schema_migrator(TABLE_APPLICATION_SLOTS, 1)
+        rows = [("prefs", {"theme": "dark"}, 5, None)]
+        first = await self._version_1_database(sql_database, rows)
+        second = sql_database()
+        await first.initialize()
+        await second.initialize()
+        if first.placeholder_style == "numeric":
+            await first.execute(
+                f"ALTER TABLE {TABLE_APPLICATION_SLOTS} "
+                f"RENAME CONSTRAINT {TABLE_APPLICATION_SLOTS}_pkey TO application_slots_pkey"
+            )
+
+        reads = []
+        both_read = asyncio.Event()
+
+        def hold_the_key_read(backend, name):
+            read = getattr(backend, name)
+
+            async def held(sql, *params):
+                if "pragma_table_info" in sql or "pg_constraint" in sql:
+                    reads.append(backend)
+                    if len(set(map(id, reads))) == 2:
+                        both_read.set()
+                    try:
+                        await asyncio.wait_for(both_read.wait(), 1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                return await read(sql, *params)
+
+            setattr(backend, name, held)
+
+        for backend in (first, second):
+            hold_the_key_read(backend, "fetch")
+            hold_the_key_read(backend, "fetch_one")
+
+        try:
+            await asyncio.gather(step(first), step(second))
+        finally:
+            for backend in (first, second):
+                del backend.fetch, backend.fetch_one
+
+        assert await _slots_key(first) == ("slot_name", "slot_key")
+        assert await _slot_rows(second) == {("prefs", ""): {}, ("prefs", "theme"): "dark"}
+
+    async def test_a_slot_stored_whole_is_split_into_its_entries(self, sql_database):
+        """A release before stored a dict slot as one row, so two processes lost
+        each other's keys; the upgrade stores it as rows, and a change to one
+        entry then writes that entry alone."""
+        scoped = {f"user:{n}": {"theme": "dark", "n": n} for n in range(3000)}
+        backend = await self._version_1_database(sql_database, [("scoped", scoped, 5, None)])
+        middleware = await self._start(backend, "scoped")
+        try:
+            rows = await _slot_rows(backend)
+            assert len(rows) == 3001
+            assert rows[("scoped", "")] == {}
+            assert rows[("scoped", "user:42")] == {"theme": "dark", "n": 42}
+            assert get_store().state["application"]["scoped"] == scoped
+
+            # The start recorded each row it read, so the first change writes the
+            # one entry that changed and removes the row of the one taken out.
+            changed = {k: v for k, v in scoped.items() if k != "user:7"}
+            changed["user:42"] = {"theme": "light"}
+            await self._save(middleware, "scoped", changed)
+            after = await _slot_rows(backend)
+            assert ("scoped", "user:7") not in after
+            assert {key for key in after if after[key] != rows.get(key)} == {("scoped", "user:42")}
+        finally:
+            await middleware._manager.close()
+
+    async def test_two_starts_at_once_split_a_slot_once(self, sql_database):
+        """The second start's read of the slots is held until the first has
+        split them and its process has removed an entry. Read before the lock,
+        that start split its stale copy and put the removed entry back."""
+        from cascadeui.persistence.migrations import get_schema_migrator
+
+        step = get_schema_migrator(TABLE_APPLICATION_SLOTS, 1)
+        rows = [("prefs", {"user:1": "dark", "user:2": "light"}, 5, None)]
+        first = await self._version_1_database(sql_database, rows)
+        second = sql_database()
+        await first.initialize()
+        await second.initialize()
+
+        read = asyncio.Event()
+        release = asyncio.Event()
+        fetch = second.fetch
+
+        async def held(sql, *params):
+            result = await fetch(sql, *params)
+            if "WHERE slot_key" in sql and not read.is_set():
+                read.set()
+                try:
+                    await asyncio.wait_for(release.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    pass
+            return result
+
+        second.fetch = held
+
+        async def first_splits_then_removes():
+            # Bounded: a start that never reads the slots fails here, not by hanging.
+            await asyncio.wait_for(read.wait(), 5)
+            await step(first)
+            await first.row_delete(
+                TABLE_APPLICATION_SLOTS, {"slot_name": "prefs", "slot_key": "user:2"}
+            )
+            release.set()
+
+        try:
+            await asyncio.gather(step(second), first_splits_then_removes())
+        finally:
+            del second.fetch
+
+        assert await _slot_rows(first) == {("prefs", ""): {}, ("prefs", "user:1"): "dark"}
+
+    async def test_a_table_newer_than_this_release_refuses_to_start(self, sql_database):
+        """A release that knows one key column would read a later table's rows
+        as whole slots, so it starts on nothing it does not know."""
+        backend = sql_database()
+        await backend.initialize()
+        await _manager_for(backend).apply_migrations()
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, 3)
+        await backend.close()
+
+        from cascadeui import PersistenceMiddleware, setup_middleware
+
+        with pytest.raises(
+            PersistenceSchemaError,
+            match=r"cascadeui_application_slots on-disk schema v3 is newer than library "
+            r"version v2; upgrade CascadeUI",
+        ):
+            await setup_middleware(PersistenceMiddleware(backend=sql_database()))
+
+    async def test_an_open_row_backend_has_its_rows_given_the_base_key(self):
+        backend = InMemoryBackend()
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "prefs",
+                "payload": '{"theme": "dark"}',
+                "schema_version": 1,
+                "updated_at": 5,
+                "expires_at": None,
+            },
+            ["slot_name"],
+        )
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, 1)
+
+        middleware = await self._start(backend, "prefs")
+        try:
+            assert await _slot_rows(backend) == {("prefs", ""): {}, ("prefs", "theme"): "dark"}
+            await self._save(middleware, "prefs", {"theme": "light"})
+            assert await _slot_rows(backend) == {("prefs", ""): {}, ("prefs", "theme"): "light"}
+        finally:
+            await middleware._manager.close()
+
+
+class _FixedColumns(InMemoryBackend):
+    """A custom SQL backend on another engine whose slots table has fixed columns."""
+
+    capabilities = (InMemoryBackend.capabilities & ~Capability.OPEN_ROWS) | Capability.RAW_SQL
+    placeholder_style = "format"
+    # Under a prefix the old-name rename is skipped, so the migration is the
+    # first statement that depends on the engine.
+    table_prefix = "bot_"
+
+    def __init__(self, columns=("slot_name", "payload")):
+        super().__init__()
+        self.columns = columns
+        self.sent = []
+
+    async def fetch(self, sql, *params):
+        self.sent.append(sql)
+        return []
+
+    async def row_upsert(self, namespace, row, key_columns):
+        if "slot_key" in row and "slot_key" not in self.columns:
+            raise RuntimeError("Unknown column 'slot_key' in 'field list'")
+        await super().row_upsert(namespace, row, key_columns)
+
+    async def fetch_one(self, sql, *params):
+        self.sent.append(sql)
+        raise RuntimeError("You have an error in your SQL syntax")
+
+    async def execute(self, sql, *params):
+        self.sent.append(sql)
+        return 0
+
+
+class TestSlotsTableKeyOnACustomBackend:
+    """The library alters its own SQLite and PostgreSQL tables and no other:
+    a backend with fixed columns on another engine is told what to add."""
+
+    async def _at_version_1(self, backend):
+        await backend.set_schema_version(TABLE_PERSISTENT_VIEWS, 2)
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, 1)
+        return _manager_for(backend)
+
+    @pytest.mark.parametrize("style", ["format", "qmark", "numeric"])
+    async def test_a_fixed_column_backend_is_told_what_to_add(self, style):
+        """A backend that binds as SQLite or PostgreSQL does is still another
+        engine when it does not answer as one, and gets no table rebuild."""
+        backend = _FixedColumns()
+        backend.placeholder_style = style
+        manager = await self._at_version_1(backend)
+
+        with pytest.raises(PersistenceSchemaError) as raised:
+            await manager.apply_migrations()
+
+        message = str(raised.value)
+        assert "_FixedColumns did not keep two rows of bot_cascadeui_application_slots" in message
+        assert "Unknown column 'slot_key'" in message
+        assert "add a text column slot_key" in message
+        assert "make (slot_name, slot_key) the primary key in place of slot_name" in message
+        assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 1
+        assert not [sql for sql in backend.sent if sql.split()[0] not in ("SELECT",)]
+
+    async def test_a_fixed_column_backend_with_the_column_starts(self):
+        backend = _FixedColumns(columns=("slot_name", "slot_key", "payload"))
+        manager = await self._at_version_1(backend)
+
+        await manager.apply_migrations()
+
+        assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+
+    async def test_none_for_a_table_with_no_record_is_a_new_install(self):
+        """A lookup's natural answer, which failed the start with a bare TypeError."""
+
+        class NoRecord(InMemoryBackend):
+            async def get_schema_version(self, table):
+                return self._schema_versions.get(table)
+
+        backend = NoRecord()
+        await _manager_for(backend).apply_migrations()
+        assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+
+    async def _whole(self, backend, slot_key=""):
+        """One slot as 4.2.1 stored it, whole in one row."""
+        row = {"slot_name": "stats", "payload": '{"kael": 1, "mira": 2}', "schema_version": 1}
+        row.update(updated_at=1_800_000_000, expires_at=None)
+        if slot_key is not None:
+            row["slot_key"] = slot_key
+        await InMemoryBackend.row_upsert(backend, TABLE_APPLICATION_SLOTS, row, ["slot_name"])
+
+    async def test_one_with_no_raw_sql_starts_once_its_table_is_keyed(self):
+        """It was refused for its capability flags, with the column added or not."""
+
+        class _RowsOnly(_FixedColumns):
+            capabilities = _FixedColumns.capabilities & ~Capability.RAW_SQL
+
+        backend = _RowsOnly()
+        await self._whole(backend)
+        with pytest.raises(PersistenceSchemaError, match="add a text column slot_key"):
+            await (await self._at_version_1(backend)).apply_migrations()
+
+        backend.columns = ("slot_name", "slot_key", "payload")
+        await (await self._at_version_1(backend)).apply_migrations()
+
+        assert await backend.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+        expected = {("stats", ""): {}, ("stats", "kael"): 1, ("stats", "mira"): 2}
+        assert await _slot_rows(backend) == expected
+
+    async def test_the_rows_a_split_writes_through_the_row_api_record_version_2(self):
+        backend = InMemoryBackend()
+        await self._whole(backend)
+        await (await self._at_version_1(backend)).apply_migrations()
+
+        versions = {
+            (row["slot_name"], row["slot_key"]): row["schema_version"]
+            for row in await backend.row_select(TABLE_APPLICATION_SLOTS)
+        }
+        assert versions == {("stats", ""): 2, ("stats", "kael"): 2, ("stats", "mira"): 2}
+
+    async def test_a_key_column_left_empty_is_refused(self):
+        """Beside the base row written later, the old row was a second copy of its slot."""
+
+        class _RowsOnly(_FixedColumns):
+            capabilities = _FixedColumns.capabilities & ~Capability.RAW_SQL
+
+        backend = _RowsOnly(columns=("slot_name", "slot_key", "payload"))
+        await self._whole(backend, slot_key=None)
+
+        with pytest.raises(PersistenceSchemaError, match="never NULL and defaults to ''"):
+            await (await self._at_version_1(backend)).apply_migrations()
+
+    @pytest.mark.parametrize("fresh", [True, False], ids=["a new database", "an upgrade"])
+    async def test_open_rows_filed_under_the_first_key_column_are_refused(self, fresh):
+        """Every table had one key column, so this worked; each saved slot then
+        shrank to its last entry, with nothing raised."""
+
+        class _FirstColumn(InMemoryBackend):
+            async def row_upsert(self, namespace, row, key_columns):
+                await super().row_upsert(namespace, row, key_columns[:1])
+
+            row_upsert_many = None
+
+        backend = _FirstColumn()
+        manager = _manager_for(backend)
+        if not fresh:
+            await self._whole(backend)
+            manager = await self._at_version_1(backend)
+
+        with pytest.raises(PersistenceSchemaError, match="file a row under every column"):
+            await manager.apply_migrations()
+        stored = await backend.row_select(TABLE_APPLICATION_SLOTS)
+        assert [json.loads(row["payload"]) for row in stored] == (
+            [] if fresh else [{"kael": 1, "mira": 2}]
+        )
+
+    @pytest.mark.parametrize("fails_at", [1, 2, 3, 4, 5])
+    async def test_a_move_cut_part_way_loses_nobody(self, fails_at):
+        """The base row was cleared first, so a retry found nothing left to split."""
+
+        class _Cut(InMemoryBackend):
+            row_upsert_many = None
+            left = None
+
+            async def row_upsert(self, namespace, row, key_columns):
+                if self.left is not None:
+                    self.left -= 1
+                    if self.left == 0:
+                        raise RuntimeError("the connection dropped")
+                await super().row_upsert(namespace, row, key_columns)
+
+        backend = _Cut()
+        await self._whole(backend)
+        backend.left = fails_at
+        with pytest.raises(PersistenceSchemaError):
+            await (await self._at_version_1(backend)).apply_migrations()
+        backend.left = None
+        await (await self._at_version_1(backend)).apply_migrations()
+
+        expected = {("stats", ""): {}, ("stats", "kael"): 1, ("stats", "mira"): 2}
+        assert await _slot_rows(backend) == expected
+
+
+class TestAnEntryWhoseKeyNoIndexTakes:
+    """An entry's key is an indexed column now. A key too long for it, or holding
+    half an emoji, failed the write, and with it every other slot's, for good."""
+
+    LONG = "".join(chr(33 + (n * 7919) % 90) for n in range(3000))
+
+    async def _saved_and_read_back(self, backend, value):
+        from cascadeui.state import slots
+        from cascadeui.state.middleware import PersistenceMiddleware
+
+        slots._PERSISTENT_SLOTS.update({"tags", "other"})
+        middleware = PersistenceMiddleware(backend=backend)
+        await middleware.initialize(get_store())
+        try:
+            ns = middleware._ns_application
+            for name, slot in {"tags": value, "other": {"a": 1}}.items():
+                middleware._queue_slot_rows(ns, name, slot, json.dumps(slot), None, None, 1)
+            await middleware._flush(ns)
+            assert not ns.dirty_rows
+            await middleware._manager._rehydrate_application()
+            return get_store().state["application"]
+        finally:
+            middleware._closed = True
+
+    async def test_a_long_key_is_stored_with_its_slot(self, backend):
+        value = {self.LONG: 1, "": 2, "kael": 3}
+
+        read = await self._saved_and_read_back(backend, value)
+
+        assert read["tags"] == value and read["other"] == {"a": 1}
+        keys = {key for name, key in await _slot_rows(backend) if name == "tags"}
+        assert keys == {"", "kael"}
+
+    async def test_half_an_emoji_is_stored_with_its_slot(self, backend):
+        if PostgresBackend is not None and isinstance(backend, PostgresBackend):
+            pytest.skip("JSONB refuses a lone surrogate, as a value or a key, on every release")
+        value = {"cut\ud83d": 1, "kael": 3}
+
+        assert (await self._saved_and_read_back(backend, value))["tags"] == value
+
+    async def test_the_move_keeps_such_a_key_in_the_base_row(self, backend):
+        value = {self.LONG: 1, "kael": 3}
+        await _seed_slot(backend, "tags", json.dumps(value))
+        await backend.set_schema_version(TABLE_PERSISTENT_VIEWS, 2)
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, 1)
+
+        await _manager_for(backend).apply_migrations()
+
+        assert await _slot_rows(backend) == {("tags", ""): {self.LONG: 1}, ("tags", "kael"): 3}
+
+
+async def _seed_slot(backend, name, base=None, entries=None, *, expires_at=None):
+    """Store a slot as a base row and key rows; ``base`` None leaves the base row out."""
+    rows = []
+    if base is not None:
+        rows.append({"slot_key": "", "payload": base, "expires_at": expires_at})
+    for key, value in (entries or {}).items():
+        rows.append({"slot_key": key, "payload": json.dumps(value), "expires_at": None})
+    for row in rows:
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {"slot_name": name, "schema_version": 1, "updated_at": 1_800_000_000, **row},
+            ["slot_name", "slot_key"],
+        )
+
+
+class TestASlotIsBuiltFromItsRows:
+    """A saved slot is its base row with, when that row holds a dict, each key
+    row as one entry over it; the start and the read-back build it alike."""
+
+    def _manager(self, backend):
+        return PersistenceManager(
+            store=get_store(), application=ApplicationPersistence(backend=backend)
+        )
+
+    def _application(self):
+        return get_store().state.get("application") or {}
+
+    async def test_the_start_adds_each_entry_to_its_base(self, backend):
+        await _seed_slot(
+            backend, "scoped", '{"": "kept"}', {"user:1": {"theme": "dark"}, "42": [1, 2]}
+        )
+        await self._manager(backend)._rehydrate_application()
+
+        assert self._application()["scoped"] == {
+            "": "kept",
+            "user:1": {"theme": "dark"},
+            "42": [1, 2],
+        }
+
+    async def test_a_read_back_adds_each_entry_to_its_base(self, backend):
+        manager = self._manager(backend)
+        await _seed_slot(backend, "scoped", "{}", {"user:1": {"theme": "dark"}})
+        await manager._rehydrate_application()
+        await _seed_slot(backend, "scoped", None, {"user:2": {"theme": "light"}})
+
+        assert await manager._reload_slots({"scoped"}) == ["scoped"]
+        expected = {"user:1": {"theme": "dark"}, "user:2": {"theme": "light"}}
+        assert self._application()["scoped"] == expected
+
+        await _seed_slot(backend, "scoped", None, {"user:1": {"theme": "light"}})
+        assert await manager._reload_slots(None) == ["scoped"]
+        assert self._application()["scoped"]["user:1"] == {"theme": "light"}
+
+    async def test_entries_without_a_base_row_belong_to_no_slot(self, backend):
+        manager = self._manager(backend)
+        await _seed_slot(backend, "prefs", '{"theme": "dark"}')
+        await _seed_slot(backend, "gone", None, {"user:1": {"theme": "dark"}})
+        await manager._rehydrate_application()
+
+        assert self._application() == {"prefs": {"theme": "dark"}}
+        assert await manager._reload_slots({"gone"}) == []
+        assert await manager._reload_slots(None) == []
+        assert "gone" not in self._application()
+
+    async def test_a_base_holding_no_dict_takes_no_entries(self, backend):
+        await _seed_slot(backend, "count", "5", {"user:1": 1})
+        await _seed_slot(backend, "names", '["a"]', {"0": "b"})
+        await self._manager(backend)._rehydrate_application()
+
+        assert self._application() == {"count": 5, "names": ["a"]}
+
+    @pytest.mark.parametrize("payload", ["{", "1, 2"], ids=["unreadable", "two_values"])
+    async def test_an_unreadable_entry_stops_the_start_naming_it(self, backend, payload):
+        """Two values in one row would shift every later entry onto the wrong key."""
+        if PostgresBackend is not None and isinstance(backend, PostgresBackend):
+            pytest.skip("a JSONB column refuses the unreadable payload itself")
+        await _seed_slot(backend, "scoped", "{}", {"user:1": {"theme": "dark"}})
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "scoped",
+                "slot_key": "user:2",
+                "payload": payload,
+                "schema_version": 1,
+                "updated_at": 1_800_000_000,
+                "expires_at": None,
+            },
+            ["slot_name", "slot_key"],
+        )
+
+        with pytest.raises(PersistenceRehydrateError, match=r"slot 'scoped': entry 'user:2'"):
+            await self._manager(backend)._rehydrate_application()
+
+    async def test_an_unreadable_entry_read_back_leaves_the_slot(self, backend, caplog):
+        manager = self._manager(backend)
+        await _seed_slot(backend, "scoped", "{}", {"user:1": {"theme": "dark"}})
+        await manager._rehydrate_application()
+        if PostgresBackend is not None and isinstance(backend, PostgresBackend):
+            pytest.skip("a JSONB column refuses the unreadable payload itself")
+        await backend.row_upsert(
+            TABLE_APPLICATION_SLOTS,
+            {
+                "slot_name": "scoped",
+                "slot_key": "user:2",
+                "payload": "{",
+                "schema_version": 1,
+                "updated_at": 1_800_000_000,
+                "expires_at": None,
+            },
+            ["slot_name", "slot_key"],
+        )
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui.persistence.manager"):
+            assert await manager._reload_slots({"scoped"}) == []
+        assert self._application()["scoped"] == {"user:1": {"theme": "dark"}}
+        assert "'scoped' another process wrote is unreadable: entry 'user:2'" in caplog.text
+
+
+class TestASlotBuiltFromItsRowsIsNotWrittenBack:
+    """The record kept for a slot holds the rows as they were read, so an
+    action that copies the state writes nothing back. A slot written again with
+    what it already held looks the same row by row, so the writes are counted."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_slot_marks(self):
+        from cascadeui.state.slots import _PERSISTENT_SLOTS
+
+        snapshot = set(_PERSISTENT_SLOTS)
+        yield
+        _PERSISTENT_SLOTS.clear()
+        _PERSISTENT_SLOTS.update(snapshot)
+
+    async def _writes_of_a_copy(self, middleware, backend):
+        """The slot writes an action that copies the whole state leads to."""
+        store = get_store()
+        writes = []
+        upsert_many, delete = backend.row_upsert_many, backend.row_delete
+
+        async def recording_upserts(table, rows, key_columns):
+            writes.extend(("upsert", row["slot_name"], row["slot_key"]) for row in rows)
+            return await upsert_many(table, rows, key_columns)
+
+        async def recording_deletes(table, where):
+            writes.append(("delete", *where.values()))
+            return await delete(table, where)
+
+        async def copy_state(action, state):
+            return {**state, "application": json.loads(json.dumps(state["application"]))}
+
+        backend.row_upsert_many, backend.row_delete = recording_upserts, recording_deletes
+        try:
+            store._register_reducer("COPY_STATE", copy_state)
+            await store.dispatch("COPY_STATE", {})
+            await middleware._flush_all()
+        finally:
+            del backend.row_upsert_many, backend.row_delete
+        return writes
+
+    async def test_a_slot_built_at_the_start_is_not_written_back(self):
+        from cascadeui import PersistenceMiddleware, setup_middleware
+        from cascadeui.state.slots import _PERSISTENT_SLOTS
+
+        backend = InMemoryBackend()
+        await backend.initialize()
+        await _seed_slot(backend, "scoped", "{}", {"user:1": {"theme": "dark"}})
+        await backend.set_schema_version(TABLE_APPLICATION_SLOTS, 2)
+        _PERSISTENT_SLOTS.add("scoped")
+        middleware = PersistenceMiddleware(backend=backend)
+        await setup_middleware(middleware)
+        try:
+            assert await self._writes_of_a_copy(middleware, backend) == []
+        finally:
+            await middleware._manager.close()
+
+    async def test_a_slot_built_at_a_read_back_is_not_written_back(self):
+        from cascadeui import PersistenceMiddleware, setup_middleware
+        from cascadeui.state.slots import _PERSISTENT_SLOTS
+
+        backend = InMemoryBackend()
+        _PERSISTENT_SLOTS.add("scoped")
+        middleware = PersistenceMiddleware(backend=backend)
+        await setup_middleware(middleware)
+        try:
+            await _seed_slot(backend, "scoped", "{}", {"user:1": {"theme": "dark"}})
+            assert await middleware._manager._reload_slots({"scoped"}) == ["scoped"]
+
+            assert await self._writes_of_a_copy(middleware, backend) == []
+        finally:
+            await middleware._manager.close()
+
+
+class TestAnExpiredSlotTakesItsEntries:
+    """Only a slot's base row carries its expiry, so each expiry delete also
+    removes the entry rows of slots whose base row is gone."""
+
+    def _manager(self, backend):
+        return PersistenceManager(
+            store=get_store(), application=ApplicationPersistence(backend=backend)
+        )
+
+    async def _seed(self, backend):
+        past, future = int(time.time()) - 60, int(time.time()) + 86400
+        await _seed_slot(backend, "gone", "{}", {"user:1": 1, "user:2": 2}, expires_at=past)
+        await _seed_slot(backend, "kept", "{}", {"user:1": 1}, expires_at=future)
+
+    async def test_the_sweep_takes_an_expired_slots_entries(self, backend):
+        await self._seed(backend)
+        pruned = []
+        get_store().on(
+            "APPLICATION_SLOTS_PRUNED", lambda action, state: pruned.append(action["payload"])
+        )
+
+        await self._manager(backend)._sweep_expired_slots()
+
+        assert await _slot_rows(backend) == {("kept", ""): {}, ("kept", "user:1"): 1}
+        assert [payload["deleted"] for payload in pruned] == [1]
+
+    async def test_a_prune_by_age_takes_an_expired_slots_entries(self, backend):
+        await self._seed(backend)
+
+        assert await self._manager(backend).prune_application(older_than_days=0) == 1
+        assert await _slot_rows(backend) == {("kept", ""): {}, ("kept", "user:1"): 1}
+
+    async def test_the_start_takes_an_expired_slots_entries(self, backend):
+        await self._seed(backend)
+
+        await self._manager(backend)._rehydrate_application()
+
+        assert await _slot_rows(backend) == {("kept", ""): {}, ("kept", "user:1"): 1}
+        assert get_store().state["application"] == {"kept": {"user:1": 1}}
+
+    async def test_entries_an_earlier_sweep_left_go_with_the_next(self, backend):
+        """A sweep cut between its two deletes leaves entries with no base row."""
+        await _seed_slot(backend, "gone", None, {"user:1": 1})
+        await _seed_slot(backend, "kept", "{}", {"user:1": 1})
+
+        await self._manager(backend)._sweep_expired_slots()
+
+        assert await _slot_rows(backend) == {("kept", ""): {}, ("kept", "user:1"): 1}
+
+    async def test_a_failed_entry_delete_leaves_the_sweep_done(self, caplog):
+        backend = InMemoryBackend()
+        await self._seed(backend)
+        real = backend.row_select
+
+        async def failing(*args, **kwargs):
+            raise RuntimeError("database down")
+
+        backend.row_select = failing
+        with caplog.at_level(logging.WARNING, logger="cascadeui.persistence.manager"):
+            await self._manager(backend)._sweep_expired_slots()
+        backend.row_select = real
+
+        assert "Could not delete the entries of expired slots: database down" in caplog.text
+        rows = await _slot_rows(backend)
+        assert ("gone", "") not in rows and ("gone", "user:1") in rows
+
+    async def test_a_prune_of_one_slot_counts_the_slot(self, backend):
+        await _seed_slot(backend, "scores", "{}", {"a": 1, "b": 2, "c": 3})
+        pruned = []
+        get_store().on(
+            "APPLICATION_SLOTS_PRUNED", lambda action, state: pruned.append(action["payload"])
+        )
+
+        assert await self._manager(backend).prune_application(slot="scores") == 1
+        assert await _slot_rows(backend) == {}
+        assert [payload["deleted"] for payload in pruned] == [1]
+
+    async def test_a_backend_in_another_dialect_is_sent_no_sql_for_the_entries(self):
+        """The library's raw SQL is written for SQLite and PostgreSQL; another
+        dialect's entries go through the row methods."""
+        sent = []
+
+        class OtherDialect(InMemoryBackend):
+            capabilities = InMemoryBackend.capabilities | Capability.RAW_SQL
+            placeholder_style = "format"
+
+            async def execute(self, sql, *args):
+                sent.append(sql)
+                return 0
+
+        backend = OtherDialect()
+        await backend.initialize()
+        await self._seed(backend)
+
+        await self._manager(backend)._sweep_expired_slots()
+
+        assert sent == []
+        assert await _slot_rows(backend) == {("kept", ""): {}, ("kept", "user:1"): 1}
+
+
 @pytest.mark.skipif(not postgres_available, reason="asyncpg not installed")
 class TestPostgresTransactionReleasesItsConnection:
     """The pooled connection goes back however the transaction ends."""
@@ -1887,7 +2956,9 @@ class TestPostgresCancelledDelete:
             watcher = await asyncpg.connect(dsn)
             try:
                 await backend.row_upsert(
-                    TABLE_APPLICATION_SLOTS, TestSQLiteBatchAtomicity._SLOT, ["slot_name"]
+                    TABLE_APPLICATION_SLOTS,
+                    TestSQLiteBatchAtomicity._SLOT,
+                    ["slot_name", "slot_key"],
                 )
                 table = physical_table(backend, TABLE_APPLICATION_SLOTS)
                 lock = holder.transaction()
@@ -1930,6 +3001,7 @@ class TestSQLiteBatchAtomicity:
         await backend.initialize()
         good = {
             "slot_name": "A",
+            "slot_key": "",
             "payload": "{}",
             "schema_version": 1,
             "updated_at": 1,
@@ -1939,12 +3011,14 @@ class TestSQLiteBatchAtomicity:
         # the second executemany; the first group must not stay committed.
         bad = {**good, "slot_name": "B", "NOPE": 1}
         with pytest.raises(Exception):
-            await backend.row_upsert_many(TABLE_APPLICATION_SLOTS, [good, bad], ["slot_name"])
+            await backend.row_upsert_many(
+                TABLE_APPLICATION_SLOTS, [good, bad], ["slot_name", "slot_key"]
+            )
 
         assert await backend.row_select(TABLE_APPLICATION_SLOTS) == []  # atomic rollback
 
         # The connection recovers for the next write after the rollback.
-        await backend.row_upsert(TABLE_APPLICATION_SLOTS, good, ["slot_name"])
+        await backend.row_upsert(TABLE_APPLICATION_SLOTS, good, ["slot_name", "slot_key"])
         assert len(await backend.row_select(TABLE_APPLICATION_SLOTS)) == 1
         await backend.close()
 
@@ -1963,6 +3037,7 @@ class TestSQLiteBatchAtomicity:
 
     _SLOT = {
         "slot_name": "cancelled",
+        "slot_key": "",
         "payload": "{}",
         "schema_version": 1,
         "updated_at": 1,
@@ -1974,10 +3049,10 @@ class TestSQLiteBatchAtomicity:
         "executemany": lambda b: b.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)]),
         "kv_write": lambda b: b.kv_write("ns", "cancelled", b"v"),
         "row_upsert": lambda b: b.row_upsert(
-            TABLE_APPLICATION_SLOTS, TestSQLiteBatchAtomicity._SLOT, ["slot_name"]
+            TABLE_APPLICATION_SLOTS, TestSQLiteBatchAtomicity._SLOT, ["slot_name", "slot_key"]
         ),
         "row_upsert_many": lambda b: b.row_upsert_many(
-            TABLE_APPLICATION_SLOTS, [TestSQLiteBatchAtomicity._SLOT], ["slot_name"]
+            TABLE_APPLICATION_SLOTS, [TestSQLiteBatchAtomicity._SLOT], ["slot_name", "slot_key"]
         ),
     }
 
@@ -2035,7 +3110,7 @@ class TestSQLiteBatchAtomicity:
         await backend.initialize()
         where = {"slot_name": "cancelled"}
         try:
-            await backend.row_upsert(TABLE_APPLICATION_SLOTS, self._SLOT, ["slot_name"])
+            await backend.row_upsert(TABLE_APPLICATION_SLOTS, self._SLOT, ["slot_name", "slot_key"])
             real_commit = aiosqlite.Connection.commit
             reached = asyncio.Event()
 

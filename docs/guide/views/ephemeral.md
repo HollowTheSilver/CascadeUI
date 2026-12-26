@@ -47,11 +47,12 @@ through the newest, so every such click gives the panel another 15 minutes. A cl
 instead, such as [`respond()`](../../api/views.md#respond), gives it nothing: that click's interaction belongs to
 the reply.
 
-Sending the view again past its command's 15 minutes posts through the click on the panel being answered, or
-else the newest interaction that reaches the panel. Discord shows a private panel only to the person whose
-interaction posts it, so a private send takes only an interaction of the person who ran the command. When none
-of theirs reaches the panel, the send raises `RuntimeError` rather than going out publicly, which is where
-discord.py's `Context.send` would post it.
+A view can be sent again after its command's 15 minutes. The send posts through the click being answered on the panel,
+or else through the newest interaction that reaches the panel.
+
+A private send uses only an interaction of the person who ran the command, since Discord shows a private message to
+whoever's interaction posted it. When no interaction of theirs is left, the send raises `RuntimeError`. discord.py's
+`Context.send` would post the panel publicly there.
 
 Once the newest interaction is 15 minutes old:
 
@@ -70,7 +71,7 @@ The library acts 90 seconds before the newest interaction runs out, and what it 
 | `timeout` | Continue button | 90 seconds before the limit |
 |---|---|---|
 | 900 seconds or less (180 by default) | Off | The view times out, unless its own timeout came first, so the close still disables its buttons. |
-| More than 900 seconds, or `None` | On | A Continue button replaces the panel. |
+| More than 900 seconds, or `None` | On | A Continue button replaces the panel. A [one-off card](building.md#one-off-cards) with nothing to click stays as it is. |
 
 A panel with the button off times out early only when its own timeout would come after the limit: a timeout
 between 13.5 and 15 minutes, or clicks answered with replies, which restart the timeout but give the panel no
@@ -88,7 +89,7 @@ and draws itself from its state, and that redraw answers the click. The click is
 has 15 minutes again, and the button can come back 13.5 minutes later, so a panel someone keeps continuing never
 ends. The button works however late it is clicked, since its own click carries the redraw.
 
-![Kael's Settings panel, sent so only Kael sees it. 13.5 minutes after Kael's last click, a Continue Session button replaces the panel. Kael clicks it: the same panel comes back on the same message and has 15 minutes again](../../assets/guide/views/ephemeral/continue.svg)
+![Kael's Settings panel, sent so only Kael sees it. 13.5 minutes after Kael runs /settings, a Continue Session button replaces the panel. Kael clicks it: the same panel comes back on the same message and has 15 minutes again](../../assets/guide/views/ephemeral/continue.svg)
 
 While the button shows, state changes do not redraw the panel; the redraw at the Continue shows them. A
 [`refresh()`](../../api/views.md#refresh) from your own code (from a modal submitted late, for example) keeps the
@@ -123,10 +124,12 @@ class GameView(StatefulLayoutView):
 1. Your own lookup, read at the send and at every Continue.
 2. [`exit()`](../../api/views.md#exit) ends the panel instead of bringing it back. At a Continue the close goes
    through the click, so the message is frozen or deleted by [`exit_policy`](../../api/views.md#shared-class-attributes).
+   At the first send it posts nothing, so check for a finished game in the command, or in
+   [`on_pre_send()`](../../api/views.md#on_pre_send), and reply there.
 
 ### When the Continue Fails { #handling-refresh-failures-on_reopen_failure }
 
-[`on_reopen_failure(interaction, error)`](../../api/views.md#on_reopen_failureinteraction-errornone-async-override)
+[`on_continue_failure(interaction, error)`](../../api/views.md#on_reopen_failureinteraction-errornone-async-override)
 runs when the panel does not come back:
 
 - **`on_load()` or the redraw raised, or Discord refused the edit**: `error` is the exception, and the log
@@ -136,12 +139,12 @@ runs when the panel does not come back:
   `error` is `None`.
 
 Either way the Continue button stays, so the person can click it again. The default replies privately with
-[`reopen_failure_message`](../../api/views.md#shared-class-attributes). Change the text with the class
+[`continue_failure_message`](../../api/views.md#shared-class-attributes). Change the text with the class
 attribute, or override the hook:
 
 ```python
 class GameView(StatefulLayoutView):
-    async def on_reopen_failure(self, interaction, error=None):
+    async def on_continue_failure(self, interaction, error=None):
         text = MESSAGES[interaction.locale]["continue_failed"]  # (1)!
         await self.respond(interaction, text, ephemeral=True)
 ```
@@ -152,44 +155,47 @@ class GameView(StatefulLayoutView):
 
 The button can outlast its view. A restart ends every view, and a view that times out after its last interaction
 ran out cannot reach the message to close it. A click on the button then finds no view, and the library answers it:
-the button turns grey, and the person gets [`session_ended_message`](../../api/views.md#shared-class-attributes)
+the button is disabled, and the person gets [`session_ended_message`](../../api/views.md#shared-class-attributes)
 privately, read from the view's class (`None` sends nothing). A class that overrides
 [`on_session_ended()`](../../api/views.md#on_session_ended) answers people its own way, and no view is left to run
-it on, so its button only turns grey, as a [`with_confirmation`](../../api/components.md#with_confirmation) prompt
+it on, so its button is only disabled, as a [`with_confirmation`](../../api/components.md#with_confirmation) prompt
 does for such a class.
 
 The library starts answering these clicks for a bot at its first send, the first modal it opens, or when persistence
 is set up with `bot=`, so after a restart a click is answered once one of those has happened. The button's
 `custom_id` names the view's class, which the library finds once the class's module has been imported; before that,
-the click gets the library's default line. A Continue given its own `custom_id` in `build_refresh_button()` is left
+the click gets the library's default line. A Continue given its own `custom_id` in `build_continue_button()` is left
 to the bot.
 
 ### Changing the Button { #changing-the-button }
 
 | Class attribute | Default | What it sets |
 |---|---|---|
-| `refresh_warning_seconds` | `90` | How many whole seconds before the newest interaction runs out the button appears, or a view without it times out (an int of 1 or more) |
-| `refresh_button_label` | `"Continue Session"` | The button's label |
-| `refresh_button_emoji` | 🔄 | The button's emoji |
-| `refresh_button_style` | `ButtonStyle.primary` | The button's style |
-| `reopen_failure_message` | `"Could not refresh this view. Try again, or reopen it from the original command."` | The private reply when the panel does not come back. `None` sends nothing |
+| `continue_warning_seconds` | `90` | How many whole seconds before the newest interaction runs out the button appears, or a view without it times out (an int of 1 or more) |
+| `continue_button_label` | `"Continue Session"` | The button's label |
+| `continue_button_emoji` | 🔄 | The button's emoji |
+| `continue_button_style` | `ButtonStyle.primary` | The button's style |
+| `continue_failure_message` | `"Could not continue this session. Try again, or reopen it from the original command."` | The private reply when the panel does not come back. `None` sends nothing |
 
 An emoji Discord refuses is dropped: the button goes out with its label alone, and a warning is logged. For a
 custom ID or a row of its own, override
-[`build_refresh_button()`](../../api/views.md#build_refresh_button-override), starting from
-`super().build_refresh_button()` so the button still runs the Continue.
+[`build_continue_button()`](../../api/views.md#build_refresh_button-override), starting from
+`super().build_continue_button()` so the button still runs the Continue.
 
 ## Turning It On or Off { #turning-it-on-or-off }
 
-[`auto_refresh_ephemeral`](../../api/views.md#auto_refresh_ephemeral) decides it instead of the `timeout`: `True` turns the button on, and `False` turns it off.
-`None`, the default, reads the timeout as in the table above. The view's own `timeout` still ends it: each click the
-panel answers starts its 15 minutes again, so with a timeout under 13.5 minutes the button appears only when something
-other than such a click keeps the view open, such as a render another view's change triggers.
+[`auto_continue_button`](../../api/views.md#auto_refresh_ephemeral) decides it instead of the `timeout`: `True` turns
+the button on, and `False` turns it off. `None`, the default, reads the timeout as in the table above. The view's own
+`timeout` still ends it.
+
+With a timeout under 13.5 minutes, the view usually closes before the button is due, since each click the panel
+answers restarts both counts. The button then appears only when something other than such a click keeps the view open,
+such as a render another view's change triggers.
 
 ```python
 class ScoreCard(StatefulLayoutView):
     timeout = None
-    auto_refresh_ephemeral = False  # (1)!
+    auto_continue_button = False  # (1)!
 ```
 
 1. A card nobody needs after 15 minutes. discord.py gives an ephemeral view declared `timeout=None` 900 seconds,
@@ -199,12 +205,16 @@ class ScoreCard(StatefulLayoutView):
 [`examples/v2_battleship.py`](https://github.com/HollowTheSilver/CascadeUI/tree/main/examples/v2_battleship.py)
 turns it on for each player's private fleet panel, which lives as long as the game.
 
+These settings had "refresh" and "reopen" names before (`auto_refresh_ephemeral`, `refresh_button_label`,
+`on_reopen_failure()`, and so on). The old names still work and warn; the
+[Stability Policy](../../stability.md#deprecations) lists each with its new name.
+
 ## Across Navigation { #across-navigation }
 
 [`push()`](../../api/views.md#push) and `pop()` hand the panel's newest interaction to the screen they show, so
 the 15 minutes count from the send or the latest click on any screen of the panel.
 
-Each screen follows its own `auto_refresh_ephemeral`. A screen left at `None` takes the setting of the screen it
+Each screen follows its own `auto_continue_button`. A screen left at `None` takes the setting of the screen it
 was pushed from, and Back returns a screen to the setting it had. A screen's own `timeout` is not read for this.
 
 ## A Panel the Person Dismissed { #a-dismissed-panel-stays-open }

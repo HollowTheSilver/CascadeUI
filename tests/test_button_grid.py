@@ -83,7 +83,7 @@ def test_non_int_dimension_refused(rows, cols):
 
 
 def test_non_button_factory_return():
-    with pytest.raises(TypeError, match="must return discord.ui.Button"):
+    with pytest.raises(TypeError, match=r"must return a discord\.ui\.Button"):
         button_grid(3, 3, lambda r, c: "not a button")
 
 

@@ -5,7 +5,7 @@ when it is done. CascadeUI's views are discord.py's `View` and `LayoutView` with
 navigation, and closing added. New to views? [Your First Panel](../../learn/first-panel.md) builds one from start
 to finish.
 
-![Diagram: a view's life, each stage labeled with its page. Building and Sending: build_ui(), on_load(), and send(), where How Many Can Exist checks the limit. While the view is open, each click passes Who Can Click, is answered in time (How Discord Interactions Work, Responding to Clicks), and redraws the panel or opens another screen (Navigation). An ephemeral panel also meets Discord's 15-minute limit (Ephemeral Views). Lifecycle and Closing: exit(), a timeout, or a deleted message ends it.](../../assets/guide/views/index/life.svg)
+![Diagram: a view's life, each stage labeled with its page. Building and Sending: send() runs on_load() and build_ui(), then posts, and How Many Can Exist checks the limit. While the view is open, each click passes Who Can Click, is answered in time (How Discord Interactions Work, Responding to Clicks), and redraws the panel or opens another screen (Navigation). An ephemeral panel also meets Discord's 15-minute limit (Ephemeral Views). Lifecycle and Closing: exit(), a timeout, or a deleted message ends it.](../../assets/guide/views/index/life.svg)
 
 ## Which Class { #which-class }
 
@@ -19,8 +19,8 @@ to finish.
 
 ## One Poll, Both Ways { #one-poll-both-ways }
 
-Here is one poll written both ways. Both views list `VOTED` and read the same store, so a vote on either
-panel redraws both:
+Here is one poll written both ways. Both views subscribe to `VOTED` and read the same store, so a vote on
+either panel redraws both:
 
 ```python
 import functools
@@ -93,12 +93,13 @@ A view with no settings does the following. Each row names what changes it and t
 | Any number of it can be open at once | [`instance_limit`](../../api/views.md#shared-class-attributes), [`instance_policy`](../../api/views.md#shared-class-attributes), [`instance_scope`](../../api/views.md#shared-class-attributes) | [How Many Can Exist](instances.md) |
 | A click its callback has not answered after 2.5 seconds is answered for it | [`auto_defer`](../../api/views.md#shared-class-attributes), [`auto_defer_delay`](../../api/views.md#shared-class-attributes) | [Responding to Clicks](responding.md) |
 | Clicks run one at a time, and a double-click on a button runs once | [`serialize_interactions`](../../api/views.md#shared-class-attributes), `allow_double_click` | [Responding to Clicks](responding.md) |
-| It times out 180 seconds after its last click or redraw, and its controls are left disabled | [`timeout`](../../api/views.md#timeout), [`on_timeout()`](../../api/views.md#on_timeout) | [Lifecycle and Closing](lifecycle.md#timeout) |
+| It times out 180 seconds after its last click or redraw, and its controls are left disabled | [`timeout`](../../api/views.md#timeout), [`timeout_policy`](../../api/views.md#shared-class-attributes), [`on_timeout()`](../../api/views.md#on_timeout) | [Lifecycle and Closing](lifecycle.md#timeout) |
 | [`exit()`](../../api/views.md#exit) leaves the panel on screen with its controls disabled (a `StatefulView` keeps its embeds and text, and its controls are removed) | [`exit_policy`](../../api/views.md#shared-class-attributes), `exit(delete_message=)` | [Lifecycle and Closing](lifecycle.md#closing-a-view) |
 | A screen opened with [`push()`](../../api/views.md#push) has no Back button | [`auto_back_button`](../../api/views.md#shared-class-attributes) | [Navigation](navigation.md#auto-back-button) |
-| An ephemeral panel whose timeout is `None` or over 15 minutes swaps to a Continue button when left unused for 13.5 minutes | [`auto_refresh_ephemeral`](../../api/views.md#auto_refresh_ephemeral) | [Ephemeral Views](ephemeral.md) |
+| An ephemeral panel whose timeout is `None` or over 15 minutes swaps to a Continue button when left unused for 13.5 minutes | [`auto_continue_button`](../../api/views.md#auto_refresh_ephemeral) | [Ephemeral Views](ephemeral.md) |
 
-`DisplayLayoutView` differs in one of these: anyone can click it. The two persistent classes differ in three:
+`DisplayLayoutView` differs in two of these: anyone can click it, and a card with nothing to click never swaps to a
+Continue button. The two persistent classes differ in three:
 anyone can click them, they never time out, and they cannot be sent ephemeral.
 
 ## Pages { #pages }
@@ -117,9 +118,9 @@ anyone can click them, they never time out, and they cannot be sent ephemeral.
 
 ## Related
 
-- [Your First Panel](../../learn/first-panel.md): a view from start to finish
-- [The Five Pillars](../five-pillars.md): every view setting, grouped by what it governs
-- [Patterns](../patterns/index.md): views built for one job
-- [Components](../components/index.md): what a panel is made of
-- [State](../state/index.md): the data a view reads and writes
-- [Views API](../../api/views.md): every class, method, and setting
+- [Your First Panel](../../learn/first-panel.md): a view from start to finish.
+- [The Five Pillars](../five-pillars.md): every view setting, grouped by what it governs.
+- [Patterns](../patterns/index.md): views built for one job.
+- [Components](../components/index.md): what a panel is made of.
+- [State](../state/index.md): the data a view reads and writes.
+- [Views API](../../api/views.md): every class, method, and setting.

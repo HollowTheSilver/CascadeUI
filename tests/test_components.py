@@ -115,6 +115,37 @@ class TestCallbackArityRefusal:
         with pytest.raises(TypeError, match=r"cannot be called with \(interaction\)"):
             StatefulButton(label="Test", callback=cb)
 
+    def test_a_callback_that_fits_builds_no_refusal_text(self, monkeypatch):
+        """The refusal text reads the callback's signature, about 15 us, and was
+        built for every control constructed; a form rebuilt its controls on each
+        field change. It is built only when the check refuses."""
+        from cascadeui.components import base, buttons, wrappers
+        from cascadeui.components.patterns import confirm_section, toggle_section, v2
+
+        described = []
+
+        def describe(fn):
+            described.append(fn)
+            return "described"
+
+        for module in (base, buttons, v2, wrappers):
+            monkeypatch.setattr(module, "_describe_callback", describe)
+
+        async def one(interaction):
+            pass
+
+        async def two(interaction, value):
+            pass
+
+        StatefulButton(label="Go", callback=one)
+        StatefulSelect(options=[discord.SelectOption(label="a")], callback=two)
+        buttons.ToggleButton(label="On", callback=two)
+        toggle_section("Text", on_toggle=two, active=False)
+        confirm_section("Sure?", on_confirm=one, on_cancel=one)
+        wrappers.with_confirmation(StatefulButton(label="Go", callback=one), on_cancel=one)
+
+        assert described == []
+
     def test_unbound_method_refused_with_its_signature(self):
         """The message prints the signature back, so the stray ``self`` of a
         function pulled off a class body is visible in the refusal."""
@@ -252,9 +283,11 @@ class TestCallbackArityRefusal:
         assert received == [select.values]
 
     @pytest.mark.skipif(sys.version_info < (3, 14), reason="read when evaluated from 3.14")
-    async def test_a_callback_annotated_with_a_type_checking_import_receives_values(self):
+    @pytest.mark.parametrize("shape", ["plain", "partial"])
+    async def test_a_callback_annotated_with_a_type_checking_import_receives_values(self, shape):
         # Before 3.14 such an annotation fails at the def; from 3.14 reading
         # the signature evaluated it, and building the select raised NameError.
+        # A plain function is counted from its code; a partial needs the signature.
         namespace = {}
         exec(
             "from typing import TYPE_CHECKING\n"
@@ -265,7 +298,10 @@ class TestCallbackArityRefusal:
             "    received.append(values)\n",
             namespace,
         )
-        await self._values_reaching(namespace["picked"], namespace["received"])
+        picked = namespace["picked"]
+        if shape == "partial":
+            picked = functools.partial(picked)
+        await self._values_reaching(picked, namespace["received"])
 
     def test_a_callable_object_whose_eq_reads_the_other_side_is_accepted(self, monkeypatch):
         signatures_compare_with_type(monkeypatch)
@@ -736,14 +772,19 @@ class TestV1CompositeAck:
         assert controls.current_page == 1
 
     async def test_a_toggle_group_pick_the_backstop_acked_first_does_not_raise(self):
-        from cascadeui import StatefulView, ToggleGroup
+        from cascadeui import ToggleGroup
 
-        view = StatefulView(interaction=_make_interaction())
+        # On a plain view the group acknowledges the pick itself.
+        view = discord.ui.View()
         group = ToggleGroup(options=["A", "B"])
         group.add_to_view(view)
         button = next(b for b in view.children if getattr(b, "label", None) == "B")
+        interaction = self._raced_interaction()
 
-        await button.callback(self._raced_interaction())
+        await button.callback(interaction)
+
+        assert group.selected == "B"
+        interaction.response.defer.assert_awaited_once()
 
 
 class TestV1ConfirmationButtonsDoubleClick:
@@ -827,6 +868,20 @@ class TestV1CompositeCallbackArity:
         ):
             ToggleGroup(options=["A", "B"], on_select=cb)
 
+    async def test_pagination_controls_take_the_old_keyword_with_a_warning(self):
+        from cascadeui.components.patterns.v1 import PaginationControls
+
+        async def turn(interaction, page):
+            pass
+
+        with pytest.warns(DeprecationWarning, match=r"pass on_page_changed= instead"):
+            controls = PaginationControls(page_count=3, on_page_change=turn)
+        assert controls.on_page_changed is turn
+        with pytest.warns(DeprecationWarning, match="use on_page_changed instead"):
+            assert controls.on_page_change is turn
+        with pytest.raises(TypeError, match="got both"):
+            PaginationControls(page_count=3, on_page_changed=turn, on_page_change=turn)
+
     def test_pagination_controls_refuses_one_param_on_page_change(self):
         from cascadeui.components.patterns.v1 import PaginationControls
 
@@ -835,9 +890,9 @@ class TestV1CompositeCallbackArity:
 
         with pytest.raises(
             TypeError,
-            match=r"PaginationControls: on_page_change callback .* \(interaction, page\)",
+            match=r"PaginationControls: on_page_changed callback .* \(interaction, page\)",
         ):
-            PaginationControls(page_count=3, on_page_change=cb)
+            PaginationControls(page_count=3, on_page_changed=cb)
 
     def test_confirmation_buttons_refuse_two_param_callback(self):
         from cascadeui.components.patterns.v1 import ConfirmationButtons
@@ -876,7 +931,7 @@ class TestV1CompositeCallbackArity:
         async def cb(interaction, page):
             received.append(page)
 
-        controls = PaginationControls(page_count=3, on_page_change=cb)
+        controls = PaginationControls(page_count=3, on_page_changed=cb)
         button = controls.next_button
         button._view = self._make_view()
 
@@ -895,7 +950,7 @@ class TestV1CompositeCallbackArity:
         async def cb(interaction, page):
             raise RuntimeError("database unavailable")
 
-        controls = PaginationControls(page_count=3, current_page=1, on_page_change=cb)
+        controls = PaginationControls(page_count=3, current_page=1, on_page_changed=cb)
         button = controls.next_button if direction == "next" else controls.prev_button
         button._view = self._make_view()
 
@@ -918,7 +973,7 @@ class TestV1CompositeCallbackArity:
         async def cb(interaction, page):
             raise asyncio.CancelledError()
 
-        controls = PaginationControls(page_count=3, on_page_change=cb)
+        controls = PaginationControls(page_count=3, on_page_changed=cb)
         button = controls.next_button
         button._view = self._make_view()
 
@@ -940,7 +995,7 @@ class TestV1CompositeCallbackArity:
         async def cb(interaction, page):
             received.append(page)
 
-        controls = PaginationControls(page_count=3, current_page=2, on_page_change=cb)
+        controls = PaginationControls(page_count=3, current_page=2, on_page_changed=cb)
         button = controls.next_button
         button._view = self._make_view()
         interaction = make_interaction()
@@ -1678,7 +1733,7 @@ class TestBuilderCustomIdAndDisabled:
     def test_image_section_rejects_a_fourth_line(self):
         from cascadeui.components.patterns.v2 import image_section
 
-        with pytest.raises(ValueError, match="3-children-per-Section"):
+        with pytest.raises(ValueError, match="a Section holds at most 3"):
             image_section("a", "b", "c", "d", url="https://x.dev/a.png")
 
     def test_gallery_takes_per_item_spoilers(self):
@@ -1758,7 +1813,7 @@ class TestBuilderCustomIdAndDisabled:
 
         def render():
             view.clear_items()
-            controls = PaginationControls(page_count=3, current_page=1, on_page_change=cb)
+            controls = PaginationControls(page_count=3, current_page=1, on_page_changed=cb)
             controls.add_to_view(view)
             view._stabilize_custom_ids()
             return controls, [item.custom_id for item in view.children]
@@ -1786,7 +1841,7 @@ class TestBuilderCustomIdAndDisabled:
 
         def build(custom_id):
             if kind == "pagination":
-                return PaginationControls(page_count=3, on_page_change=page, custom_id=custom_id)
+                return PaginationControls(page_count=3, on_page_changed=page, custom_id=custom_id)
             return ConfirmationButtons(on_confirm=answer, on_cancel=answer, custom_id=custom_id)
 
         class Panel(PersistentView):
@@ -1939,3 +1994,81 @@ class TestADropdownOptionKeyIsChecked:
             ]
         )
         assert drop.options[0].value == "r"
+
+
+class TestAToggleGroupClickAnswersOnce:
+    """A ``ToggleGroup`` changes its own buttons, as ``ToggleButton`` and ``cycle_button`` do:
+    the click's one answer carries the restyle. It edited the message for the buttons and
+    then again for what ``on_select`` drew."""
+
+    @staticmethod
+    async def _sent(on_select=None):
+        from cascadeui import StatefulView, ToggleGroup
+        from cascadeui.testing import stub_interaction
+
+        view = StatefulView(interaction=stub_interaction())
+        group = ToggleGroup(options=["A", "B"], on_select=on_select)
+        group.add_to_view(view)
+        message = await view.send(content="start")
+        return view, group, message
+
+    async def test_a_pick_whose_callback_draws_makes_one_request(self):
+        from cascadeui.testing import click
+
+        holder = {}
+
+        async def picked(interaction, value):
+            await holder["view"].refresh(content=f"picked {value}")
+
+        view, group, message = await self._sent(picked)
+        holder["view"] = view
+        before = len(message.edits)
+
+        await click(view, "B")
+
+        assert len(message.edits) - before == 1
+        assert message.content == "picked B"
+        assert {b.label: b.style for b in view.children} == {
+            "A": discord.ButtonStyle.secondary,
+            "B": discord.ButtonStyle.primary,
+        }
+
+    async def test_a_pick_with_no_callback_shows_the_restyle(self):
+        from cascadeui.testing import click
+
+        view, group, message = await self._sent()
+        before = len(message.edits)
+
+        interaction = await click(view, "B")
+
+        assert interaction.answered
+        assert len(message.edits) - before == 1
+        assert group.selected == "B"
+
+    async def test_a_click_on_a_closed_host_edits_nothing(self):
+        view, group, message = await self._sent()
+        await view.exit()
+        before = len(message.edits)
+        button = next(b for b in group._buttons if b.label == "B")
+
+        from cascadeui.testing import stub_interaction
+
+        await button.callback(
+            stub_interaction(type=discord.InteractionType.component, message=message)
+        )
+
+        assert len(message.edits) == before
+
+    async def test_on_a_plain_discord_view_the_click_is_acknowledged(self):
+        from cascadeui import ToggleGroup
+        from cascadeui.testing import stub_interaction
+
+        view = discord.ui.View()
+        group = ToggleGroup(options=["A", "B"])
+        group.add_to_view(view)
+        interaction = stub_interaction(type=discord.InteractionType.component)
+
+        await group._buttons[1].callback(interaction)
+
+        assert interaction.answered
+        assert group.selected == "B"

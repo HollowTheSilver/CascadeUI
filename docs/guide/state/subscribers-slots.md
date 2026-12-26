@@ -1,8 +1,8 @@
 # Subscribers and Slots
 
-A view hears the actions it lists, from any panel in any server, and redraws only when the values it shows have
-changed. This page covers choosing both, the same notifications for code that is not a view, and slots, the named
-places under `state["application"]` where reducers keep their data.
+A view subscribes to actions, from any panel in any server, and redraws only when the values it shows have changed. This
+page covers choosing both, the same notifications for code that is not a view, and slots, the named places under
+`state["application"]` where reducers keep their data.
 
 ![Animation: Kael's counter in server 22 shows 5. Three actions arrive in turn. GREETING_SET is not in the view's subscribed_actions, so nothing runs. COUNT_ADDED for server 22 makes the count 6: state_selector() returns 6, on_state_changed() runs, and the panel redraws to show 6. COUNT_ADDED for server 33 is listed too, but state_selector() still returns 6, so nothing runs.](../../assets/guide/state/subscribers-slots/hears.svg)
 
@@ -21,7 +21,7 @@ class CounterView(StatefulLayoutView):
         return read_slot(state, "counts", str(self.guild_id), default=0)
 ```
 
-1. The actions the view hears. Every `COUNT_ADDED`, from any server, reaches every `CounterView`.
+1. The actions the view subscribes to. Every `COUNT_ADDED`, from any server, reaches every `CounterView`.
 2. What the panel shows: this server's count. The view redraws only when it changes.
 
 Kael's counter is in server 22 and shows 5. Three actions arrive:
@@ -29,41 +29,42 @@ Kael's counter is in server 22 and shows 5. Three actions arrive:
 - `GREETING_SET` is not in [`subscribed_actions`](../../api/views.md#shared-class-attributes), so nothing runs.
 - `COUNT_ADDED` for server 22 makes it 6. [`state_selector()`](../../api/views.md#state_selector) returns 6, so the view's [`on_state_changed()`](../../api/views.md#on_state_changed) runs,
   and by default it calls [`redraw()`](../../api/views.md#redraw): [`build_ui()`](../../api/views.md#build_ui), then [`refresh()`](../../api/views.md#refresh).
-- `COUNT_ADDED` for server 33 is heard too, but `state_selector()` still returns 6, so nothing runs.
+- `COUNT_ADDED` for server 33 reaches it too, but `state_selector()` still returns 6, so nothing runs.
 
-`subscribed_actions` is empty by default, so a view hears only an undo or redo of its own history, and a type it
-lists brings the undo of a step holding that type too (see [Undo and Redo](undo.md)). With `subscribed_actions = None` a view hears every action, the library's own
-included: every other view's send and close runs its `on_state_changed()` too.
-[`set_class_attribute()`](../views/class-settings.md#changing-a-setting-for-one-view) changes the list for one view.
+`subscribed_actions` is empty by default, so a view gets only an undo or redo of its own history. Subscribing to a type
+also brings any undo of a step that holds it (see [Undo and Redo](undo.md)). With `subscribed_actions = None` a view
+subscribes to every action, the library's own included, so every other view's send and close runs its
+`on_state_changed()` too. [`set_class_attribute()`](../views/class-settings.md#changing-a-setting-for-one-view) changes
+the list for one view.
 
-A view hears only the exact types it lists. A listed type that no reducer or hook handles and nothing has
+A view gets only the exact types it names. A named type that no reducer or hook handles and nothing has
 dispatched, but that is close to one that is, logs a WARNING once, when the first view listing it is built:
 
 ```text
-CounterView.subscribed_actions names 'COUNT_ADED', which no reducer or hook handles and nothing has dispatched. Did you mean 'COUNT_ADDED'? A listener hears only the exact type it names.
+CounterView.subscribed_actions names 'COUNT_ADED', which no reducer or hook handles and nothing has dispatched. Did you mean 'COUNT_ADDED'? An action matches only the exact type named.
 ```
 
 A type that resembles nothing known passes without a word, since code that has not run yet may dispatch it.
 
 ## Selectors { #selectors }
 
-After each action a view hears, the library calls `state_selector()` with the store's state and compares what it
+After each action a view gets, the library calls `state_selector()` with the store's state and compares what it
 returns with what it returned last time, using `==`. When the two are equal, nothing runs. Return what the panel
 shows and nothing more: a change to anything else in the return value redraws the panel for nothing.
 
 - With no `state_selector()`, every action the view lists redraws it.
 - A view with a `state_selector()`, nothing in `subscribed_actions`, and `enable_undo` off never calls it, and a
   warning naming the view is logged when it is first shown.
-- The first action a view hears runs `on_state_changed()` even when nothing changed, and a redraw that comes out
-  the same as the panel on screen sends no edit. A view that hears its own send's actions
-  (`subscribed_actions = None`, or a list naming [`VIEW_CREATED`](../../api/actions.md#view_created) or [`SESSION_CREATED`](../../api/actions.md#session_created)) hears them during the
-  send, so after it only a changed selection redraws.
-- The view's theme is compared along with the selection, so a view whose
-  [`get_theme()` follows the state](../theming.md#dynamic-themes) redraws when its theme changes, at the next
-  action it hears.
+- The first action a view gets runs `on_state_changed()` even when nothing changed, and a redraw that comes out the same
+  as the panel on screen sends no edit. A view subscribed to its own send's actions (`subscribed_actions = None`, or a
+  list naming [`VIEW_CREATED`](../../api/actions.md#view_created) or
+  [`SESSION_CREATED`](../../api/actions.md#session_created)) gets them during the send, so after it only a changed
+  selection redraws.
+- The view's theme is compared along with the selection, so a view whose [`get_theme()` follows the
+  state](../theming.md#dynamic-themes) redraws when its theme changes, at the next action it gets.
 
 Read the state from the argument. A view has no `self.state`: a selector that reads it raises `AttributeError`,
-which the store logs once as a WARNING, and until the selector stops raising, every action the view lists
+which the store logs once as an ERROR with its traceback, and until the selector stops raising, every action the view lists
 redraws it.
 
 ## Code That Is Not a View { #outside-a-view }
@@ -93,7 +94,7 @@ class Milestones(commands.Cog):
             await guild.system_channel.send(f"This server just reached {count}!")
 ```
 
-1. `check` runs after every `COUNT_ADDED`, from any server. Leave out `action_filter=` to hear every action.
+1. `check` runs after every `COUNT_ADDED`, from any server. Leave out `action_filter=` to get every action.
 2. A subscriber lasts until it is removed. Subscribing again under the same id replaces it.
 3. Called with the store's state just after the action, and the action. A plain `def` works too.
 
@@ -116,10 +117,10 @@ class Milestones(commands.Cog):
 
 ## When Changes Arrive Together { #concurrent-updates }
 
-A view redraws one change at a time. Actions it hears while `on_state_changed()` runs do not each start a redraw:
-they fold into one more run once it ends, which is passed the store's state as it is then. A redraw that waits on
-a database call falls behind by one run at most, and two people clicking at once never build the panel at the
-same time.
+A view redraws one change at a time. Actions that reach it before its next run has started share that run, and actions
+it gets while `on_state_changed()` runs fold into one more run once it ends, which is passed the store's state as it is
+then. A redraw that waits on a database call falls behind by one run at most, and two people clicking at once never
+build the panel at the same time.
 
 ![Timeline: on_state_changed() awaits a 1-second database call. The first COUNT_ADDED starts a run that reads 5. Three more arrive while it runs and start no run of their own. When the first run ends, one more run starts and reads 8.](../../assets/guide/state/subscribers-slots/burst.svg)
 
@@ -127,6 +128,23 @@ Four `COUNT_ADDED` gave two runs here, so count from the state, never from the n
 
 A click that lands while the panel is being rebuilt still reaches the view: the buttons on screen go on working
 until the new edit lands.
+
+Views other than the one that dispatched redraw a few at a time: at most two for the panels of one channel (a
+private panel counts alone) and 32 in all, the channels taking turns, since Discord paces a channel's edits anyway. A broadcast
+to thousands of panels then lands at Discord's pace without edits timing out, and a quiet channel's panel does not
+wait behind a busy one.
+
+![Timeline: one change reaches eight panels, and each edit takes half a second. In #lobby, with six panels, two redraw at a time: panels 1 and 2, then 3 and 4, then 5 and 6, done after 1.5 seconds. The one panel in #arena and Kael's private panel redraw at once and are done after half a second.](../../assets/guide/state/subscribers-slots/channels.svg)
+
+A redraw still waiting for its turn draws the newest state when it starts, and keeps content a later
+`refresh()` set on that panel.
+
+The cost falls on a slow `on_state_changed()`: one that awaits a long call holds one of its channel's two
+turns, and two of them hold up the rest of that channel. Fetch data that many panels show once, and keep it in the store. A redraw that
+has run for 30 seconds gives up its turn and goes on running, and a WARNING names its class.
+
+Closing a panel never waits for that turn. When Discord's edge blocks the bot outright (a 429 discord.py does not
+retry itself), these redraws all wait for the block to end rather than each trying and failing.
 
 ## Application Slots { #application-slots }
 
@@ -158,10 +176,6 @@ def record_win(action, state):
 class StatsView(StatefulLayoutView):
     subscribed_actions = {"MATCH_WON"}
     wins = slot_property("wins", slot="stats", key=lambda view: str(view.user_id), default=0)  # (2)!
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
 
     def state_selector(self, state):
         return read_slot(state, "stats", str(self.user_id), "wins", default=0)  # (3)!

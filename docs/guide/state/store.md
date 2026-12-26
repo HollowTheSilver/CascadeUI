@@ -1,9 +1,9 @@
 # Store, Actions, and Reducers
 
 The store holds the data your panels show, in one place. Code changes it by dispatching an action, a reducer
-you write turns the action into the new state, and every view that listens redraws.
+you write turns the action into the new state, and every subscribed view redraws.
 
-![Animation: Kael clicks +1 on a counter panel. The click dispatches COUNT_ADDED, the reducer receives a copy of the state and returns it with the count raised from 4 to 5, the store keeps that copy in place of the old state, and both Kael's panel and Mira's panel in the same server redraw to show 5.](../../assets/guide/state/store/dispatch.svg)
+![Animation: Kael's and Mira's counters both read 4 from one store. Kael clicks +1, which dispatches COUNT_ADDED. The action reaches the reducer, add_to_count, which works on a copy of the state and returns it with the count at 5, and the store keeps it. Both panels then redraw to show 5: Kael's edit answers the click, and Mira's panel edits its own message.](../../assets/guide/state/store/dispatch.svg)
 
 ## A Counter Every Panel Shares { #a-counter-every-panel-shares }
 
@@ -31,10 +31,6 @@ class CounterView(StatefulLayoutView):
     def state_selector(self, state):
         return read_slot(state, "counts", str(self.guild_id), default=0)
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
-
     def build_ui(self):
         count = read_slot(self.state_store.state, "counts", str(self.guild_id), default=0)
         self.clear_items()
@@ -58,10 +54,11 @@ class CounterView(StatefulLayoutView):
    it, and returns it. The store keeps what it returns.
 2. Keys are strings: with [persistence](../persistence/index.md) on, the state is saved as JSON, whose keys
    are always strings.
-3. The view hears `COUNT_ADDED` actions, and [`state_selector()`](../../api/views.md#state_selector) picks the number it shows, so it redraws only
+3. The view subscribes to `COUNT_ADDED` actions, and
+   [`state_selector()`](../../api/views.md#state_selector) picks the number it shows, so it redraws only
    when that number changes. [Subscribers and Slots](subscribers-slots.md) covers both.
 4. [`dispatch()`](../../api/views.md#dispatch) comes with every view and sends the action to the store. The
-   callback redraws nothing itself. The store tells every `CounterView` that hears the action, this one included,
+   callback redraws nothing itself. The store notifies every subscribed `CounterView`, this one included,
    and each runs [`build_ui()`](../../api/views.md#build_ui) and sends the new panel.
 
 Kael clicks +1. The callback dispatches `COUNT_ADDED`, the reducer adds 1 to the server's count, and every
@@ -101,9 +98,9 @@ Code with no view at hand, such as a scheduled task or a command, dispatches on 
 await get_store().dispatch("COUNT_ADDED", {"guild_id": 1234, "amount": 5})
 ```
 
-The payload can be any value, and the reducer gets it as given, `0` and `[]` included. `dispatch()` returns
-the store's state after the action. By then the view that dispatched has redrawn, and the other views that hear
-the action redraw in the background.
+The payload can be any value, and the reducer gets it as given, `0` and `[]` included. `dispatch()`
+returns the store's state after the action. By then the view that dispatched has redrawn, and the other
+views subscribed to the action redraw in the background.
 
 ### When a Dispatch Goes Wrong { #when-a-dispatch-goes-wrong }
 
@@ -121,12 +118,14 @@ so the code after it still runs:
 ```python
 # ... in a view's callback
 await self.dispatch("GAME_FINISHED", {"winner": winner_id})
-await self.exit_children()  # runs even if a view hearing GAME_FINISHED raised
+await self.exit_children()  # runs even if a view subscribed to GAME_FINISHED raised
 ```
 
-The action-type rule holds wherever a type is taken. [`@cascade_reducer()`](../../api/store.md#cascade_reducer), [`store.on()`](../../api/store.md#on),
-[`subscribe(action_filter=)`](../../api/store.md#subscribe), and a view's [`subscribed_actions`](../../api/views.md#shared-class-attributes) raise when they are given one, so a reducer,
-hook, or filter no dispatch could reach is never registered.
+The action-type rule holds wherever a type is taken.
+[`@cascade_reducer()`](../../api/store.md#cascade_reducer), [`store.on()`](../../api/store.md#on),
+[`subscribe(action_filter=)`](../../api/store.md#subscribe), and a view's
+[`subscribed_actions`](../../api/views.md#shared-class-attributes) refuse the same bad types, so a
+reducer, hook, or filter no dispatch could reach is never registered.
 
 ### Built-in Actions { #built-in-actions }
 
@@ -139,7 +138,7 @@ reducer can be registered for them, but [middleware](../middleware.md) and
 | [`VIEW_CREATED`](../../api/actions.md#view_created) | A view is sent, navigated to, or restored after a restart |
 | [`VIEW_UPDATED`](../../api/actions.md#view_updated) | A view's record changes: the message it was sent to, its owner or server, or the undo steps a navigation carries |
 | [`VIEW_DESTROYED`](../../api/actions.md#view_destroyed) | A view closes: [`exit()`](../../api/views.md#exit), a timeout, its message deleted, or a navigation away from it |
-| [`SESSION_CREATED`](../../api/actions.md#session_created) | A view with a session is registered. The first one makes the session |
+| [`SESSION_CREATED`](../../api/actions.md#session_created) | A view is registered. The first one in a session makes it |
 | [`SESSION_UPDATED`](../../api/actions.md#session_updated) | [`update_session()`](../../api/views.md#session-data) writes session data |
 | [`NAVIGATION_PUSH`](../../api/actions.md#navigation_push), [`NAVIGATION_POP`](../../api/actions.md#navigation_pop), [`NAVIGATION_REPLACE`](../../api/actions.md#navigation_replace) | [`push()`](../../api/views.md#push), [`pop()`](../../api/views.md#pop), or [`replace()`](../../api/views.md#replace) moves to another view |
 | [`SCOPED_UPDATE`](../../api/actions.md#scoped_update) | [`dispatch_scoped()`](../../api/views.md#dispatch_scoped) writes scoped state |
@@ -210,9 +209,11 @@ Dispatch the follow-up after the first `dispatch()` returns, or from an [event h
 which runs once the state is kept.
 
 ??? note "Writes that do not wait for a reducer"
-    Only a dispatch and [`set_scoped()`](../../api/store.md#set_scoped) wait for a reducer running in another task. A write made in place on
-    `store.state`, such as [`access_slot(store.state, ...)`](../../api/store.md#access_slot) in [`seed_initial_state()`](../../api/views.md#seed_initial_state), lands at once, and a
-    reducer that keeps its result after it replaces it.
+    Only a dispatch and [`set_scoped()`](../../api/store.md#set_scoped) wait for a reducer running in
+    another task. A write made in place on `store.state`, such as [`access_slot(store.state,
+    ...)`](../../api/store.md#access_slot) in
+    [`seed_initial_state()`](../../api/views.md#seed_initial_state), takes effect at once. A reducer
+    already running then replaces the state with its own result, and the write is lost.
 
 ### Reading the State Later { #reading-the-state-later }
 
@@ -234,13 +235,13 @@ Inside a reducer, read the `state` it was given, the copy it returns, not `store
 more or fewer. A batch records each of its actions here, never its `BATCH_COMPLETE`. The
 [DevTools](../devtools.md) inspector shows the list on its History tab.
 
-An action type that no reducer handles and nothing hears is logged at WARNING when it is dispatched,
-`No reducer found for action type COUNT_ADED`, which catches a misspelled type. One that a hook hears, or a
-subscriber whose filter names it or who hears every action, is a broadcast and is logged only at DEBUG.
+An action with no reducer, no hook, and no subscriber is logged at WARNING when it is dispatched, `No
+reducer found for action type COUNT_ADED`, which catches a misspelled type. With a hook or a subscriber
+for it, an action that has no reducer is a broadcast, and is logged only at DEBUG.
 
 ## Related
 
-- [Subscribers and Slots](subscribers-slots.md): what a view hears, and where simple data lives
+- [Subscribers and Slots](subscribers-slots.md): what a view subscribes to, and where simple data lives
 - [Scoped State](scoped.md): data kept per person or per server without a reducer
 - [Batching, Hooks, and Computed Values](batching.md): several dispatches as one, and code that runs after one
 - [Built-in Actions](../../api/actions.md): each built-in action's payload

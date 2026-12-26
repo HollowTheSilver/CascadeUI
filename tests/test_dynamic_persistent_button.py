@@ -18,13 +18,17 @@ Covers the primitive's contracts:
 
 import asyncio
 import functools
+import io
+import json
 import logging
 import re
 import time
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import discord
 import pytest
+from helpers import until
 
 from cascadeui.components.base import (
     _SNOWFLAKE_CAPTURES,
@@ -33,6 +37,7 @@ from cascadeui.components.base import (
     _dynamic_clicks_in_flight,
 )
 from cascadeui.state.store import _CURRENT_INTERACTION
+from cascadeui.testing import StubInteraction
 
 # // ========================================( Fixtures )======================================== // #
 
@@ -336,8 +341,7 @@ class TestCallbackContextVar:
         interaction = make_interaction(message=view._message)
         interaction.response.edit_message = AsyncMock(side_effect=_stall_forever)
 
-        with pytest.raises(RuntimeError, match="after the render"):
-            await _RaisingAfterRender(role_id=1).callback(interaction)
+        await _RaisingAfterRender(role_id=1).callback(interaction)
 
         view._message.edit.assert_awaited_once()
 
@@ -357,12 +361,12 @@ class TestCallbackContextVar:
             async def on_click(self, interaction):
                 raise RuntimeError("boom")
 
+        from helpers import make_interaction
+
         reset_token = _CURRENT_INTERACTION.set(None)
         try:
             instance = _RaisingButton(role_id=1)
-            interaction = MagicMock()
-            with pytest.raises(RuntimeError, match="boom"):
-                await instance.callback(interaction)
+            await instance.callback(make_interaction())
             assert _CURRENT_INTERACTION.get() is None, "contextvar must reset on exception"
         finally:
             _CURRENT_INTERACTION.reset(reset_token)
@@ -910,6 +914,655 @@ class TestRespond:
         interaction.followup.send.assert_awaited()
 
 
+# // ========================================( edit_message() helper )======================================== // #
+
+
+class _Discord:
+    """Discord's side of one click, below discord.py: it takes one answer, and decides by that
+    answer which message the click's original response is.
+
+    ``messages`` holds what each message shows and ``calls`` the requests in order.
+    ``before`` maps a request's name to what runs as it arrives (a wait, or a
+    raise), and ``after`` to what runs once it took effect, before it returns.
+    """
+
+    def __init__(self, *, ephemeral=False, before=None, after=None, clicked=701):
+        self.clicked = clicked
+        self.flags = {clicked: 64 if ephemeral else 0}
+        self.messages = {clicked: {"content": "Pending"}}
+        self.deleted = []
+        self.answer = None
+        self.original = None
+        self.calls = []
+        self.before, self.after = before or {}, after or {}
+
+    async def _arrive(self, name):
+        self.calls.append(name)
+        arrives = self.before.get(name)
+        if arrives is not None:
+            await arrives()
+
+    @staticmethod
+    def _refused(kind, status, code, message):
+        return kind(MagicMock(status=status, reason=""), {"code": code, "message": message})
+
+    def _message(self, message_id):
+        return {
+            "id": str(message_id),
+            "channel_id": "888",
+            "type": 0,
+            "content": self.messages[message_id].get("content") or "",
+            "author": {"id": "5", "username": "bot", "discriminator": "0", "avatar": None},
+            "attachments": [],
+            "embeds": [],
+            "mentions": [],
+            "mention_roles": [],
+            "pinned": False,
+            "mention_everyone": False,
+            "tts": False,
+            "timestamp": "2026-11-04T00:00:00+00:00",
+            "edited_timestamp": None,
+            "flags": self.flags.get(message_id, 0),
+            "components": [
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 1, "label": "Close", "custom_id": "edit:1"}
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def _read(files):
+        # A request streams its files before Discord answers it.
+        return [file.fp.read() for file in files or ()]
+
+    def _edit(self, message_id, payload, uploaded):
+        if message_id not in self.messages:
+            raise self._refused(discord.NotFound, 404, 10008, "Unknown Message")
+        self.messages[message_id].update(payload)
+        if uploaded:
+            self.messages[message_id]["uploaded"] = uploaded
+        return self._message(message_id)
+
+    def _post(self, payload):
+        message_id = 7000 + len(self.messages)
+        self.messages[message_id] = dict(payload)
+        self.flags[message_id] = payload.get("flags", 0)
+        return message_id
+
+    @staticmethod
+    def _body(payload, multipart):
+        if payload is None and multipart:
+            return json.loads(next(p["value"] for p in multipart if p["name"] == "payload_json"))
+        return payload or {}
+
+    # The requests discord.py's webhook adapter makes for an interaction.
+
+    async def create_interaction_response(self, interaction_id, token, *, params, **_):
+        body = self._body(params.payload, params.multipart)
+        kind, data = body["type"], body.get("data") or {}
+        name = {4: "reply", 6: "defer", 7: "edit", 9: "modal"}[kind]
+        uploaded = self._read(params.files)
+        await self._arrive(name)
+        if self.answer is not None:
+            raise self._refused(discord.HTTPException, 400, 40060, "already been acknowledged")
+        self.answer = name
+        if name == "edit":
+            self._edit(self.clicked, data, uploaded)
+        if name in ("defer", "edit"):
+            self.original = self.clicked
+        elif name == "reply":
+            self.original = self._post(data)
+        if name in self.after:
+            await self.after[name]()
+        answered = {"interaction": {"id": "1", "type": 3}}
+        if self.original is not None and name != "defer":
+            answered["resource"] = {"type": kind, "message": self._message(self.original)}
+        return answered
+
+    async def edit_original_interaction_response(
+        self, application_id, token, *, payload=None, multipart=None, files=None, **_
+    ):
+        uploaded = self._read(files)
+        await self._arrive("edit original")
+        if self.original is None:
+            raise self._refused(discord.NotFound, 404, 10015, "Unknown Webhook")
+        return self._edit(self.original, self._body(payload, multipart), uploaded)
+
+    async def delete_original_interaction_response(self, application_id, token, **_):
+        self.deleted.append(self.original)
+
+    async def execute_webhook(self, webhook_id, token, *, payload=None, multipart=None, **_):
+        await self._arrive("followup")
+        return self._message(self._post(self._body(payload, multipart)))
+
+    async def edit_webhook_message(
+        self, webhook_id, token, message_id, *, payload=None, multipart=None, files=None, **_
+    ):
+        await self._arrive("edit by id")
+        return self._edit(message_id, self._body(payload, multipart), self._read(files))
+
+    # The channel request Message.edit() makes.
+
+    async def edit_message(self, channel_id, message_id, *, params):
+        await self._arrive("edit in channel")
+        if self.flags.get(message_id, 0) & 64:
+            raise self._refused(discord.NotFound, 404, 10008, "Unknown Message")
+        uploaded = self._read(params.files)
+        return self._edit(message_id, self._body(params.payload, params.multipart), uploaded)
+
+    async def click(self, button):
+        """Deliver a click on ``button`` through discord.py's own routing, and wait for it."""
+        from discord.webhook import async_ as webhook_async
+
+        bot = await _offline_bot()
+        bot.add_dynamic_items(type(button))
+        bot.http.edit_message = self.edit_message
+        webhook_async.async_context.set(self)
+        user = {"id": "200", "username": "kael", "discriminator": "0", "avatar": None}
+        interaction = discord.Interaction(
+            data={
+                "id": str(discord.utils.time_snowflake(discord.utils.utcnow())),
+                "application_id": "5",
+                "type": 3,
+                "token": "token",
+                "version": 1,
+                "channel": {"id": "888", "type": 1, "recipients": [user]},
+                "channel_id": "888",
+                "user": user,
+                "message": self._message(self.clicked),
+                "attachment_size_limit": 10_485_760,
+                "authorizing_integration_owners": {},
+                "entitlements": [],
+                "context": 1,
+                "data": {"component_type": 2, "custom_id": "edit:1"},
+            },
+            state=bot._connection,
+        )
+        store = bot._connection._view_store
+        store.dispatch_view(2, "edit:1", interaction)
+        tasks = list(store._ViewStore__tasks)
+        assert tasks, "discord.py routed the click to no button"
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
+        assert not [r for r in results if isinstance(r, BaseException)]
+
+
+async def _refuse_body():
+    raise _Discord._refused(discord.HTTPException, 400, 50035, "Invalid Form Body")
+
+
+async def _drop_connection():
+    raise aiohttp.ClientConnectionError("dropped")
+
+
+async def _hang():
+    await asyncio.Event().wait()
+
+
+class TestAClickThatRaisesIsAnswered:
+    """discord.py runs a dynamic item under a handler that only logs, so a person
+    whose click failed saw nothing happen."""
+
+    @staticmethod
+    def _button(on_click=None, **attributes):
+        async def raises(self, interaction):
+            raise ConnectionError("the database is down")
+
+        class _Failing(DynamicPersistentButton, template=r"edit:(?P<n>[0-9]+)"):
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Close", custom_id=f"edit:{n}"))
+
+        _Failing.on_click = on_click or raises
+        for name, value in attributes.items():
+            setattr(_Failing, name, value)
+        return _Failing(n="1")
+
+    @staticmethod
+    def _shown(server):
+        """The private replies the person got, as their embeds' titles and texts."""
+        return [
+            (embed["title"], embed["description"])
+            for number, message in server.messages.items()
+            if number != server.clicked and server.flags[number] == 64
+            for embed in message.get("embeds", [])
+        ]
+
+    async def test_the_person_is_told_and_the_error_is_logged(self, clean_registry, caplog):
+        server = _Discord()
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            await server.click(self._button())
+
+        assert server.calls == ["reply"]
+        assert self._shown(server) == [
+            ("Something went wrong", DynamicPersistentButton.error_message)
+        ]
+        [record] = [r for r in caplog.records if "_Failing" in r.getMessage()]
+        assert record.name == "cascadeui.components.base"
+        assert record.exc_info[0] is ConnectionError
+
+    async def test_error_message_sets_the_text_and_none_sends_nothing(self, clean_registry):
+        server = _Discord()
+        button = self._button(error_message="The ticket is still open.")
+        await server.click(button)
+        assert self._shown(server) == [("Something went wrong", "The ticket is still open.")]
+
+        type(button).error_message = None
+        server = _Discord()
+        await server.click(button)
+        assert server.calls == ["defer"]
+
+    async def test_an_error_after_a_reply_keeps_the_reply(self, clean_registry):
+        async def on_click(self, interaction):
+            await self.respond(interaction, "Closing.")
+            raise ConnectionError("the database is down")
+
+        server = _Discord()
+        await server.click(self._button(on_click))
+
+        assert "Closing." in [m.get("content") for m in server.messages.values()]
+        assert len(self._shown(server)) == 1
+
+    async def test_an_answer_that_came_too_late_says_why_it_failed(
+        self, clean_registry, caplog, monkeypatch
+    ):
+        """In the error's own note, or before Python 3.11 in a warning logged once per class."""
+        monkeypatch.setattr("cascadeui.utils.responses._LATE_ANSWER_EXPLAINED", set())
+
+        async def on_click(self, interaction):
+            await until(interaction.response.is_done)
+            await interaction.response.send_message("Closed.")
+
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await _Discord().click(self._button(on_click, auto_defer_delay=0.05))
+
+        [error] = {r.exc_info[1] for r in caplog.records if r.exc_info}
+        notes = "".join(getattr(error, "__notes__", []))
+        assert "already acknowledged" in caplog.text + notes
+
+    async def test_an_on_error_answering_too_late_gets_the_default_sent(
+        self, clean_registry, caplog
+    ):
+        """Its answer through interaction.response is refused once the click is
+        acknowledged, so the person would see nothing."""
+
+        async def on_error(self, interaction, error):
+            await until(interaction.response.is_done)
+            await interaction.response.send_message("Sorry!", ephemeral=True)
+
+        server = _Discord()
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await server.click(self._button(on_error=on_error, auto_defer_delay=0.05))
+
+        assert len(self._shown(server)) == 1
+        assert any("respond()" in r.getMessage() for r in caplog.records)
+
+    async def test_the_button_takes_a_new_press_once_the_error_is_shown(self, clean_registry):
+        """A second press is dropped while the first has shown nothing. An on_error()
+        that replied and went on working (a report to the owner) has shown something."""
+        from helpers import make_interaction
+
+        ran, reported = [], asyncio.Event()
+
+        async def on_click(self, interaction):
+            ran.append(interaction)
+            await interaction.response.defer()
+            raise ConnectionError("the database is down")
+
+        async def on_error(self, interaction, error):
+            await self.respond(interaction, "Not closed.", ephemeral=True)
+            await reported.wait()
+
+        button = self._button(on_click, on_error=on_error)
+        message = MagicMock(id=701)
+        first, second = (make_interaction(user_id=5, message=message) for _ in range(2))
+
+        clicks = [asyncio.create_task(button.callback(first))]
+        await until(lambda: first.followup.send.await_count)
+        clicks.append(asyncio.create_task(button.callback(second)))
+        try:
+            await until(lambda: len(ran) == 2)
+        finally:
+            reported.set()
+            await asyncio.gather(*clicks)
+
+    async def test_an_on_error_that_raises_on_a_failed_check_is_logged(
+        self, clean_registry, caplog
+    ):
+        """discord.py drops what a dynamic item's check raises without logging it,
+        which would lose both errors."""
+
+        async def check(self, interaction):
+            raise ConnectionError("the database is down")
+
+        async def on_error(self, interaction, error):
+            raise RuntimeError("and so is the reporter")
+
+        class _Checked(DynamicPersistentButton, template=r"edit:(?P<n>[0-9]+)"):
+            interaction_check = check
+
+            def __init__(self, *, n):
+                super().__init__(discord.ui.Button(label="Close", custom_id=f"edit:{n}"))
+
+        _Checked.on_error = on_error
+        server = _Discord()
+        with caplog.at_level(logging.ERROR, logger="discord"):
+            await server.click(_Checked(n="1"))
+
+        assert server.calls == ["defer"]
+        (record,) = [r for r in caplog.records if "on_error() of _Checked" in r.getMessage()]
+        assert isinstance(record.exc_info[1], RuntimeError)
+        assert isinstance(record.exc_info[1].__context__, ConnectionError)
+
+
+class TestEditMessage:
+    """``edit_message()`` changes the message the button is on, whatever answered the click.
+
+    discord.py's ``response.edit_message`` raises once the click is acknowledged,
+    and its ``edit_original_response`` fails before that and, once the button has
+    replied, overwrites the reply.
+    """
+
+    @staticmethod
+    def _button(click, delay=0.05):
+        class _Edit(DynamicPersistentButton, template=r"edit:(?P<n>[0-9]+)"):
+            auto_defer_delay = delay
+            raised = None
+
+            def __init__(self, *, n: str):
+                super().__init__(discord.ui.Button(label="Close", custom_id=f"edit:{n}"))
+
+            async def on_click(self, interaction):
+                try:
+                    await click(self, interaction)
+                except Exception as error:
+                    type(self).raised = error
+
+        return _Edit(n="1")
+
+    @pytest.mark.parametrize("ephemeral", [False, True], ids=["public", "private"])
+    async def test_a_quick_edit_answers_the_click_in_one_request(self, clean_registry, ephemeral):
+        edited = []
+
+        async def click(button, interaction):
+            edited.append(await button.edit_message(interaction, content="Done"))
+
+        server = _Discord(ephemeral=ephemeral)
+        await server.click(self._button(click, delay=2.5))
+
+        assert server.messages[701]["content"] == "Done"
+        assert server.calls == ["edit"]
+        assert (edited[0].id, edited[0].content) == (701, "Done")
+
+    @pytest.mark.parametrize("ephemeral", [False, True], ids=["public", "private"])
+    async def test_an_edit_after_the_backstop_acked_still_lands(self, clean_registry, ephemeral):
+        edited = []
+
+        async def click(button, interaction):
+            await asyncio.sleep(0.15)
+            edited.append(await button.edit_message(interaction, content="Done", view=None))
+
+        server = _Discord(ephemeral=ephemeral)
+        button = self._button(click)
+        await server.click(button)
+
+        assert type(button).raised is None
+        assert server.calls == ["defer", "edit original"]
+        assert list(server.messages) == [701]
+        assert (server.messages[701]["content"], server.messages[701]["components"]) == ("Done", [])
+        assert edited[0].id == 701
+
+    async def test_discord_pys_own_edit_raises_after_the_backstop_acked(self, clean_registry):
+        """The control: the same click and server, with the edit discord.py teaches."""
+
+        async def click(button, interaction):
+            await asyncio.sleep(0.15)
+            await interaction.response.edit_message(content="Done")
+
+        server = _Discord()
+        button = self._button(click)
+        await server.click(button)
+
+        assert isinstance(type(button).raised, discord.InteractionResponded)
+        assert server.messages[701]["content"] == "Pending"
+
+    @pytest.mark.parametrize("ephemeral", [False, True], ids=["public", "private"])
+    async def test_an_edit_after_a_reply_leaves_the_reply(self, clean_registry, ephemeral):
+        async def click(button, interaction):
+            await button.respond(interaction, "Working on it", ephemeral=ephemeral)
+            await button.edit_message(interaction, content="Done")
+
+        server = _Discord(ephemeral=ephemeral)
+        await server.click(self._button(click, delay=2.5))
+
+        shown = [message["content"] for message in server.messages.values()]
+        assert shown == ["Done", "Working on it"]
+
+    async def test_an_edit_beside_a_reply_on_its_way_leaves_the_reply(self, clean_registry):
+        """Discord took the reply and its answer has not come back, so discord.py records none."""
+        replied, go = asyncio.Event(), asyncio.Event()
+
+        async def hold():
+            replied.set()
+            await go.wait()
+
+        async def click(button, interaction):
+            reply = asyncio.create_task(button.respond(interaction, "Working on it"))
+            await replied.wait()
+            await button.edit_message(interaction, content="Done")
+            go.set()
+            await reply
+
+        server = _Discord(after={"reply": hold})
+        await server.click(self._button(click, delay=2.5))
+
+        shown = [message["content"] for message in server.messages.values()]
+        assert shown == ["Done", "Working on it"]
+
+    async def test_an_edit_the_backstop_overtakes_on_the_wire_lands(self, clean_registry):
+        """Both requests were sent before either came back, and Discord took the defer."""
+
+        async def click(button, interaction):
+            await button.edit_message(interaction, content="Done")
+
+        server = _Discord()
+
+        async def until_deferred():
+            while server.answer is None:
+                await asyncio.sleep(0.01)
+
+        server.before["edit"] = until_deferred
+        button = self._button(click)
+        await server.click(button)
+
+        assert type(button).raised is None
+        assert server.calls == ["edit", "defer", "edit original"]
+        assert server.messages[701]["content"] == "Done"
+
+    async def test_a_slot_taken_as_the_edit_starts_falls_through(self, clean_registry, monkeypatch):
+        """Before Python 3.12 the bounded edit starts a loop turn after the slot was read."""
+
+        async def click(button, interaction):
+            await interaction.response.defer()
+            monkeypatch.setattr(discord.InteractionResponse, "is_done", lambda response: False)
+            await button.edit_message(interaction, content="Done")
+
+        server = _Discord()
+        button = self._button(click, delay=2.5)
+        await server.click(button)
+
+        assert type(button).raised is None
+        assert server.messages[701]["content"] == "Done"
+
+    @pytest.mark.parametrize("failure", [_drop_connection, _hang], ids=["dropped", "stalled"])
+    async def test_an_edit_discord_never_answered_is_sent_again(self, clean_registry, failure):
+        """With its file, which the first request read to the end."""
+
+        async def click(button, interaction):
+            file = discord.File(io.BytesIO(b"chart"), filename="chart.png")
+            await button.edit_message(interaction, content="Done", attachments=[file])
+
+        server = _Discord(before={"edit": failure})
+        button = self._button(click)
+        await server.click(button)
+
+        assert type(button).raised is None
+        assert server.calls == ["edit", "defer", "edit original"]
+        assert server.messages[701]["content"] == "Done"
+        assert server.messages[701]["uploaded"] == [b"chart"]
+
+    async def test_an_edit_discord_refuses_raises_and_is_not_repeated(self, clean_registry):
+        async def click(button, interaction):
+            await button.edit_message(interaction, content="Done")
+
+        server = _Discord(before={"edit": _refuse_body})
+        button = self._button(click, delay=2.5)
+        await server.click(button)
+
+        assert type(button).raised.code == 50035
+        assert server.calls == ["edit", "defer"]
+
+    @pytest.mark.parametrize("slow", [False, True], ids=["quick", "acked"])
+    async def test_delete_after_works_whatever_answered_the_click(self, clean_registry, slow):
+        async def click(button, interaction):
+            if slow:
+                await interaction.response.defer()
+            await button.edit_message(interaction, content="Closed", delete_after=0.01)
+
+        server = _Discord()
+        button = self._button(click, delay=2.5)
+        await server.click(button)
+        await until(lambda: server.deleted)
+
+        assert type(button).raised is None
+        assert server.deleted == [701]
+
+    async def test_a_second_click_after_the_edit_runs(self, clean_registry):
+        """The edit showed the person something, so the next click is no double-click."""
+        edited, go = asyncio.Event(), asyncio.Event()
+        ran = []
+
+        async def click(button, interaction):
+            ran.append(interaction)
+            if len(ran) == 1:
+                await interaction.response.defer()
+                await button.edit_message(interaction, content="Working")
+                edited.set()
+                await go.wait()
+
+        button = self._button(click, delay=2.5)
+        first = asyncio.create_task(_Discord().click(button))
+        await asyncio.wait_for(edited.wait(), 5)
+        await _Discord().click(button)
+        go.set()
+        await first
+
+        assert len(ran) == 2
+
+    @pytest.mark.parametrize("ephemeral", [False, True], ids=["public", "private"])
+    async def test_a_test_can_click_a_button_that_replies_and_then_edits(
+        self, clean_registry, ephemeral
+    ):
+        """Through ``cascadeui.testing``, as a bot's own test presses it."""
+        from discord.ui import ActionRow, LayoutView, TextDisplay
+
+        from cascadeui import StatefulLayoutView, card
+        from cascadeui.testing import click as press
+        from cascadeui.testing import stub_interaction
+
+        async def click(button, interaction):
+            await button.respond(interaction, "Closing", ephemeral=True)
+            closed = LayoutView()
+            closed.add_item(card("## Ticket Closed"))
+            await button.edit_message(interaction, view=closed)
+
+        panel = StatefulLayoutView(interaction=stub_interaction(user_id=1, guild_id=2))
+        panel.add_item(ActionRow(self._button(click, delay=2.5)))
+        await panel.send(ephemeral=ephemeral)
+
+        pressed = await press(panel, "edit:1")
+
+        assert pressed.replies == ["Closing"]
+        edit = panel._message.edits[-1]
+        shown = [c.content for c in edit["view"].walk_children() if isinstance(c, TextDisplay)]
+        assert shown == ["## Ticket Closed"]
+        await panel.exit()
+
+    async def test_a_test_can_click_a_button_on_no_message(self, clean_registry):
+        """The edit went out, and then read the id of a message that was not there."""
+
+        async def click(button, interaction):
+            await button.edit_message(interaction, content="Done")
+
+        button = self._button(click, delay=2.5)
+        interaction = StubInteraction(user_id=1)
+        await button.callback(interaction)
+
+        assert type(button).raised is None
+        assert [edit["content"] for edit in interaction.edits] == ["Done"]
+
+    async def test_a_live_panel_on_the_message_draws_over_the_edit(self, clean_registry):
+        """Its tree did not change, so without a note its next redraw matched and sent nothing."""
+        from helpers import make_interaction
+
+        from cascadeui import RenderOutcome, StatefulLayoutView, card
+
+        class Panel(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card("## Queue"))
+
+        panel = Panel(interaction=make_interaction())
+        await panel.send()
+        assert await panel.redraw() is RenderOutcome.SKIPPED
+
+        async def click(button, interaction):
+            await button.edit_message(interaction, content="Closed")
+
+        await _Discord(clicked=panel._message.id).click(self._button(click, delay=2.5))
+
+        assert await panel.redraw() is RenderOutcome.RENDERED
+        await panel.exit()
+
+    async def test_an_edit_the_panel_had_on_its_way_is_drawn_again_too(self, clean_registry):
+        """Answered after the button's edit, it was recorded as what the message shows."""
+        from helpers import make_interaction
+
+        from cascadeui import RenderOutcome, StatefulLayoutView, card
+
+        class Panel(StatefulLayoutView):
+            count = 0
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card(f"## Queue {self.count}"))
+
+        panel = Panel(interaction=make_interaction())
+        await panel.send()
+        sent, answer = asyncio.Event(), asyncio.Event()
+
+        async def slow(**kwargs):
+            sent.set()
+            await answer.wait()
+
+        panel._message.edit = AsyncMock(side_effect=slow)
+        panel.count = 1
+        drawing = asyncio.create_task(panel.redraw())
+        await sent.wait()
+
+        async def click(button, interaction):
+            await button.edit_message(interaction, content="Closed")
+
+        await _Discord(clicked=panel._message.id).click(self._button(click))
+        answer.set()
+        await drawing
+
+        assert await panel.redraw() is RenderOutcome.RENDERED
+        await panel.exit()
+
+
 # // ========================================( Clicks Through discord.py )======================================== // #
 
 
@@ -1321,9 +1974,11 @@ class TestARefusedClickIsAnswered:
         assert _replies(interaction) == []
         interaction.response.defer.assert_awaited_once()
 
-    async def test_an_override_that_raises_is_logged_and_the_click_acknowledged(
+    async def test_an_override_that_raises_is_logged_and_the_person_told(
         self, clean_registry, caplog
     ):
+        """It was logged and the click acknowledged, so the refused person read nothing."""
+
         async def on_unauthorized(self, interaction):
             raise RuntimeError("hook broke")
 
@@ -1332,9 +1987,23 @@ class TestARefusedClickIsAnswered:
         with caplog.at_level(logging.ERROR, logger="cascadeui"):
             interaction = await self._clicked(cls)
 
-        interaction.response.defer.assert_awaited_once()
-        record = next(r for r in caplog.records if "on_unauthorized() of" in r.getMessage())
-        assert isinstance(record.exc_info[1], RuntimeError)
+        assert _replies(interaction) == [None]  # the error reply is an embed
+        interaction.response.defer.assert_not_awaited()
+        assert any(isinstance((r.exc_info or (0, 0))[1], RuntimeError) for r in caplog.records)
+
+    async def test_an_on_error_that_raises_too_still_leaves_the_default_reply(
+        self, clean_registry, caplog
+    ):
+        async def broken(self, interaction, *error):
+            raise RuntimeError("hook broke")
+
+        cls, _ = self._staff(on_unauthorized=broken, on_error=broken)
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            interaction = await self._clicked(cls)
+
+        assert _replies(interaction) == [None]
+        assert "on_error() of" in caplog.text
 
     async def test_a_check_that_answered_gets_no_second_reply(self, clean_registry):
         cls, _ = self._staff(reply_itself=True)
@@ -1386,19 +2055,14 @@ class TestARefusedClickIsAnswered:
 
         assert len(armed) == 1
 
-    async def test_a_check_that_raises_is_logged_and_acknowledged(self, clean_registry, caplog):
-        caplog.set_level(logging.ERROR, logger="cascadeui")
+    async def test_a_check_that_raises_refuses_the_click_and_answers_it(self, clean_registry):
         cls, ran = self._staff(broken=True)
 
         interaction = await self._clicked(cls)
 
         assert ran == []
-        assert _replies(interaction) == []
-        interaction.response.defer.assert_awaited_once()
-        assert any(
-            "interaction_check() of _Staff raised" in r.getMessage() and r.exc_info
-            for r in caplog.records
-        )
+        shown = interaction.response.send_message.await_args.kwargs["embed"]
+        assert shown.title == "Something went wrong"
 
     async def test_the_timer_counts_from_the_check(self, clean_registry):
         # The 3 seconds count from the click; a timer armed only once the
@@ -1731,7 +2395,8 @@ class TestALateRawReplyInOnUnauthorized:
 
         interaction = await _click(bot, "staff:9")
 
-        assert _replies(interaction) == ["Ask a moderator."]
+        # The error itself still reaches on_error(), as it does on a view.
+        assert _replies(interaction) == ["Ask a moderator.", None]
 
 
 class TestACheckInAnyShapeIsTheButtonsCheck:
@@ -1773,3 +2438,92 @@ class TestACheckInAnyShapeIsTheButtonsCheck:
 
         assert ran == []
         assert _replies(interaction) == ["You cannot interact with this."]
+
+
+class TestADynamicButtonsDialogKeepsItsRule:
+    """A modal a dynamic button opened was checked only at the click, so a
+    person who lost the permission the button requires still submitted it."""
+
+    MANAGE = discord.Permissions(manage_channels=True)
+
+    @staticmethod
+    def _button():
+        class _Edit(DynamicPersistentButton, template=r"edit:(?P<channel_id>[0-9]+)"):
+            required_permissions = TestADynamicButtonsDialogKeepsItsRule.MANAGE
+
+            def __init__(self, *, channel_id: int):
+                super().__init__(discord.ui.Button(label="e", custom_id=f"edit:{channel_id}"))
+
+        return _Edit(channel_id=9)
+
+    @staticmethod
+    def _submission(permissions):
+        from helpers import make_interaction
+
+        interaction = make_interaction(user_id=100, permissions=permissions)
+        interaction.type = discord.InteractionType.modal_submit
+        payload = [{"type": 18, "component": {"type": 4, "custom_id": "input_name", "value": "x"}}]
+        return interaction, payload
+
+    async def _opened(self, ran):
+        from helpers import make_interaction
+
+        from cascadeui import Modal, TextInput
+
+        async def save(interaction, values):
+            ran.append(interaction.user.id)
+
+        button = self._button()
+        modal = Modal(title="Edit", inputs=[TextInput("Name")], callback=save)
+        await button.open_modal(make_interaction(user_id=100, permissions=self.MANAGE), modal)
+        return button, modal
+
+    async def test_a_permission_lost_while_the_dialog_was_open_is_refused(self, clean_registry):
+        ran = []
+        button, modal = await self._opened(ran)
+
+        interaction, payload = self._submission(discord.Permissions.none())
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+        assert _replies(interaction) == ["You need the **Manage Channels** permission to use this."]
+
+    async def test_a_holder_submits_and_the_buttons_click_timer_is_let_go(self, clean_registry):
+        ran = []
+        button, modal = await self._opened(ran)
+
+        interaction, payload = self._submission(self.MANAGE)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == [100]
+        await asyncio.sleep(0)
+        assert button._ack_timer.done()
+
+
+class TestAHookThatCannotRunIsRefused:
+    """An ``on_error(self, error)`` was accepted and raised on the click it was
+    there to answer, so the person got no reply."""
+
+    @pytest.mark.parametrize("on_mixin", [False, True])
+    @pytest.mark.parametrize(
+        "name", ["on_click", "on_error", "on_unauthorized", "on_missing_permissions"]
+    )
+    def test_each_hook_is_checked_when_the_class_is_defined(self, name, on_mixin):
+        async def hook(self):
+            pass
+
+        bases, body = (DynamicPersistentButton,), {name: hook}
+        if on_mixin:
+            bases, body = (type("Mixin", (), body), *bases), {}
+        with pytest.raises(TypeError, match=rf"{name}\(\) cannot be called with \(interaction"):
+            type("Broken", bases, body, template=r"hooks:broken")
+
+    def test_one_that_takes_more_is_accepted(self):
+        class Fine(DynamicPersistentButton, template=r"hooks:fine"):
+            def __init__(self):
+                super().__init__(discord.ui.Button(label="Fine", custom_id="hooks:fine"))
+
+            async def on_error(self, *args):
+                pass
+
+        assert Fine is not None

@@ -2,10 +2,13 @@
 
 
 import asyncio
+import contextlib
 import contextvars
+import functools
 import hashlib
+import inspect
 import logging
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Union
 
 import discord
 from discord import CheckboxGroupOption, Interaction, RadioGroupOption, TextStyle
@@ -20,10 +23,12 @@ from ..utils.guards import (
     _TEXT_INPUT_MAX_CHARS,
     _check_custom_id_length,
     _check_default_length,
+    _check_message_text,
     _checked_timeout,
     _refuse_misspelled_keys,
+    _refuse_no_modal,
 )
-from ..utils.hooks import await_maybe
+from ..utils.hooks import await_maybe, is_async_callable
 from ..utils.overrides import check_private_names
 from ..utils.responses import (
     DISCORD_CALL_ERRORS,
@@ -32,7 +37,9 @@ from ..utils.responses import (
     _collect_replies,
     _collect_skipped_answers,
     _collect_stalled_renders,
+    _explain_late_answer,
     _owing_pick,
+    _send_error_reply,
     ack_backstop,
     answer_with_skipped_render,
     describe_discord_error,
@@ -147,6 +154,23 @@ def _validate_required_minimum(owner: str, required: bool, min_values: Optional[
         )
 
 
+def _input_id(input_item, label: str, key: Optional[str]) -> str:
+    """A modal input's ``custom_id``: its ``key`` when given, else ``input_`` and the label slug."""
+    input_item.key = key
+    if key is None:
+        return TextInput._slug(label)
+    owner = f"{type(input_item).__name__} {label!r}"
+    if not isinstance(key, str):
+        raise TypeError(f"{owner} key must be a str, got {type(key).__name__}: {key!r}")
+    if not key.strip() or len(key) > _CUSTOM_ID_MAX_CHARS:
+        raise ValueError(
+            f"{owner} key {key!r} is not a usable custom_id: Discord takes 1 to "
+            f"{_CUSTOM_ID_MAX_CHARS} characters, not all of them spaces.\n"
+            f'  Fix: pass a short name such as key="name".'
+        )
+    return key
+
+
 # // ========================================( Classes )======================================== // #
 
 
@@ -176,6 +200,11 @@ class TextInput(StatefulComponent):
         wiring. Reused by :class:`~cascadeui.FormView` and
         :class:`~cascadeui.FormLayoutView` when rendering ``"text"`` fields
         through the grouped text-edit modal.
+    key:
+        Optional name for this input. It becomes the input's ``custom_id``
+        and its key in the ``values`` the modal's callback receives, in
+        place of ``input_`` and the label's slug, so renaming the label
+        changes neither.
     """
 
     def __init__(
@@ -189,6 +218,7 @@ class TextInput(StatefulComponent):
         style: TextStyle = TextStyle.short,
         validators: Optional[List[Callable]] = None,
         description: Optional[str] = None,
+        key: Optional[str] = None,
     ):
         self.label = label
         self.description = description
@@ -216,7 +246,7 @@ class TextInput(StatefulComponent):
             )
         self.style = style
         self.validators: List[Callable] = _check_validators(f"TextInput {label!r}", validators)
-        self.custom_id = self._slug(label)
+        self.custom_id = _input_id(self, label, key)
         # Populated by Modal.on_submit after validation passes. ``None`` until
         # the user submits a modal containing this input; stable across
         # re-submissions so callers can read ``text_input.value`` directly
@@ -268,6 +298,11 @@ class Checkbox(StatefulComponent):
         Optional list of validator callables. Each receives
         ``(value, field_def, all_values)`` and returns a
         :class:`~cascadeui.ValidationResult`.
+    key:
+        Optional name for this input. It becomes the input's ``custom_id``
+        and its key in the ``values`` the modal's callback receives, in
+        place of ``input_`` and the label's slug, so renaming the label
+        changes neither.
     """
 
     def __init__(
@@ -276,6 +311,7 @@ class Checkbox(StatefulComponent):
         default: bool = False,
         validators: Optional[List[Callable]] = None,
         description: Optional[str] = None,
+        key: Optional[str] = None,
     ):
         self.label = label
         _validate_text(f"Checkbox {label!r}", "label", label)
@@ -285,7 +321,7 @@ class Checkbox(StatefulComponent):
         self.description = description
         self.default = default
         self.validators: List[Callable] = _check_validators(f"Checkbox {label!r}", validators)
-        self.custom_id = TextInput._slug(label)
+        self.custom_id = _input_id(self, label, key)
         self.value: Optional[bool] = None
 
     def _create_discord_component(self):
@@ -326,6 +362,11 @@ class CheckboxGroup(StatefulComponent):
         Maximum selections allowed (1-10).
     validators:
         Optional list of validator callables.
+    key:
+        Optional name for this input. It becomes the input's ``custom_id``
+        and its key in the ``values`` the modal's callback receives, in
+        place of ``input_`` and the label's slug, so renaming the label
+        changes neither.
     """
 
     def __init__(
@@ -337,6 +378,7 @@ class CheckboxGroup(StatefulComponent):
         max_values: Optional[int] = None,
         validators: Optional[List[Callable]] = None,
         description: Optional[str] = None,
+        key: Optional[str] = None,
     ):
         self.label = label
         owner = f"CheckboxGroup {label!r}"
@@ -349,7 +391,8 @@ class CheckboxGroup(StatefulComponent):
         if not 1 <= len(self.options) <= 10:
             raise ValueError(
                 f"CheckboxGroup {label!r} has {len(self.options)} options; Discord "
-                f"accepts 1-10. Trim the list or split the choices across inputs."
+                f"accepts 1-10.\n"
+                f"  Fix: trim the list, or split the choices across inputs."
             )
         _validate_option_texts(owner, self.options)
         self.required = required
@@ -365,7 +408,7 @@ class CheckboxGroup(StatefulComponent):
                 f"options, so no answer can meet it."
             )
         self.validators: List[Callable] = _check_validators(f"CheckboxGroup {label!r}", validators)
-        self.custom_id = TextInput._slug(label)
+        self.custom_id = _input_id(self, label, key)
         self.values: Optional[List[str]] = None
 
     @staticmethod
@@ -448,6 +491,11 @@ class RadioGroup(StatefulComponent):
         Whether a selection is required. Defaults to ``True``.
     validators:
         Optional list of validator callables.
+    key:
+        Optional name for this input. It becomes the input's ``custom_id``
+        and its key in the ``values`` the modal's callback receives, in
+        place of ``input_`` and the label's slug, so renaming the label
+        changes neither.
     """
 
     def __init__(
@@ -457,6 +505,7 @@ class RadioGroup(StatefulComponent):
         required: bool = True,
         validators: Optional[List[Callable]] = None,
         description: Optional[str] = None,
+        key: Optional[str] = None,
     ):
         self.label = label
         owner = f"RadioGroup {label!r}"
@@ -469,13 +518,13 @@ class RadioGroup(StatefulComponent):
         if not 2 <= len(self.options) <= 10:
             raise ValueError(
                 f"RadioGroup {label!r} has {len(self.options)} options; Discord "
-                f"requires 2-10. Use a Checkbox for a single yes/no choice, or "
-                f"trim the list."
+                f"requires 2-10.\n"
+                f"  Fix: use a Checkbox for a single yes/no choice, or trim the list."
             )
         _validate_option_texts(owner, self.options)
         self.required = required
         self.validators: List[Callable] = _check_validators(f"RadioGroup {label!r}", validators)
-        self.custom_id = TextInput._slug(label)
+        self.custom_id = _input_id(self, label, key)
         self.value: Optional[str] = None
 
     def _create_discord_component(self):
@@ -517,6 +566,11 @@ class FileUpload(StatefulComponent):
         Maximum uploads allowed (1-10).
     validators:
         Optional list of validator callables.
+    key:
+        Optional name for this input. It becomes the input's ``custom_id``
+        and its key in the ``values`` the modal's callback receives, in
+        place of ``input_`` and the label's slug, so renaming the label
+        changes neither.
     """
 
     def __init__(
@@ -527,6 +581,7 @@ class FileUpload(StatefulComponent):
         max_values: Optional[int] = None,
         validators: Optional[List[Callable]] = None,
         description: Optional[str] = None,
+        key: Optional[str] = None,
     ):
         self.label = label
         owner = f"FileUpload {label!r}"
@@ -541,7 +596,7 @@ class FileUpload(StatefulComponent):
         _validate_bound_order(owner, "min_values", min_values, "max_values", max_values)
         _validate_required_minimum(owner, required, min_values)
         self.validators: List[Callable] = _check_validators(f"FileUpload {label!r}", validators)
-        self.custom_id = TextInput._slug(label)
+        self.custom_id = _input_id(self, label, key)
         self.values: Optional[List] = None
 
     def _create_discord_component(self):
@@ -661,7 +716,7 @@ def _option_values(inner) -> Optional[List[str]]:
 
 
 def _opening_options(inner) -> Optional[List[str]]:
-    """The option values marked as defaults, which the dialog opens on; ``None`` without options."""
+    """The option values marked as defaults, which the modal opens on; ``None`` without options."""
     if _option_values(inner) is None:
         return None
     return [option.value for option in inner.options if getattr(option, "default", False) is True]
@@ -714,8 +769,395 @@ def _check_option_values(inner, key: str, value) -> None:
             )
 
 
-class Modal(discord.ui.Modal, StatefulComponent):
-    """A modal dialog with stateful inputs and auto-collected validation.
+class _DialogSteps:
+    """The steps every modal the library opens takes when it is submitted.
+
+    :class:`Modal` inherits them, and a plain ``discord.ui.Modal`` gets them
+    through :class:`_PlainDialog` when ``open_modal()`` opens it, so a modal
+    is checked, ordered with the panel's clicks, and answered the same way
+    whichever class it is.
+    """
+
+    # Whether a redraw inside the submission's own code answers it. A plain
+    # modal's code answers through interaction.response, as it does without the
+    # library, and a redraw before that would have taken the response.
+    _redraw_answers: ClassVar[bool] = True
+
+    @property
+    def _shown_modal(self) -> discord.ui.Modal:
+        """The modal discord.py shows."""
+        return self
+
+    def _first_input(self) -> Optional[discord.ui.Item]:
+        """An input of the modal, the control an ``on_error()`` is told of."""
+        first = next(iter(self._shown_modal.children), None)
+        return getattr(first, "component", first)
+
+    async def _auto_defer_timer(self, interaction: Interaction) -> bool:
+        """Defer the submission if ``on_submit`` has not responded in time.
+
+        discord.py's modal dispatch has no auto-defer; a slow async validator
+        or the ``MODAL_SUBMITTED`` fan-out runs on the 3s interaction clock.
+        Without this timer a slow validator drops the submit (10062).
+        """
+        return await ack_backstop(
+            interaction, self.auto_defer_delay, owner=type(self._shown_modal).__name__, log=logger
+        )
+
+    async def _wait_beside(self, wait: Callable) -> bool:
+        """Run discord.py's ``wait()`` with the opener's click turn given up, as ``Modal.wait()`` says."""
+        from ..views._interaction import _TurnReleased
+
+        view = self._opened_by
+        if getattr(view, "release_turn", None) is None:
+            return await wait()
+        released = _TurnReleased(view, "Modal.wait()")
+        async with released:
+            self._paused_turn = released._turn
+            try:
+                return await wait()
+            finally:
+                if _destroyed():
+                    raise
+                self._paused_turn = None
+
+    async def _take_submission(self, interaction, dispatch: Callable) -> None:
+        """Arm the ack backstop before discord.py's dispatcher runs ``interaction_check``.
+
+        discord.py's ``Modal._scheduled_task`` awaits ``interaction_check``
+        before ``on_submit``, and ``on_error`` after either raises, so
+        ``on_submit``'s own timer cannot cover a slow ``interaction_check``
+        or ``on_error`` override. This arms a backstop for the whole
+        dispatch and, in the ``finally``, acks any interaction the dispatch
+        left unanswered. ``on_submit`` uses this backstop and arms its own
+        only when called without it. ``dispatch`` runs discord.py's own.
+
+        A submission from someone a library helper did not open this modal
+        for is refused before discord.py writes its values onto the inputs:
+        discord.py files a modal by its custom_id alone, so a second modal
+        opened with the same ``custom_id=`` replaced this one, and the first
+        person's submission arrived here.
+        """
+        if self._opened_for and interaction.user.id not in self._opened_for:
+            await self._refuse_stale_submission(interaction)
+            return
+        defer_task = None
+        if not interaction.response.is_done():
+            defer_task = asyncio.create_task(self._auto_defer_timer(interaction))
+        armed = _DISPATCH_BACKSTOP.set((interaction, defer_task))
+        self._opener_tree = None
+        opener = None if self._opened_by is None else self._opened_by._last_successor()
+        if opener is not None:
+            opener._note_click_arrived(interaction)
+        try:
+            try:
+                try:
+                    refused = await self._opener_refuses(interaction)
+                except Exception as error:
+                    # As discord.py treats its own check raising: reported, nothing runs.
+                    await await_maybe(self.on_error(interaction, error))
+                    refused = True
+                if not refused:
+                    async with self._opener_turn(interaction):
+                        try:
+                            await self._load_opener()
+                        except Exception as error:
+                            await await_maybe(self.on_error(interaction, error))
+                        else:
+                            await dispatch()
+            except (discord.InteractionResponded, discord.HTTPException) as failure:
+                # Raised by on_error(): discord.py's dispatch catches everything
+                # else. An answer through interaction.response after this timer
+                # (or a defer earlier in the submission) acknowledged it would
+                # leave the person with nothing and an unreported task error.
+                late = isinstance(failure, discord.InteractionResponded) or failure.code == 40060
+                if not late or _answered_on_screen(interaction):
+                    raise
+                logger.warning(
+                    f"on_error() of {type(self._shown_modal).__name__} answered through "
+                    f"interaction.response after the submission was acknowledged "
+                    f"({describe_discord_error(failure)}), so the default error reply was sent "
+                    f"in its place. Reply through respond(), which sends a followup once the "
+                    f"submission is acknowledged: by its timer {self.auto_defer_delay}s after it "
+                    f"arrives, or by a defer earlier in the submission."
+                )
+                await self._reply_with_error(interaction)
+        finally:
+            if _destroyed():
+                raise
+            _DISPATCH_BACKSTOP.reset(armed)
+            if defer_task is not None and not defer_task.done():
+                defer_task.cancel()
+            # Ack anything the dispatch left unanswered (an on_error() that sends
+            # nothing). Reuses the is_done-aware post-submit helper.
+            await self._safe_post_submit_defer(interaction)
+            # A submission answered as an update reaches the opener's message
+            # past the send's token, as a click does.
+            if self._opened_by is not None:
+                self._opened_by._last_successor()._adopt_handle(interaction)
+            if opener is not None:
+                opener._note_click_settled(interaction)
+
+    async def _load_opener(self) -> None:
+        """Load the data the opener still owes, before the submission's code reads it."""
+        opener = self._opener()
+        if getattr(opener, "_hear_owed", None) is not None and not opener._closed():
+            await opener._hear_owed()
+
+    def _opener_turn(self, interaction: Interaction):
+        """The turn this submission takes on the view that opened it; no turn for any other opener."""
+        if self._opened_by is None:
+            return contextlib.nullcontext()
+        return self._opened_by._dialog_turn(
+            interaction, opened_in=self._opened_in, control=self._shown_modal
+        )
+
+    def _opener(self):
+        """The panel a submission acts on: the screen now on the view that opened it, or its dynamic button."""
+        if self._opened_by is not None:
+            return self._opened_by._last_successor()
+        return self._opened_by_button
+
+    async def _opener_refuses(self, interaction: Interaction) -> bool:
+        """Whether the opener's access check refuses this submission, which it answers itself.
+
+        The check the click passed is read again, since a modal stays open for
+        as long as Discord keeps it: a person removed from the panel, or one who
+        lost a permission it requires, is refused here with the words a click
+        gets, and the callback does not run.
+        """
+        opener = self._opener()
+        if opener is None:
+            return False
+        try:
+            allowed = await await_maybe(opener.interaction_check(interaction))
+        finally:
+            if _destroyed():
+                raise
+            # A dynamic button's check arms a click's acknowledgement timer for
+            # its callback to take over; a submission has a timer of its own.
+            timer = (
+                getattr(opener, "_ack_timer", None) if opener is self._opened_by_button else None
+            )
+            if timer is not None and not timer.done():
+                timer.cancel()
+        return not allowed
+
+    async def _reply_with_error(self, interaction: Interaction) -> None:
+        """Send ``error_message``, the opener's when this modal sets none of its own."""
+        text = self.error_message
+        opener = self._opener()
+        if opener is not None and text == Modal.error_message:
+            text = opener.error_message
+        # A pick that opened the modal is drawn back first, as for a reply from the
+        # callback, and only while the tree is as the callback found it.
+        with self._owing_opener_pick(interaction, settled=False, found=self._opener_tree):
+            await _send_error_reply(
+                interaction,
+                text,
+                owner=f"{type(self._shown_modal).__name__} {self.title!r}",
+                log=logger,
+            )
+
+    async def _refuse_stale_submission(self, interaction: Interaction) -> None:
+        """Tell a person their submission reached a modal opened for someone else."""
+        logger.warning(
+            f"Modal {self.title!r} (custom_id {self.custom_id!r}) refused a submission "
+            f"from user {interaction.user.id}, for whom it was not opened: another "
+            f"modal opened with the same custom_id replaced theirs. Leave custom_id= "
+            f"unset, or give each open a custom_id of its own."
+        )
+        try:
+            if self.stale_submission_message is None:
+                await trailing_ack(interaction, owner=type(self._shown_modal).__name__, log=logger)
+            else:
+                await respond_safe(interaction, self.stale_submission_message, ephemeral=True)
+        except DISCORD_CALL_ERRORS as e:
+            logger.debug(
+                f"Could not answer the refused submission to {self.title!r}: "
+                f"{describe_discord_error(e)}"
+            )
+
+    def _owed_pick(self, interaction: Interaction) -> Optional[int]:
+        """The render number of a pick that opened this modal and is still owed, or None.
+
+        A dropdown option that opens a modal leaves the pick on the client
+        until the opener's message is edited, so the submission answers with
+        the opener's render when it acts on that message.
+        """
+        opener = self._opened_by
+        if opener is None or opener._pick_owed is None or not opener._acts_on_message(interaction):
+            return None
+        return opener._pick_owed
+
+    def _owing_opener_pick(
+        self, interaction: Interaction, *, settled: bool, found: Optional[tuple] = None
+    ):
+        """Mark ``interaction`` as owing the opener's render for the pick that opened this modal.
+
+        ``settled`` for a reply made before the callback runs, which with no
+        click on the opener running sends the opener's full render. A reply
+        from the callback may come part-way through a change to the opener's
+        tree, so it sends the tree only while it is as the callback found it:
+        ``found`` holds that tree's digest, read before the callback ran, and
+        without it the tree now is the one compared with.
+        """
+        owed = self._owed_pick(interaction)
+        if owed is None:
+            return _owing_pick(interaction, None, None)
+        opener = self._opened_by
+        return _owing_pick(
+            interaction,
+            opener,
+            owed,
+            baseline=opener._pick_baseline(interaction) if found is None else found[0],
+            picked_by=opener._picked_by,
+            settled=settled,
+        )
+
+    def _backstop_for(self, interaction: Interaction) -> tuple:
+        """The timer acknowledging ``interaction``, and the one the caller must cancel, if it armed it.
+
+        discord.py's modal dispatch arms none. A real submission's was armed
+        earlier by ``_take_submission()`` with the same delay, so it fires
+        first; ``submit()`` and a direct ``on_submit()`` call arm one here.
+        """
+        dispatched = _DISPATCH_BACKSTOP.get()
+        if dispatched is not None and dispatched[0] is interaction and dispatched[1] is not None:
+            return dispatched[1], None
+        timer = asyncio.create_task(self._auto_defer_timer(interaction))
+        return timer, timer
+
+    def _answer_reaches_the_bot(self) -> bool:
+        """Whether a submission runs code of the bot's own, not the library's alone.
+
+        A form's Edit modal writes to its form, so once that has closed the
+        answer has nowhere to go.
+        """
+        from ..views._interaction import _from_library
+
+        return self.user_callback is not None and not _from_library(self.user_callback)
+
+    async def _run_answered(
+        self,
+        interaction: Interaction,
+        call: Optional[Callable],
+        backstop,
+        *,
+        before=None,
+        handled: bool = True,
+    ) -> None:
+        """Run the submission's own code, ``call()``, and answer the person for it.
+
+        A redraw inside it answers the submission in one request, a reply or a
+        redraw it left out is made up for, and a view that closed while the
+        person typed says so. ``before`` runs first, outside the part that answers.
+        ``handled`` is whether ``call()`` is the bot's own code, which picks the
+        words of that notice.
+        """
+        stalled: dict = {}
+        try:
+            with _collect_stalled_renders() as stalled, _collect_skipped_answers() as skipped:
+                if before is not None:
+                    await before()
+
+                # Read before the callback, which may close or move the view itself.
+                closed_before = self._opened_by is not None and self._opened_by._closed()
+                # A reply through respond() answers a pick that opened the
+                # modal with the opener's render first, as the errors do.
+                if self._opened_by is not None:
+                    self._opener_tree = (self._opened_by._pick_baseline(interaction),)
+                owing = self._owing_opener_pick(interaction, settled=False, found=self._opener_tree)
+                # A re-render inside the callback answers the submission with
+                # its edit, as it answers a click. Not a render the dispatch
+                # above drove, which would take the answer from a callback
+                # that replies or defers first; and not once the view has
+                # closed, when the notice below is the answer.
+                acting = (
+                    _CURRENT_INTERACTION.set(interaction)
+                    if self._redraw_answers and not closed_before
+                    else None
+                )
+                try:
+                    with _collect_replies() as replied, owing:
+                        if call:
+                            await await_maybe(call())
+                finally:
+                    if _destroyed():
+                        raise
+                    if acting is not None:
+                        _CURRENT_INTERACTION.reset(acting)
+                # A re-render the callback skipped as unchanged answers the
+                # submission unless a click holds the view. This runs inside
+                # the stalled-render block, so a stalled answer is sent again.
+                # With nothing skipped, a modal a select pick opened is answered
+                # by the opener's render: the client shows that pick until the
+                # message is edited. The pick's own click may still be waiting
+                # on this modal, and then the opener's tree goes only as the
+                # pick left it.
+                owed = None if skipped else self._owed_pick(interaction)
+                if owed is not None:
+                    opener = self._opened_by
+                    await _answer_pick(
+                        opener,
+                        owed,
+                        interaction,
+                        opener._pick_baseline(interaction),
+                        opener._picked_by,
+                        settled=True,
+                    )
+                else:
+                    await answer_with_skipped_render(skipped, interaction, take_lock=True)
+
+            # The closed-view notice, unless the callback replied or deferred
+            # the submission itself (the prelude to a raw followup, which
+            # respond_safe does not see); a defer the backstop made does not count.
+            backstop_acked = (
+                backstop.done() and not backstop.cancelled() and backstop.result() is True
+            )
+            deferred_itself = interaction.response.is_done() and not backstop_acked
+            if closed_before and id(interaction) not in replied and not deferred_itself:
+                await self._opened_by._answer_if_closed(
+                    interaction, self._first_input(), handled=handled
+                )
+            # Ack the submission if nothing above responded. The validation-error
+            # path already responded via respond() and returned; a fast callback
+            # here may have edited via the channel endpoint without acking.
+            await self._safe_post_submit_defer(interaction)
+        finally:
+            if _destroyed():
+                raise
+            # After a raise too, as a render that landed would have stayed. The
+            # raise path is answered by on_error, so the response slot is left
+            # to it: this edit goes through the view's message.
+            await ship_stalled_renders(stalled)
+
+    async def _safe_post_submit_defer(self, interaction: Interaction) -> None:
+        """Acknowledge the modal submission if the callback left it unanswered.
+
+        The submission's state dispatch has already landed, so a dead or
+        already-acked interaction on the trailing ack must not turn a
+        successful submit into an unhandled error routed to ``on_error``.
+        """
+        await trailing_ack(interaction, owner=type(self._shown_modal).__name__, log=logger)
+
+
+def _awaitable_method(method):
+    """``method``, a ``def`` or an ``async def``, as the coroutine method discord.py awaits.
+
+    discord.py's dispatch awaits a modal's methods itself, so a plain ``def``
+    ran and then failed on its return value.
+    """
+    bind = getattr(method, "__get__", None)
+
+    async def call(self, *args):
+        return await await_maybe((bind(self, type(self)) if bind is not None else method)(*args))
+
+    return functools.update_wrapper(call, getattr(method, "__func__", method))
+
+
+class Modal(discord.ui.Modal, StatefulComponent, _DialogSteps):
+    """A modal with stateful inputs and auto-collected validation.
 
     Validators are attached per-field on each wrapped input (TextInput,
     Checkbox, CheckboxGroup, RadioGroup, FileUpload) and auto-collected
@@ -765,8 +1207,8 @@ class Modal(discord.ui.Modal, StatefulComponent):
 
     The signature is closed: an unrecognized keyword raises ``TypeError``
     naming it. ``on_submit`` is the method discord.py subclasses override,
-    so it is the natural wrong guess for ``callback``, and a discarded
-    handler would leave the modal acknowledging every submission while
+    so it is the natural wrong guess for ``callback``, and dropped
+    silently it would leave the modal acknowledging every submission while
     running nothing.
 
     Raises:
@@ -790,6 +1232,10 @@ class Modal(discord.ui.Modal, StatefulComponent):
     # Sent to a person whose submission reached a modal opened for someone
     # else; None acknowledges without a reply.
     stale_submission_message: Optional[str] = "This form is no longer open. Please open it again."
+    # The text of the default on_error()'s reply to a submission whose validator,
+    # check, or callback raised; None logs the error and sends nothing. Left as it
+    # is, the error_message of the view or dynamic button that opened it is used.
+    error_message: Optional[str] = "That didn't work because of an error in the bot."
 
     def __init_subclass__(cls, **kwargs):
         """Reject an unusable ``auto_defer_delay`` at subclass-definition time.
@@ -802,7 +1248,12 @@ class Modal(discord.ui.Modal, StatefulComponent):
         """
         super().__init_subclass__(**kwargs)
         check_private_names(cls)
+        for name in ("interaction_check", "on_submit", "on_error"):
+            if not is_async_callable(getattr(cls, name)):
+                setattr(cls, name, _awaitable_method(inspect.getattr_static(cls, name)))
         validate_ack_delay(cls.__name__, "auto_defer_delay", cls.auto_defer_delay)
+        for name in ("error_message", "stale_submission_message"):
+            _check_message_text(f"{cls.__name__}.{name}", getattr(cls, name))
 
     def __init__(
         self,
@@ -819,7 +1270,7 @@ class Modal(discord.ui.Modal, StatefulComponent):
         if custom_id == "":
             raise ValueError(
                 f"Modal custom_id is empty; Discord takes 1 to {_CUSTOM_ID_MAX_CHARS} "
-                f"characters.\n  Fix: Pass a non-empty id, or leave custom_id out to have "
+                f"characters.\n  Fix: pass a non-empty id, or leave custom_id out to have "
                 f"one generated."
             )
         # discord.py generates a custom_id when none is supplied, and its
@@ -833,6 +1284,13 @@ class Modal(discord.ui.Modal, StatefulComponent):
         self.view_id = view_id
         # The view that opened this modal through open_modal(), if one did.
         self._opened_by = None
+        # And the click turn it was opened in, which may be waiting for the submission.
+        self._opened_in = None
+        # The digest of that view's tree as the submission's callback found it, in a
+        # tuple since a tree being rebuilt has none.
+        self._opener_tree: Optional[tuple] = None
+        # The dynamic button that opened it through its open_modal(), if one did.
+        self._opened_by_button = None
         # The opener's click turn, while wait() has given it up.
         self._paused_turn = None
         # Ids of the people a library helper opened this modal for.
@@ -847,6 +1305,8 @@ class Modal(discord.ui.Modal, StatefulComponent):
         # Populated during ``on_submit``: {wrapper instance: submitted value}.
         # Preferred over the slug-keyed ``values`` dict passed to callbacks.
         self.values_by_input: Dict[Any, Any] = {}
+        # The field each input answers, by field id, on a modal from_fields() built.
+        self._field_specs: Dict[str, Dict[str, Any]] = {}
 
         # A single wrapper passed without its list is not iterable, so the
         # loop below fails on the argument rather than naming it.
@@ -891,6 +1351,78 @@ class Modal(discord.ui.Modal, StatefulComponent):
         require_value_callback(callback, "Modal", "callback", "values", optional=True)
         self.user_callback = callback
 
+    @classmethod
+    def from_fields(
+        cls,
+        title: str,
+        fields: list,
+        *,
+        callback: Optional[Callable] = None,
+        values: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+        view_id: Optional[str] = None,
+        custom_id: Optional[str] = None,
+    ) -> "Modal":
+        """Build a modal from the field list a ``FormView`` takes.
+
+        Each field becomes the input a form's Edit modal gives it: a text
+        box for ``text``, ``integer``, ``float`` and ``date``, a Yes/No radio
+        group for ``boolean``, a radio group for ``select``, a checkbox group
+        for ``multi_select``, and a dropdown for options those cannot hold.
+        The callback receives the answers keyed by field id and parsed as a
+        form's ``on_submit`` gets them: an ``int`` or ``float``, a date as
+        its ISO text, ``True`` / ``False``, an option's value, a list of
+        them, and ``None`` for a field left blank. A field's ``validators``
+        run on the parsed answer. Text that does not parse is refused like a
+        failing validator: the reply names the field and the callback does
+        not run.
+
+        Args:
+            title: The modal title shown to the user.
+            fields: Field dicts or ``FormField`` objects, at most five.
+            callback: Called with ``(interaction, values)`` once every answer
+                parses and passes its validators.
+            values: Current answers by field id, which the modal opens on.
+                A field left out opens on its ``default``. Text that does
+                not fit a field's length bounds opens its box empty, and a
+                pick its options do not offer opens unmarked.
+            timeout, view_id, custom_id: As for :class:`Modal`.
+
+        Returns:
+            An instance of the class this is called on, built through its
+            constructor's ``title``, ``inputs``, ``callback``, ``timeout``,
+            ``view_id`` and ``custom_id``.
+
+        Raises:
+            TypeError: ``fields`` is not a list of dicts or ``FormField``
+                objects, a field's ``id``, ``label``, ``type``, ``options``
+                or ``validators`` has the wrong type, a boolean field's
+                ``default`` is not a bool, or ``values`` is not a mapping.
+            ValueError: No fields or more than five, a select with no options
+                or more than 25, two fields sharing an id or a label, an id
+                that cannot be an input's ``custom_id``, a misspelled key, a
+                ``default`` the field cannot hold, a key of ``values`` that
+                is no field's id, or a field that sets ``group`` or
+                ``secret``, which only a form's panel reads.
+        """
+        from ._fields import _dialog_inputs, _fields_for_dialog
+
+        owner = f"{cls.__name__}.from_fields(...)"
+        specs = _fields_for_dialog(owner, fields)
+        modal = cls(
+            title=title,
+            inputs=_dialog_inputs(owner, specs, values),
+            callback=callback,
+            timeout=timeout,
+            view_id=view_id,
+            custom_id=custom_id,
+        )
+        modal._field_specs = {field["id"]: field for field in specs}
+        for field in specs:
+            if field.get("validators"):
+                modal.validators[field["id"]] = list(field["validators"])
+        return modal
+
     def add_item(self, item):
         """Add a component, refusing a button or a bare select: Discord rejects both in a modal."""
         if isinstance(_unwrap_label(item), discord.ui.Button):
@@ -927,11 +1459,19 @@ class Modal(discord.ui.Modal, StatefulComponent):
         case derive the same one. Such an input takes a code made from its
         whole label after the id, the same on every build. Two inputs
         sharing a label are refused, since nothing would tell their values
-        apart.
+        apart, and so is a ``key`` an earlier input's id already holds.
         """
         holder = self.inputs.get(item.custom_id)
         if holder is None:
             return
+        key = getattr(item, "key", None)
+        if key is not None:
+            raise ValueError(
+                f"Modal: the key {key!r} is already the custom_id of the input "
+                f"labeled {_label_text(holder)!r}, so one value would silently "
+                f"replace the other.\n"
+                f"  Fix: give each input its own key."
+            )
         if _label_text(holder) == item.label:
             raise ValueError(
                 f"Modal: two inputs share the label {item.label!r}, so one value "
@@ -957,16 +1497,25 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 f"  Fix: give each input its own custom_id."
             )
 
-    async def _auto_defer_timer(self, interaction: Interaction) -> bool:
-        """Defer the submission if ``on_submit`` has not responded in time.
+    def _parse_values(self, values: Dict[str, Any]) -> tuple:
+        """Return the answers as the callback and validators take them, and those refused.
 
-        discord.py's modal dispatch has no auto-defer; a slow async validator
-        or the ``MODAL_SUBMITTED`` fan-out runs on the 3s interaction clock.
-        Without this timer a slow validator drops the submit (10062).
+        The refused answers map a key to its list of failed
+        :class:`~cascadeui.ValidationResult`, as :func:`validate_fields`
+        returns them, and are listed in the reply with any validator's. A
+        modal built from inputs hands the answers over as submitted and
+        refuses none; one :meth:`from_fields` built parses each answer by its
+        field's type.
         """
-        return await ack_backstop(
-            interaction, self.auto_defer_delay, owner=self.__class__.__name__, log=logger
-        )
+        if not self._field_specs:
+            return values, {}
+        from ._fields import _parsed_answers
+
+        # A dropdown is a raw ui.Label; every other field's answer is on the
+        # discord.py component its wrapper made.
+        items = dict(self.inputs)
+        items.update({wrapped.custom_id: inner for wrapped, inner in self._wrapped_pairs})
+        return _parsed_answers(self._field_specs, items, values)
 
     async def wait(self) -> bool:
         """Wait until the modal is submitted or times out, as discord.py's ``wait()``.
@@ -976,106 +1525,66 @@ class Modal(discord.ui.Modal, StatefulComponent):
         and takes it back before returning, so other clicks on the view run
         in the meantime, as on a plain discord.py view, and the code after
         ``wait()`` runs after them. Discord sends nothing when the person
-        closes the dialog, so a dismissed modal's ``wait()`` never returns;
+        closes the modal, so a dismissed modal's ``wait()`` never returns;
         holding the turn would stop every later click on the view. It is the
         view's ``release_turn()`` around discord.py's ``wait()``, so a timeout
         around it resumes the callback holding the turn again.
         """
-        from ..views._interaction import _TurnReleased
-
-        view = self._opened_by
-        if getattr(view, "release_turn", None) is None:
-            return await super().wait()
-        released = _TurnReleased(view, "Modal.wait()")
-        async with released:
-            self._paused_turn = released._turn
-            try:
-                return await super().wait()
-            finally:
-                if _destroyed():
-                    raise
-                self._paused_turn = None
+        return await self._wait_beside(super().wait)
 
     async def _scheduled_task(self, interaction, components, resolved):
-        """Arm the ack backstop before discord.py's dispatcher runs ``interaction_check``.
+        dispatch = functools.partial(super()._scheduled_task, interaction, components, resolved)
+        await self._take_submission(interaction, dispatch)
 
-        discord.py's ``Modal._scheduled_task`` awaits ``interaction_check``
-        before ``on_submit`` and its default ``on_error`` only logs, so
-        ``on_submit``'s own timer cannot cover a slow ``interaction_check``
-        override or a fast raise from a validator or callback. This override
-        arms a backstop for the whole dispatch and, in the ``finally``, acks any
-        interaction the dispatch left unanswered (the raise path). ``on_submit``
-        uses this backstop and arms its own only when called without it.
+    def release_turn(self):
+        """Give up the turn this modal's callback holds around a long wait, and take it back after.
 
-        A submission from someone a library helper did not open this modal
-        for is refused before discord.py writes its values onto the inputs:
-        discord.py files a modal by its custom_id alone, so a second modal
-        opened with the same ``custom_id=`` replaced this one, and the first
-        person's submission arrived here.
+        A modal's callback takes its turn with the clicks on the view that
+        opened it, so a callback that waits a long time (a request to another
+        service, a bulk delete) keeps every later click there waiting. This is
+        that view's ``release_turn()``, for a ``Modal`` subclass that was not
+        handed the view::
+
+            class DeleteMessages(Modal):
+                def __init__(self, channel):
+                    super().__init__("Delete", [TextInput("Reason")], callback=self.delete)
+                    self.channel = channel
+
+                async def delete(self, interaction, values):
+                    await self.respond(interaction, "Deleting...", ephemeral=True)
+                    async with self.release_turn():
+                        await self.channel.purge(limit=100)
+
+        Does nothing for a modal no view opened, and wherever the view's
+        own does nothing.
         """
-        if self._opened_for and interaction.user.id not in self._opened_for:
-            await self._refuse_stale_submission(interaction)
-            return
-        defer_task = None
-        if not interaction.response.is_done():
-            defer_task = asyncio.create_task(self._auto_defer_timer(interaction))
-        armed = _DISPATCH_BACKSTOP.set((interaction, defer_task))
-        opener = None if self._opened_by is None else self._opened_by._last_successor()
-        if opener is not None:
-            opener._note_click_arrived(interaction)
-        try:
-            try:
-                await super()._scheduled_task(interaction, components, resolved)
-            except (discord.InteractionResponded, discord.HTTPException) as failure:
-                # Raised by on_error(): discord.py's dispatch catches everything
-                # else. An answer through interaction.response after this timer
-                # (or a defer earlier in the submission) acknowledged it would
-                # leave the person with nothing and an unreported task error.
-                late = isinstance(failure, discord.InteractionResponded) or failure.code == 40060
-                if not late or _answered_on_screen(interaction):
-                    raise
-                logger.warning(
-                    f"on_error() of {self.__class__.__name__} answered through "
-                    f"interaction.response after the submission was acknowledged "
-                    f"({describe_discord_error(failure)}). Reply through respond(), which "
-                    f"sends a followup once the submission is acknowledged: by its timer "
-                    f"{self.auto_defer_delay}s after it arrives, or by a defer earlier in "
-                    f"the submission."
-                )
-        finally:
-            if _destroyed():
-                raise
-            _DISPATCH_BACKSTOP.reset(armed)
-            if defer_task is not None and not defer_task.done():
-                defer_task.cancel()
-            # Ack anything the dispatch left unanswered (the raise path: discord.py's
-            # Modal.on_error only logs). Reuses the is_done-aware post-submit helper.
-            await self._safe_post_submit_defer(interaction)
-            # A submission answered as an update reaches the opener's message
-            # past the send's token, as a click does.
-            if self._opened_by is not None:
-                self._opened_by._last_successor()._adopt_handle(interaction)
-            if opener is not None:
-                opener._note_click_settled(interaction)
+        if self._opened_by is None:
+            return contextlib.nullcontext()
+        return self._opened_by.release_turn()
 
-    async def _refuse_stale_submission(self, interaction: Interaction) -> None:
-        """Tell a person their submission reached a modal opened for someone else."""
-        logger.warning(
-            f"Modal {self.title!r} (custom_id {self.custom_id!r}) refused a submission "
-            f"from user {interaction.user.id}, for whom it was not opened: another "
-            f"modal opened with the same custom_id replaced theirs. Leave custom_id= "
-            f"unset, or give each open a custom_id of its own."
+    async def on_error(self, interaction: Interaction, error: Exception, /) -> None:
+        """Called when a validator, a check, or the callback of a submission raises.
+
+        The default logs the error with its traceback and replies with
+        ``error_message`` in an ephemeral embed, as a view's ``on_error()``
+        does for a click. A modal that leaves ``error_message`` as it is uses
+        that of the view or dynamic button that opened it, and ``None`` sends
+        nothing. Override for a reply or logging of your own, replying through
+        ``self.respond(interaction, ...)``; the submission is acknowledged
+        after it when the override sends nothing.
+        """
+        _explain_late_answer(
+            error,
+            interaction,
+            owner=f"{type(self).__name__} {self.title!r}",
+            delay=self.auto_defer_delay,
+            fix="answer through respond(), which sends a followup then",
         )
-        try:
-            if self.stale_submission_message is None:
-                await trailing_ack(interaction, owner=self.__class__.__name__, log=logger)
-            else:
-                await self.respond(interaction, self.stale_submission_message, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not answer the refused submission to {self.title!r}: "
-                f"{describe_discord_error(e)}"
-            )
+        logger.error(
+            f"Error in the modal {self.title!r} ({type(self).__name__}): {error}",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        await self._reply_with_error(interaction)
 
     async def respond(
         self, interaction: Interaction, content=None, *, ephemeral: bool = False, **kwargs
@@ -1093,50 +1602,9 @@ class Modal(discord.ui.Modal, StatefulComponent):
         """
         return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
-    def _owed_pick(self, interaction: Interaction) -> Optional[int]:
-        """The render number of a pick that opened this modal and is still owed, or None.
-
-        A dropdown option that opens a modal leaves the pick on the client
-        until the opener's message is edited, so the submission answers with
-        the opener's render when it acts on that message.
-        """
-        opener = self._opened_by
-        if opener is None or opener._pick_owed is None or not opener._acts_on_message(interaction):
-            return None
-        return opener._pick_owed
-
-    def _owing_opener_pick(self, interaction: Interaction, *, settled: bool):
-        """Mark ``interaction`` as owing the opener's render for the pick that opened this modal.
-
-        ``settled`` for a reply made before the callback runs, which with no
-        click on the opener running sends the opener's full render. A reply
-        from the callback may come part-way through a change to the opener's
-        tree, so it sends the tree only while it is as the callback found it.
-        """
-        owed = self._owed_pick(interaction)
-        if owed is None:
-            return _owing_pick(interaction, None, None)
-        opener = self._opened_by
-        return _owing_pick(
-            interaction,
-            opener,
-            owed,
-            baseline=opener._pick_baseline(),
-            picked_by=opener._picked_by,
-            settled=settled,
-        )
-
     async def on_submit(self, interaction: Interaction):
         """Handle modal submission with optional validation."""
-        # discord.py's modal dispatch arms no ack timer. A real submission's was
-        # armed earlier by _scheduled_task with the same delay, so it fires
-        # first; submit() and a direct call arm one here.
-        dispatched = _DISPATCH_BACKSTOP.get()
-        if dispatched is not None and dispatched[0] is interaction and dispatched[1] is not None:
-            backstop, defer_task = dispatched[1], None
-        else:
-            backstop = defer_task = asyncio.create_task(self._auto_defer_timer(interaction))
-        stalled: dict = {}
+        backstop, defer_task = self._backstop_for(interaction)
         try:
             # Collect values from the underlying discord.py components,
             # unwrapping ``ui.Label`` to reach the actual input carrying
@@ -1170,7 +1638,10 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 and inner.value
                 and not inner.value.strip()
             }
-            errors = {}
+            # Each answer is read as the callback takes it before any validator
+            # sees it; an answer refused there skips its validators and is
+            # listed with theirs.
+            values, errors = self._parse_values(values)
             if self.validators:
                 field_defs = [
                     {
@@ -1179,14 +1650,14 @@ class Modal(discord.ui.Modal, StatefulComponent):
                         "required": getattr(self.inputs.get(field_id), "required", False),
                     }
                     for field_id, field_validators in self.validators.items()
-                    if field_id not in blank
+                    if field_id not in blank and field_id not in errors
                 ]
-                errors = await validate_fields(values, field_defs)
+                errors = {**errors, **await validate_fields(values, field_defs)}
             if blank or errors:
                 # The form cannot be reopened from a view that has closed, so
                 # the notice replaces a list of fields to fix.
                 if self._opened_by is not None and await self._opened_by._answer_if_closed(
-                    interaction
+                    interaction, self._first_input()
                 ):
                     _SUBMIT_VERDICT.set(False)
                     return
@@ -1194,7 +1665,8 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 for field_id, field_errors in errors.items():
                     # Field label ("Emoji"), not the derived custom_id slug ("input_emoji").
                     field = self.inputs.get(field_id)
-                    name = getattr(field, "label", field_id)
+                    # A dropdown is a raw ui.Label, which carries its name as text.
+                    name = getattr(field, "label", None) or _label_text(field) or field_id
                     for err in field_errors:
                         lines.append(f"**{name}**: {err.message}")
                 # is_done-aware: the auto-defer timer may have acked during a
@@ -1217,101 +1689,48 @@ class Modal(discord.ui.Modal, StatefulComponent):
                     wrapped.value = discord_input.value
                     self.values_by_input[wrapped] = discord_input.value
 
-            with _collect_stalled_renders() as stalled, _collect_skipped_answers() as skipped:
-                if self.view_id:
-                    from ..state.singleton import get_store
+            announce = None
+            if self.view_id:
 
-                    store = get_store()
+                async def announce():
+                    from ..state.singleton import get_store
 
                     payload = {
                         "view_id": self.view_id,
                         "values": values,
                         "user_id": interaction.user.id,
                     }
+                    await get_store().dispatch("MODAL_SUBMITTED", payload, source_id=self.view_id)
 
-                    await store.dispatch("MODAL_SUBMITTED", payload, source_id=self.view_id)
-
-                # Read before the callback, which may close or move the view itself.
-                closed_before = self._opened_by is not None and self._opened_by._closed()
-                # A reply through respond() answers a pick that opened the
-                # modal with the opener's render first, as the errors do.
-                owing = self._owing_opener_pick(interaction, settled=False)
-                # A re-render inside the callback answers the submission with
-                # its edit, as it answers a click. Not a render the dispatch
-                # above drove, which would take the answer from a callback
-                # that replies or defers first; and not once the view has
-                # closed, when the notice below is the answer.
-                acting = None if closed_before else _CURRENT_INTERACTION.set(interaction)
-                try:
-                    with _collect_replies() as replied, owing:
-                        if self.user_callback:
-                            await await_maybe(self.user_callback(interaction, values))
-                finally:
-                    if _destroyed():
-                        raise
-                    if acting is not None:
-                        _CURRENT_INTERACTION.reset(acting)
-                # A re-render the callback skipped as unchanged answers the
-                # submission unless a click holds the view. This runs inside
-                # the stalled-render block, so a stalled answer is sent again.
-                # With nothing skipped, a modal a select pick opened is answered
-                # by the opener's render: the client shows that pick until the
-                # message is edited. The pick's own click may still be waiting
-                # on this modal, and then the opener's tree goes only as the
-                # pick left it.
-                owed = None if skipped else self._owed_pick(interaction)
-                if owed is not None:
-                    opener = self._opened_by
-                    await _answer_pick(
-                        opener,
-                        owed,
-                        interaction,
-                        opener._pick_baseline(),
-                        opener._picked_by,
-                        settled=True,
-                    )
-                else:
-                    await answer_with_skipped_render(skipped, interaction, take_lock=True)
-
-            # The closed-view notice, unless the callback replied or deferred
-            # the submission itself (the prelude to a raw followup, which
-            # respond_safe does not see); a defer the backstop made does not count.
-            backstop_acked = (
-                backstop.done() and not backstop.cancelled() and backstop.result() is True
+            await self._run_answered(
+                interaction,
+                self.user_callback and (lambda: self.user_callback(interaction, values)),
+                backstop,
+                before=announce,
+                # A form's own Edit modal writes to the form, which has closed.
+                handled=self._answer_reaches_the_bot(),
             )
-            deferred_itself = interaction.response.is_done() and not backstop_acked
-            if closed_before and id(interaction) not in replied and not deferred_itself:
-                await self._opened_by._answer_if_closed(interaction)
-            # Ack the submission if nothing above responded. The validation-error
-            # path already responded via respond() and returned; a fast callback
-            # here may have edited via the channel endpoint without acking.
-            await self._safe_post_submit_defer(interaction)
         finally:
             if _destroyed():
                 raise
             # Only the timer armed here: the dispatch's also covers on_error.
             if defer_task is not None and not defer_task.done():
                 defer_task.cancel()
-            # After a raise too, as a render that landed would have stayed. The
-            # raise path is answered by on_error, so the response slot is left
-            # to it: this edit goes through the view's message.
-            await ship_stalled_renders(stalled)
 
-    async def submit(self, interaction: Interaction, values: Dict[str, Any]) -> bool:
+    async def submit(
+        self, interaction: Interaction, values: Dict[str, Any], *, raise_errors: bool = True
+    ) -> bool:
         """Drive a submission offline, through the pipeline a real one takes.
 
-        The offline-testing surface for modals, alongside ``on_load()``,
-        ``validate()``, and ``cascadeui.testing.stub_client()``. Reaching
-        past it to call the stored callback directly skips everything
-        :meth:`on_submit` does first, and the validator pass is the one
-        that matters: a test written that way succeeds against input the
-        validators would have rejected, so its coverage reads wider than
-        the seam it crossed.
+        For testing a modal without Discord, alongside ``on_load()``,
+        ``validate()``, and ``cascadeui.testing.stub_client()``. A test that
+        calls the stored callback itself skips what :meth:`on_submit` does
+        first, the validators included, and passes on input they would have
+        refused.
 
         This assigns the supplied values onto the underlying components
-        and then calls :meth:`on_submit` itself, so there is no second
-        implementation to drift: whatever a real submission runs, this
-        runs.
+        and then calls :meth:`on_submit`, so whatever a real submission
+        runs, this runs.
 
         Args:
             interaction: The interaction to hand the pipeline. A test
@@ -1324,16 +1743,23 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 custom_id has claimed. A field left out keeps whatever
                 value it holds, so a test supplies only the fields it
                 cares about; a choice never given a value holds the
-                options marked as defaults, which the dialog opens on.
+                options marked as defaults, which the modal opens on.
                 A choice takes its options' values (``"yes"``, not
                 ``True``): a list of them for a select or a checkbox
                 group, even one that takes a single pick, and one value
                 for a radio group.
+            raise_errors: ``False`` returns ``False`` when a validator, a
+                check, or the callback raised, for a test of the reply
+                ``on_error()`` sends. ``on_error()`` runs either way, as for
+                a real submission, and an error it raises itself is raised.
 
         Returns:
             ``True`` when the submission was accepted and the callback
-            ran, ``False`` when a validator rejected it. A rejection is
-            not an error: it is the outcome under test.
+            ran, ``False`` when a validator rejected it or it was refused
+            where a real submission is: from someone the modal was not
+            opened for, by the access check of the view or dynamic button
+            that opened it, or by the modal's own ``interaction_check``. A
+            rejection is not an error: it is the outcome under test.
 
             The verdict is what :meth:`on_submit` records as it runs, so
             a subclass overriding that method must call up to it. One that
@@ -1347,9 +1773,12 @@ class Modal(discord.ui.Modal, StatefulComponent):
             modal one submission at a time.
 
         Raises:
-            TypeError: ``values`` is not a mapping, or a choice's value is
+            Exception: What a validator, a check, or the callback raised,
+                once ``on_error()`` has run, unless ``raise_errors`` is
+                ``False``.
+            TypeError: ``values`` is not a mapping, a choice's value is
                 not text, or not a list of text for a select or a checkbox
-                group.
+                group, or ``raise_errors`` is not a bool.
             ValueError: A key matches no input on this modal, two keys
                 name the same input (its label and its custom_id both), a
                 choice's value is none of its options, or a list names an
@@ -1364,6 +1793,8 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 Both are raised rather than reported, since either would
                 otherwise pass as an ordinary result.
         """
+        if not isinstance(raise_errors, bool):
+            raise TypeError(f"Modal.submit: raise_errors must be a bool, got {raise_errors!r}.")
         if not hasattr(values, "items"):
             raise TypeError(
                 f"Modal.submit expects a mapping of field to value, got "
@@ -1398,8 +1829,51 @@ class Modal(discord.ui.Modal, StatefulComponent):
             claimed[id(inner)] = key
             _check_option_values(inner, key, value)
             resolved.append((inner, key, value))
+        # Refused where a real submission is, before its values are written.
+        if self._opened_for and interaction.user.id not in self._opened_for:
+            await self._refuse_stale_submission(interaction)
+            return False
+        # Armed for the whole submission, as a real one's is: on_submit() acknowledges
+        # nothing it raises from, so on_error() answers the submission itself.
+        timer = asyncio.create_task(self._auto_defer_timer(interaction))
+        armed = _DISPATCH_BACKSTOP.set((interaction, timer))
+        failed: list = []
+        try:
+            if await self._reported(interaction, self._opener_refuses(interaction), failed):
+                return False
+            async with self._opener_turn(interaction):
+                await self._reported(interaction, self._load_opener(), failed)
+                return await self._submit_in_turn(interaction, resolved, claimed, targets, failed)
+        except Exception as error:
+            if raise_errors or not any(error is one for one in failed):
+                raise
+            return False
+        finally:
+            if _destroyed():
+                raise
+            _DISPATCH_BACKSTOP.reset(armed)
+            timer.cancel()
+            await self._safe_post_submit_defer(interaction)
+
+    async def _reported(self, interaction, step, failed: list):
+        """Await one step of :meth:`submit`, handing what it raises to ``on_error()`` as discord.py does."""
+        try:
+            return await step
+        except Exception as error:
+            await await_maybe(self.on_error(interaction, error))
+            failed.append(error)
+            raise
+
+    async def _submit_in_turn(self, interaction, resolved, claimed, targets, failed) -> bool:
+        """The rest of :meth:`submit`, from the modal's own check on, in the opener's turn."""
+
+        async def check():
+            return await await_maybe(self.interaction_check(interaction))
+
+        if not await self._reported(interaction, check(), failed):
+            return False
         # A choice left out and never given a value holds the options the
-        # dialog opened on, as a text box holds its default. "Never given" is
+        # modal opened on, as a text box holds its default. "Never given" is
         # read from what earlier submits wrote: a choice one of them cleared
         # holds the same empty value and keeps it.
         written = self.__dict__.setdefault("_submitted_inputs", set())
@@ -1423,7 +1897,7 @@ class Modal(discord.ui.Modal, StatefulComponent):
         # production path unaware that anything is driving it offline.
         token = _SUBMIT_VERDICT.set(None)
         try:
-            await self.on_submit(interaction)
+            await self._reported(interaction, self.on_submit(interaction), failed)
             verdict = _SUBMIT_VERDICT.get()
         finally:
             if _destroyed():
@@ -1489,11 +1963,108 @@ class Modal(discord.ui.Modal, StatefulComponent):
                 targets[label] = inner
         return targets
 
-    async def _safe_post_submit_defer(self, interaction: Interaction) -> None:
-        """Acknowledge the modal submission if the callback left it unanswered.
 
-        The submission's state dispatch has already landed, so a dead or
-        already-acked interaction on the trailing ack must not turn a
-        successful submit into an unhandled error routed to ``on_error``.
-        """
-        await trailing_ack(interaction, owner=self.__class__.__name__, log=logger)
+class _PlainDialog(_DialogSteps):
+    """A plain ``discord.ui.Modal`` the library opened, taking :class:`Modal`'s steps.
+
+    Put on the instance, so the class stays the caller's: discord.py finds
+    ``_scheduled_task``, ``on_submit``, ``on_error``, and ``wait`` on the
+    modal, and each runs the modal's own inside the shared steps.
+    """
+
+    error_message = Modal.error_message
+    stale_submission_message = Modal.stale_submission_message
+
+    _redraw_answers = False
+
+    def __init__(self, modal: discord.ui.Modal) -> None:
+        self._modal = modal
+        self._opened_by = self._opened_in = self._opened_by_button = None
+        self._paused_turn = None
+        self._opened_for: set = set()
+        self._opener_tree: Optional[tuple] = None
+        self._left_unanswered = None
+        self._own_task = modal._scheduled_task
+        self._own_submit = modal.on_submit
+        self._own_error = modal.on_error
+        self._own_check = modal.interaction_check
+        self._own_wait = modal.wait
+        modal._scheduled_task = self._scheduled_task
+        modal.on_submit = self.on_submit
+        modal.on_error = self.on_error
+        modal.interaction_check = self._run_own_check
+        modal.wait = self.wait
+
+    @property
+    def _shown_modal(self) -> discord.ui.Modal:
+        return self._modal
+
+    @property
+    def title(self) -> str:
+        return self._modal.title
+
+    @property
+    def custom_id(self) -> str:
+        return self._modal.custom_id
+
+    @property
+    def auto_defer_delay(self) -> float:
+        opener = self._opener()
+        return Modal.auto_defer_delay if opener is None else opener.auto_defer_delay
+
+    async def _scheduled_task(self, interaction, components, resolved):
+        dispatch = functools.partial(self._own_task, interaction, components, resolved)
+        await self._take_submission(interaction, dispatch)
+
+    async def _run_own_check(self, interaction: Interaction, /) -> bool:
+        return await await_maybe(self._own_check(interaction))
+
+    async def on_submit(self, interaction: Interaction):
+        backstop, defer_task = self._backstop_for(interaction)
+        try:
+            await self._run_answered(interaction, lambda: self._own_submit(interaction), backstop)
+        finally:
+            if _destroyed():
+                raise
+            if defer_task is not None and not defer_task.done():
+                defer_task.cancel()
+
+    async def on_error(self, interaction: Interaction, error: Exception, /) -> None:
+        """Run the modal's own ``on_error()``, and reply where discord.py's only logs."""
+        _explain_late_answer(
+            error,
+            interaction,
+            owner=f"{type(self._modal).__name__} {self._modal.title!r}",
+            delay=self.auto_defer_delay,
+            fix="answer through respond() of the view that opened it, or respond_safe(), which "
+            "send a followup then",
+        )
+        await await_maybe(self._own_error(interaction, error))
+        if getattr(self._own_error, "__func__", None) is discord.ui.Modal.on_error:
+            await self._reply_with_error(interaction)
+        else:
+            self._left_unanswered = interaction
+
+    async def _safe_post_submit_defer(self, interaction: Interaction) -> None:
+        # An on_error() of the caller's that sent nothing: acknowledged, the modal
+        # would close as if it had been saved, where Discord says it went wrong.
+        if self._left_unanswered is not interaction:
+            await super()._safe_post_submit_defer(interaction)
+
+    async def wait(self) -> bool:
+        return await self._wait_beside(self._own_wait)
+
+
+def _steps_of(modal: discord.ui.Modal) -> _DialogSteps:
+    """The object holding what the library records about ``modal``, made for a plain one at its first open.
+
+    A plain modal's is kept under one name of the library's own, so nothing the
+    caller's class stores on itself is read or replaced.
+    """
+    if isinstance(modal, _DialogSteps):
+        return modal
+    _refuse_no_modal(modal)
+    steps = vars(modal).get("_cascadeui_steps")
+    if steps is None:
+        steps = modal._cascadeui_steps = _PlainDialog(modal)
+    return steps

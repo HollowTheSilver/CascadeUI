@@ -75,11 +75,12 @@ One update or one reply does not show, and the next click works.
 
 A request can fail before Discord sees it: a reset connection, a failed DNS lookup, aiohttp's connect or socket
 timeout. A request Discord never answers fails the same way once aiohttp's five-minute total runs out. These raise from
-aiohttp, carry no HTTP status, and are not `discord.HTTPException`.
+aiohttp, or as a bare `ConnectionError` when the connection is reset. They carry no HTTP status and are not
+`discord.HTTPException`.
 
 The library logs a WARNING and carries on, where raising would reach [`on_error()`](../api/views.md#on_error), whose error card would cover a panel
-that is fine. For code of your own that wants the same tolerance, [`DISCORD_CALL_ERRORS`](../api/errors.md#discord_call_errors) holds the four kinds of failure
-a Discord call can raise.
+that is fine. For code of your own that wants the same tolerance, [`DISCORD_CALL_ERRORS`](../api/errors.md#discord_call_errors) holds every way a
+Discord call reports that it did not land.
 
 ![Timeline: Kael clicks +1, and the store holds Count 1 at once. The click's edit fails before it reaches Discord, a reset connection with no HTTP status, and the render sent again through the message fails the same way, so it is dropped: the bot logs one WARNING and Kael still sees Count: 0. Kael clicks +1 again, the store holds Count 2, and that click's edit lands, so Kael sees Count: 2.](../assets/guide/known-limitations/transport.svg)
 
@@ -95,18 +96,23 @@ Nothing is left half done: the state change was committed before the edit, so th
 
 ### Pages, Steps, and Tabs Step Back { #pages-steps-and-tabs-step-back }
 
-A page, wizard step, or tab moves before its redraw. If the redraw never lands, the person still sees the old one, and
-their next click would skip past content they never saw. So [`PaginatedView`](../api/patterns.md#paginatedview), [`PaginatedLayoutView`](../api/patterns.md#paginatedlayoutview), [`WizardView`](../api/patterns.md#wizardview),
+A page, wizard step, or tab moves before its `on_*` hook and its redraw. If the hook raises, or the redraw never lands, the message still shows the page, step, or tab from before, and the person's next click would skip past content they never saw. So [`PaginatedView`](../api/patterns.md#paginatedview), [`PaginatedLayoutView`](../api/patterns.md#paginatedlayoutview), [`WizardView`](../api/patterns.md#wizardview),
 [`WizardLayoutView`](../api/patterns.md#wizardlayoutview), [`TabView`](../api/patterns.md#tabview), [`TabLayoutView`](../api/patterns.md#tablayoutview), [`PaginatedRegion`](../api/components.md#paginatedregion), and [`Collapsible`](../api/components.md#collapsible) put the cursor back, and the next
 click moves one step. That covers an edit that never landed, an edit Discord refused, and a render that raised before
 its edit (a page fetch or a tab builder failing), whose exception still reaches you.
 
 A render cancelled part way keeps the cursor, since its edit may already have landed. The V1 [`PaginationControls`](../api/components.md#paginationcontrols)
-leaves its render to `on_page_change`, so it steps back when that callback raises.
+leaves its render to `on_page_changed`, so it steps back when that callback raises.
 
-The `on_*` hook is not run again: it reports the move the person asked for, which did happen. A data rebuild
-([`refresh_data()`](../api/patterns.md#refresh_data), [`refresh_pages()`](../api/patterns.md#refresh_pages), [`rebuild_pages()`](../api/patterns.md#rebuild_pages)) that leaves fewer pages still clamps the cursor, since the page
-the person was on no longer exists.
+The `on_*` hook then runs again for the page, tab, or step still on screen, so data it loads matches what the person
+sees. When that run raises as well, the person is told, and the view loads the data before the next click, modal, or
+redraw uses it. The click goes ahead when the load left the panel showing the same thing. When it changed, or on a V1
+view, the panel is redrawn and the person clicks again.
+
+The page buttons, tabs, Back, and Exit work without that load. A data rebuild
+([`refresh_data()`](../api/patterns.md#refresh_data), [`refresh_pages()`](../api/patterns.md#refresh_pages),
+[`rebuild_pages()`](../api/patterns.md#rebuild_pages)) that leaves fewer pages moves the view to the last one, since
+the page the person was on no longer exists, and the next draw runs the hook for it.
 
 ### Two-Click Controls in Your Own Code { #two-press-controls }
 
@@ -127,7 +133,6 @@ class FleetPanel(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.confirming = False
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -151,8 +156,20 @@ class FleetPanel(StatefulLayoutView):
 
 A drop here is a request that never reached Discord, or an edit cut off at `edit_timeout`, after which the
 redraw may have landed and the cost is one more click. A stalled one-request edit is not a drop, since it is sent
-again. Nothing is restored when the block raises. The snapshot holds each attribute's value, so a flag or a cursor fits,
-and a list edited in place does not.
+again. The snapshot holds each attribute's value, so a flag or a cursor fits, and a list edited in place does not.
+
+A block that raises before its redraw lands puts the attributes back too, and the error goes on to `on_error()`. Use it
+for a choice that loads something, or the next click acts on a choice the screen never showed:
+
+```python
+async def choose_league(self, interaction, values):
+    with self.restore_on_dropped_render("league", "rows", rebuild=self.build_ui):
+        self.league = values[0]
+        await self.reload()
+```
+
+Name everything the block changes, what `on_load()` stores included (`rows` here). A redraw that never lands comes
+after the load, so with `"league"` alone the old league would show the new one's rows.
 
 ### What the Log Shows { #what-the-log-shows }
 
@@ -171,7 +188,8 @@ any handling of your own. A burst of them means the host lost its connection to 
 ## Renders That Run Late { #renders-that-run-late }
 
 A render can be asked for while the view is busy: during another task's [`reload()`](../api/views.md#reload), while its message is being sent,
-or while a `push()` or `pop()` from it is in flight. The library holds the render, runs it once the view is free, and
+while a `push()` or `pop()` from it is in flight, or while it waits for [its channel's turn](state/subscribers-slots.md#concurrent-updates)
+after a change that reached many panels. The library holds the render, runs it once the view is free, and
 treats its edits as made when the render was asked for, so a held render never covers an edit made in the meantime.
 Four cases follow from that rule.
 
@@ -188,12 +206,13 @@ which task started another, so the library cannot sort these out itself. Await
 ### A Partial `nav_rebuild` After a Stalled Push { #a-partial-nav_rebuild-after-a-stalled-push }
 
 When a push or pop's edit stalls, whether the new screen reached the message cannot be known, so the library redraws
-the view the navigation started from with that view's [`nav_rebuild`](../api/views.md#nav_rebuild) content. A close
-that lands first sends the redraw in its own freeze edit, and a state render asked for before the push began that is
-still running at that point is skipped as older. Two shapes lose part of that render: a `nav_rebuild` that rebuilds
-only part of a V2 tree (a change the render made elsewhere is dropped), and a late V2 render that passes
-`attachments=`, which sends its file with its older tree, since the library's V2 edits always carry the tree. A
-`nav_rebuild` that rebuilds the whole tree avoids the first.
+the view the navigation started from with that view's [`nav_rebuild`](../api/views.md#nav_rebuild) content. A close that lands first sends that redraw in its own final edit. A state render that was asked for before the push,
+and is still running then, is skipped as older. Two cases lose something:
+
+- **A `nav_rebuild` that rebuilds only part of a V2 tree.** A change the skipped render made elsewhere in the tree is
+  dropped. Rebuild the whole tree to avoid it.
+- **A late V2 render that passes `attachments=`.** Its file goes out with its older tree, since the library's V2 edits
+  always carry the tree.
 
 A V2 `nav_rebuild` that awaits rebuilds the live tree when it resumes, so a change the view's own code adds by hand
 and renders while it waits (a "Saved" banner) is lost from the message and the view. A V2 view that draws in
@@ -215,7 +234,7 @@ began, so a closing card sent through [`refresh()`](../api/views.md#refresh), be
 screen. An edit made with `message.edit()` or `interaction.response.edit_message()` goes around the library: the late
 render cannot see it and can land over it. Send a closing card through `refresh()`.
 
-## A Dialog Left Open on a Second Device { #a-dialog-left-open-on-a-second-device }
+## A Modal Left Open on a Second Device { #a-dialog-left-open-on-a-second-device }
 
 Someone submits a modal and sees "Something went wrong. Try again." inside it, with what they typed still there.
 

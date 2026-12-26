@@ -15,6 +15,7 @@ from discord.ui import (
     TextDisplay,
     Thumbnail,
 )
+from helpers import forget_screen
 from helpers import make_interaction as _make_interaction
 from helpers import real_member
 
@@ -23,7 +24,6 @@ from cascadeui.state.singleton import get_store
 from cascadeui.testing import stub_client
 from cascadeui.views.layout import StatefulLayoutView
 from cascadeui.views.patterns.leaderboard import (
-    _SECTIONS_SINGLE_PAGE_MAX,
     LeaderboardLayoutView,
     PersistentLeaderboardLayoutView,
     _BaseLeaderboardMixin,
@@ -55,6 +55,20 @@ async def _make_view(cls=LeaderboardLayoutView, **kwargs):
     view = cls(interaction=interaction, **kwargs)
     await view.rebuild_pages()
     return view
+
+
+async def _every_page(view):
+    """Build each page no turn has built yet, as a turn to it would, and return them all.
+
+    The board builds the page on screen and any other the first time it is
+    shown, so a test reading past it builds the rest first.
+    """
+    if not view.pages:
+        await view.rebuild_pages()
+    for index, page in enumerate(view.pages):
+        if page is None:
+            view.pages[index] = await view._build_board_page(index)
+    return view.pages
 
 
 class TestLeaderboardLayoutViewInit:
@@ -346,6 +360,7 @@ class TestBuildSubtitle:
                 return f"-# Page {page + 1}"
 
         view = await _make_view(cls=_Board, entries=SAMPLE_ENTRIES)
+        await _every_page(view)
 
         assert [self._shape(view, i)[2] for i in range(3)] == [
             "-# Page 1",
@@ -908,7 +923,7 @@ class TestAvatarBackfill:
         top = [(111, {}), (222, {})]
         # 111 missed the cache (default url); 222 resolved to a real url.
         avatar_urls = [_default_avatar_url(111), "https://real/222.png"]
-        view._maybe_schedule_avatar_backfill(top, avatar_urls)
+        view._maybe_schedule_avatar_backfill(0, top, avatar_urls)
 
         assert len(scheduled) == 1
         assert scheduled[0][0] == view.id
@@ -921,7 +936,7 @@ class TestAvatarBackfill:
         scheduled = self._capture(view)
 
         top = [(111, {})]
-        view._maybe_schedule_avatar_backfill(top, ["https://real/111.png"])
+        view._maybe_schedule_avatar_backfill(0, top, ["https://real/111.png"])
 
         assert scheduled == []
 
@@ -933,7 +948,7 @@ class TestAvatarBackfill:
         )  # avatar_backfill defaults False
         scheduled = self._capture(view)
 
-        view._maybe_schedule_avatar_backfill([(111, {})], [_default_avatar_url(111)])
+        view._maybe_schedule_avatar_backfill(0, [(111, {})], [_default_avatar_url(111)])
 
         assert scheduled == []
 
@@ -948,8 +963,8 @@ class TestAvatarBackfill:
 
         top = [(111, {})]
         avatar_urls = [_default_avatar_url(111)]
-        view._maybe_schedule_avatar_backfill(top, avatar_urls)
-        view._maybe_schedule_avatar_backfill(top, avatar_urls)  # same entries: no re-schedule
+        view._maybe_schedule_avatar_backfill(0, top, avatar_urls)
+        view._maybe_schedule_avatar_backfill(0, top, avatar_urls)  # same entries: no re-schedule
 
         assert len(scheduled) == 1
 
@@ -988,7 +1003,7 @@ class TestAvatarBackfill:
         scheduled = self._capture(view)
 
         top = [("111", {}), ("team-a", {"display_name": "Team A"})]
-        view._maybe_schedule_avatar_backfill(top, [_default_avatar_url(111), None])
+        view._maybe_schedule_avatar_backfill(0, top, [_default_avatar_url(111), None])
         assert len(scheduled) == 1
 
         view.reload = AsyncMock()
@@ -1177,6 +1192,7 @@ class TestPageFrameHooks:
 
         many_entries = [(i, {"wins": 10 - i, "games": 10}) for i in range(6)]
         view = await _make_view(cls=FirstPageBanner, entries=many_entries)
+        await _every_page(view)
         assert isinstance(view.pages[0][0], MediaGallery)
         for page in view.pages[1:]:
             assert not any(isinstance(c, MediaGallery) for c in page)
@@ -1192,6 +1208,7 @@ class TestPageFrameHooks:
 
         many_entries = [(i, {"wins": 10 - i, "games": 10}) for i in range(6)]
         view = await _make_view(cls=EveryPage, entries=many_entries)
+        await _every_page(view)
         assert len(view.pages) == 3
         for idx, page in enumerate(view.pages):
             assert page[-1].children[-1].content == f"-# page {idx}"
@@ -1384,6 +1401,7 @@ class TestCardMasthead:
 
         many_entries = [(i, {"wins": 10 - i, "games": 10}) for i in range(6)]
         view = await _make_view(cls=FirstPageOnly, entries=many_entries)
+        await _every_page(view)
         assert "# Grand Opening" in _page_text(view, page_idx=0)
         assert _page_text(view, page_idx=1).startswith("## Leaderboard")
 
@@ -1443,6 +1461,7 @@ class TestCardMasthead:
 
         many_entries = [(i, {"wins": 10 - i, "games": 10}) for i in range(6)]
         view = await _make_view(cls=BareFirstPage, entries=many_entries, banner=self.BANNER_URL)
+        await _every_page(view)
         page_0_children = list(self._rankings_card(view, 0).children)
         assert not isinstance(page_0_children[0], (MediaGallery, Separator))
         assert not self._has_h2(view, 0)
@@ -1459,6 +1478,19 @@ class TestCardMasthead:
         footer = view.pages[0][-1].children[-1]
         assert isinstance(footer, TextDisplay)
         assert footer.content == "-# plain string caption"
+
+    async def test_a_board_with_no_subtitle_still_shows_its_rows(self):
+        class _Board(LeaderboardLayoutView):
+            subtitle = None
+
+            def format_entry(self, rank, user_id, stats):
+                return f"#{rank}:{user_id}"
+
+        view = _Board(interaction=_make_interaction(), entries=[(1, {"s": 3}), (2, {"s": 2})])
+        await view.send()
+
+        shown = [i.content for i in view.walk_children() if isinstance(i, TextDisplay)]
+        assert "#1:1\n#2:2" in shown
 
 
 # // ========================================( Pagination )======================================== // #
@@ -1547,6 +1579,7 @@ class TestLeaderboardPagination:
 
         entries = [(i, {"wins": 100 - i, "games": 100}) for i in range(6)]
         view = await _make_view(cls=PagedBoard, entries=entries)
+        await _every_page(view)
         page1 = _page_text(view, 0)
         page2 = _page_text(view, 1)
 
@@ -1566,6 +1599,7 @@ class TestLeaderboardPagination:
 
         entries = [(i, {"wins": 100 - i, "games": 100}) for i in range(6)]
         view = await _make_view(cls=PagedBoard, entries=entries)
+        await _every_page(view)
         for page_idx in range(len(view.pages)):
             assert "Leaderboard" in _page_text(view, page_idx)
 
@@ -1790,13 +1824,13 @@ class TestLeaderboardReload:
         view._message.edit = AsyncMock()
 
         build_calls = {"n": 0}
-        original_build = view._build_leaderboard_pages
+        original_build = view._build_board_page
 
-        async def _counting_build(entries=None):
+        async def _counting_build(page_idx):
             build_calls["n"] += 1
-            return await original_build(entries)
+            return await original_build(page_idx)
 
-        view._build_leaderboard_pages = _counting_build
+        view._build_board_page = _counting_build
 
         await view.reload()
 
@@ -1812,13 +1846,13 @@ class TestLeaderboardReload:
         await view.on_load()  # establishes the signature + initial pages
 
         build_calls = {"n": 0}
-        original_build = view._build_leaderboard_pages
+        original_build = view._build_board_page
 
-        async def _counting_build(entries=None):
+        async def _counting_build(page_idx):
             build_calls["n"] += 1
-            return await original_build(entries)
+            return await original_build(page_idx)
 
-        view._build_leaderboard_pages = _counting_build
+        view._build_board_page = _counting_build
 
         await view.rebuild_pages()  # unchanged signature -> short-circuits
         assert build_calls["n"] == 0
@@ -1836,13 +1870,13 @@ class TestLeaderboardReload:
         view._check_placement = lambda: None
 
         build_calls = {"n": 0}
-        original_build = view._build_leaderboard_pages
+        original_build = view._build_board_page
 
-        async def _counting_build(entries=None):
+        async def _counting_build(page_idx):
             build_calls["n"] += 1
-            return await original_build(entries)
+            return await original_build(page_idx)
 
-        view._build_leaderboard_pages = _counting_build
+        view._build_board_page = _counting_build
 
         await view.reload()  # unchanged signature -> short-circuits
         assert build_calls["n"] == 0
@@ -1864,8 +1898,8 @@ class TestLeaderboardReload:
             def build_footer(self, page):
                 return TextDisplay(f"footer={self.label}")
 
-            async def _build_leaderboard_pages(self, entries):
-                pages = await super()._build_leaderboard_pages(entries)
+            async def _build_board_page(self, page_idx):
+                pages = await super()._build_board_page(page_idx)
                 if self.park:
                     # Built, not yet stamped: the window the queued reload lands in.
                     self.park = False
@@ -2023,9 +2057,9 @@ class TestLeaderboardReload:
                 await self.rebuild_pages()
                 self._recompose_page_tree(rebuild_nav=True)
 
-            async def _build_leaderboard_pages(self, entries):
+            async def _build_board_page(self, page_idx):
                 build_calls["n"] += 1
-                return await super()._build_leaderboard_pages(entries)
+                return await super()._build_board_page(page_idx)
 
         view = Board(interaction=_make_interaction(), entries=SAMPLE_ENTRIES)
         await view.on_load()
@@ -2137,7 +2171,7 @@ class TestPersistentLeaderboardLayoutView:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
         view._check_placement = lambda: None
-        view._last_tree_digest = None  # reattach state: no digest baseline yet
+        forget_screen(view)  # reattach state: no digest baseline yet
 
         await view.on_restore(MagicMock())
 
@@ -2626,13 +2660,17 @@ class TestEntryLayoutValidation:
         assert "entries per page in entry_layout=" not in str(exc_info.value)
 
     async def test_sections_at_the_budget_renders(self):
-        """Nine section rows land exactly on the cap, so nine still ships."""
-        entries = [(1000 + i, {"score": 1}) for i in range(_SECTIONS_SINGLE_PAGE_MAX)]
+        """Nine section rows land exactly on the cap, so nine still ships.
+
+        A row costs four components and the single-page frame four more: (40 - 4) // 4.
+        """
+        at_budget = 9
+        entries = [(1000 + i, {"score": 1}) for i in range(at_budget)]
 
         class AtBudget(LeaderboardLayoutView):
             entry_layout = "sections"
             leaderboard_per_page = None
-            leaderboard_top_n = _SECTIONS_SINGLE_PAGE_MAX
+            leaderboard_top_n = at_budget
 
         view = AtBudget(entries=entries, user_id=1, guild_id=2, bot=stub_client())
         await view.on_load()
@@ -2809,6 +2847,7 @@ class TestSectionRender:
 
         entries = [(i, {"wins": 100 - i, "games": 100}) for i in range(6)]
         view = await _make_view(cls=PagedSections, entries=entries)
+        await _every_page(view)
         assert len(view.pages) == 2
 
         for page_idx in (0, 1):
@@ -3472,7 +3511,7 @@ class TestHooksAcceptEitherShape:
                 return f"https://cdn.example.invalid/{user_id}.png"
 
         view = Board(entries=TestHooksAcceptEitherShape.ROWS)
-        pages = await view._build_leaderboard_pages()
+        pages = await _every_page(view)
         assert pages
 
     async def test_async_format_entry_resolves(self):
@@ -3483,7 +3522,7 @@ class TestHooksAcceptEitherShape:
                 return f"{rank}. scored {stats['score']}"
 
         view = Board(entries=TestHooksAcceptEitherShape.ROWS)
-        pages = await view._build_leaderboard_pages()
+        pages = await _every_page(view)
         assert "1. scored 100" in _page_text_from(pages)
 
     async def test_every_named_frame_and_row_hook_accepts_async(self):
@@ -3517,7 +3556,7 @@ class TestHooksAcceptEitherShape:
                 return "https://cdn.example.invalid/a.png"
 
         view = Board(entries=TestHooksAcceptEitherShape.ROWS)
-        text = _page_text_from(await view._build_leaderboard_pages())
+        text = _page_text_from(await _every_page(view))
         for expected in (
             "async-title",
             "async-header",
@@ -3536,7 +3575,7 @@ class TestHooksAcceptEitherShape:
                 return "async-empty"
 
         view = Board(entries=[])
-        assert "async-empty" in _page_text_from(await view._build_leaderboard_pages())
+        assert "async-empty" in _page_text_from(await _every_page(view))
 
     def test_async_format_rank_is_refused_at_definition(self):
         """format_rank composes inside the synchronous format_entry, which
@@ -4101,3 +4140,436 @@ class TestALeaderboardReadsItsThemeAtTheRender:
 
         view = _Late(entries=SAMPLE_ENTRIES, interaction=_make_interaction())
         assert view.get_theme().name == "late"
+
+
+class TestABoardReadsOnlyWhatItShows:
+    """A board shows its first ``leaderboard_top_n`` entries, and its redraw
+    compared every entry to decide whether the pages changed: 7.5 ms at 5,000
+    entries for a board showing ten. It compares the entries it shows, and a
+    changed redraw checks the entries' shape once instead of twice."""
+
+    @staticmethod
+    def _board(entries):
+        from cascadeui.testing import stub_interaction
+
+        class Board(LeaderboardLayoutView):
+            leaderboard_top_n = 3
+            data = entries
+            headers = 0
+
+            def get_entries(self):
+                return self.data
+
+            def build_header(self, page):
+                type(self).headers += 1
+                return []
+
+        return Board(interaction=stub_interaction(type=discord.InteractionType.application_command))
+
+    async def test_a_change_past_the_shown_entries_builds_nothing(self):
+        view = self._board([(100 + i, {"score": 10 - i}) for i in range(8)])
+        await view.send()
+        built = type(view).headers
+
+        view.data = [*view.data[:6], (106, {"score": 99}), view.data[7]]
+        await view.redraw()
+        assert type(view).headers == built
+
+        view.data = [(100, {"score": 77}), *view.data[1:]]
+        await view.redraw()
+        assert type(view).headers > built
+
+    async def test_a_malformed_entry_the_board_never_shows_is_left_alone(self):
+        """The board refused to draw over a row it would never show."""
+        rows = [(100 + i, {"score": 10 - i}) for i in range(3)]
+        view = self._board([*rows, (999, "not a mapping")])
+        await view.send()
+        assert view.message is not None
+
+        broken = self._board([(999, "not a mapping"), *rows])
+        with pytest.raises(TypeError, match=r"get_entries\(\)\[0\] stats must be a mapping"):
+            await broken.send()
+
+    def test_entries_given_to_the_constructor_are_all_checked(self):
+        """They are kept for a rebuild, and a later leaderboard_top_n can show any of them."""
+        with pytest.raises(TypeError, match=r"entries=\[3\] stats must be a mapping"):
+            LeaderboardLayoutView(
+                interaction=_make_interaction(),
+                entries=[*[(100 + i, {"score": i}) for i in range(3)], (999, "not a mapping")],
+            )
+
+    async def test_a_changed_redraw_checks_the_entries_once(self, monkeypatch):
+        from cascadeui.views.patterns import leaderboard
+
+        view = self._board([(100 + i, {"score": 10 - i}) for i in range(8)])
+        await view.send()
+        checked = []
+        real = leaderboard._normalize_entries
+
+        def counted(*args, **kwargs):
+            checked.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(leaderboard, "_normalize_entries", counted)
+        view.data = [(100, {"score": 77}), *view.data[1:]]
+        await view.redraw()
+
+        assert len(checked) == 1
+
+
+# // ========================================( Pages Built On Demand )======================================== // #
+
+
+def _rows(first_id, count):
+    return [(first_id + i, {"score": 1000 - i}) for i in range(count)]
+
+
+def _screen(view) -> str:
+    """The text the board's tree shows now."""
+    return " ".join(item.content for item in view.walk_children() if isinstance(item, TextDisplay))
+
+
+class TestPagesBuiltOnDemand:
+    """A board ranking every entry built every page on each changed redraw:
+    5,000 entries cost 1,000 build_header() calls and about 275 ms to show
+    five rows. The page on screen is built when the entries are read, any
+    other the first time it is shown."""
+
+    @staticmethod
+    def _board(entries, **attrs):
+        calls = []
+
+        class Board(LeaderboardLayoutView):
+            leaderboard_top_n = None
+            leaderboard_per_page = 5
+            data = entries
+
+            def get_entries(self):
+                return self.data
+
+            def format_entry(self, rank, user_id, stats):
+                return f"#{rank}:{user_id}"
+
+            def build_header(self, page):
+                calls.append(page)
+                return None
+
+        for name, value in attrs.items():
+            setattr(Board, name, value)
+        view = Board(interaction=_make_interaction())
+        return view, calls
+
+    async def test_a_send_builds_only_the_page_on_screen(self):
+        view, calls = self._board(_rows(1000, 100))
+        await view.send()
+
+        assert len(view.pages) == 20
+        assert calls == [0]
+        assert [index for index, page in enumerate(view.pages) if page is not None] == [0]
+
+    async def test_a_turn_to_a_page_not_built_shows_its_rows(self):
+        view, calls = self._board(_rows(1000, 100))
+        await view.send()
+
+        await view._scheduled_task(view._next_btn, _make_interaction(message=view._message))
+
+        assert view.current_page == 1
+        assert "#6:1005" in _screen(view)
+        assert "Loading" not in _screen(view)
+        assert calls == [0, 1]
+
+    async def test_every_page_turned_to_shows_its_own_ranks(self):
+        view, _ = self._board(_rows(1000, 23))
+        await view.send()
+
+        for page in range(5):
+            await view.show_page(page)
+            first = page * 5 + 1
+            last = min(first + 4, 23)
+            assert f"#{first}:{1000 + first - 1}" in _screen(view)
+            assert f"#{last}:{1000 + last - 1}" in _screen(view)
+
+    async def test_the_pages_kept_stay_bounded_and_keep_the_one_on_screen(self):
+        view, _ = self._board(_rows(1000, 100))
+        await view.send()
+
+        for page in range(1, 16):
+            await view.show_page(page)
+
+        built = [index for index, page in enumerate(view.pages) if page is not None]
+        assert len(built) <= view._cache_size + 1
+        assert 15 in built
+
+    async def test_a_page_dropped_from_the_kept_set_is_built_again_when_shown(self):
+        view, calls = self._board(_rows(1000, 100))
+        await view.send()
+        for page in range(1, 16):
+            await view.show_page(page)
+        calls.clear()
+
+        await view.show_page(1)
+
+        assert calls == [1]
+        assert "#6:1005" in _screen(view)
+
+    async def test_changed_entries_redraw_the_page_on_screen_from_them(self):
+        view, calls = self._board(_rows(1000, 100))
+        await view.send()
+        await view.show_page(7)
+        calls.clear()
+
+        view.data = _rows(2000, 100)
+        await view.redraw()
+
+        assert view.current_page == 7
+        assert "#36:2035" in _screen(view)
+        assert calls == [7]
+
+    async def test_entries_shrinking_below_the_cursor_show_the_last_page(self):
+        view, _ = self._board(_rows(1000, 100))
+        await view.send()
+        await view.show_page(15)
+
+        view.data = _rows(2000, 12)
+        await view.redraw()
+
+        assert view.current_page == 2
+        assert "#11:2010" in _screen(view)
+
+    async def test_a_cursor_set_directly_is_built_by_the_next_reload(self):
+        view, _ = self._board(_rows(1000, 100))
+        await view.send()
+
+        view.current_page = 5
+        await view.reload()
+
+        assert "Loading" not in _screen(view)
+        assert "#26:1025" in _screen(view)
+
+    async def test_an_unchanged_redraw_builds_nothing_and_keeps_the_pages(self):
+        view, calls = self._board(_rows(1000, 100))
+        await view.send()
+        await view.show_page(3)
+        kept = list(view.pages)
+        calls.clear()
+
+        await view.redraw()
+
+        assert calls == []
+        assert all(a is b for a, b in zip(view.pages, kept))
+
+    async def test_a_forced_reload_builds_a_page_again_when_it_is_next_shown(self):
+        view, calls = self._board(_rows(1000, 100))
+        await view.send()
+        await view.show_page(1)
+        await view.show_page(2)
+        calls.clear()
+
+        await view.reload(force=True)
+        await view.show_page(1)
+
+        assert calls == [2, 1]
+
+    async def test_a_hook_raising_for_a_later_page_raises_at_the_turn_to_it(self):
+        view, _ = self._board(_rows(1000, 100))
+
+        def build_header(self, page):
+            if page == 2:
+                raise RuntimeError("no header for page 3")
+            return None
+
+        type(view).build_header = build_header
+        await view.send()
+        await view.show_page(1)
+
+        with pytest.raises(RuntimeError, match="no header for page 3"):
+            await view.show_page(2)
+
+        assert view.current_page == 1
+        assert "#6:1005" in _screen(view)
+        await view.show_page(3)
+        assert "#16:1015" in _screen(view)
+
+    async def test_a_turn_made_while_a_rebuild_waits_lands_on_a_page_of_the_new_entries(self):
+        parked, release = asyncio.Event(), asyncio.Event()
+        view, _ = self._board(_rows(1000, 100))
+
+        async def build_header(self, page):
+            if self.park and page == 0:
+                self.park = False
+                parked.set()
+                await release.wait()
+            return None
+
+        type(view).build_header = build_header
+        type(view).park = False
+        await view.send()
+
+        view.park = True
+        view.data = _rows(2000, 100)
+        # reload() composes from the rebuilt list straight after it, with no load between.
+        rebuild = asyncio.create_task(view.reload())
+        await parked.wait()
+        await view.show_page(3)
+        release.set()
+        await rebuild
+
+        assert view.current_page == 3
+        assert "Loading" not in _screen(view)
+        assert "#16:2015" in _screen(view)
+        assert "#16:1015" not in _screen(view)
+
+    async def test_a_page_built_while_a_rebuild_waits_reads_the_entries_its_list_holds(self):
+        """The page a turn builds meanwhile belongs to the list on screen, so
+        its rows and its hooks read that list's entries, and the rebuild's
+        list never takes it."""
+        parked, release = asyncio.Event(), asyncio.Event()
+        seen = {}
+        view, _ = self._board(_rows(1000, 100))
+
+        async def build_header(self, page):
+            if self.park and page == 0:
+                self.park = False
+                parked.set()
+                await release.wait()
+            seen.setdefault(page, []).append(self.ranked_entries[0][0])
+            return None
+
+        type(view).build_header = build_header
+        type(view).park = False
+        await view.send()
+
+        view.park = True
+        view.data = _rows(2000, 100)
+        rebuild = asyncio.create_task(view.rebuild_pages())
+        await parked.wait()
+        old_pages = view.pages
+        await view._ensure_page_loaded(4)
+        assert old_pages[4] is not None
+        rows = " ".join(
+            item.content
+            for item in old_pages[4][0].walk_children()
+            if isinstance(item, TextDisplay)
+        )
+        assert "#21:1020" in rows
+        release.set()
+        await rebuild
+
+        assert seen[4] == [1000]
+        assert seen[0][-1] == 2000
+        assert view.pages is not old_pages
+        assert view.pages[4] is None
+
+    async def test_a_page_whose_build_outlasts_a_rebuild_is_not_kept_in_the_new_list(self):
+        rebuild_parked, rebuild_go = asyncio.Event(), asyncio.Event()
+        page_parked, page_go = asyncio.Event(), asyncio.Event()
+        view, _ = self._board(_rows(1000, 100))
+
+        async def build_header(self, page):
+            if self.park and page == 0:
+                self.park = False
+                rebuild_parked.set()
+                await rebuild_go.wait()
+            if page == 4:
+                page_parked.set()
+                await page_go.wait()
+            return None
+
+        type(view).build_header = build_header
+        type(view).park = False
+        await view.send()
+
+        view.park = True
+        view.data = _rows(2000, 100)
+        rebuild = asyncio.create_task(view.rebuild_pages())
+        await rebuild_parked.wait()
+        page = asyncio.create_task(view._ensure_page_loaded(4))
+        await page_parked.wait()
+        rebuild_go.set()
+        await rebuild
+        page_go.set()
+        await page
+
+        assert view.pages[4] is None
+        assert 4 not in view._page_cache_order
+
+    async def test_a_page_turn_does_not_wait_for_a_reload_still_fetching(self):
+        fetched = asyncio.Event()
+        view, _ = self._board(_rows(1000, 100))
+
+        async def get_entries(self):
+            if self.slow:
+                await fetched.wait()
+            return self.data
+
+        type(view).get_entries = get_entries
+        type(view).slow = False
+        await view.send()
+
+        view.slow = True
+        reload = asyncio.create_task(view.reload())
+        await asyncio.sleep(0)
+        await asyncio.wait_for(view.show_page(4), timeout=2)
+        assert "#21:1020" in _screen(view)
+        fetched.set()
+        await reload
+
+    def test_an_override_of_the_all_pages_builder_is_refused(self):
+        for name in ("_build_leaderboard_pages", "_build_leaderboard_pages_inner"):
+            with pytest.raises(TypeError, match=rf"{name}\(\).*first time it is shown"):
+                type(
+                    "Board",
+                    (LeaderboardLayoutView,),
+                    {name: lambda self, entries=None: None, "__module__": __name__},
+                )
+
+
+class TestBackfillPerPage:
+    """A backfill on a board ranking every entry asked Discord for every
+    ranked member the cache missed, one request each, to show five rows."""
+
+    @staticmethod
+    def _board(entries, asked):
+        class Board(LeaderboardLayoutView):
+            leaderboard_top_n = None
+            leaderboard_per_page = 5
+            entry_layout = "sections"
+            avatar_backfill = True
+
+            async def resolve_avatar_urls(self, user_ids):
+                asked.append(list(user_ids))
+                return {}
+
+        bot = MagicMock(spec=discord.Client)
+        bot.get_user.return_value = None
+        return Board(interaction=_make_interaction(), entries=entries, bot=bot)
+
+    async def test_a_backfill_asks_for_the_page_on_screen_only(self):
+        asked = []
+        view = self._board(_rows(1000, 100), asked)
+        await view.send()
+        await view.task_manager.wait_tasks(view.id)
+
+        assert asked == [[1000 + i for i in range(5)]]
+
+    async def test_an_avatar_that_never_resolves_is_asked_for_once(self):
+        asked = []
+        view = self._board(_rows(1000, 100), asked)
+        await view.send()
+        await view.task_manager.wait_tasks(view.id)
+        # The page on screen is built again from the same entries.
+        await view.reload(force=True)
+        await view.task_manager.wait_tasks(view.id)
+
+        assert asked == [[1000 + i for i in range(5)]]
+
+    async def test_a_page_opened_later_asks_for_its_own_misses(self):
+        asked = []
+        view = self._board(_rows(1000, 100), asked)
+        await view.send()
+        await view.task_manager.wait_tasks(view.id)
+
+        await view.show_page(3)
+        await view.task_manager.wait_tasks(view.id)
+
+        assert asked == [[1000 + i for i in range(5)], [1015 + i for i in range(5)]]

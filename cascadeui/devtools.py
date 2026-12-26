@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 # Display cap shared by the list commands (``views``, ``sessions``).
 _LIST_DISPLAY_CAP = 15
+# How much of one value a command's reply shows, and of a reply in all: Discord
+# refuses a message past 2,000 characters.
+_VALUE_SHOWN_MAX_CHARS = 100
+_REPLY_MAX_CHARS = 1900
 
 # The Config tab's name for each persistence namespace, which the manager keys by table.
 _NAMESPACE_LABELS = {NAMESPACE_REGISTRY: "Registry", NAMESPACE_APPLICATION: "Application"}
@@ -43,6 +47,19 @@ _NAMESPACE_LABELS = {NAMESPACE_REGISTRY: "Registry", NAMESPACE_APPLICATION: "App
 #
 # The inspector reads store internals user code never should. The helpers
 # below hold the reads several tabs share; the rest read the store directly.
+
+
+def _middle_and_high(values) -> tuple:
+    """The p50 and p95 of ``values``, as the summary line reads them."""
+    ordered = sorted(values)
+    last = len(ordered) - 1
+    return ordered[len(ordered) // 2], ordered[min(last, int(len(ordered) * 0.95))]
+
+
+def _shortened(value, most: int) -> str:
+    """``value``'s repr, cut to ``most`` characters."""
+    text = repr(value)
+    return text if len(text) <= most else f"{text[: most - 1]}\N{HORIZONTAL ELLIPSIS}"
 
 
 def _live_views(store) -> dict:
@@ -108,6 +125,14 @@ def _middleware_name(middleware) -> str:
     if inspect.isroutine(target):
         return getattr(target, "__name__", None) or "anonymous"
     return type(target).__name__
+
+
+def _overall(stats: dict) -> str:
+    """The report line summing up one kind of timing."""
+    return (
+        f"**Overall:** n={stats['count']}, min={stats['min']:.2f}, "
+        f"p50={stats['p50']:.2f}, p95={stats['p95']:.2f}, max={stats['max']:.2f}"
+    )
 
 
 def _literal(name) -> str:
@@ -251,8 +276,9 @@ class InspectorView(TabLayoutView):
             v.get("session_id") for v in view_rows.values() if v.get("type") == "InspectorView"
         }
         inspector_sessions.add(self.session_id)
+        # The Sessions tab shows how many views a session holds and its data's keys.
         sessions = frozenset(
-            k
+            (k, len(v.get("members") or ()), frozenset(map(str, v.get("shared_data") or ())))
             for k, v in state.get("sessions", {}).items()
             if k not in inspector_sessions and self._in_scope(v.get("guild_id"))
         )
@@ -420,7 +446,7 @@ class InspectorView(TabLayoutView):
             "Scope": scope_label,
             "Views": view_count,
             "Sessions": session_count,
-            "Components": len(components),
+            "Components (all guilds)": len(components),
         }
         if modals:
             stats["Modals"] = len(modals)
@@ -617,7 +643,7 @@ class InspectorView(TabLayoutView):
             StatefulButton(
                 label="Exit Selected",
                 style=discord.ButtonStyle.danger,
-                emoji="\U0001f6d1",
+                emoji="\u23cf\ufe0f",
                 callback=self._exit_selected_view,
             ),
             StatefulButton(
@@ -698,7 +724,7 @@ class InspectorView(TabLayoutView):
     # // ==================( Sessions Tab )================== // #
 
     async def build_sessions(self):
-        """Active sessions with view counts, nav stack info, and clear controls."""
+        """Active sessions with member counts, shared keys, and clear controls."""
         sessions = self._filtered_sessions()
 
         if not sessions:
@@ -953,7 +979,7 @@ class InspectorView(TabLayoutView):
         """Snapshot every sample buffer and send as an ephemeral file.
 
         The tab displays aggregated views (percentiles + top N) to stay
-        within Discord's component and message limits. This handler
+        within Discord's component and message limits. This callback
         emits the full raw buffers as markdown with a trailing JSON
         appendix, so reviewers receive everything the store captured
         rather than the truncated surface.
@@ -1060,11 +1086,7 @@ class InspectorView(TabLayoutView):
             lines.append("## Subscriber Timings")
             lines.append("")
             notify_stats = self._summarize(notifies, "ms")
-            lines.append(
-                f"**Overall:** n={notify_stats['count']}, min={notify_stats['min']:.2f}, "
-                f"p50={notify_stats['p50']:.2f}, p95={notify_stats['p95']:.2f}, "
-                f"max={notify_stats['max']:.2f}"
-            )
+            lines.append(_overall(notify_stats))
             lines.append("")
             lines.append("### By subscriber (full list, ranked by p95)")
             lines.append("")
@@ -1075,14 +1097,15 @@ class InspectorView(TabLayoutView):
                 labels.setdefault(s["subscriber_id"], self._subscriber_label(s))
             ranked = []
             for sub_id, vals in by_sub.items():
-                vals_sorted = sorted(vals)
-                p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
-                ranked.append((p95, sub_id, vals))
+                p50, p95 = _middle_and_high(vals)
+                ranked.append((p95, p50, sub_id, vals))
             ranked.sort(key=lambda r: -r[0])
-            lines.append("| subscriber | n | p95 | max |")
-            lines.append("|------------|---|-----|-----|")
-            for p95, sub_id, vals in ranked:
-                lines.append(f"| `{labels[sub_id]}` | {len(vals)} | {p95:.2f} | {max(vals):.2f} |")
+            lines.append("| subscriber | n | p50 | p95 | max |")
+            lines.append("|------------|---|-----|-----|-----|")
+            for p95, p50, sub_id, vals in ranked:
+                lines.append(
+                    f"| `{labels[sub_id]}` | {len(vals)} | {p50:.2f} | {p95:.2f} | {max(vals):.2f} |"
+                )
             lines.append("")
             lines.append("### Raw samples (oldest first)")
             lines.append("")
@@ -1099,23 +1122,20 @@ class InspectorView(TabLayoutView):
             lines.append("## Refresh Timings")
             lines.append("")
             refresh_stats = self._summarize(refreshes, "refresh_ms")
-            lines.append(
-                f"**Overall:** n={refresh_stats['count']}, min={refresh_stats['min']:.2f}, "
-                f"p50={refresh_stats['p50']:.2f}, p95={refresh_stats['p95']:.2f}, "
-                f"max={refresh_stats['max']:.2f}"
-            )
+            lines.append(_overall(refresh_stats))
             lines.append("")
             lines.append("### By view class (ranked by max)")
             lines.append("")
             by_class = {}
             for s in refreshes:
                 by_class.setdefault(s["view_class"], []).append(s["refresh_ms"])
-            lines.append("| view_class | n | p95 | max |")
-            lines.append("|------------|---|-----|-----|")
+            lines.append("| view_class | n | p50 | p95 | max |")
+            lines.append("|------------|---|-----|-----|-----|")
             for cls_name, vals in sorted(by_class.items(), key=lambda kv: -max(kv[1])):
-                vals_sorted = sorted(vals)
-                p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
-                lines.append(f"| `{cls_name}` | {len(vals)} | {p95:.2f} | {max(vals):.2f} |")
+                p50, p95 = _middle_and_high(vals)
+                lines.append(
+                    f"| `{cls_name}` | {len(vals)} | {p50:.2f} | {p95:.2f} | {max(vals):.2f} |"
+                )
             lines.append("")
             lines.append("### Raw samples (oldest first)")
             lines.append("")
@@ -1290,13 +1310,13 @@ class InspectorView(TabLayoutView):
             # Rank by p95 descending so the slowest few are visible first.
             ranked = []
             for sub_id, vals in by_sub.items():
-                vals_sorted = sorted(vals)
-                p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
-                ranked.append((p95, sub_id, vals))
+                p50, p95 = _middle_and_high(vals)
+                ranked.append((p95, p50, sub_id, vals))
             ranked.sort(key=lambda r: -r[0])
-            for p95, sub_id, vals in ranked[:10]:
+            for p95, p50, sub_id, vals in ranked[:10]:
                 sub_lines.append(
-                    f"`{labels[sub_id]}` n={len(vals)} p95={p95:.2f}ms max={max(vals):.2f}ms"
+                    f"`{labels[sub_id]}` n={len(vals)} p50={p50:.2f}ms p95={p95:.2f}ms "
+                    f"max={max(vals):.2f}ms"
                 )
             subscriber_card = card(
                 "## Subscriber Timings (ms)",
@@ -1325,10 +1345,10 @@ class InspectorView(TabLayoutView):
                 by_class.setdefault(s["view_class"], []).append(s["refresh_ms"])
             class_lines = []
             for cls_name, vals in sorted(by_class.items(), key=lambda kv: -max(kv[1])):
-                vals_sorted = sorted(vals)
-                p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
+                p50, p95 = _middle_and_high(vals)
                 class_lines.append(
-                    f"`{cls_name}` n={len(vals)} p95={p95:.2f}ms max={max(vals):.2f}ms"
+                    f"`{cls_name}` n={len(vals)} p50={p50:.2f}ms p95={p95:.2f}ms "
+                    f"max={max(vals):.2f}ms"
                 )
 
             refresh_card = card(
@@ -1599,7 +1619,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
     @cascadeui_group.command(name="reset", description="Reset the entire CascadeUI state store.")
     async def reset(self, ctx: Context, confirm: bool = False) -> None:
-        """Nuclear option: reset the state store to its initial empty state.
+        """Reset the state store to its initial empty state.
 
         Requires ``confirm=True`` to execute. Exits all live views first.
         """
@@ -1638,6 +1658,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
             # The registry mirror is rebuilt rather than left empty: rows the exit
             # loop above did not delete are still on disk, and a mirror that has
             # forgotten them retires nothing when their key is exited later.
+            store._tell_library_wrote()
             manager = getattr(store, "persistence_manager", None)
             if manager is not None:
                 manager._reseed_registry_mirror()
@@ -1901,8 +1922,8 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
             cv = entries.get(name)
             if cv is None:
                 return await ctx.send(f"No computed named `{name}`.", ephemeral=True)
-            value = cv.get(store.state)
-            return await ctx.send(f"`{name}` = `{value!r}`", ephemeral=True)
+            value = _shortened(cv.get(store.state), _REPLY_MAX_CHARS - len(name))
+            return await ctx.send(f"`{name}` = `{value}`", ephemeral=True)
 
         if not entries:
             return await ctx.send("No @computed values registered.", ephemeral=True)
@@ -1911,7 +1932,8 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         for cv_name, cv in list(entries.items())[:_LIST_DISPLAY_CAP]:
             if isinstance(cv, ComputedValue):
                 primed = cv._last_input is not _SENTINEL_COMPUTED
-                status = f"cached=`{cv._cached!r}`" if primed else "uncached"
+                shown = _shortened(cv._cached, _VALUE_SHOWN_MAX_CHARS) if primed else None
+                status = f"cached=`{shown}`" if primed else "uncached"
             else:
                 status = type(cv).__name__
             lines.append(f"`{cv_name}` -- {status}")
@@ -1926,8 +1948,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         """Display ``store._middleware`` in pipeline order.
 
         Middleware runs top-to-bottom between action dispatch and the
-        reducer. The class name doubles as the identifier because each
-        middleware type is installed at most once by convention.
+        reducer. Two installed by different cogs can share a class name.
         """
         store = get_store()
         if not store._middleware:
@@ -1946,7 +1967,8 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
         Action history is capped at ``store.history_limit`` (default 100)
         and rotates oldest-first. ``limit`` clamps the response to the
-        last N entries and is itself clamped to the cap.
+        last N entries and is itself clamped to the cap. When they do not fit
+        one message, the newest that do are shown.
         """
         store = get_store()
         if not store.history:
@@ -1954,12 +1976,15 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
         limit = max(1, min(limit, store.history_limit))
         recent = store.history[-limit:]
-        lines = [f"**Last {len(recent)} action(s)** (of {len(store.history)})"]
-        for action in recent:
-            action_type = action.get("type", "?")
-            source = action.get("source") or "-"
-            lines.append(f"`{action_type}` src=`{source}`")
-        await ctx.send("\n".join(lines)[:1900], ephemeral=True)
+        lines, room = [], _REPLY_MAX_CHARS - 60
+        for action in reversed(recent):
+            line = f"`{action.get('type', '?')}` src=`{action.get('source') or '-'}`"
+            room -= len(line) + 1
+            if room < 0:
+                break
+            lines.append(line)
+        header = f"**Last {len(lines)} action(s)** (of {len(store.history)})"
+        await ctx.send("\n".join([header, *reversed(lines)]), ephemeral=True)
 
     @cascadeui_group.command(name="perf", description="Toggle or inspect CascadeUI perf sampling.")
     async def toggle_perf(self, ctx: Context, action: str = "status") -> None:
@@ -2034,7 +2059,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
         """Display ``store.subscribers`` with action-filter breakdown.
 
         Each entry shows the subscriber id (truncated) and the action types
-        it hears, sorted and cut to a line: every action for a filter of
+        it subscribes to, sorted and cut to a line: every action for a filter of
         ``None``, only an undo of its own history for an empty one (a view's
         default). Useful for diagnosing "my view stopped reacting" bugs: a
         missing subscriber id, or a filter without the action, explains the
@@ -2046,7 +2071,7 @@ class DevToolsCog(commands.Cog, name="cascadeui_devtools"):
 
         lines = [f"**{len(store.subscribers)} subscriber(s)**"]
         for sid, (_, action_filter, _) in list(store.subscribers.items())[:_LIST_DISPLAY_CAP]:
-            # None hears every action; an empty filter (a view's default) hears
+            # None takes every action; an empty filter (a view's default) takes
             # only an undo of its own history.
             if action_filter is None:
                 filter_desc = "all actions"

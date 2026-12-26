@@ -97,6 +97,7 @@ Raises `RuntimeError` for a send on a view:
 - whose timeout is running
 - that handed its panel on through `push()`, `pop()`, or a restart
 - that is already being sent
+- that was built with neither `interaction=` nor `context=`
 
 It raises the same for a private send no interaction reaches any more: past the command's 15 minutes, with no
 click on the panel answered or being answered (see
@@ -135,10 +136,13 @@ async def on_pre_send(self, interaction):
 
 <a id="await-seed_initial_statestate-override"></a>
 
-Runs once in the send, after the view is registered and before its first notification, so the view's first
-render already shows what it seeds. `state` is the store's live state. Dispatches made here join the send's
+Runs once in the send, after the view is registered and its participants are claimed, and before its first
+notification, so the view's first render already shows what it seeds. `state` is the store's live state. Dispatches made here join the send's
 batch, and a [saved slot](../guide/persistence/saving-data.md#slot-policies) changed in place on `state` is
 saved once the hook returns, as a dispatch's change is.
+
+A send refused by an instance limit or a busy participant never reaches it. When Discord refuses the message, `send()`
+raises and what the hook wrote stays, since [`on_closed()`](#on_closed) does not run for a panel that was never posted.
 
 A tree built here is the one the placement check reads, and a persistent panel's `custom_id` check reads it
 too. The default does nothing. [Application
@@ -158,7 +162,7 @@ every send, `refresh()`, and push or pop edit:
 - unique `custom_id`s that fit their length, and unique component `id`s
 - select option values that do not repeat, and select bounds that can be met
 - buttons that show a label or an emoji
-- the placement walk, on a V2 view
+- the placement walk and the text of the whole message, on a V2 view
 - an explicit `custom_id` on every control, on a persistent view
 
 It adds no check of its own, and lets a test reach them offline. Bind a client before calling it on a pattern
@@ -176,6 +180,22 @@ view.validate()               # raises if Discord would refuse it
 assert view.total_components <= MAX_MESSAGE_COMPONENTS
 ```
 
+#### `validate_view(view)` { #validate_view }
+
+Runs the same checks on any view, one from plain discord.py included: a `discord.ui.LayoutView`, a `discord.ui.View`, or
+a modal. Those get no check of their own, so Discord's refusal is the first sign that one is too long. Exported from the
+package root, and it needs no connection, so a test can hold a card at its fullest to Discord's limits:
+
+```python
+from cascadeui import validate_view
+
+def test_the_fullest_summary_fits():
+    validate_view(summary_card(entries=longest_entries()))
+```
+
+Raises `ValueError` for the first thing Discord would refuse, and `TypeError` for anything but a built view. A library view
+is checked by its own `validate()`. It does not check that a file the view names is sent along.
+
 #### `total_components` *(V2)* { #total_components }
 
 How many components the view holds, counted as Discord counts: every Container, Section, ActionRow, button,
@@ -185,7 +205,8 @@ would pass `MAX_MESSAGE_COMPONENTS`, so the count never exceeds it.
 #### `count_components(item) -> int` { #count_components }
 
 Counts `item` and everything under it as `total_components` counts, so a budget check can ask what a subtree
-adds before adding it. Exported from the package root.
+adds before adding it. Raises `TypeError` for a view, whose count is `total_components`. Exported from the
+package root.
 
 ```python
 from cascadeui import MAX_MESSAGE_COMPONENTS, count_components
@@ -231,7 +252,8 @@ other Discord error is raised.
 A refresh another task makes while the view is being sent, or while a push or pop from it is in flight, is held
 and runs once the message exists or a failed navigation hands the view back, never over an edit asked for after
 it ([Renders That Run Late](../guide/known-limitations.md#renders-that-run-late)). On a closed view the edit
-still ships, with the controls as the close left them, so an `on_timeout()` override can send a final card. Inside a
+still ships, with the controls as the close left them, so an `on_timeout()` override can send a final card; a
+refresh that changes nothing since the close returns `SKIPPED`. Inside a
 cooldown or rate-limit window, a closed view's render ships when the window ends, and one Discord refuses with a 429
 is dropped with a warning.
 On an ephemeral view showing its Continue button, a rebuilt tree is put back to the button and the call's
@@ -291,8 +313,11 @@ tab, wizard, paginator, leaderboard, and form views draw nothing there.
 
 #### `reload(**kwargs) -> RenderOutcome | None` *(async)* { #reload }
 
-Runs `on_load()` and then `refresh()`: for a Refresh button, or a callback that changed data `on_load()`
-fetches, such as a row in your database. A change to the view's own attributes needs only [`redraw()`](#redraw).
+Runs `on_load()` and then [`redraw()`](#redraw) (your override too), so `build_ui()` draws what the load fetched:
+for a Refresh button, or a callback that changed data `on_load()` fetches, such as a row in your database. A
+pattern's `on_load()` is its draw, so a pattern ships what its load built. A change to the view's own attributes
+needs only [`redraw()`](#redraw).
+
 Returns a [`RenderOutcome`](#renderoutcome). [Loading Data](../guide/views/building.md#loading-data)
 explains it.
 
@@ -334,6 +359,9 @@ data another view draws. No throttle applies, since a load ships nothing. Return
 `False` without running it on a view showing its Continue button or one that has closed. Raises `RuntimeError`
 where `reload()` does.
 
+Nothing is drawn either. To show what a load fetched, call [`reload()`](#reload), or `load()` and then
+[`redraw()`](#redraw): a [`refresh()`](#refresh) sends the components as they are, so it shows the old data.
+
 ```python
 from cascadeui import StatefulLayoutView
 
@@ -341,7 +369,6 @@ from cascadeui import StatefulLayoutView
 class Controls(StatefulLayoutView):
     async def on_load(self):
         await self.rankings.load()  # takes its turn with the rankings' own reloads
-        self.build_ui()
 ```
 
 #### `build_ui()` *(override)* { #build_ui }
@@ -367,9 +394,12 @@ as [`on_state_changed()`](#on_state_changed) describes.
 
 <a id="await-on_load-override"></a>
 
-Loads the view's data and builds its tree: before the first send, on a view pushed or popped to (before the
-message changes), and in `reload()` and `load()`. A state change, page turn, or tab switch draws from what was
-last loaded. On a send, a `StatefulLayoutView` still empty after `on_load()` and
+Loads the view's data: before the first send, on a view pushed or popped to (before the message changes), and
+in `reload()` and `load()`. A plain view draws in `build_ui()`, which the send and `reload()` run after it; a
+pattern's `on_load()` is its draw. A state change, page turn, or tab switch draws from what was
+last loaded.
+
+On a send, a `StatefulLayoutView` still empty after `on_load()` and
 [`seed_initial_state()`](#seed_initial_state) is drawn from its `build_ui()`, so the draw reads what the seed
 wrote. On a push or pop it is drawn after `on_load()`.
 
@@ -380,14 +410,13 @@ and a subclass that never calls `super().on_load()` has the pattern's load run a
 ```python
 async def on_load(self):
     self.rows = await self.repo.list_tasks()
-    self.build_ui()
 ```
 
 #### `on_state_changed(state)` *(async, override)* { #on_state_changed }
 
 <a id="on_state_changedstate-override"></a>
 
-Runs when an action the view listens to changes what its `state_selector()` returns. The default calls
+Runs when an action the view subscribes to changes what its `state_selector()` returns. The default calls
 [`redraw()`](#redraw): `build_ui()` (sync or async) and then `refresh()`, passing on the dict a V1 `build_ui()`
 returns, and the patterns redraw their page, tab, step, or fields.
 
@@ -411,8 +440,8 @@ Returns the part of the state the view shows, so `on_state_changed()` runs only 
 `async def`, or one that cannot be called so, raises `TypeError` when the class is defined.
 
 It runs only for the actions [`subscribed_actions`](#shared-class-attributes) lets through (every action when it is
-`None`). A view whose `subscribed_actions` is empty, the default, logs a warning when it is first shown, unless
-`enable_undo` is on, since that view still hears its own undo.
+`None`). A view that defines one with `subscribed_actions` empty, the default, logs a warning when it is first shown,
+unless `enable_undo` is on, since that view still gets its own undo.
 [Selectors](../guide/state/subscribers-slots.md#selectors) explains it.
 
 #### `get_files()` *(override)* { #get_files }
@@ -448,16 +477,24 @@ def get_files(self):
 
 <a id="restore_on_dropped_renderattributes"></a>
 
-A context manager that puts the named attributes back when the render inside its block was dropped (a request
-that never reached Discord, or an edit that stalled past `edit_timeout`), so a two-click control cannot run on
-one click. [Two-Click Controls in Your Own Code](../guide/known-limitations.md#two-press-controls) shows it.
+A context manager that puts the named attributes back when the render inside its block did not land. A two-click control
+then cannot run on one click, and a click cannot act on a choice whose load failed. It restores after:
+
+- a request that never reached Discord
+- an edit that stalled past `edit_timeout`
+- a private panel no token reaches any more
+- a block that raised before a render landed [Two-Click Controls in Your Own
+  Code](../guide/known-limitations.md#two-press-controls) shows it.
 
 - `attributes` (str): the names to snapshot on entry. A name rebound inside the block comes back, and a list edited
   in place does not
-- `rebuild`: a synchronous callable run after the restore to recompose the tree, which a V2 view needs. Not
-  rendered: the next render carries it
+- `rebuild`: a synchronous callable run after every restore, one for a raise included, to recompose the tree, which a V2
+  view needs. Not rendered: the next render carries it
 
-Nothing is restored when the render lands or the block raises. Entry clears `refresh_degraded`.
+Nothing is restored once a render landed, whatever the block raises after it. The block's error is raised either way.
+Entry clears `refresh_degraded`. The block's value has
+`restored`, `True` after the block when it put the attributes back: read it, not `refresh_degraded`, when there is more
+to undo, since an edit cut off at `edit_timeout` leaves that one `False`.
 
 A reply through `respond()` inside the block never counts as its render. With two views, open the block on the
 one whose `refresh()` the block waits on. Raises `TypeError` when `rebuild` is not callable or is async.
@@ -493,7 +530,8 @@ Panel Looks Like](../guide/views/lifecycle.md#what-a-closed-panel-looks-like) sh
 #### `get_theme() -> Theme` { #get_theme }
 
 Returns the theme the view renders with: the `theme=` it was built with, else its class's `theme`, else the
-default theme, else a bare `Theme("fallback")`. Never `None`. Override it to take the theme from state:
+default theme, else a bare `Theme("fallback")`. Never `None`. Override it to take the theme from state, with a
+plain `def`, since a draw reads it (an `async def` raises `TypeError` when the class is defined):
 [Changing the Theme While a Panel Is Up](../guide/theming.md#dynamic-themes) shows how.
 
 #### `add_item(item)`, `remove_item(item)`, `clear_items()` { #add_item }
@@ -541,13 +579,19 @@ returns what `respond()` does. Exported from the package root.
 
 #### `open_modal(interaction, modal, *, fallback_message=None) -> bool` *(async)* { #open_modal }
 
-Opens a modal, or sends `fallback_message` as an ephemeral reply when something already answered the
-interaction, since a modal must be its first answer. Use it in place of `interaction.response.send_modal()`.
-[Opening a Modal](../guide/views/responding.md#opening-a-modal-open_modal) explains it.
+Opens a modal, or sends `fallback_message` as an ephemeral reply when something already answered the interaction,
+since a modal must be its first answer. Use it in place of `interaction.response.send_modal()`. [Opening a
+Modal](../guide/views/responding.md#opening-a-modal-open_modal) explains it.
 
-- `modal` (`discord.ui.Modal`): a modal that has not finished
+The submission passes the [access rules](../guide/views/access.md#requiring-permissions) of the screen then on the
+panel, refused as a click would be. It takes its turn with the panel's clicks, is acknowledged for you, and an error
+in its code is answered with the view's `error_message`. Reply through `respond()`, which works after that
+acknowledgement.
+
+- `modal` (`discord.ui.Modal`): a modal that has not finished, a [`Modal`](components.md#modal) or your own
+  `discord.ui.Modal` class. Your class's own `on_error()` answers in place of the default
 - `fallback_message` (str): the reply when the modal cannot open, by default
-  `"Could not open the dialog. Please try again."`
+  `"Could not open the form. Please try again."`
 
 Returns `True` when the modal opened. Raises:
 
@@ -563,6 +607,23 @@ callback replied or deferred ([Modals and Inputs](../guide/components/modals.md)
 
 ```python
 await self.open_modal(interaction, modal, fallback_message="Try again.")
+```
+
+#### `open_modal_safe(interaction, modal, *, fallback_message=None) -> bool` *(async)* { #open_modal_safe }
+
+`open_modal()` for code with no view in hand, such as a slash or right-click command. Takes, returns, and raises what
+`open_modal()` does. With no view behind it there are no access rules to check and no turn to take: only the person it
+was opened for can submit it, and an error in its code is answered. Exported from the package root.
+
+```python
+from discord import app_commands
+
+from cascadeui import Modal, TextInput, open_modal_safe
+
+
+@app_commands.command()
+async def report(self, interaction):
+    await open_modal_safe(interaction, Modal("Report", [TextInput("Reason")], callback=self.save))
 ```
 
 #### `safe_defer(interaction)` *(async)* { #safe_defer }
@@ -592,9 +653,11 @@ may take minutes or never come (`bot.wait_for()` for a message, another view's `
 runs once the turn is free again.
 
 ```python
+import asyncio
+
 try:
     async with self.release_turn():
-        reply = await self.bot.wait_for("message", check=from_them, timeout=120)
+        reply = await interaction.client.wait_for("message", check=from_them, timeout=120)
 except asyncio.TimeoutError:
     await self.respond(interaction, "No reply came in time.", ephemeral=True)
     return
@@ -609,20 +672,29 @@ await self.redraw()
   [`current_view`](#current_view) say what happened.
 - An exception or a cancel inside the block takes the turn back before it leaves; a second cancel during that wait
   ends it. A timeout belongs inside the block or on the awaited call.
-- It does nothing outside a click, inside another `release_turn()` block, and with `serialize_interactions` off.
-  Called in a task the click started (a `gather()` child, or `asyncio.wait_for()` before Python 3.12), it keeps the
-  turn and logs a warning, since the click's own code may still be running.
+- It does nothing outside a click or a modal's callback, inside another `release_turn()` block, and with
+  `serialize_interactions` off. Called in a task the click started (a `gather()` child, or `asyncio.wait_for()` before
+  Python 3.12), it keeps the turn and logs a warning, since the click's own code may still be running.
 
-A click that waits 30 seconds for its turn logs a warning naming the click that holds it.
+A click that waits 30 seconds for its turn logs a warning naming the click or modal that holds it, and a modal
+that held it that long gives it up. A modal that waits 30 seconds for its turn runs without it.
 
 #### `interaction_check(interaction)` *(async, override)* { #interaction_check }
 
 <a id="interaction_checkinteraction-override"></a>
 
-Runs before every component callback and returns `True` to let the click through. The default admits
-`allowed_users` when it is set, else only the owner when `owner_only` is on, else everyone, and then, when
-`required_permissions` is set, only a click holding those permissions.
+Runs before every component callback and returns `True` to let the click through. The default admits `allowed_users`
+when it is set, else only the owner when `owner_only` is on, else everyone, and then, when `required_permissions` is
+set, only a click holding those permissions, or one on the library's Back or Exit by the only person the view is for. It
+runs again when a modal the view opened is submitted, with `interaction.type` as `discord.InteractionType.modal_submit`.
 [Your Own Rule](../guide/views/access.md#your-own-rule) shows an override.
+
+#### `is_way_out(interaction) -> bool` { #is_way_out }
+
+Whether the click is on the library's Back, Exit, or Continue, by the only person the view is for: a private
+message, an `owner_only` view's owner, or the one member of `allowed_users`. Continue counts because a panel showing
+it has no other button. `required_permissions` lets such a click through, and an `interaction_check()` of your own can ask the same before it refuses, as
+[Your Own Rule](../guide/views/access.md#your-own-rule) does.
 
 #### `on_unauthorized(interaction)` *(async, override)* { #on_unauthorized }
 
@@ -637,7 +709,7 @@ WARNING naming `respond()`, which replies either way.
 #### `on_missing_permissions(interaction, missing)` *(async, override)* { #on_missing_permissions }
 
 Runs when someone the view admits lacks [`required_permissions`](#shared-class-attributes), after the click is
-already refused, with `missing` holding only what they lack. The default sends `missing_permissions_message` as an
+already refused, or when a [`push()`](#push) onto it was, with `missing` holding only what they lack. The default sends `missing_permissions_message` as an
 ephemeral, its `{permissions}` naming them, or nothing when it is `None`. A late answer through
 `interaction.response` is handled as in `on_unauthorized()`, and
 [Requiring Permissions](../guide/views/access.md#requiring-permissions) shows it.
@@ -652,9 +724,10 @@ through `interaction.response` works until the click's timer answers. `respond()
 through `interaction.response` that comes too late is replaced by the default reply, with a warning naming
 `respond()`.
 
-The default logs the error with its traceback and sends an ephemeral embed of `error_message`. The persistence
-layer's [`register_hook("on_error", ...)`](persistence.md#register_hookname-callback) is a different hook.
-[When a Callback Raises](../guide/views/lifecycle.md#when-a-callback-raises) explains it.
+The default logs the error with its traceback and sends an ephemeral embed of `error_message`, or nothing when it is
+`None`. A confirmation prompt's answer and a go-to-page modal report here too, the modal with its text box as `item`.
+The persistence layer's [`register_hook("on_error", ...)`](persistence.md#register_hookname-callback) is a different
+hook. [When a Callback Raises](../guide/views/lifecycle.md#when-a-callback-raises) explains it.
 
 ---
 
@@ -664,7 +737,8 @@ layer's [`register_hook("on_error", ...)`](persistence.md#register_hookname-call
 
 <a id="pushview_or_class-interaction-rebuildnone-kwargs"></a>
 
-Puts the view on the navigation stack and shows another on its message, returning the new view.
+Puts the view on the navigation stack and shows another on its message, returning the new view. One it could not
+show is returned closed, and [`current_view`](#current_view) is then still the view you pushed from.
 [Navigation](../guide/views/navigation.md) explains it.
 
 - `view_or_class`: a view class, built with `kwargs`, or a view built already (with no `kwargs`, or
@@ -674,11 +748,15 @@ Puts the view on the navigation stack and shows another on its message, returnin
 - `rebuild`: a callable, sync or async, run on the new view before the edit and before its own content
   ([`nav_rebuild`](#nav_rebuild), or a V1 view's `build_ui()` dict), so that content can read what it set up.
   What its returned dict names replaces that content in the edit's keywords
-- `kwargs`: the new view's constructor keywords, kept so `pop()` can build it again
+- `kwargs`: the new view's constructor keywords, kept so `pop()` can rebuild it
 
 The new view's `on_load()` runs before the edit, and while the edit is in flight the current view's renders are
 held: a failed edit leaves it working on the message, and a landed one hands the message and any persistent
 registration to the new view.
+
+A new view only the person behind `interaction` could use, whose `required_permissions` they lack, is not shown:
+they get its [`on_missing_permissions()`](#on_missing_permissions) reply and the current view keeps the message. Its
+`on_load()` has run by then. A class that overrides `interaction_check()` is left to it.
 
 Raises:
 
@@ -700,7 +778,7 @@ Runs](../guide/views/navigation.md#how-it-works) lists what waits and what raise
 
 <a id="popinteraction-rebuildnone"></a>
 
-Shows the view below this one on the stack, built again from its constructor keywords, and returns it, or
+Shows the view below this one on the stack, rebuilt from its constructor keywords, and returns it, or
 returns `None` when the stack is empty. It hands the message over as `push()` does and raises where `push()`
 does. What the view had selected comes back only through [`get_nav_state()`](#get_nav_state).
 
@@ -805,7 +883,7 @@ async def on_return(self, result):
 It runs inside the navigation, so `push()`, `pop()`, `reload()`, and `exit()` from it raise `RuntimeError`. An
 exception it raises rolls the pop back, as one from `on_load()` does. `push()` never calls it.
 
-A value it stores lasts until the next `pop()` back to this view, which builds the view again: name it in
+A value it stores lasts until the next `pop()` back to this view, which rebuilds the view: name it in
 [`get_nav_state()`](#get_nav_state) to keep it.
 
 #### `make_back_button(label="Back", style=ButtonStyle.secondary, emoji="◀", custom_id=None, row=None)` { #make_back_button }
@@ -864,19 +942,36 @@ part in.
 
 <a id="on_timeout-async-override"></a>
 
-Runs when the view's timeout ends. The default closes the view and disables its controls. `exit_policy` does not
-apply, since a timeout is no close a person asked for.
+Runs when the view's timeout ends. The default closes the view, and `timeout_policy` decides what happens to its
+message. `exit_policy` does not apply, since a timeout is no close a person asked for.
 
-A view pushed onto a persistent panel's message returns to the panel with `pop()` instead, unless it defines its
-own `on_timeout()`, and a return that fails times out as usual. An override that neither calls
-`super().on_timeout()` nor `exit()` leaves the view registered and holding its instance slot. Draw a final card
-before calling either, since both stop the view hearing state. [When the Timeout
+A view pushed onto a persistent panel's message returns to the panel with `pop()` instead, unless it defines its own
+`on_timeout()`, and a return that fails times out as usual. An override that neither calls `super().on_timeout()` nor
+`exit()` leaves the view registered and holding its place in its instance limit. Draw a final card before calling
+either, since both end the view's subscription. [When the Timeout
 Ends](../guide/views/lifecycle.md#when-the-timeout-ends) explains it.
+
+#### `on_closed(reason)` *(async, override)* { #on_closed }
+
+Runs once, after the view has closed, however it closed: the place for cleanup such as stopping a game or saving
+a result. The default does nothing. `reason` is one of:
+
+- `"exit"`: `exit()`, or its parent closed
+- `"timeout"`: its timeout ended, an `on_timeout()` override that calls `exit()` included
+- `"replaced"`: a newer panel took its place, through the instance limit, `replace()`, or its `persistence_key`
+- `"message_deleted"`: someone deleted its message
+
+By then the view has left the store and its message is frozen or deleted, so draw a last screen in `exit()` or
+`on_timeout()`. `dispatch()` still works, and [`shared_data`](#session-data) reads what the session held. An error it
+raises is logged.
+
+A push or pop hands the message to another view and closes nothing, so neither runs it, and the bot shutting down
+does not either. A panel that closes on a pushed screen runs that screen's `on_closed()` alone. [Cleanup When a Panel Closes](../guide/views/lifecycle.md#on-closed) shows it.
 
 #### `stop()` { #stop }
 
-As discord.py's: the view stops answering clicks and its timeout ends. It does not close the view, which stays in
-the store and holding its instance slot, so close a view with `exit()`. A view stopped while it is being sent is
+As discord.py's: the view stops answering clicks and its timeout ends. It does not close the view, which stays in the
+store and keeps its place in its instance limit, so close a view with `exit()`. A view stopped while it is being sent is
 closed by the send.
 
 #### `on_message_delete()` *(async, override)* { #on_message_delete }
@@ -1043,7 +1138,7 @@ explains it.
 <a id="dispatchaction_type-payloadnone"></a>
 
 [`StateStore.dispatch()`](store.md#dispatchaction_type-payloadnone-source_idnone) with this view as the
-source, so this view hears the action before `dispatch()` returns and its redraw can answer the click. Returns
+source, so this view is notified before `dispatch()` returns and its redraw can answer the click. Returns
 the state after the action, and raises what the store's `dispatch()` raises.
 
 #### `batch()` { #batch }
@@ -1057,7 +1152,7 @@ block's exit returns. [Several Changes as One](../guide/state/batching.md#action
 <a id="redo"></a>
 
 `undo()` takes back the newest step in the view's history, what one action or one batch changed, and `redo()`
-puts back the newest step `undo()` took back. The view redraws, and so does every view that listens to an action
+puts back the newest step `undo()` took back. The view redraws, and so does every view subscribed to an action
 the step takes back.
 
 Each does nothing when there is no step, and waits up to 30 seconds for another task's batch on the view to
@@ -1096,10 +1191,21 @@ await self.dispatch_scoped(lambda current: {"count": current.get("count", 0) + 1
 
 <a id="dispatch_scoped_asaction_type-data-scopenone-identifiers"></a>
 
-`dispatch_scoped()` under a custom action type, for a reducer and the views that list that type. The
-payload is `{"scope", "identifiers", "data", "slot_name"}`, which
-[`StateStore.merge_scoped()`](store.md#merge_scoped) reads back. Takes and raises what `dispatch_scoped()`
-does.
+`dispatch_scoped()` under a custom action type, for a reducer and the views subscribed to that type. The payload is
+`{"scope", "identifiers", "data", "slot_name"}`, which [`StateStore.merge_scoped()`](store.md#merge_scoped) reads back.
+Takes and raises what `dispatch_scoped()` does.
+
+#### `scoped_state_from(state) -> dict` { #scoped_state_from }
+
+Returns the view's own entry from the state given, for a [`state_selector()`](#state_selector). It is what `scoped_state`
+reads, following the view's `state_scope` and `scoped_slot`:
+
+```python
+def state_selector(self, state):
+    return self.scoped_state_from(state).get("count", 0)
+```
+
+Returns `{}` without a `state_scope`, an id the scope needs, or an entry.
 
 #### `scoped_state_for(scope, **ids) -> dict` { #scoped_state_for }
 
@@ -1174,14 +1280,19 @@ answered by changing the panel, each for 15 minutes. The view edits through the 
 out, a view that should stay open shows a Continue button, whose click brings the same view back on the same
 message. [The Continue Button](../guide/views/ephemeral.md#auto-refresh-for-long-lived-ephemerals) explains it.
 
-#### `auto_refresh_ephemeral` *(class attribute)* { #auto_refresh_ephemeral }
+Each name here replaced one that still works, with a `DeprecationWarning`: `auto_refresh_ephemeral`,
+`refresh_warning_seconds`, `refresh_button_label`, `refresh_button_emoji`, `refresh_button_style`,
+`reopen_failure_message`, `build_refresh_button()`, and `on_reopen_failure()`
+([Deprecations](../stability.md#deprecations)).
+
+#### `auto_continue_button` *(class attribute)* { #auto_refresh_ephemeral }
 
 <a id="auto_refresh_ephemeral-class-attribute"></a>
 
 Whether an ephemeral view shows the Continue button. `None` (the default) decides at the send from `timeout`: on
 for `None` or more than 900 seconds, off for 900 or less. `True` and `False` pin it.
 
-The library never changes the attribute. A view with the button off is timed out `refresh_warning_seconds` before its newest interaction runs
+The library never changes the attribute. A view with the button off is timed out `continue_warning_seconds` before its newest interaction runs
 out, when its own timeout would come later, so the close still disables its controls.
 
 A `push()` destination left at `None` takes the policy of the view it came from, and a `pop()` destination the one
@@ -1190,20 +1301,20 @@ Off](../guide/views/ephemeral.md#turning-it-on-or-off) explains it.
 
 | Attribute | Default | What it sets |
 |---|---|---|
-| `refresh_warning_seconds` | `90` | How long before the newest interaction runs out the button arms, or a view with it off times out, in whole seconds: an int of 1 or more, checked when the class is defined |
-| `refresh_button_label` | `"Continue Session"` | The button's label |
-| `refresh_button_emoji` | `"🔄"` | The button's emoji |
-| `refresh_button_style` | `ButtonStyle.primary` | The button's style |
+| `continue_warning_seconds` | `90` | How long before the newest interaction runs out the button arms, or a view with it off times out, in whole seconds: an int of 1 or more, checked when the class is defined |
+| `continue_button_label` | `"Continue Session"` | The button's label |
+| `continue_button_emoji` | `"🔄"` | The button's emoji |
+| `continue_button_style` | `ButtonStyle.primary` | The button's style |
 
 Discord refuses some Unicode symbols as button emoji though they render as text. When it refuses the emoji at
 arming, the library arms the button again without it and logs a warning.
 
-#### `build_refresh_button()` *(override)* { #build_refresh_button }
+#### `build_continue_button()` *(override)* { #build_refresh_button }
 
 <a id="build_refresh_button-override"></a>
 
 Builds the Continue button. The default is a `StatefulButton` from the four attributes above. An override starts from
-`super().build_refresh_button()`, so the button still runs the Continue, and returns the button itself, which a V2
+`super().build_continue_button()`, so the button still runs the Continue, and returns the button itself, which a V2
 view wraps in a row. May be `async def`.
 
 The default button's `custom_id` names the view's class, so a click on it after the view is gone is answered
@@ -1222,7 +1333,7 @@ The Continue brings back the view itself, so nothing is built in its place. A cl
 `build_reopen_view()` raises `TypeError` when it is defined. Its work moves into `on_load()`, which runs at every
 Continue: [What the Panel Keeps](../guide/views/ephemeral.md#what-carries-over) shows it.
 
-#### `on_reopen_failure(interaction, error=None)` *(async, override)* { #on_reopen_failure }
+#### `on_continue_failure(interaction, error=None)` *(async, override)* { #on_reopen_failure }
 
 <a id="on_reopen_failureinteraction-errornone-async-override"></a>
 
@@ -1230,8 +1341,8 @@ Runs when the Continue does not bring the panel back. `error` is the exception w
 raised, or Discord refused the edit, and `None` when no interaction still reaches the message. The Continue button
 stays either way. A raise after the redraw reached the message goes to [`on_error()`](#on_error) instead.
 
-The default replies privately with `reopen_failure_message`, or sends nothing when it is `None`. May be
-`async def` or `def`, and a raise is logged.
+The default replies privately with `continue_failure_message`, or sends nothing when it is `None`. May be
+`async def` or `def`. When it raises, [`on_error()`](#on_error) replies in its place.
 [When the Continue Fails](../guide/views/ephemeral.md#handling-refresh-failures-on_reopen_failure) explains it.
 
 #### `on_session_ended(interaction)` *(async, override)* { #on_session_ended }
@@ -1241,7 +1352,7 @@ The default replies privately with `reopen_failure_message`, or sends nothing wh
 Runs when someone reaches the view's session after it ended: a modal submitted after the view closed, or a Yes on a
 [`with_confirmation`](components.md#with_confirmation) prompt opened from it. The default sends
 `session_ended_message` as an ephemeral, or nothing when it is `None`. May be `async def` or `def`, and one that
-cannot take `interaction` raises `TypeError` when its class is defined. A raise is logged and the interaction is
+cannot take `interaction` raises `TypeError` when its class is defined. A raise goes to `on_error()`, and the interaction is
 still acknowledged.
 
 A Continue button clicked after its view is gone runs no hook, since no view is left to run it on: the button turns
@@ -1334,7 +1445,8 @@ single view.
 **How many may exist** ([How Many Can Exist](../guide/views/instances.md))
 
 - `instance_limit` (int, `None`): the most views of the class open at once in one `instance_scope`, or `None` for no
-  limit
+  limit. A scope that names a person counts nothing on a view with no owner, and `"guild"` nothing in a DM; each
+  logs a warning
 - `instance_scope` (str, `"user_guild"`): whose views count together: `"user"`, `"guild"`, `"user_guild"`, or
   `"global"`
 - `instance_policy` (str, `"replace"`): at the limit, `"replace"` closes the oldest and `"reject"` refuses the
@@ -1353,28 +1465,29 @@ single view.
 
 **Answering clicks** ([Responding to Clicks](../guide/views/responding.md))
 
-- `auto_defer` (bool, `True`): acknowledge a click its callback has not answered by `auto_defer_delay`. With it
-  off, a click on a control the library built, one the library drops, and one an access check refuses (the view's,
-  a control's `owner_only`, or your own `interaction_check()`) is still acknowledged, while a control with
-  a callback the bot wrote answers its own clicks. A click that waits for an earlier one, or for a push or pop, is
-  acknowledged at `auto_defer_delay` either way, so its callback finds it deferred. A `send()` from a slash
-  command leaves its 3 seconds to the view's `on_load()` and hooks, but the library's own waits before the post (an
-  older panel's exit under `"replace"`, a restored leaderboard reading its banner back) are acknowledged when
-  they run long, and the post then goes out as a followup
-- `auto_defer_delay` (float, `2.5`): seconds before that acknowledgement. A value at or past `3.0`, Discord's
-  deadline, raises `ValueError`
+- `auto_defer` (bool, `True`): acknowledge a click its callback has not answered by `auto_defer_delay`. With it off:
+      - A control with a callback you wrote answers its own clicks. A click that waited for an earlier one, or for a
+        push or pop, is still acknowledged `auto_defer_delay` after it was made, unless its callback answered first
+      - The library still acknowledges a click on a control it built, one it drops, and one an access check refuses
+        (the view's, a control's `owner_only`, or your own `interaction_check()`)
+      - A `send()` from a slash command leaves its 3 seconds to the view's `on_load()` and hooks. The library
+        acknowledges only its own long waits before the post (an older panel's exit under `"replace"`, a restored
+        leaderboard reading its banner back), and the post is then a followup
+- `auto_defer_delay` (float, `2.5`): seconds before that acknowledgement, counted from the click as Discord timed
+  it, so a click that waited on a busy bot is acknowledged sooner. A value at or past `3.0`, Discord's deadline,
+  raises `ValueError`
 - `ack_first` (bool, `False`): acknowledge every click before the checks and the callback, for a callback that
   blocks the event loop. Costs the one-request edit, and leaves no first answer for `open_modal()`
-- `serialize_interactions` (bool, `True`): the view's clicks run one at a time. Without it, a click on a disabled
-  control, on an older render, or a double-click's second click is only acknowledged, with no redraw
-- `error_message` (str, `"An unexpected error occurred while processing your interaction."`): the default
+- `serialize_interactions` (bool, `True`): the view's clicks, and the modals it opened, run one at a time. Without it, a
+  click on a disabled control, on an older render, or a double-click's second click is only acknowledged, with no redraw
+- `error_message` (str or `None`, `"That didn't work because of an error in the bot."`): the default
   `on_error()` embed's text
 
 **Rendering** ([Redrawing](../guide/views/building.md#redrawing))
 
-- `subscribed_actions` (set of str, empty): the action types the view hears, beside an undo or redo of its own
-  history. `None` hears every action. Each one heard runs `on_state_changed()`, so list only what the view
-  shows
+- `subscribed_actions` (set of str, empty): the action types the view subscribes to, beside an undo or redo of its own
+  history. `None` subscribes to every action. Each one runs `on_state_changed()`, so name only the actions that change
+  what the view shows
 - `refresh_cooldown_ms` (positive int, `None`): the least time between the library's background edits of the view.
   Edits asked for inside the window wait for its end: the content the calls passed ships then, the newest for each
   part of the message, and the view renders once from its state. An edit answering a click on the view ships at
@@ -1409,15 +1522,17 @@ single view.
 - `timeout` (float, `180.0`): see [`timeout`](#timeout)
 - `exit_policy` (str, `"disable"`): what an `exit()` with no `delete_message` does: `"disable"` freezes and
   `"delete"` deletes. A view sent to a new message closes the one it left the same way
+- `timeout_policy` (str, `"disable"`): what a timeout does to the message: `"disable"` freezes it and
+  `"delete"` deletes it
 - `auto_back_button` (bool, `False`): show a Back button while the view has somewhere to go back to, kept through
   every redraw. A V1 Back takes row 4, or the first row with room. With no room the view renders without it and
   logs a warning once per class
-- `reopen_failure_message` (str or `None`, `"Could not refresh this view. Try again, or reopen it from the original command."`): what
-  the default `on_reopen_failure()` sends; `None` sends nothing
+- `continue_failure_message` (str or `None`, `"Could not continue this session. Try again, or reopen it from the original command."`): what
+  the default `on_continue_failure()` sends; `None` sends nothing
 - `session_ended_message` (str, `"This session has ended."`): what the default `on_session_ended()` sends, what a
   `with_confirmation` prompt answered after the close shows, and what a Continue clicked after its view is gone
   sends while the class keeps the default `on_session_ended()`, or nothing for `None`
-- [`auto_refresh_ephemeral`](#auto_refresh_ephemeral) and the Continue button's four attributes
+- [`auto_continue_button`](#auto_refresh_ephemeral) and the Continue button's four attributes
 
 #### `timeout` { #timeout }
 
@@ -1480,7 +1595,7 @@ and [`make_exit_button()`](#make_exit_button) build them, with the `back_*` and 
 ```python
 def build_ui(self):
     self.clear_items()
-    self.add_item(card("## Inventory", ...))
+    self.add_item(card("## Inventory", *self.rows))
     self.add_item(self.make_nav_row())
 ```
 
@@ -1498,10 +1613,19 @@ Does nothing on a `StatefulLayoutView`, which lays out by tree rather than rows.
 DisplayLayoutView(*, context=None, interaction=None, container, **kwargs)
 ```
 
-Sends one component, usually a card, without a subclass, for a one-off reply. `owner_only` is `False`, since a
-card is usually public. [One-Off Cards](../guide/views/building.md#one-off-cards) explains it.
+Sends a card without a subclass, for a one-off reply. `owner_only` is `False`, since a card is usually public.
+[One-Off Cards](../guide/views/building.md#one-off-cards) explains it.
 
-- `container` (`discord.ui.Item`): what the view shows
+- `container`: what the view shows: a component, text (shown in a card), or a list of them. Reading
+  `view.container` gives it back (text as its card), and assigning it changes what the next `redraw()` shows
+- `context` also takes a channel or a user to post to
+
+Raises `TypeError` for anything else, such as an embed, and for a `container` set in the class body, and
+`ValueError` for nothing to show.
+
+A card with nothing to click closes at its `timeout` without an edit. With `timeout=None` it closes 15 minutes
+after its last edit, and a private one never shows the Continue button. A subclass, or a card attached to another
+view, keeps the timeout it declares.
 
 ```python
 from cascadeui import DisplayLayoutView
@@ -1560,7 +1684,7 @@ sweep finds its message again, so it can run while the bot is up. It runs once `
 so the cache is warm, and after the panel already answers clicks. `exit()` here closes the panel and retires its
 registration.
 
-A restore runs no `on_load()`, so a panel that loads its data there calls `await self.load()` here. [What a Restart Does](../guide/persistence/panels.md#what-a-restart-does) explains it.
+A restore runs no `on_load()`, so a panel that loads its data there calls `await self.reload()` here, which also draws it. [What a Restart Does](../guide/persistence/panels.md#what-a-restart-does) explains it.
 
 ---
 

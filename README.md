@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/hero.svg" alt="One interface card, close up. A click on its button sends one change down into the store, and the view pulls back to twelve interfaces of different kinds under the store, in tiers that widen as they fall. The change flows down tier by tier: each interface whose data it changes lights up and redraws (a bar grows, two leaderboard rows swap, a grid cell fills, a switch turns on), the clicked interface redraws too, and the three whose data it does not change stay quiet." width="700">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/hero.svg" alt="A Community Goal panel in Discord, close up. Its Contribute button is clicked, and the change drops into the store, drawn as the CascadeUI mark lying flat. The landing sends a ripple out past five more panels standing around it. Top Contributors, Rewards, Team Race, and a chart of the week's points each redraw as it reaches them, and the goal panel with them; a music player, whose data did not change, stays as it is. The ripple draws back in and becomes the mark, its two arcs swinging into place while more like them cascade outward in outline." width="700">
 </p>
 
 <p align="center">
@@ -60,14 +60,14 @@ discord.py provides views, buttons, and message edits. CascadeUI adds the struct
 
 | | discord.py on its own | With CascadeUI |
 |---|---|---|
-| **Shared state** | Each view keeps its own attributes, and other messages are edited by hand | One store, and every view that listens redraws, in any server |
+| **Shared state** | Each view keeps its own attributes, and other messages are edited by hand | One store, and every subscribed view redraws, in any server |
 | **Restarts** | Each persistent view class is added back in `setup_hook`, its state rebuilt by hand | Persistent interfaces come back on their own messages |
 | **Who can click** | Anyone, unless the view writes `interaction_check` | Only the person who opened it, unless `allowed_users` lets others in (a persistent interface answers anyone) |
 | **Copies** | Nothing stops a second copy | `instance_limit` replaces the old one or refuses the new one |
 | **The 3-second deadline** | A slow callback calls `defer()` first, or the click fails | Clicks are acknowledged automatically |
 | **Double clicks** | Each click runs the callback | A quick second click is dropped |
-| **Ephemeral replies** | Buttons stop answering after 15 minutes | A Continue button carries the interface on |
-| **Screens** | The bot swaps views and tracks the way back | `push()` opens a screen, and Back returns |
+| **Ephemeral replies** | The bot can no longer edit one 15 minutes after its last click | A Continue button carries the interface on |
+| **Navigation** | The bot swaps views and tracks the way back | A `push()` / `pop()` stack on one message, with Back built in |
 | **Undo** | Not available | `enable_undo = True` |
 | **Common interfaces** | Built from scratch | Menus, forms, wizards, tabs, pages, and leaderboards |
 
@@ -99,7 +99,6 @@ class CounterView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.count = 0
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -179,7 +178,8 @@ async def counter(interaction: discord.Interaction):
         await old.message.delete()
     view = CounterView(interaction.user.id, key)
     await interaction.response.send_message(view=view)
-    view.message = await interaction.original_response()
+    sent = await interaction.original_response()
+    view.message = await sent.fetch()  # one the bot can still edit after 15 minutes
     open_counters[key] = view
 ```
 
@@ -216,7 +216,9 @@ class CounterView(StatefulLayoutView):
 
 ### Scalability
 
-An interface that leaves an action out of `subscribed_actions` costs the event loop a microsecond or a few, and one whose `state_selector()` returns what it did last time costs a few more, so thousands of interfaces share one store and only the ones a change reaches redraw. A bot split into processes by shard restores only the interfaces on its own shards, and on PostgreSQL every saved write reaches the other processes, which read it into their own stores.
+Thousands of interfaces can share one store. An action an interface does not subscribe to costs the event loop a few microseconds at most, and one whose `state_selector()` returns the same value costs a few more. The interfaces a change does reach redraw a few at a time, two per channel, at Discord's pace.
+
+A bot split into processes by shard restores only the interfaces on its own shards. Processes sharing one database save a dict entry by entry, so none overwrites another's changes. On PostgreSQL, each process also reads what the others save into its own store.
 
 ```python
 import os
@@ -246,7 +248,7 @@ class MyBot(commands.AutoShardedBot):
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/scale.svg" alt="A steady stream of events flows into a bot's process from the left. A first gate lets through only the events an interface listens for, and the rest fall away; a second lets through only the changes that alter what an interface shows. Changes that arrive together share one redraw of an interface on the right, and their saves wait in a queue and go to the database in one batch. The view pulls back to a second process sharing that database, and a batch it saves reaches the first process." width="700">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/scale.svg" alt="A wall of real Discord panels, first one, then dozens as the view pulls back. Events rain across it and nearly all pass by, because each panel gets only the actions it subscribes to: a few land, and each redraws one panel. A burst of changes falls on one panel and it redraws once. The changes' saves line up and go into the database together. The wall parts into two processes over that database, a change saved by one redraws a panel of the other, and it closes again." width="700">
 </p>
 
 ### Persistent Interfaces
@@ -295,7 +297,7 @@ By default an interface answers only the person who opened it (a persistent one 
 
 ```python
 class MatchView(StatefulLayoutView):
-    instance_limit = 1  # one open match for each person in each server
+    instance_limit = 1  # each person can have opened one match in each server
     unauthorized_message = "This match is between two other players."
 
     def __init__(self, *, opponent, **kwargs):
@@ -311,34 +313,39 @@ class MatchView(StatefulLayoutView):
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/access.svg" alt="Kael's challenge to Mira. Ren clicks Forfeit and gets a reply only Ren sees, and the panel does not change. Mira clicks Forfeit, and the panel closes with its button disabled." width="387">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/access.svg" alt="Kael's challenge to Mira. Ren clicks Forfeit and gets a reply only Ren sees, and the panel does not change. Mira clicks Forfeit: the channel is told that Mira forfeits, and the panel closes with its button disabled." width="387">
 </p>
 
 ### Navigation
 
-`push()` opens a screen on the same message, and Back rebuilds the one before.
+A navigation stack on one message. `push()` adds a screen, `pop()` rebuilds the previous one from its constructor arguments, and `make_nav_row()` adds Back and Exit buttons.
 
 ```python
 class HubView(StatefulLayoutView):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        settings = StatefulButton(label="Settings", callback=self.open_settings)
-        self.add_item(card("## Hub"))
-        self.add_item(discord.ui.ActionRow(settings))
+    def build_ui(self):
+        self.clear_items()
+        about = "Theme, language, and alerts"
+        settings = action_section(about, label="Settings", callback=self.open_settings)
+        self.add_item(card("## 🏠 Hub", divider(), settings))
 
     async def open_settings(self, interaction):
         await self.push(SettingsView, interaction)
 
 
 class SettingsView(StatefulLayoutView):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.add_item(card("## Settings"))
+    def build_ui(self):
+        self.clear_items()
+        about = "Mentions and direct messages"
+        alerts = action_section(about, label="Alerts", callback=self.open_alerts)
+        self.add_item(card("## ⚙️ Settings", divider(), alerts))
         self.add_item(self.make_nav_row())  # Back and Exit
+
+    async def open_alerts(self, interaction):
+        await self.push(AlertsView, interaction)  # as many screens deep as you like
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/navigation.svg" alt="Kael clicks Settings, and the same message shows the Settings screen. Back edits the message back to the hub." width="274">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/navigation.svg" alt="A navigation stack on one Discord message. Kael clicks Settings on the Hub, and push() slides the Settings screen over it. Kael clicks Alerts, and a second push() slides the Alerts screen over that, each earlier screen's title still in sight behind. Back calls pop(), which rebuilds Settings, and Back again rebuilds the Hub." width="560">
 </p>
 
 ### Long-Lived Ephemeral Interfaces
@@ -352,6 +359,7 @@ class SettingsView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.add_item(card("## Settings", "Only you can see this panel."))
+        self.add_item(discord.ui.ActionRow(self.make_exit_button()))
 
 
 await SettingsView(interaction=interaction).send(ephemeral=True)
@@ -363,7 +371,7 @@ await SettingsView(interaction=interaction).send(ephemeral=True)
 
 ### Undo and Redo
 
-With undo on, every change a view's actions make becomes a step. A step holds only the keys it changed, so an undo leaves everything else as it stands.
+With undo on, every action a view dispatches becomes a step, holding only the keys it changed. An undo reverts those and leaves what other views wrote since. A `batch()` is one step.
 
 ```python
 class NotificationsPanel(StatefulLayoutView):
@@ -380,7 +388,7 @@ class NotificationsPanel(StatefulLayoutView):
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/undo.svg" alt="Kael's notifications panel beside its undo and redo history. Kael turns Direct messages on and Mentions off, two steps on the Undo side. Undo puts Mentions back On and moves its step to Redo, a second Undo puts Direct messages back Off, and Redo turns Direct messages On again." width="672">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/undo.svg" alt="Kael's notifications panel beside a line of the changes made to it. Kael enables Direct messages, then disables Mentions and Weekly digest, and each becomes a step on the line. Undo enables Weekly digest again, a second Undo enables Mentions, and the marker moves back along the line. Redo moves it forward, and Mentions is disabled again." width="620">
 </p>
 
 ### Components V2 and Embeds
@@ -400,7 +408,7 @@ await bot.add_cog(DevToolsCog(bot))
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/inspector.svg" alt="The /cascadeui inspect panel. Kael clicks through Overview, Views, Sessions, History, and Config, each tab drawn in one edit." width="560">
+  <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/inspector.svg" alt="The /cascadeui inspect panel. Kael clicks through its tabs, each drawn in one edit: Overview counts the views and sessions, Views lists the open ones, Sessions who is in each, History the last actions with the view that sent each, and Config the reducers, middleware, and persistence." width="560">
 </p>
 
 ---
@@ -413,20 +421,20 @@ Prebuilt views for the interfaces most bots need. Subclass one and fill in the p
 <tr>
 <td width="50%" valign="top" align="center">
 <b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/menu/">Menu</a></b><br>
-<sub>Each category opens on the same message, and Back returns to the menu.</sub><br><br>
+<sub>Each category pushes its own screen, and Back pops to the menu.</sub><br><br>
 <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/menu.svg" alt="A Settings menu of Appearance and Notifications buttons. Kael opens Appearance on the same message, goes Back to the menu, then opens Notifications." width="400">
 </td>
 <td width="50%" valign="top" align="center">
 <b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/tabs/">Tabs</a></b><br>
 <sub>Several tabs on one message, each drawn when it is opened.</sub><br><br>
-<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/tabs.svg" alt="A profile with Overview, Stats, and Badges tabs, opening on Kael's avatar, level, games, and win rate. Kael clicks Stats, then Badges, and each click redraws the panel with that tab highlighted." width="349">
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/tabs.svg" alt="A profile with Overview, Stats, and Badges tabs, opening on Clyde's avatar, level, games, and win rate. Clyde clicks Stats, then Badges, and each click redraws the panel with that tab highlighted." width="349">
 </td>
 </tr>
 <tr>
 <td valign="top" align="center">
 <b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/form/">Form</a></b><br>
 <sub>Buttons, toggles, and modal fields, radio groups and checkboxes included, with validators on any field.</sub><br><br>
-<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/form.svg" alt="A sign-up form in one card. Kael clicks Edit, and one dialog opens with a text box for Name, a radio group for Role, and checkboxes for Interests. Kael types Ada, picks Coach, ticks Ranked and Events, and submits it, and the card shows the three answers. Kael clicks Submit; the bot replies Welcome, Ada! and the form closes." width="400">
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/form.svg" alt="A sign-up form in one card. Kael clicks Edit, and one modal opens with a text box for Name, a radio group for Role, and checkboxes for Interests. Kael types Ada, picks Coach, ticks Ranked and Events, and submits it; the card shows the three answers. Kael clicks Submit; the bot replies &quot;Welcome, Ada!&quot; and the form closes. A new form scrolls the finished one away." width="400">
 </td>
 <td valign="top" align="center">
 <b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/wizard/">Wizard</a></b><br>
@@ -478,7 +486,7 @@ The [Patterns guide](https://hollowthesilver.github.io/CascadeUI/guide/patterns/
 
 ## Under the Hood
 
-Every change to the store is an action. Middleware sees it first, a reducer turns it into the new state, and each view that listens redraws its own message from that state.
+Every change to the store is an action. Middleware sees it first, a reducer turns it into the new state, and each subscribed view redraws its own message from that state.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/docs/assets/learn/how-it-thinks/flow.svg" alt="Kael clicks +1 on a counter. The callback dispatches a SCOPED_UPDATE action: LoggingMiddleware logs it, the reducer writes Kael&#x27;s new count, and the store keeps it. Kael&#x27;s counter and Kael&#x27;s score badge in another server both listen for the action, see the count change from 2 to 3, and redraw.">
@@ -526,14 +534,14 @@ The analogues stop where Discord does not resemble a browser. Middleware can awa
 
 ## Example Cogs
 
-The repository has 19 example cogs, each a complete feature a bot can load, from settings menus and dashboards to multiplayer games with hidden information.
+The repository has 20 example cogs, each a complete feature a bot can load, from settings menus and dashboards to multiplayer games with hidden information.
 
 <table>
 <tr>
 <td width="50%" valign="top" align="center">
 <sub><a href="https://github.com/HollowTheSilver/CascadeUI/blob/main/examples/v2_tictactoe.py"><code>v2_tictactoe.py</code></a></sub><br>
 <sub>Two players take turns on one board, and everyone else's clicks are refused.</sub><br><br>
-<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/tictactoe.svg" alt="TicTacToe: Kael challenges Mira, Mira accepts, and the two take turns until Kael completes the top row and wins." width="343">
+<img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/tictactoe.svg" alt="Tic-tac-toe in a Discord channel. Kael challenges Mira, and Mira accepts. They take turns on a board of nine buttons, the card naming whose turn it is, until Kael completes the top row: it turns green, and the card says Kael wins the game. A new challenge scrolls the finished game away." width="343">
 </td>
 <td width="50%" valign="top" align="center">
 <sub><a href="https://github.com/HollowTheSilver/CascadeUI/blob/main/examples/v2_player.py"><code>v2_player.py</code></a></sub><br>

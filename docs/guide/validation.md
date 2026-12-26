@@ -16,8 +16,8 @@ and stays open, and a modal replies privately without running its callback.
 | [`max_length(n)`](../api/validation.md#max_lengthn-msgnone) | text of `n` characters or fewer, or a list of `n` picks or fewer | `Must be at most n characters`, `Pick at most n` |
 | [`regex(pattern)`](../api/validation.md#regexpattern-msgnone) | text the pattern matches from its first character to its last | `Does not match required format` |
 | [`choices(allowed)`](../api/validation.md#choicesallowed-msgnone) | an answer in `allowed`, or a list whose every pick is | `Must be one of: a, b, c` |
-| [`min_value(n)`](../api/validation.md#min_valuen-msgnone) | a number of `n` or more | `Must be at least n`, or `Must be a number >= n` for text that is no number |
-| [`max_value(n)`](../api/validation.md#max_valuen-msgnone) | a number of `n` or less | `Must be at most n`, or `Must be a number <= n` |
+| [`min_value(n)`](../api/validation.md#min_valuen-msgnone) | a number of `n` or more | `Must be at least n`, or `Must be a number, at least n` for text that is no number |
+| [`max_value(n)`](../api/validation.md#max_valuen-msgnone) | a number of `n` or less | `Must be at most n`, or `Must be a number, at most n` |
 | [`emoji()`](../api/validation.md#emojimsgnone) | one emoji or custom server emoji, or nothing | `Enter a single emoji or a custom server emoji.` |
 
 Each takes `msg=` to say something else. A list is what a [`CheckboxGroup`](../api/components.md#checkboxgroup), a [`FileUpload`](../api/components.md#fileupload), and a
@@ -145,20 +145,20 @@ that returns anything else raises `TypeError` naming it and the field.
 ### Checking One Answer Against Another { #cross-field-validation }
 
 `all_values` holds every answer in the submission. A form keys it by field `id`, and a modal by each input's
-`custom_id`, which is `input_password` for an input labeled Password:
+`custom_id`, which is `input_email` for an input labeled Email:
 
 ```python
-def matches_password(value, field, all_values):
-    if value != all_values.get("input_password"):
-        return ValidationResult(False, "Does not match the password")
+def matches_email(value, field, all_values):
+    if value != all_values.get("input_email"):
+        return ValidationResult(False, "Does not match the email above")
     return ValidationResult(True)
 
 
 modal = Modal(
-    title="Set Password",
+    title="Change Email",
     inputs=[
-        TextInput("Password", validators=[min_length(8)]),
-        TextInput("Confirm Password", validators=[matches_password]),
+        TextInput("Email", validators=[regex(r"[^@\s]+@[^@\s]+", "Must be an email address")]),
+        TextInput("Confirm Email", validators=[matches_email]),
     ],
     callback=save,
 )

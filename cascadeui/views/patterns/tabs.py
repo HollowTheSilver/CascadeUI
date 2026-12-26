@@ -10,7 +10,7 @@ from discord.ui import ActionRow
 
 from ...components.base import StatefulButton, _describe_callback
 from ...components.patterns.v2 import _builder_items
-from ...utils.deprecation import renamed_from
+from ...utils.deprecation import overridable_property, renamed_from
 from ...utils.guards import (
     _ACTION_ROW_MAX_ITEMS,
     _MESSAGE_MAX_ROWS,
@@ -21,12 +21,11 @@ from ...utils.guards import (
     normalize_mapping,
 )
 from ...utils.hooks import await_maybe, can_accept_positional
-from ...utils.identity import _added
-from .._common import _rewind_and_raise
 from .._sending import _preload_nav_embed
 from ..base import RenderOutcome, _library_load, _StatefulMixin
 from ..layout import StatefulLayoutView, _trims_in
 from ..view import StatefulView
+from .types import _refuse_unread
 
 logger = logging.getLogger(__name__)
 
@@ -59,13 +58,7 @@ def _tab_builders(cls: type, tabs) -> Dict[str, Callable]:
     # Read before the emptiness test: text or 0 is a wrong type, not an empty mapping.
     builders = dict(normalize_mapping(tabs, owner=owner, param="tabs")) if tabs is not None else {}
     if not builders:
-        if "tabs" in cls._declarations():
-            raise TypeError(
-                f"{owner}.tabs is set in the class body, which the view does not read, "
-                f"and no tabs were passed.\n"
-                f"  Fix: pass them when the view is built, as "
-                f"super().__init__(*args, tabs=..., **kwargs)."
-            )
+        _refuse_unread(cls, "tabs", "tab view", "tabs")
         if tabs is None:
             raise TypeError(f"{owner} needs tabs={{name: builder, ...}}; it was given none.")
         raise ValueError(f"{owner} was given no tabs; a tab view needs at least one.")
@@ -112,7 +105,7 @@ class _BaseTabMixin:
     """Version-agnostic tab logic shared by ``TabView`` and ``TabLayoutView``.
 
     Holds the customization attribute surface, the `on_tab_switched` hook,
-    the switch callback factory, and the `switch_tab` / `active_tab` public
+    the switch callback factory, and the `show_tab` / `active_tab` public
     surface. V1 and V2 subclasses supply only the button-construction and
     refresh paths that genuinely differ between component systems.
 
@@ -239,7 +232,7 @@ class _BaseTabMixin:
             return self._rows_pin_last(buttons)
         return self._rows_fill(buttons)
 
-    _build_tab_rows = renamed_from("build_tab_rows")
+    _build_tab_rows = renamed_from("build_tab_rows", since="4.0.0")
 
     @staticmethod
     def _rows_fill(buttons: List[StatefulButton]) -> List[List[StatefulButton]]:
@@ -417,19 +410,25 @@ class _BaseTabMixin:
         """Called when the active tab moves to ``index``, before the new tab is built.
 
         Default is a no-op. Override for analytics or async setup the new
-        tab's builder reads; ``active_tab`` already names the new tab. It
-        cannot stop the switch: an exception it raises is logged and the
-        tab opens. A click on the tab already open draws it again without
+        tab's builder reads; ``active_tab`` already names the new tab. When
+        it raises, the view stays on the tab it showed, and the error is
+        raised as a button callback's is, so a click gets
+        :meth:`on_error`'s reply. A click on the tab already open draws it again without
         calling this hook, since nothing moved.
 
         Fires before the repaint, so it reports the tab the user asked
         for. When that repaint does not land (its edit never reaches
-        Discord, or the tab's builder raises) the view stays on the tab
-        it showed, and this hook is not called again. Data set up here for
-        the builder is best keyed by tab, so a tab that never rendered
-        leaves nothing behind for the one still on screen.
+        Discord, or the tab's builder raises) the view goes back to the tab
+        it showed, and this runs again with that tab, as for a switch back
+        to it: data set up here is then the shown tab's again.
         """
         return None
+
+    def _page_held(self) -> int:
+        return self._active_tab
+
+    def _sync_shown(self) -> None:
+        self._sync_tab_styles()
 
     def _sync_tab_styles(self) -> None:
         """Point the tab buttons at the active tab.
@@ -449,7 +448,7 @@ class _BaseTabMixin:
 
         ``_active_tab`` is assigned in ``__init__`` and is not a constructor
         kwarg, so a reconstruction reverts to the first tab: open the third
-        tab, drill into a detail view, press Back, and land on the first.
+        tab, drill into a detail view, click Back, and land on the first.
         """
         return {"active_tab": self._active_tab}
 
@@ -473,11 +472,7 @@ class _BaseTabMixin:
 
     def _make_switch_callback(self, index: int):
         async def callback(interaction: Interaction):
-            previous = self._active_tab
-            self._active_tab = index
-            if index != previous:
-                await self._call_hook_safe(self.on_tab_switched, index)
-            await self._refresh_tabs(previous_tab=previous)
+            await self._go_to_tab(index)
 
         return callback
 
@@ -486,25 +481,75 @@ class _BaseTabMixin:
         """Name of the currently active tab."""
         return self._tab_names[self._active_tab]
 
-    async def switch_tab(self, name: str, *, notify: bool = True):
-        """Switch to a tab by name and refresh the view.
+    @overridable_property
+    def current_tab(self) -> int:
+        """Zero-based index of the open tab, the number ``on_tab_switched`` reports."""
+        return self._active_tab
 
-        ``notify=False`` skips ``on_tab_switched``, for a switch the view
-        makes on its own rather than one a user asked for. The render, and
-        the rewind when its edit does not land, are the same either way.
-        Naming the tab already open draws it again and calls no hook.
+    @overridable_property
+    def tab_count(self) -> int:
+        """How many tabs the view has."""
+        return len(self._tab_names)
 
-        Raises ``ValueError`` if the tab name is not found.
+    async def show_tab(
+        self, tab: Union[int, str], *, notify: bool = True
+    ) -> Optional[RenderOutcome]:
+        """Jump to a tab and draw it, as ``show_page()`` and ``show_step()`` do.
+
+        ``tab`` is a tab's name or its zero-based index, as
+        :attr:`current_tab` counts them. ``notify=False`` skips
+        ``on_tab_switched``, for a switch the view makes on its own rather
+        than one a user asked for. The render, and the rewind when its edit
+        does not land, are the same either way. Naming the tab already open
+        draws it again and calls no hook. Returns the render's
+        :class:`RenderOutcome`, as :meth:`redraw` does. On a closed view
+        nothing moves and the hook does not fire. Its old name
+        ``switch_tab()`` still works during its deprecation window, with a
+        warning.
+
+        Raises ``TypeError`` for a ``tab`` that is neither an int nor a str
+        (a ``bool`` included), and ``ValueError`` for an index outside the
+        tabs or a name no tab has. What ``on_tab_switched`` raises is raised
+        here too, with the tab put back.
         """
+        index = self._tab_index(tab)
+        if self._torn_down():
+            return self._closed_outcome()
+        return await self._go_to_tab(index, notify=notify)
+
+    async def _go_to_tab(self, index: int, *, notify: bool = True) -> Optional[RenderOutcome]:
+        """Open tab ``index`` and draw it: the body a tab click and :meth:`show_tab` share."""
+        return await self._move_cursor(
+            "_active_tab",
+            index,
+            self.on_tab_switched,
+            self._refresh_tabs,
+            notify=notify,
+        )
+
+    switch_tab = renamed_from("show_tab", since="4.3.0", keywords={"name": "tab"})
+
+    def _tab_index(self, tab) -> int:
+        """The index ``tab`` names: an index into the tabs, or a tab's name."""
+        if isinstance(tab, bool) or not isinstance(tab, (int, str)):
+            raise TypeError(
+                f"{type(self).__name__}.show_tab: tab must be an int index or a tab name, "
+                f"got {type(tab).__name__}: {tab!r}"
+            )
+        if isinstance(tab, int):
+            if not 0 <= tab < len(self._tab_names):
+                raise ValueError(
+                    f"{type(self).__name__}.show_tab: tab {tab} is out of range; this view "
+                    f"has tabs 0 to {len(self._tab_names) - 1}."
+                )
+            return tab
         try:
-            index = self._tab_names.index(name)
+            return self._tab_names.index(tab)
         except ValueError:
-            raise ValueError(f"Tab '{name}' not found. Available: {self._tab_names}") from None
-        previous = self._active_tab
-        self._active_tab = index
-        if notify and index != previous:
-            await self._call_hook_safe(self.on_tab_switched, index)
-        await self._refresh_tabs(previous_tab=previous)
+            raise ValueError(
+                f"{type(self).__name__}.show_tab: no tab is named {tab!r}. "
+                f"Tabs: {self._tab_names}"
+            ) from None
 
     async def redraw(self) -> Optional[RenderOutcome]:
         """Build the open tab again and show it.
@@ -514,19 +559,11 @@ class _BaseTabMixin:
         :meth:`reload` runs ``on_load()`` first, for a change to the data
         source.
         """
-        return await self._refresh_tabs(lineage=True)
+        return await self._draw_heard(lambda: self._refresh_tabs(lineage=True))
 
-    refresh_content = renamed_from("redraw")
+    refresh_content = renamed_from("redraw", since="4.2.0")
 
-    async def on_state_changed(self, state):
-        """Build the open tab again, so a dispatched change shows on it.
-
-        Runs :meth:`redraw` on each state change the view receives: the
-        actions in ``subscribed_actions``, and undo or redo.
-        """
-        await await_maybe(self.redraw())
-
-    async def _refresh_tabs(self, *, previous_tab: Optional[int] = None, lineage: bool = False):
+    async def _refresh_tabs(self, *, lineage: bool = False):
         """Render the active tab under the view's reload turn.
 
         A tab builder is awaited while the view's content is being rebuilt,
@@ -539,31 +576,7 @@ class _BaseTabMixin:
             declined = self._declined_render()
             if declined is not None:
                 return declined
-            try:
-                return await self._render_tabs(previous_tab=previous_tab)
-            except Exception as error:
-                await _rewind_and_raise(error, lambda: self._rewind_tab(previous_tab, raised=True))
-
-    async def _rewind_tab(self, previous: Optional[int], *, raised: bool = False) -> None:
-        """Put the active tab back when a switch's edit did not land.
-
-        Covers a dropped edit and a render that raised (``raised``): the
-        screen still shows the previous tab, so the cursor returns to it and
-        the tree is matched to it. No second edit is sent, and
-        ``on_tab_switched`` is not re-fired.
-        """
-        if not self._edit_never_landed(previous, self._active_tab, cursor="Tab", raised=raised):
-            return
-        self._active_tab = previous
-        await self._match_tab_tree()
-
-    async def _match_tab_tree(self) -> None:
-        """Re-derive the tree for the active tab after a rewind.
-
-        Button styling is the only tree-resident tab artifact in V1 (the
-        body rides the embed kwarg).
-        """
-        self._sync_tab_styles()
+            return await self._render_tabs()
 
 
 # // ========================================( V1: TabView )======================================== // #
@@ -583,7 +596,7 @@ class TabView(_BaseTabMixin, StatefulView):
         ``async def on_tab_switched(self, index: int)`` runs when the
         active tab moves to another tab, before that tab is built. The
         default is a no-op. Use it for analytics or async setup the
-        builder reads; it cannot stop the switch.
+        builder reads; when it raises, the tab does not open.
     """
 
     def __init__(
@@ -617,7 +630,7 @@ class TabView(_BaseTabMixin, StatefulView):
         """
         pass
 
-    _build_extra_items = renamed_from("build_extra_items")
+    _build_extra_items = renamed_from("build_extra_items", since="4.0.0")
 
     def _build_tab_buttons(self):
         """Create one button per tab, stored on ``self._tab_buttons``.
@@ -636,6 +649,7 @@ class TabView(_BaseTabMixin, StatefulView):
                 custom_id=f"tab_{i}",
                 callback=self._make_switch_callback(i),
             )
+            button._cascadeui_leaves_page = True
             self._tab_buttons.append(button)
         self._place_tab_rows()
 
@@ -702,6 +716,7 @@ class TabView(_BaseTabMixin, StatefulView):
 
         Run at each render, so an instance override takes effect at the next.
         """
+        self._drawn_at = self._active_tab
         if self.tab_overflow_policy != self._tab_rows_policy:
             self._relay_tab_rows()
         self._match_auto_exit("tab_exit", row=4)
@@ -727,12 +742,8 @@ class TabView(_BaseTabMixin, StatefulView):
     async def _reload_render(self) -> Optional[RenderOutcome]:
         return await self._render_tabs()
 
-    async def _render_tabs(self, *, previous_tab: Optional[int] = None) -> Optional[RenderOutcome]:
-        """Mutate tab button styles in place and rebuild active content.
-
-        ``previous_tab`` is the tab the caller switched away from, so a
-        switch whose edit never reached Discord can put the cursor back.
-        """
+    async def _render_tabs(self) -> Optional[RenderOutcome]:
+        """Mutate tab button styles in place and rebuild active content."""
         self._sync_tab_styles()
         self._match_controls()
 
@@ -747,7 +758,6 @@ class TabView(_BaseTabMixin, StatefulView):
             return declined
 
         outcome = await self.refresh(**content)
-        await self._rewind_tab(previous_tab)
         return outcome
 
 
@@ -789,11 +799,7 @@ class TabLayoutView(_BaseTabMixin, StatefulLayoutView):
 
         # Snapshot extra items: anything added by the subclass in
         # build_extra_items() is preserved through tab switches.
-        pre_extra = list(self.children)
-        self._run_extras_hook("the tab buttons")
-        if self.auto_exit_button:
-            self._add_auto_exit_button("tab_exit")
-        self._extra_items = _added(self.children, pre_extra)
+        self._snapshot_extras("the tab buttons", exit_id="tab_exit")
 
     def build_extra_items(self):
         """Hook for subclasses to add components alongside the tab row.
@@ -807,7 +813,7 @@ class TabLayoutView(_BaseTabMixin, StatefulLayoutView):
         """
         pass
 
-    _build_extra_items = renamed_from("build_extra_items")
+    _build_extra_items = renamed_from("build_extra_items", since="4.0.0")
 
     def _build_tab_buttons(self):
         """Create ActionRow(s) of tab buttons once at init.
@@ -825,6 +831,7 @@ class TabLayoutView(_BaseTabMixin, StatefulLayoutView):
                 custom_id=f"tab_{i}",
                 callback=self._make_switch_callback(i),
             )
+            button._cascadeui_leaves_page = True
             self._tab_buttons.append(button)
 
         self._lay_tab_rows()
@@ -884,6 +891,7 @@ class TabLayoutView(_BaseTabMixin, StatefulLayoutView):
         hook it calls name the tab built, not one a click moved to since.
         """
         moved, self._active_tab = self._active_tab, index
+        self._drawn_at = index
         try:
             self._sync_tab_styles()
             if self.tab_overflow_policy != self._tab_rows_policy:
@@ -917,7 +925,7 @@ class TabLayoutView(_BaseTabMixin, StatefulLayoutView):
         """
         await self._compose_tab_tree()
 
-    async def _render_tabs(self, *, previous_tab: Optional[int] = None) -> Optional[RenderOutcome]:
+    async def _render_tabs(self) -> Optional[RenderOutcome]:
         """Rebuild the active tab's content and ship the edit.
 
         The tab-button ActionRow and any items registered through
@@ -931,10 +939,4 @@ class TabLayoutView(_BaseTabMixin, StatefulLayoutView):
             return declined
         self._apply_tab_tree(index, content)
         outcome = await self.refresh()
-        await self._rewind_tab(previous_tab)
         return outcome
-
-    async def _match_tab_tree(self) -> None:
-        # A V2 tree IS the content, so the restore rebuilds it or the next
-        # refresh ships the tab the cursor no longer names.
-        await self._compose_tab_tree()

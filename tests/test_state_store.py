@@ -857,6 +857,11 @@ class TestDispatch:
 
         assert len(store.history) == 5
 
+        # A limit lowered on a full list takes hold at the next action.
+        store.history_limit = 2
+        await store.dispatch("FILL_ACTION", {"i": 10})
+        assert [action["payload"]["i"] for action in store.history] == [9, 10]
+
     @pytest.mark.parametrize("payload", [0, False, "", []])
     async def test_a_falsy_payload_reaches_the_reducer_as_given(self, payload):
         """Each of these arrived as ``{}``, so a reducer reading a count of 0

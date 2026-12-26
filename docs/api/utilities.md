@@ -1,9 +1,10 @@
 # API: Utilities
 
 Helpers exported from the package root and from `cascadeui.utils`: error handling, background tasks, Discord ids,
-logging, and a few text and file tools. `cascadeui.utils` also exports three names documented beside the parts they
+logging, and a few text and file tools. The developer tools and `register_component()` come from the package root
+alone. `cascadeui.utils` also exports four names documented beside the parts they
 serve: <a id="discord_call_errors"></a>[`DISCORD_CALL_ERRORS`](errors.md#discord_call_errors),
-[`respond_safe()`](views.md#respond_safe), and [`@cascade_reducer`](store.md#cascade_reducer).
+[`respond_safe()`](views.md#respond_safe), [`open_modal_safe()`](views.md#open_modal_safe), and [`@cascade_reducer`](store.md#cascade_reducer).
 
 ## Error Handling { #error-handling }
 
@@ -186,8 +187,10 @@ data = coerce_snowflake_match(match.groupdict(), frozenset({"user_id", "guild_id
 
 ## Logging { #logging }
 
-The library logs nothing until `setup_logging()` attaches handlers: the package root carries a `NullHandler`, and each
-module logs to `logging.getLogger(__name__)`.
+Each module logs to `logging.getLogger(__name__)`, under `cascadeui`. Until a handler listens there, or on the root
+logger, an error goes to discord.py's log, which `bot.run()` shows, and everything below `ERROR` is silent. A
+library logger set not to propagate stays silent.
+`setup_logging()` attaches handlers, and every line then goes to them alone.
 
 ### `setup_logging(*, ...)` { #setup_logging }
 

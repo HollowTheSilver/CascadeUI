@@ -1,11 +1,12 @@
 # // ========================================( Modules )======================================== // #
 
 
+import contextlib
 import functools
 import inspect
 import logging
 import math
-from typing import Any, Callable, ClassVar, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, ClassVar, Dict, Iterable, List, Optional, Tuple, Union
 
 import discord
 from discord import Interaction
@@ -24,15 +25,15 @@ from ...components.types import EmojiInput
 from ...utils.deprecation import renamed_from
 from ...utils.guards import _as_embed_body, _as_frame_items, _called_too_soon
 from ...utils.hooks import await_maybe, can_accept_positional, is_async_callable
-from ...utils.identity import _added
 from ...utils.responses import DISCORD_CALL_ERRORS
 from ...utils.tasks import _destroyed
-from .._common import _rewind_and_raise
+from ...validation import ValidationResult
+from .._common import _running_task
 from .._sending import _preload_nav_embed
 from ..base import RenderOutcome, _library_load, _StatefulMixin
 from ..layout import StatefulLayoutView, _components_in, _fits_first, _room_beside
 from ..view import StatefulView
-from .types import WizardSchema, _normalize_steps
+from .types import WizardSchema, _normalize_steps, _refuse_unread
 
 logger = logging.getLogger(__name__)
 
@@ -41,20 +42,34 @@ def _normalize_validation(result, owner: str, index: int):
     """Resolve what a step validator returned into ``(valid, error)``.
 
     A bare bool is the common near miss and means what it looks like, so
-    it is read as ``(result, None)``. Anything else that is not a pair is
-    refused rather than unpacked: a two-character string and a two-key
-    dict both unpack without complaint and hand back a truthy first
-    element, which advances the wizard past the step the validator was
-    rejecting.
+    it is read as ``(result, None)``. A ``ValidationResult``, what a field
+    validator returns, is read as ``(valid, message)``. Anything else that
+    is not a pair is refused rather than unpacked: a two-character string
+    and a two-key dict both unpack without complaint and hand back a
+    truthy first element, which advances the wizard past the step the
+    validator was rejecting.
     """
     if isinstance(result, bool):
         return result, None
+    if isinstance(result, ValidationResult):
+        return result.valid, result.message or None
     if isinstance(result, (tuple, list)) and len(result) == 2:
         return result[0], result[1]
     raise TypeError(
-        f"{owner} step {index} validator must return (valid, error) or a bool; "
-        f"got {type(result).__name__}: {result!r}"
+        f"{owner} step {index} validator must return (valid, error), a bool, or a "
+        f"ValidationResult; got {type(result).__name__}: {result!r}"
     )
+
+
+def _reads_conditions_once(method):
+    """Run a synchronous nav build inside the view's :meth:`_one_reading`."""
+
+    @functools.wraps(method)
+    def build(self, *args, **kwargs):
+        with self._one_reading():
+            return method(self, *args, **kwargs)
+
+    return build
 
 
 # // ========================================( Shared Mixin )======================================== // #
@@ -141,6 +156,7 @@ class _BaseWizardMixin:
         "on_step_entered": "step_index",
         "on_step_exited": "step_index",
         "on_validation_failed": "step_index, error, interaction",
+        "on_finish": "interaction",
     }
 
     @classmethod
@@ -233,36 +249,37 @@ class _BaseWizardMixin:
     async def on_step_entered(self, step_index: int) -> None:
         """Called after the wizard advances to ``step_index``.
 
-        Fires on forward (Next) and backward (Back) navigation once
+        Fires on Next, Back, and :meth:`show_step` once
         ``self._current_step`` reflects the new position, before the
         step's builder runs. Default is a no-op. Override to reset
         per-step state, log analytics, or refresh external data.
 
         It reports the step the user asked for. When the step's render
         does not land (its edit never reaches Discord, or the builder
-        raises) the wizard stays on the step it showed, and neither this
-        hook nor :meth:`on_step_exited` is called again. Data prepared here
-        for the builder is best keyed by step, so a step that never
-        rendered leaves nothing behind for the one still on screen.
+        raises) the wizard goes back to the step it showed, and this runs
+        again with that step, as for a Back to it: data prepared here is
+        then the shown step's again. :meth:`on_step_exited` does not run
+        for the step nobody saw.
 
-        Fire-and-forget: exceptions raised by an override are logged
-        and swallowed so navigation always completes. Errors that must
-        block the user belong in a ``validator`` on the step definition
-        (which runs before the exit, and whose ``(False, error)`` return
-        routes through ``on_validation_failed``).
+        When it raises, the wizard stays on the step it showed, and the error
+        is raised as a button callback's is, so a click gets
+        :meth:`on_error`'s reply. An answer to refuse with words of its own
+        belongs in a ``validator`` on the step definition (which runs before
+        the exit, and whose ``(False, error)`` return routes through
+        ``on_validation_failed``).
         """
 
     async def on_step_exited(self, step_index: int) -> None:
         """Called before the wizard leaves ``step_index``.
 
-        Fires on forward (Next) and backward (Back) navigation while
+        Fires on Next, Back, and :meth:`show_step` while
         ``self._current_step`` still points at the step being left.
         Default is a no-op. Override to commit per-step values, confirm
         discards, or log analytics. See :meth:`on_step_entered` for a step
         change whose render does not land.
 
-        Fire-and-forget: exceptions raised by an override are logged
-        and swallowed so navigation always completes.
+        When it raises, such as a save that failed, the wizard stays on the
+        step, and the error is raised as a button callback's is.
         """
 
     async def on_validation_failed(
@@ -282,10 +299,8 @@ class _BaseWizardMixin:
         ``interaction`` may be ``None`` if the validation was triggered
         outside the usual Next click flow.
 
-        Fire-and-forget: exceptions raised by an override are logged
-        and swallowed so the failed-validation branch always returns
-        cleanly (the step stays active either way; a validation failure
-        never advances the wizard).
+        The step stays active whatever this does. What an override raises
+        reaches ``on_error()``, so the person is told something.
         """
         text = error or self.validation_failed_message
         if interaction is None or not text:
@@ -297,7 +312,35 @@ class _BaseWizardMixin:
 
     # // ----( Conditional step helpers )---- // #
 
+    @contextlib.contextmanager
+    def _one_reading(self):
+        """Read each step condition once for the build inside.
+
+        A nav build asks about the same steps for the count, the Back button,
+        and the Next or Finish button; inside this, a repeat question takes the
+        first answer, so they agree and each condition runs once. A build
+        already inside one joins it. Only synchronous builds enter it: the
+        next render reads the conditions again.
+        """
+        if "_conditions_read" in self.__dict__:
+            yield
+            return
+        self.__dict__["_conditions_read"] = {}
+        try:
+            yield
+        finally:
+            self.__dict__.pop("_conditions_read", None)
+
     def _is_step_visible(self, step: Dict[str, Any]) -> bool:
+        """Whether ``step`` takes part in navigation, read once per :meth:`_one_reading`."""
+        read = self.__dict__.get("_conditions_read")
+        if read is None:
+            return self._read_step_condition(step)
+        if id(step) not in read:
+            read[id(step)] = self._read_step_condition(step)
+        return read[id(step)]
+
+    def _read_step_condition(self, step: Dict[str, Any]) -> bool:
         """Return whether ``step`` should participate in navigation.
 
         A step is visible when it has no ``condition`` key, or its
@@ -340,10 +383,11 @@ class _BaseWizardMixin:
                 return True
             return bool(answer)
         except Exception as exc:
-            log = logger.debug if self._conditions_early else logger.warning
+            log = logger.debug if self._conditions_early else logger.error
             log(
                 f"Step condition in {type(self).__name__} raised; "
-                f"treating step as visible: {exc}"
+                f"treating step as visible: {exc}",
+                exc_info=exc,
             )
             return True
 
@@ -428,6 +472,13 @@ class _BaseWizardMixin:
             return self._word_label(self.finish_button_label, self.finish_button_emoji, "Finish")
         return self._word_label(self.next_button_label, self.next_button_emoji, "Next")
 
+    def _page_held(self) -> int:
+        return self._current_step
+
+    def _sync_shown(self) -> None:
+        self._sync_wizard_nav()
+
+    @_reads_conditions_once
     def _sync_wizard_nav(self) -> None:
         """Point the nav buttons at the current step.
 
@@ -456,14 +507,19 @@ class _BaseWizardMixin:
 
         Both are assigned in ``__init__`` and neither is a constructor
         kwarg, so a reconstruction would send the user back to step one
-        with nothing collected: open a help screen from step four, press
+        with nothing collected: open a help screen from step four, click
         Back, and start over.
 
         Anything else the wizard collects on the instance does not travel.
         Keep it in ``answers``, or override these hooks and call
         ``super()``.
         """
-        return {"current_step": self._current_step, "answers": dict(self.answers)}
+        hidden = not self._is_step_visible(self._steps[self._current_step])
+        return {
+            "current_step": self._current_step,
+            "answers": dict(self.answers),
+            "step_hidden": hidden,
+        }
 
     def restore_nav_state(self, state: dict) -> None:
         """Restore ``answers``, then the current step, snapping to a visible one.
@@ -476,7 +532,8 @@ class _BaseWizardMixin:
         that was visible at push time can be hidden by the time the user
         comes back. Landing on a hidden step would strand them somewhere
         the Back and Next buttons do not agree exists, so the restore snaps
-        to the nearest visible step instead.
+        to the nearest visible step instead. A step already hidden when the
+        wizard was left, which ``show_step()`` had shown, comes back as it was.
 
         The nav buttons re-sync here rather than only in the render path:
         they were built during ``__init__`` against step one, and restoring
@@ -490,8 +547,9 @@ class _BaseWizardMixin:
         if index is None:
             return
         index = max(0, min(int(index), len(self._steps) - 1))
-        if self._is_step_visible(self._steps[index]):
+        if state.get("step_hidden") or self._is_step_visible(self._steps[index]):
             self._current_step = index
+            self._step_settled = True
         else:
             visible = self._visible_step_indices()
             if not visible:
@@ -555,12 +613,27 @@ class _BaseWizardMixin:
     async def _go_back(self, interaction: Interaction):
         prev = self._prev_visible_index(self._current_step)
         if prev is not None:
-            old_index = self._current_step
-            await self._call_hook_safe(self.on_step_exited, old_index)
-            previous = self._current_step
-            self._current_step = prev
-            await self._call_hook_safe(self.on_step_entered, self._current_step)
-            await self._refresh_wizard(previous_step=previous)
+            await self._move_to_step(prev)
+
+    async def _move_to_step(self, target: int, *, notify: bool = True) -> Optional[RenderOutcome]:
+        """Leave the current step for ``target`` and draw it.
+
+        The body Back, Next, and :meth:`show_step` share, so an override of
+        ``show_step`` does not intercept the buttons. ``on_step_exited`` sees
+        the step being left and ``on_step_entered`` the new one, both before
+        the draw; a move to the step on screen calls neither. A move put back
+        enters the step left again; nobody saw ``target``, so it is not exited.
+        """
+        if notify and target != self._current_step:
+            # Nothing has moved yet, so one that raises leaves the step as it is.
+            await await_maybe(self.on_step_exited(self._current_step))
+        return await self._move_cursor(
+            "_current_step",
+            target,
+            self.on_step_entered,
+            self._refresh_wizard,
+            notify=notify,
+        )
 
     async def _go_next(self, interaction: Interaction):
         held = self._next_visible_index(self._current_step) is None
@@ -588,11 +661,8 @@ class _BaseWizardMixin:
                 )
                 if not valid:
                     refused = True
-                    await self._call_hook_safe(
-                        self.on_validation_failed,
-                        self._current_step,
-                        error,
-                        interaction,
+                    await await_maybe(
+                        self.on_validation_failed(self._current_step, error, interaction)
                     )
                     return
 
@@ -604,12 +674,7 @@ class _BaseWizardMixin:
                 await await_maybe(self.on_finish(interaction))
                 return
 
-            old_index = self._current_step
-            await self._call_hook_safe(self.on_step_exited, old_index)
-            previous = self._current_step
-            self._current_step = next_visible
-            await self._call_hook_safe(self.on_step_entered, self._current_step)
-            await self._refresh_wizard(previous_step=previous)
+            await self._move_to_step(next_visible)
         finally:
             if _destroyed():
                 raise
@@ -632,15 +697,8 @@ class _BaseWizardMixin:
         resolved = _normalize_steps(steps, schema, cls.__name__)
         if resolved:
             return resolved
-        own = cls._declarations()
         for name in ("steps", "schema"):
-            if name in own:
-                raise TypeError(
-                    f"{cls.__name__}.{name} is set in the class body, which the wizard "
-                    f"does not read, and no steps were passed.\n"
-                    f"  Fix: pass them when the view is built, as "
-                    f"super().__init__(*args, {name}=..., **kwargs)."
-                )
+            _refuse_unread(cls, name, "wizard", "steps")
         if steps is None and schema is None:
             raise TypeError(
                 f"{cls.__name__} needs steps=[...] or schema=...; it was given neither."
@@ -666,6 +724,89 @@ class _BaseWizardMixin:
     def step_count(self) -> int:
         return len(self._steps)
 
+    async def show_step(
+        self, step: Union[int, str], *, notify: bool = True
+    ) -> Optional[RenderOutcome]:
+        """Jump to a step and draw it.
+
+        ``step`` is a zero-based index, as :attr:`current_step` counts them,
+        or the name of a step when exactly one step has that name. The public
+        counterpart to the Back and Next buttons, for a jump they cannot make:
+        an Edit button on a review step, or a wizard opened part way through.
+        Called before ``send()``, the wizard opens on that step.
+
+        The step named is the step shown. No validator runs, on the step being
+        left or on any step jumped over, so a check that must hold before
+        Finish belongs in ``on_finish()`` or before this call. A step whose
+        ``condition`` hides it is shown too; Back and Next move on from it to
+        the nearest step that is not hidden.
+
+        Calls ``on_step_exited`` for the step being left and then
+        ``on_step_entered`` for the new one, before the draw, as a click does.
+        ``notify=False`` skips both, for a jump the view makes on its own.
+        Naming the step already on screen draws it again and calls neither.
+        When a hook raises, or the draw does not land, the wizard stays on the
+        step it showed, and the hook's error is raised.
+
+        Returns the render's :class:`RenderOutcome`, as :meth:`redraw` does.
+        On a closed view nothing moves and no hook is called.
+
+        Raises ``TypeError`` for a ``step`` that is neither an int nor a str
+        (a ``bool`` included), ``ValueError`` for an index outside the steps,
+        a name no step has, or a name more than one step has, and
+        ``RuntimeError`` when called from a step's builder, which is drawing
+        the step on screen; all before anything moves.
+        """
+        index = self._step_index(step)
+        if self.__dict__.get("_step_builder_task") is _running_task():
+            raise RuntimeError(
+                f"{type(self).__name__}.show_step() was called from a step's builder, which "
+                f"is drawing the step on screen; the jump would be drawn inside that draw.\n"
+                f"  Fix: call it from a button callback or from on_step_entered()."
+            )
+        if self._torn_down():
+            return self._closed_outcome()
+        # The first render keeps a step the caller named, hidden or not.
+        self._step_settled = True
+        return await self._move_to_step(index, notify=notify)
+
+    def _step_index(self, step) -> int:
+        """The index ``step`` names: an index into the steps, or a step's name."""
+        owner = f"{type(self).__name__}.show_step"
+        if isinstance(step, bool) or not isinstance(step, (int, str)):
+            raise TypeError(
+                f"{owner}: step must be an int index or a step name, "
+                f"got {type(step).__name__}: {step!r}"
+            )
+        if isinstance(step, int):
+            if not 0 <= step < len(self._steps):
+                raise ValueError(
+                    f"{owner}: step {step} is out of range; this wizard has steps 0 to "
+                    f"{len(self._steps) - 1}."
+                )
+            return step
+        found = [i for i, entry in enumerate(self._steps) if entry.get("name") == step]
+        if not found:
+            names = [entry.get("name") for entry in self._steps]
+            raise ValueError(f"{owner}: no step is named {step!r}. Steps: {names}")
+        if len(found) > 1:
+            raise ValueError(
+                f"{owner}: {len(found)} steps are named {step!r} (indexes {found}).\n"
+                f"  Fix: pass the step's index."
+            )
+        return found[0]
+
+    async def _run_step_builder(self, builder):
+        """Run a step's builder, noting the task so ``show_step()`` can refuse a call from inside it."""
+        held = self.__dict__.get("_step_builder_task")
+        self.__dict__["_step_builder_task"] = _running_task()
+        try:
+            return await await_maybe(builder())
+        finally:
+            if _destroyed():
+                raise
+            self.__dict__["_step_builder_task"] = held
+
     async def redraw(self) -> Optional[RenderOutcome]:
         """Build the current step again and show it.
 
@@ -674,19 +815,11 @@ class _BaseWizardMixin:
         :meth:`reload` runs ``on_load()`` first, for a change to the data
         source.
         """
-        return await self._refresh_wizard(lineage=True)
+        return await self._draw_heard(lambda: self._refresh_wizard(lineage=True))
 
-    refresh_content = renamed_from("redraw")
+    refresh_content = renamed_from("redraw", since="4.2.0")
 
-    async def on_state_changed(self, state):
-        """Build the current step again, so a dispatched change shows on it.
-
-        Runs :meth:`redraw` on each state change the view receives: the
-        actions in ``subscribed_actions``, and undo or redo.
-        """
-        await await_maybe(self.redraw())
-
-    async def _refresh_wizard(self, *, previous_step: Optional[int] = None, lineage: bool = False):
+    async def _refresh_wizard(self, *, lineage: bool = False):
         """Render the current step under the view's reload turn.
 
         A step builder is awaited while the view's content is being rebuilt,
@@ -698,32 +831,7 @@ class _BaseWizardMixin:
             declined = self._declined_render()
             if declined is not None:
                 return declined
-            try:
-                return await self._render_wizard(previous_step=previous_step)
-            except Exception as error:
-                await _rewind_and_raise(
-                    error, lambda: self._rewind_step(previous_step, raised=True)
-                )
-
-    async def _rewind_step(self, previous: Optional[int], *, raised: bool = False) -> None:
-        """Put the step back when a step change's edit did not land.
-
-        Covers a dropped edit and a render that raised (``raised``): the
-        screen still shows the previous step, so the cursor returns to it and
-        the tree is matched to it. No second edit is sent.
-        """
-        if not self._edit_never_landed(previous, self._current_step, cursor="Step", raised=raised):
-            return
-        self._current_step = previous
-        await self._match_step_tree()
-
-    async def _match_step_tree(self) -> None:
-        """Re-derive the tree for the current step after a rewind.
-
-        Nav state is the only tree-resident step artifact in V1 (the body
-        rides the embed kwarg).
-        """
-        self._sync_wizard_nav()
+            return await self._render_wizard()
 
 
 # // ========================================( V1: WizardView )======================================== // #
@@ -734,8 +842,8 @@ class WizardView(_BaseWizardMixin, StatefulView):
 
     Each step is defined by a builder function that returns its embed, a
     list of embeds, or ``None`` (no embed).
-    Steps may carry an optional ``validator`` returning ``(valid, error)``
-    that gates progression to the next step.
+    Steps may carry an optional ``validator`` returning ``(valid, error)``, a
+    bool, or a ``ValidationResult``, that gates progression to the next step.
 
     ``answers`` is a dict for what the steps collect. It starts empty, or
     keeps a dict the subclass set before ``super().__init__()``, and it
@@ -744,11 +852,11 @@ class WizardView(_BaseWizardMixin, StatefulView):
     so everything stays.
 
     Navigation buttons use the ``{back,next,finish}_button_{label,emoji,style}``
-    class-attribute triples, mirroring the grammar of ``refresh_button_*``
+    class-attribute triples, mirroring the grammar of ``continue_button_*``
     and ``text_edit_button_*`` elsewhere in the library.
 
-    Override ``on_finish(interaction)`` to handle the final step. Default
-    defers and calls ``self.exit()``.
+    Override ``on_finish(interaction)`` to handle the final step. The
+    default calls ``self.exit()``.
 
     Usage:
         class SetupWizard(WizardView):
@@ -770,8 +878,6 @@ class WizardView(_BaseWizardMixin, StatefulView):
                 await self.exit()
     """
 
-    _send_records = ("_sent_embeds",)
-
     def __init__(
         self,
         *args,
@@ -786,8 +892,6 @@ class WizardView(_BaseWizardMixin, StatefulView):
         self._keep_for_rebuild("steps", steps, list(self._steps))
         self._current_step: int = 0
         self._keep_answers()
-        # The embeds send() was given, shown again on a step with no builder.
-        self._sent_embeds: list = []
 
         self._build_first_nav()
         self._run_extras_hook("the step buttons")
@@ -803,6 +907,7 @@ class WizardView(_BaseWizardMixin, StatefulView):
         """
         pass
 
+    @_reads_conditions_once
     def _build_nav_buttons(self):
         """Create back, step-indicator, and next buttons once at init.
 
@@ -819,6 +924,7 @@ class WizardView(_BaseWizardMixin, StatefulView):
             disabled=self._prev_visible_index(self._current_step) is None,
             callback=self._back_clicked,
         )
+        self._back_btn._cascadeui_leaves_page = True
         self.add_item(self._back_btn)
 
         self._step_indicator = discord.ui.Button(
@@ -844,42 +950,31 @@ class WizardView(_BaseWizardMixin, StatefulView):
     async def _reload_render(self) -> Optional[RenderOutcome]:
         return await self._render_wizard()
 
-    async def _render_wizard(
-        self, *, previous_step: Optional[int] = None
-    ) -> Optional[RenderOutcome]:
+    async def _render_wizard(self) -> Optional[RenderOutcome]:
         """Update navigation state and rebuild current step content.
 
         Mutates the existing button instances in place; ``_build_nav_buttons``-registered
         items stay stable across step changes.
 
-        The edit is unconditional. ``_sync_wizard_nav`` has already relabelled
-        the nav row, which has to ship even for a step with no builder, or the
-        cursor advances while the display keeps the previous step. ``refresh``
+        The edit is unconditional. ``_nav_edit_kwargs`` relabels the nav row,
+        which has to ship even for a step with no builder, or the cursor
+        advances while the display keeps the previous step. ``refresh``
         short-circuits on its render hash, so a genuinely unchanged tree costs
         nothing.
         """
-        self._match_controls()
-
         with self._render_scope() as began:
             kwargs = await self._nav_edit_kwargs()
         declined = await self._declined_late(began, kwargs)
         if declined is not None:
             return declined
         outcome = await self.refresh(**kwargs)
-        await self._rewind_step(previous_step)
         return outcome
 
     async def _preload_send_content(self, send_kwargs: dict) -> None:
-        """Record the embeds ``send()`` was given, then send the current step with them.
+        """Send the current step with the embeds ``send()`` was given.
 
         A step with no builder shows those embeds again (see ``_nav_edit_kwargs``).
         """
-        if send_kwargs.get("embed") is not None:
-            self._sent_embeds = [send_kwargs["embed"]]
-        elif send_kwargs.get("embeds") is not None:
-            self._sent_embeds = list(send_kwargs["embeds"])
-        else:
-            self._sent_embeds = []
         await _preload_nav_embed(self, send_kwargs)
 
     def _check_setting(self, name: str, value) -> None:
@@ -894,6 +989,7 @@ class WizardView(_BaseWizardMixin, StatefulView):
         at the next render.
         """
         self._sync_wizard_nav()
+        self._drawn_at = self._current_step
         self._match_auto_exit("wizard_exit", row=4)
 
     nav_rebuild = staticmethod(lambda v: v._nav_edit_kwargs())
@@ -908,13 +1004,14 @@ class WizardView(_BaseWizardMixin, StatefulView):
         else none: an edit keeps the embed it does not name, so naming nothing
         would leave the previous step's embed above this step's buttons.
         """
-        self._settle_first_step()
-        self._match_controls()
+        with self._one_reading():
+            self._settle_first_step()
+            self._match_controls()
         builder = self._steps[self._current_step].get("builder")
         if not builder:
-            return {"embeds": list(self._sent_embeds)}
+            return {"embeds": list(self._sent_fields.get("embeds", []))}
         return _as_embed_body(
-            await await_maybe(builder()),
+            await self._run_step_builder(builder),
             f"{type(self).__name__} steps[{self._current_step}]",
             "builder",
         )
@@ -929,7 +1026,7 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
     The V2 equivalent of ``WizardView``. Each step is defined by a builder
     returning one V2 component, a list, tuple, or generator of them, text
     (shown as a ``card()``, or as a ``TextDisplay`` inside a list), or ``None``. Steps may carry an optional
-    ``validator`` returning ``(valid, error)``.
+    ``validator`` returning ``(valid, error)``, a bool, or a ``ValidationResult``.
 
     Customization triples, ``answers``, and the ``on_finish`` hook mirror
     ``WizardView``.
@@ -998,11 +1095,7 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
 
         # Snapshot extras: anything added by the subclass in
         # build_extra_items() is preserved through step changes.
-        pre_extra = list(self.children)
-        self._run_extras_hook("the step buttons")
-        if self.auto_exit_button:
-            self._add_auto_exit_button("wizard_exit")
-        self._extra_items = _added(self.children, pre_extra)
+        self._snapshot_extras("the step buttons", exit_id="wizard_exit")
 
     def build_extra_items(self):
         """Hook for subclasses to add components alongside the nav row.
@@ -1016,8 +1109,9 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
         """
         pass
 
-    _build_extra_items = renamed_from("build_extra_items")
+    _build_extra_items = renamed_from("build_extra_items", since="4.0.0")
 
+    @_reads_conditions_once
     def _build_nav_buttons(self):
         """Create back/indicator/next once in a single ActionRow.
 
@@ -1033,6 +1127,7 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
             disabled=self._prev_visible_index(self._current_step) is None,
             callback=self._back_clicked,
         )
+        self._back_btn._cascadeui_leaves_page = True
 
         self._step_indicator = Button(
             label=self._resolve_step_label(),
@@ -1081,7 +1176,7 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
             return card(f"### {name}", bar)
         return card(bar)
 
-    _build_progress_header = renamed_from("build_progress_header")
+    _build_progress_header = renamed_from("build_progress_header", since="4.0.0")
 
     async def _rebuild_step_content(self) -> None:
         """Clear and re-add children in canonical order.
@@ -1115,10 +1210,11 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
         if not builder:
             return step, []
         with theme_context(self.get_theme(), view=self, part=("step", step)):
-            content = await await_maybe(builder())
+            content = await self._run_step_builder(builder)
             items = _builder_items(content, f"{type(self).__name__} steps[{step}]")
         return step, items
 
+    @_reads_conditions_once
     def _apply_step_tree(self, step: int, content: list) -> None:
         """Lay the tree out for ``step``: the step's card, nav row, extras.
 
@@ -1129,6 +1225,7 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
         from ...theming.context import theme_context
 
         moved, self._current_step = self._current_step, step
+        self._drawn_at = step
         try:
             self._sync_wizard_nav()
             self._match_auto_exit("wizard_exit", extras=self._extra_items)
@@ -1200,14 +1297,8 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
             return apart
         return [*before, _built_join(plan), *after]
 
-    async def _render_wizard(
-        self, *, previous_step: Optional[int] = None
-    ) -> Optional[RenderOutcome]:
-        """Update step content and mutate nav buttons in place.
-
-        ``previous_step`` is the cursor the caller moved away from, so a step
-        change whose edit never reached Discord can put it back.
-        """
+    async def _render_wizard(self) -> Optional[RenderOutcome]:
+        """Update step content and mutate nav buttons in place."""
         with self._render_scope() as began:
             step, content = await self._build_step_content()
         declined = await self._declined_late(began)
@@ -1215,13 +1306,7 @@ class WizardLayoutView(_BaseWizardMixin, StatefulLayoutView):
             return declined
         self._apply_step_tree(step, content)
         outcome = await self.refresh()
-        await self._rewind_step(previous_step)
         return outcome
-
-    async def _match_step_tree(self) -> None:
-        # A V2 tree IS the content, so the restore rebuilds it or the next
-        # refresh ships the step the cursor no longer names.
-        await self._rebuild_step_content()
 
     @_library_load
     async def on_load(self) -> None:

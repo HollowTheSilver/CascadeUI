@@ -660,6 +660,29 @@ class TestPerformanceTab:
         assert fleet.id not in text
         assert "`score-feed` n=1" in text
 
+    def test_the_export_sums_up_subscriber_and_refresh_timings(self):
+        inspector = InspectorView(interaction=_make_interaction(user_id=9))
+        when = "2026-12-18T00:00:00"
+        notifies = [
+            {
+                "subscriber_id": "feed",
+                "view_class": None,
+                "ms": ms,
+                "timestamp": when,
+                "action": "A",
+            }
+            for ms in (1.0, 3.0)
+        ]
+        refreshes = [
+            {"view_class": "Panel", "view_id": "abcdef1234", "refresh_ms": ms, "timestamp": when}
+            for ms in (2.0, 4.0, 6.0)
+        ]
+
+        report = inspector._build_perf_report([], notifies, refreshes, enabled=True)
+
+        assert "**Overall:** n=2, min=1.00, p50=3.00, p95=3.00, max=3.00" in report
+        assert "**Overall:** n=3, min=2.00, p50=4.00, p95=6.00, max=6.00" in report
+
     async def test_the_dispatch_card_shows_the_hooks_phase(self, store):
         """The page read hooks_ms off a card that had no row for it."""
         inspector = await self._sent(InspectorView, 9)
@@ -960,13 +983,53 @@ class TestInspectorSelector:
         }
         views, sessions = view.state_selector(state)
         # Each entry in the views frozenset is a (view_id, message_id, channel_id)
-        # tuple so VIEW_UPDATED writes change the selector signature; sessions
-        # remain bare IDs.
+        # tuple so VIEW_UPDATED writes change the selector signature, and each
+        # session's entry starts with its id.
         view_ids = {entry[0] for entry in views}
+        session_ids = {entry[0] for entry in sessions}
         assert view.id not in view_ids
         assert "other" in view_ids
-        assert view.session_id not in sessions
-        assert "other_session" in sessions
+        assert view.session_id not in session_ids
+        assert "other_session" in session_ids
+
+    def test_selector_sees_a_session_gain_a_data_key(self):
+        """The Sessions tab lists each session's data keys, and the selector read ids
+        alone, so new session data never redrew it."""
+        view = InspectorView(interaction=_make_interaction())
+        before = {"views": {}, "sessions": {"s": {"members": ["v"], "shared_data": {}}}}
+        after = {"views": {}, "sessions": {"s": {"members": ["v"], "shared_data": {"lang": "en"}}}}
+
+        assert view.state_selector(before) != view.state_selector(after)
+
+    async def test_history_keeps_the_newest_actions_when_they_do_not_all_fit(self):
+        """It cut the reply at its end, dropping the newest actions."""
+        store = get_store()
+        for number in range(100):
+            await store.dispatch(f"SOMETHING_HAPPENED_{number:03}", {})
+        ctx = MagicMock(send=AsyncMock())
+        cog = DevToolsCog(MagicMock())
+
+        await cog.show_history.callback(cog, ctx, 100)
+
+        reply = ctx.send.await_args.args[0]
+        shown = reply.splitlines()[1:]
+        assert len(reply) <= 2000 and "SOMETHING_HAPPENED_099" in shown[-1]
+        assert reply.startswith(f"**Last {len(shown)} action(s)**")
+
+    async def test_a_long_computed_value_is_cut_to_fit_a_message(self):
+        """Discord refused the reply, so the command answered nothing."""
+        from cascadeui.state.computed import ComputedValue
+
+        store = get_store()
+        store._computed["huge"] = ComputedValue(
+            "huge", lambda state: 1, lambda _: list(range(5000))
+        )
+        cog, ctx = DevToolsCog(MagicMock()), MagicMock(send=AsyncMock())
+
+        await cog.list_computed.callback(cog, ctx, "huge")
+        await cog.list_computed.callback(cog, ctx, None)
+
+        assert [len(call.args[0]) <= 2000 for call in ctx.send.await_args_list] == [True, True]
 
     def test_selector_detects_view_id_swap_at_stable_count(self):
         """Push/pop swaps one view ID for another while total count stays N.
@@ -1973,3 +2036,38 @@ class TestDevToolsCogDiagnosticCommands:
 
         assert "`SESSION_CREATED` src=`-`" in ctx.send.call_args[0][0]
         store.history.clear()
+
+
+class TestTracingAClickNothingHolds:
+    """discord.py drops a click whose ``custom_id`` no control has without a word, and
+    the tracer said nothing either, though that is the click a restart loses."""
+
+    @pytest.fixture
+    def routed(self, caplog):
+        import logging
+        import re
+
+        from discord.ui.view import ViewStore
+
+        from cascadeui.tracing import _install_viewstore_trace, _uninstall_viewstore_trace
+
+        _install_viewstore_trace()
+        caplog.set_level(logging.WARNING, logger="cascadeui.tracing")
+        store = ViewStore(MagicMock())
+        store._views[5] = {(2, "desk:open"): MagicMock()}
+        store._dynamic_items[re.compile(r"ticket:close:[0-9]+")] = MagicMock()
+        store.dispatch_dynamic_items = MagicMock()
+
+        def click(custom_id):
+            store.dispatch_view(2, custom_id, MagicMock(message=MagicMock(id=5)))
+            return [record.getMessage() for record in caplog.records]
+
+        yield click
+        _uninstall_viewstore_trace()
+
+    def test_a_click_no_control_has_is_logged_with_the_ids_it_could_have_been(self, routed):
+        (line,) = routed("desk:old")
+        assert "custom_id='desk:old'" in line and "'desk:open'" in line
+
+    def test_a_click_on_a_dynamic_button_is_not_logged(self, routed):
+        assert routed("ticket:close:4521") == []

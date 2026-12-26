@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from discord.ui import ActionRow, Container, TextDisplay
-from helpers import arm
+from helpers import arm, forget_screen
 from helpers import make_interaction as _make_interaction
 from helpers import snapshot_edits
 
@@ -393,20 +393,20 @@ class TestBackButtonFollowsThePushedView:
         restore must not add Back beside it."""
 
         class _Armed(_Screen):
-            auto_refresh_ephemeral = True
+            auto_continue_button = True
 
         view = _Armed(interaction=_make_interaction())
         _give_auto_back(view)
         _attach_message(view)
         await view.refresh()
         await arm(view)
-        view._last_tree_digest = None
+        forget_screen(view)
 
         await view.refresh()
 
         assert _backs(view) == []
         buttons = [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)]
-        assert buttons == [view.refresh_button_label]
+        assert buttons == [view.continue_button_label]
 
     async def test_a_full_v2_tree_renders_without_back_and_warns_once(self, monkeypatch, caplog):
         monkeypatch.setattr(_navigation, "_back_without_room_warned", set())

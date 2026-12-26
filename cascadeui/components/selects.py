@@ -77,12 +77,11 @@ def _wrap_mentionable_defaults(
             )
         else:
             raise TypeError(
-                f"MentionableSelect default values must be Member, User, Role, "
-                f"or SelectDefaultValue (got {type(value).__name__}: {value!r}). "
-                f"Raw int IDs cannot be auto-typed; construct "
-                f"discord.SelectDefaultValue(id=..., "
-                f"type=discord.SelectDefaultValueType.user or .role) "
-                f"explicitly for those."
+                f"MentionableSelect default values must be a Member, User, Role, or "
+                f"SelectDefaultValue, got {type(value).__name__}: {value!r}\n"
+                f"  Fix: for an id, which does not say whether it is a user or a role, pass "
+                f"discord.SelectDefaultValue(id=..., type=discord.SelectDefaultValueType.user) "
+                f"or .role."
             )
     return out
 
@@ -142,10 +141,11 @@ class Dropdown(StatefulSelect):
 
 
 class _TypedDefaultsSelect:
-    """Construction and ``set_default_values`` for a select whose defaults share one type.
+    """Construction and ``set_default_values`` for the selects whose defaults carry a type.
 
     The subclass names the type in ``_DEFAULT_VALUE_TYPE``, and bare ids
-    and snowflakes passed as defaults are wrapped with it.
+    and snowflakes passed as defaults are wrapped with it; a select whose
+    defaults carry more than one type overrides :meth:`_wrap_defaults`.
     """
 
     _DEFAULT_VALUE_TYPE: str
@@ -163,9 +163,7 @@ class _TypedDefaultsSelect:
             _select_owner(self, kwargs), kwargs.get("min_values", 1), kwargs.get("max_values", 1)
         )
         if default_values is not None:
-            kwargs["default_values"] = _wrap_default_values(
-                default_values, self._DEFAULT_VALUE_TYPE
-            )
+            kwargs["default_values"] = self._wrap_defaults(default_values)
         super().__init__(placeholder=placeholder, **kwargs)
 
         # Read by the per-component gate on every click (see StatefulButton).
@@ -180,7 +178,10 @@ class _TypedDefaultsSelect:
         Accepts the same permissive input shape as the constructor. ``None``
         or an empty sequence clears the defaults.
         """
-        self.default_values = _wrap_default_values(values, self._DEFAULT_VALUE_TYPE)
+        self.default_values = self._wrap_defaults(values)
+
+    def _wrap_defaults(self, values):
+        return _wrap_default_values(values, self._DEFAULT_VALUE_TYPE)
 
 
 class RoleSelect(_TypedDefaultsSelect, discord.ui.RoleSelect, StatefulComponent):
@@ -245,7 +246,7 @@ class UserSelect(_TypedDefaultsSelect, discord.ui.UserSelect, StatefulComponent)
     _DEFAULT_VALUE_TYPE = "user"
 
 
-class MentionableSelect(discord.ui.MentionableSelect, StatefulComponent):
+class MentionableSelect(_TypedDefaultsSelect, discord.ui.MentionableSelect, StatefulComponent):
     """A mentionable select menu with state management.
 
     Accepts both users and roles, so default values must carry their
@@ -261,33 +262,7 @@ class MentionableSelect(discord.ui.MentionableSelect, StatefulComponent):
     with ``type="user"`` or ``type="role"``.
     """
 
-    def __init__(
-        self,
-        placeholder: Optional[str] = None,
-        callback: Optional[Callable] = None,
-        default_values: Optional[Sequence[Any]] = None,
-        owner_only: bool = False,
-        **kwargs,
-    ):
-        _require_bool(type(self).__name__, "owner_only", owner_only)
-        _check_select_values(
-            _select_owner(self, kwargs), kwargs.get("min_values", 1), kwargs.get("max_values", 1)
-        )
-        if default_values is not None:
-            kwargs["default_values"] = _wrap_mentionable_defaults(default_values)
-        super().__init__(placeholder=placeholder, **kwargs)
-
-        self._button_owner_only = owner_only
-        self.original_callback = callback
-        if callback:
-            self.callback = self.create_stateful_callback(self, callback)
-
-    def set_default_values(self, values: Optional[Sequence[Any]]) -> None:
-        """Replace the default-value list with *values*.
-
-        Accepts the same permissive input shape as the constructor.
-        Type is inferred from the object class (``Member``/``User`` ->
-        ``"user"``, ``Role`` -> ``"role"``); raw ``int`` IDs are
-        rejected.
-        """
-        self.default_values = _wrap_mentionable_defaults(values)
+    def _wrap_defaults(self, values):
+        # The type is read off each value: Member or User is "user", Role is
+        # "role"; a bare int names neither and is refused.
+        return _wrap_mentionable_defaults(values)

@@ -165,37 +165,37 @@ class TestEphemeralDoesNotAffectLimits:
     async def test_ephemeral_timeout_respects_user_intent(self):
         """Ephemeral timeout handling (Pillar 3) respects the declared
         timeout and never mugs it upward. Instance limits (Pillar 2) are
-        unaffected. With ``auto_refresh_ephemeral`` explicit, the user's
+        unaffected. With ``auto_continue_button`` explicit, the user's
         timeout is preserved exactly -- no clamp down, no clamp up."""
 
         class _ExplicitOffView(StatefulView):
             timeout = 3600
             instance_limit = 5
             instance_scope = "user_guild"
-            auto_refresh_ephemeral = False
+            auto_continue_button = False
 
         v = _ExplicitOffView(interaction=_make_interaction())
         await v.send(ephemeral=True)
         assert v.timeout == 3600
-        assert v.auto_refresh_ephemeral is False
+        assert v.auto_continue_button is False
 
         class _ExplicitOnView(StatefulView):
             timeout = 3600
             instance_limit = 5
             instance_scope = "user_guild"
-            auto_refresh_ephemeral = True
+            auto_continue_button = True
 
         v2 = _ExplicitOnView(interaction=_make_interaction())
         await v2.send(ephemeral=True)
         assert v2.timeout == 3600
-        assert v2.auto_refresh_ephemeral is True
+        assert v2.auto_continue_button is True
 
 
 # // ========================================( Auto-Refresh Ephemeral Derivation )======================================== // #
 
 
 class TestAutoRefreshEphemeralDerivation:
-    """When ``auto_refresh_ephemeral`` is left at its default (``None``), the
+    """When ``auto_continue_button`` is left at its default (``None``), the
     library derives the handoff from ``timeout`` at send() time. ``timeout>900``
     or ``None`` engages the handoff; ``timeout<=900`` declines it. The derived
     answer lands on ``_refresh_handoff_resolved``; the declaration itself is
@@ -210,7 +210,7 @@ class TestAutoRefreshEphemeralDerivation:
 
         v = _View(interaction=_make_interaction())
         await v.send(ephemeral=True)
-        assert v.auto_refresh_ephemeral is None
+        assert v.auto_continue_button is None
         assert v._refresh_handoff_resolved is True
 
     async def test_long_timeout_engages_handoff(self):
@@ -220,7 +220,7 @@ class TestAutoRefreshEphemeralDerivation:
         v = _View(interaction=_make_interaction())
         await v.send(ephemeral=True)
         assert v.timeout == 3600
-        assert v.auto_refresh_ephemeral is None
+        assert v.auto_continue_button is None
         assert v._refresh_handoff_resolved is True
 
     async def test_short_timeout_declines_handoff(self):
@@ -230,7 +230,7 @@ class TestAutoRefreshEphemeralDerivation:
         v = _View(interaction=_make_interaction())
         await v.send(ephemeral=True)
         assert v.timeout == 300
-        assert v.auto_refresh_ephemeral is None
+        assert v.auto_continue_button is None
         assert v._refresh_handoff_resolved is False
 
     async def test_boundary_timeout_declines_handoff(self):
@@ -242,7 +242,7 @@ class TestAutoRefreshEphemeralDerivation:
 
         v = _View(interaction=_make_interaction())
         await v.send(ephemeral=True)
-        assert v.auto_refresh_ephemeral is None
+        assert v.auto_continue_button is None
         assert v._refresh_handoff_resolved is False
 
     async def test_non_ephemeral_send_does_not_derive(self):
@@ -254,7 +254,7 @@ class TestAutoRefreshEphemeralDerivation:
 
         v = _View(interaction=_make_interaction())
         await v.send()
-        assert v.auto_refresh_ephemeral is None
+        assert v.auto_continue_button is None
         assert v._refresh_handoff_resolved is None
 
 

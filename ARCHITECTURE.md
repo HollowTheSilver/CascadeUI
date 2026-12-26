@@ -8,12 +8,11 @@ store, dispatched actions, and reducer-driven updates. The architecture
 borrows from the Redux family (unidirectional data flow, pure reducers,
 middleware pipeline) and adapts the pattern to Discord's component model.
 
-This document describes the load-bearing choices behind the library and
-explains how the pieces fit together. It is written for developers
-evaluating the library for their own bot and for contributors who want
-the architectural "why" before reading the code. The
-[Code Map](https://hollowthesilver.github.io/CascadeUI/contribute/code-map/)
-shows which module holds each piece.
+This document describes the main choices behind the library and how its pieces fit together. It is written
+for developers evaluating the library for their own bot and for contributors who want the architectural
+"why" before reading the code. The [Code
+Map](https://hollowthesilver.github.io/CascadeUI/contribute/code-map/) shows which module holds each
+piece.
 
 For day-to-day usage, start with
 [Your First Panel](https://hollowthesilver.github.io/CascadeUI/learn/first-panel/)
@@ -25,13 +24,12 @@ Familiarity with discord.py's `View`, `LayoutView`, `Interaction`, and
 
 ## Unidirectional Data Flow
 
-Every dispatched action, from a click's callback or from the library,
-follows the same path. The middleware chain passes it to the reducer, each
-middleware in the order it was given to `setup_middleware()`. The store
-keeps the reducer's new state and notifies its subscribers. A view hears
-the actions listed in its `subscribed_actions`, and one whose selector
-reports a change, or that has no selector, calls `on_state_changed()`,
-which runs `redraw()`: `build_ui()` and then `refresh()` to edit its message.
+Every dispatched action, from a click's callback or from the library, follows the same path. The
+middleware chain passes it to the reducer, each middleware in the order it was given to
+`setup_middleware()`. The store keeps the reducer's new state and notifies its subscribers. A view
+subscribes to the actions in its `subscribed_actions`, and one whose selector reports a change, or that
+has no selector, calls `on_state_changed()`, which runs `redraw()`: `build_ui()` and then `refresh()` to
+edit its message.
 <!-- --8<-- [end:head] -->
 
 ![Animation: Kael's counter in server 22 and Kael's badge in server 33 both show 2. Kael clicks +1. The callback's dispatch_scoped() sends a SCOPED_UPDATE action to the store. LoggingMiddleware logs it and passes it on. The reducer works on a copy of the state, and the store keeps it, with user:100 now at 3. Both views list SCOPED_UPDATE and their selectors return 3, was 2, so each redraws: the counter's edit answers the click, and the badge edits its own message.](docs/assets/learn/how-it-thinks/flow.svg)
@@ -60,7 +58,7 @@ Every view-layer feature belongs to exactly one of five domains, and each
 answers one question about a panel's life:
 <!-- --8<-- [end:flow] -->
 
-![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Settings and is refused: who can click, Pillar 1, owner_only. Kael clicks Settings, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](docs/assets/learn/pillars/life.svg)
+![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Open and is refused: who can click, Pillar 1, owner_only. Kael clicks Open, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](docs/assets/learn/pillars/life.svg)
 
 <!-- --8<-- [start:rest] -->
 | Pillar | Question answered | Surface |
@@ -121,8 +119,8 @@ changes that one object:
   lifecycle, and capacity
 - `_send_pipeline`, the send with its three-tier rollback on failure
 - Seven pre-built patterns, each in V1 and V2 where both exist: Menu,
-  Form, Wizard, Tabs, Paginated, Leaderboard, and Roles (deprecated,
-  removed in 5.0.0)
+  Form, Wizard, Tabs, Paginated, Leaderboard, and Roles (deprecated
+  since 4.0.0)
 - `PersistenceBackend` Protocol with capability flags and opt-in per-slot
   routing
 - Component convenience wrappers (`StatefulButton`, `StatefulSelect`),
@@ -139,8 +137,7 @@ the rest of its codebase on raw discord.py.
 
 ## Decision Log
 
-The load-bearing architectural choices behind the library, with the
-alternatives considered and the reasons for the final decision.
+The main design choices, each with the alternatives considered and the reason for the decision.
 
 ### 1. Redux-inspired state flow over hand-rolled observers
 
@@ -149,14 +146,10 @@ alternatives considered and the reasons for the final decision.
 **Alternatives considered:** Per-view observer callbacks, event emitters,
 or direct attribute mutation with explicit `refresh()` calls.
 
-**Reason:** Observer patterns scale poorly once multiple views share
-state: they produce notification storms and ordering ambiguity. A store
-with middleware serializes mutations through a single path, which makes
-debugging (logging middleware), persistence (persistence middleware),
-and undo (undo middleware) composable rather than cross-cutting. Pure
-reducers make unit testing state transitions mechanical and eliminate
-an entire class of race conditions where two callbacks mutate the same
-attribute concurrently.
+**Reason:** Observer patterns scale poorly once multiple views share state: they produce notification
+storms and ordering ambiguity. A store serializes changes through a single path, so logging, persistence,
+and undo are each a middleware on that path instead of code in every view. Pure reducers are simple to
+unit test, and two callbacks can no longer race to change the same attribute.
 
 ### 2. Opt-in persistence per slot
 
@@ -173,6 +166,14 @@ making users remember to mark data non-persistent leaks state by
 default. All-or-nothing middleware flags force a choice between fully
 ephemeral and fully persisted, which is too coarse for real
 applications that mix both.
+
+**Storage:** A saved slot holding a dict is stored as a row per entry,
+and a write takes only the entries that changed, so processes sharing a
+database never write over each other's people. Merging into one row at
+write time needs a transaction per write and leaves a custom backend
+without one exposed. A version check on the row finds the conflict but
+cannot resolve it. Two processes changing the same entry still race,
+and the later write wins.
 
 ### 3. `PersistenceBackend` as Protocol with capability flags
 
@@ -292,11 +293,11 @@ each tier against a mock Discord client.
 ### 9. Armed ephemeral freeze before the 15-minute cliff
 
 **Decision:** An ephemeral view with its refresh handoff on replaces its
-panel with a Continue Session button `refresh_warning_seconds` (90 seconds) before
+panel with a Continue Session button `continue_warning_seconds` (90 seconds) before
 the 15-minute token of the newest interaction that updated it runs out,
 and ignores state-driven rebuilds from then on. A click on the button runs
 `on_load()` and redraws the same view in place through that click's own
-interaction, which becomes the panel's token. The handoff is on when `auto_refresh_ephemeral` is
+interaction, which becomes the panel's token. The handoff is on when `auto_continue_button` is
 True, or when it is left at None and the view's `timeout` is None or
 longer than 900 seconds.
 
@@ -335,15 +336,13 @@ the destination and leaves the source as live as it was.
 **Alternatives considered:** Tear the source down before the edit, or
 unsubscribe the source for the duration and re-subscribe it on failure.
 
-**Reason:** Tearing the source down first meant a failed edit (a missed
-acknowledgement, an expired token, a transient 5xx) left the message showing a view
-whose handlers were already gone, so every later click was silently
-dropped. Unsubscribing it for the duration needed a stand-in to catch the
-state changes that arrived meanwhile, and the stand-in raced the commit.
-Keeping the source subscribed and settling the outcome in one synchronous
-step makes navigation all-or-nothing. `replace()` is a one-way transition:
-it closes its source through `exit()`, so `exit_policy`, attached views,
-and a persistent registration are handled as in any other close.
+**Reason:** Tearing the source down first meant a failed edit (a missed acknowledgement, an expired token,
+a transient 5xx) left the message showing a view whose callbacks were already gone, so every later click
+was silently dropped. Unsubscribing it for the duration needed a stand-in to catch the state changes that
+arrived meanwhile, and the stand-in raced the commit. Keeping the source subscribed and settling the
+outcome in one synchronous step makes navigation all-or-nothing. `replace()` is a one-way transition: it
+closes its source through `exit()`, so `exit_policy`, attached views, and a persistent registration are
+handled as in any other close.
 
 ### 12. Duplicate custom_id detection over auto-uniqueness
 
@@ -355,11 +354,10 @@ library never rewrites an id the caller chose.
 **Alternatives considered:** Make ids unique by appending a per-instance
 suffix, or leave it to Discord's HTTP 400 at send.
 
-**Reason:** Persistent view reattachment matches the exact `custom_id`
-Discord stored on the original message, so a suffix minted fresh on
-restart dead-ends the button. Refusing instead surfaces the collision at
-the send that would carry it, rather than as Discord's 400 (or, for
-modal inputs, a silent value overwrite).
+**Reason:** Persistent view reattachment matches the exact `custom_id` Discord stored on the original
+message, so a new suffix at each restart would leave the button with nothing to match. Refusing reports
+the collision at the send that would carry it, rather than as Discord's 400 (or, for modal inputs, a
+silent value overwrite).
 
 The ids the library generates name what a button does (its callback and
 label) rather than where it sits, and skip any id already on the tree. A
@@ -398,7 +396,7 @@ making it too, but none should.
 **Alternatives considered:** Per-middleware install functions, a
 constructor-time registry, or letting each cog install what it needs.
 
-**Reason:** Ordering is load-bearing and initialization is asynchronous:
+**Reason:** Order matters, and initialization is asynchronous:
 backends connect, migrations apply, and rehydration blocks before the
 first view renders. One awaited seam makes both facts visible at a single
 call site the bot author owns. The call belongs to the bot rather than to
@@ -466,12 +464,68 @@ though, like every module behind the package root, it is internal (see the
 Each module logs under its own name (`cascadeui.views._refresh`, and so on),
 so a level set on `cascadeui.views` covers them all.
 
+### 18. One record of what the message shows
+
+**Decision:** Each view keeps one record of what its message shows
+(`views/_screen.py`): the digest of the tree its last landed edit sent,
+or, when the view cannot know, why. An edit that stalled is unconfirmed,
+one whose connection failed is missed, and a screen known to be behind
+(a click from an older render, a rolled-back navigation) is stale. Every
+send, edit, freeze, and navigation records how it ended through one
+method, nothing changes the record except through its own methods, and
+`refresh()` skips an edit only when the record shows the tree it is
+about to send.
+
+**Alternatives considered:** A flag per question (the last digest, whether
+the view has rendered, the restore's baseline), or no skip at all.
+
+**Reason:** Separate flags drifted apart. A path that wrote one and not
+another left the view skipping an edit its message needed: a view given
+another message, a re-send whose old edit landed late, a freeze that
+failed. One record with one writer gives "what does the message show"
+a single answer. Skipping is worth keeping: an unchanged redraw costs no
+request and no rate-limit budget.
+
+Two edits in flight can reach Discord in either order. Each edit carries
+its place in the order the view sent its trees, so an older edit answered
+after a newer one marks the record stale, and the view sends its current
+render once. An older edit that never reached Discord changes nothing.
+
+### 19. Background redraws start a few at a time, per channel
+
+**Decision:** A state change redraws the view that dispatched it at once,
+and every other view it reaches through one scheduler per store
+(`state/_scheduler.py`). A view waits there for room: at most two redraws
+run for the messages of one channel and thirty-two in all, the channels
+taking turns. A view asked again while it waits shares the redraw it is
+waiting for, which reads the newest state when it runs and keeps the place
+in the render order of the request it stands for.
+
+A close starts its own
+view's waiting redraw at once. When Discord's edge blocks the bot (a 429
+discord.py does not retry), no waiting redraw starts until the block ends.
+
+**Alternatives considered:** A task per redraw, started at once (the
+behavior before). One pool for the whole bot, with no per-channel limit.
+Bounding the builds alone, leaving the edits to queue in discord.py.
+
+**Reason:** Discord paces a channel's edits, and the bot's at about fifty a second. A task per redraw
+built every panel in one turn of the event loop and queued every edit behind the rate limit: 5,000 panels
+stalled the bot for most of a second and lost 40% of their edits to the edit timeout. One pool let a busy
+channel hold every place while panels in quiet channels waited minutes behind it. Bounding only the builds
+still queued the edits past their timeout.
+
+Two per channel keeps a busy channel at its own pace
+and the rest at theirs, and thirty-two in all keeps up with Discord's
+pace with up to about 600 ms per request. The cost falls on a slow
+`on_state_changed()`, which holds its channel's turn while it waits.
+
 ---
 
 ## When CascadeUI Fits
 
-CascadeUI is designed for bots that ship stateful, interactive UI as a
-first-class concern. The library earns its complexity when:
+CascadeUI is for bots where stateful, interactive UI is a main part of the product. It is worth its
+complexity when:
 
 - Multiple views share state and react to each other (a settings hub and
   its screens, a game's public board and its private fleet panels).

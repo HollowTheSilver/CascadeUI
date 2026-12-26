@@ -375,6 +375,130 @@ class TestSetupLoggingAsyncPipeline:
             assert log_mod._queue_listener is None
 
 
+class TestErrorsWithNoLoggingSetUp:
+    """``bot.run()`` sets up logging for ``discord`` alone, so a crash in a bot's
+    callback was written nowhere while the person read "Something went wrong"."""
+
+    @contextlib.contextmanager
+    def _as_at_import(self):
+        """The messages discord.py's log gets, with no handler on the library's
+        logger or the root one.
+
+        Entered in the test body, once pytest has put its own handlers on the
+        root logger for the test.
+        """
+        messages = []
+        theirs = logging.Handler()
+        theirs.emit = lambda record: messages.append(record.getMessage())
+        discord_logger = logging.getLogger("discord")
+        root = logging.getLogger()
+        saved = discord_logger.handlers, discord_logger.propagate, discord_logger.level
+        saved_root = root.handlers[:]
+        discord_logger.handlers, discord_logger.propagate = [theirs], False
+        root.handlers[:] = []
+        with _isolated_root():
+            log_mod._log_unheard_errors()
+            try:
+                yield messages
+            finally:
+                root.handlers[:] = saved_root
+                discord_logger.handlers, discord_logger.propagate = saved[:2]
+                discord_logger.setLevel(saved[2])
+
+    def test_an_error_reaches_discord_pys_log_and_the_rest_stays_silent(self):
+        logger = logging.getLogger("cascadeui.views.base")
+        with self._as_at_import() as heard:
+            logger.warning("slow")
+            logger.error("crashed")
+        assert heard == ["crashed"]
+
+    @pytest.mark.parametrize("where", ["cascadeui", "cascadeui.views", "root"])
+    def test_a_log_that_hears_the_library_is_the_only_one_written(self, where):
+        own = []
+        mine = logging.Handler()
+        mine.emit = lambda record: own.append(record.getMessage())
+        listening = logging.getLogger(None if where == "root" else where)
+        with self._as_at_import() as heard:
+            listening.addHandler(mine)
+            try:
+                logging.getLogger("cascadeui.views.base").error("crashed")
+            finally:
+                listening.removeHandler(mine)
+        assert (own, heard) == (["crashed"], [])
+
+    def test_a_silenced_discord_py_log_stays_silent(self):
+        with self._as_at_import() as heard:
+            logging.getLogger("discord").setLevel(logging.CRITICAL)
+            logging.getLogger("cascadeui").error("crashed")
+        assert heard == []
+
+    def test_a_discord_py_handler_set_above_errors_stays_silent(self):
+        with self._as_at_import() as heard:
+            logging.getLogger("discord").handlers[0].setLevel(logging.CRITICAL)
+            logging.getLogger("cascadeui").error("crashed")
+        assert heard == []
+
+    @pytest.mark.parametrize("where", ["cascadeui", "cascadeui.views"])
+    def test_a_library_log_set_not_to_propagate_stays_silent(self, where):
+        """Turning propagation off is a common way to silence a library."""
+        stopped = logging.getLogger(where)
+        with self._as_at_import() as heard:
+            stopped.propagate = False
+            try:
+                logging.getLogger("cascadeui.views.base").error("crashed")
+            finally:
+                stopped.propagate = True
+        assert heard == []
+
+    def test_an_error_tracker_hooking_call_handlers_sees_an_error_once(self, monkeypatch):
+        """Sentry hooks ``Logger.callHandlers``; going through discord's logger made two reports."""
+        seen = []
+        original = logging.Logger.callHandlers
+
+        def hooked(self, record):
+            seen.append(self.name)
+            return original(self, record)
+
+        monkeypatch.setattr(logging.Logger, "callHandlers", hooked)
+        with self._as_at_import() as heard:
+            logging.getLogger("cascadeui.views.base").error("crashed")
+        assert (heard, seen) == (["crashed"], ["cascadeui.views.base"])
+
+    def test_a_filter_raising_on_discord_pys_log_stays_out_of_the_library(self, monkeypatch):
+        failed = []
+        monkeypatch.setattr(log_mod._UnheardErrors, "handleError", lambda self, r: failed.append(r))
+
+        class Refusing(logging.Filter):
+            def filter(self, record):
+                raise RuntimeError("filter broke")
+
+        refusing = Refusing()
+        with self._as_at_import():
+            logging.getLogger("discord").addFilter(refusing)
+            try:
+                logging.getLogger("cascadeui.views.base").error("crashed")
+            finally:
+                logging.getLogger("discord").removeFilter(refusing)
+        assert [record.getMessage() for record in failed] == ["crashed"]
+
+    def test_a_bot_that_reloads_the_package_reads_each_error_once(self):
+        with self._as_at_import() as heard:
+            log_mod._log_unheard_errors()
+            logging.getLogger("cascadeui").error("crashed")
+        assert heard == ["crashed"]
+
+    def test_importing_the_package_is_enough(self):
+        code = (
+            "import logging, discord, cascadeui\n"
+            "discord.utils.setup_logging(root=False)\n"
+            "logging.getLogger('cascadeui.views.base').error('crashed')\n"
+        )
+        ran = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        )
+        assert ran.stderr.count("crashed") == 1, ran.stderr
+
+
 class TestLogFiles:
     """The file sink writes one file per day and deletes only files it wrote."""
 

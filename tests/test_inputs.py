@@ -6,18 +6,28 @@ FileUpload) and are auto-collected by ``Modal`` at construction time.
 """
 
 import asyncio
+import contextvars
+import dataclasses
 import datetime
 import io
 import logging
 import sys
+import types
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
 from discord.ui import ActionRow, TextDisplay
-from helpers import make_interaction, until
+from helpers import (
+    RenderableLayoutView,
+    make_interaction,
+    schedule_bounded_waits_as_before_312,
+    until,
+)
 
-from cascadeui.components.base import StatefulButton
+from cascadeui import FormField
+from cascadeui.components._fields import _FIELD_KEYS
+from cascadeui.components.base import StatefulButton, StatefulSelect
 from cascadeui.components.inputs import (
     Checkbox,
     CheckboxGroup,
@@ -28,9 +38,10 @@ from cascadeui.components.inputs import (
     _assign_submitted_value,
 )
 from cascadeui.state.singleton import get_store
-from cascadeui.testing import StubMessage, stub_interaction, stub_message
-from cascadeui.validation import min_length, regex
+from cascadeui.testing import StubMessage, click, pick, stub_interaction, stub_message
+from cascadeui.validation import ValidationResult, min_length, regex
 from cascadeui.views.layout import StatefulLayoutView
+from cascadeui.views.patterns.form import FormLayoutView, _build_form_modal
 
 # // ========================================( TextInput._slug )======================================== // #
 
@@ -468,6 +479,80 @@ class TestModalAckBackstop:
             for r in caplog.records
             if r.name.startswith("cascadeui") and r.levelno == logging.WARNING
         )
+        # The reply it meant to send never went, so the default one does.
+        assert interaction.followup.send.await_args.kwargs["embed"].title == "Something went wrong"
+
+    @staticmethod
+    async def _raises(*args):
+        raise ConnectionError("the database is down")
+
+    async def _submitted(self, modal):
+        """Submit through discord.py's own dispatch, with the one field filled in."""
+        interaction = make_interaction()
+        interaction.type = discord.InteractionType.modal_submit
+        field = {"type": 4, "custom_id": next(iter(modal.inputs)), "value": "a"}
+        await modal._scheduled_task(interaction, [{"type": 18, "component": field}], {})
+        return interaction
+
+    @pytest.mark.parametrize("where", ["callback", "validator", "check"])
+    async def test_code_that_raises_is_logged_and_answered(self, where, caplog):
+        """discord.py's default on_error() only logs, so the modal closed and
+        nothing told the person their answer was lost."""
+        import logging
+
+        checks = {"interaction_check": self._raises} if where == "check" else {}
+        cls = type("Edit", (Modal,), {k: staticmethod(v) for k, v in checks.items()})
+        validators = [self._raises] if where == "validator" else []
+        callback = self._raises if where == "callback" else AsyncMock()
+        modal = cls("Edit", [TextInput("Name", validators=validators)], callback=callback)
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            interaction = await self._submitted(modal)
+
+        interaction.response.send_message.assert_awaited_once()
+        shown = interaction.response.send_message.await_args.kwargs
+        assert shown["embed"].description == Modal.error_message and shown["ephemeral"] is True
+        # asyncio logs a task the collector reaches at ERROR too, whichever test made it.
+        [record] = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.ERROR and r.name.startswith("cascadeui")
+        ]
+        assert "Error in the modal 'Edit' (Edit)" in record.getMessage()
+        assert record.exc_info[0] is ConnectionError
+
+    async def test_error_message_is_the_modals_then_the_openers_and_none_is_silent(self):
+        class Own(Modal):
+            error_message = "Your edit was not saved."
+
+        class Silent(Modal):
+            error_message = None
+
+        class Panel(RenderableLayoutView):
+            error_message = "The panel could not save."
+
+        texts = []
+        for cls in (Own, Modal, Silent):
+            opener = Panel(interaction=make_interaction())
+            opener._message = MagicMock(id=999)
+            modal = cls("Edit", [TextInput("Name")], callback=self._raises)
+            await opener.open_modal(make_interaction(), modal)
+            interaction = await self._submitted(modal)
+            sent = interaction.response.send_message.await_args
+            texts.append(sent.kwargs["embed"].description if sent else "nothing sent")
+            assert interaction.response.is_done()
+
+        assert texts == ["Your edit was not saved.", "The panel could not save.", "nothing sent"]
+
+    async def test_submit_raises_what_the_callback_raised(self):
+        """The offline helper hands a test the error once ``on_error()`` has answered it."""
+        modal = Modal("Edit", [TextInput("Name")], callback=self._raises)
+        interaction = make_interaction()
+
+        with pytest.raises(ConnectionError, match="the database is down"):
+            await modal.submit(interaction, {"Name": "a"})
+
+        interaction.response.send_message.assert_awaited_once()
 
     async def test_an_on_error_answering_twice_itself_still_raises(self):
         """Only an answer the acknowledgement beat is caught; a second answer
@@ -1382,7 +1467,8 @@ class TestStubInteraction:
         modal = Modal(title="V", inputs=[TextInput(label="Name")], callback=on_submitted)
         await view.open_modal(make_interaction(), modal)
 
-        assert await modal.submit(stub_interaction(), {"Name": "Kael"}) is True
+        # From the person it was opened for, as a real submission comes.
+        assert await modal.submit(stub_interaction(user_id=100), {"Name": "Kael"}) is True
 
         assert outcomes == [RenderOutcome.RENDERED]
         assert view._message.edit.await_args.kwargs["embed"].title == "Saved"
@@ -1772,6 +1858,458 @@ class TestStubInteraction:
                         missing.add(f"{node.value.attr}.{node.attr} at {where}:{node.lineno}")
 
         assert not missing, sorted(missing)
+
+
+class TestADialogTakesItsPanelsTurn:
+    """A modal's callback ran beside its panel's other clicks: a Cancel closed the
+    screen while the work still saved, and two changes to one list lost one."""
+
+    class _Board(StatefulLayoutView):
+        def __init__(self, *, ask=None, work=None, **kwargs):
+            super().__init__(**kwargs)
+            self.rows, self.log = ["a", "b"], []
+            self.waits, self.work = ask, work
+            self.go, self.sent = asyncio.Event(), asyncio.Event()
+
+        def build_ui(self):
+            self.clear_items()
+            self.add_item(TextDisplay(", ".join(self.rows) or "none"))
+            self.add_item(
+                ActionRow(
+                    StatefulButton(label="Add", callback=self.ask),
+                    StatefulButton(label="Remove", callback=self.remove),
+                    StatefulButton(label="Close", callback=self.close),
+                )
+            )
+
+        async def ask(self, interaction):
+            self.modal = Modal("Row", [TextInput("Name")], callback=self.add)
+            await self.open_modal(interaction, self.modal)
+            if self.waits is not None:
+                await self.waits(self)
+            self.log.append("asked")
+
+        async def add(self, interaction, values):
+            self.log.append("add starts")
+            rows = list(self.rows)
+            self.sent.set()
+            await (self.work(self) if self.work is not None else self.go.wait())
+            self.rows = rows + [values["input_name"]]
+            self.log.append("added")
+
+        async def remove(self, interaction):
+            self.rows = self.rows[1:]
+            self.log.append("removed")
+            self.go.set()
+
+        async def close(self, interaction):
+            self.log.append("closed")
+            await self.exit()
+
+    async def _opened(self, **kwargs):
+        board = self._Board(interaction=stub_interaction(), **kwargs)
+        await board.send()
+        asking = asyncio.create_task(click(board, "Add"))
+        await until(lambda: hasattr(board, "modal") and board.modal._opened_by is board)
+        if board.waits is None:
+            await asking
+        return board, asking
+
+    @staticmethod
+    def _submit(board, value="c"):
+        """A submission through discord.py's dispatch, in a task of its own as on Discord."""
+        interaction = stub_interaction(message=board._message)
+        field = {"type": 4, "custom_id": next(iter(board.modal.inputs)), "value": value}
+        return asyncio.create_task(
+            board.modal._scheduled_task(interaction, [{"type": 18, "component": field}], {})
+        )
+
+    async def test_a_press_waits_for_the_dialogs_work_and_no_change_is_lost(self):
+        board, _ = await self._opened()
+        adding = self._submit(board)
+        await until(lambda: "add starts" in board.log)
+        removing = asyncio.create_task(click(board, "Remove"))
+        closing = asyncio.create_task(click(board, "Close"))
+        await until(lambda: board._clicks_received == 3)
+        board.go.set()
+        await asyncio.wait_for(asyncio.gather(adding, removing, closing), timeout=5)
+
+        assert board.log == ["asked", "add starts", "added", "removed", "closed"]
+        assert board.rows == ["b", "c"]
+
+    async def test_a_dialog_takes_a_free_turn_before_a_press_after_it(self, monkeypatch):
+        """Its wait is bounded, which before Python 3.12 starts a step late."""
+        schedule_bounded_waits_as_before_312(monkeypatch)
+        board, _ = await self._opened()
+        order = []
+
+        async def take(control):
+            async with board._interaction_turn(stub_interaction(), control=control):
+                order.append(control)
+                await asyncio.sleep(0)
+
+        press = StatefulButton(label="Remove", callback=board.remove)
+        await asyncio.gather(take(board.modal), take(press))
+
+        assert order == [board.modal, press]
+
+    async def test_with_serialize_interactions_off_they_run_side_by_side(self):
+        board, _ = await self._opened()
+        board.set_class_attribute("serialize_interactions", False)
+        adds = [self._submit(board), self._submit(board)]
+        await until(lambda: board.log.count("add starts") == 2)
+        await asyncio.wait_for(asyncio.gather(click(board, "Remove"), *adds), timeout=5)
+
+        assert board.log == ["asked", "add starts", "add starts", "removed", "added", "added"]
+
+    @pytest.mark.parametrize("how", ["event", "gather"])
+    async def test_a_dialog_its_click_waits_for_runs_beside_it_and_keeps_the_turn(self, how):
+        """The click holds the turn while it waits, so a modal that waited for the
+        turn would never come. The turn then passes to the modal, whose work goes on."""
+
+        async def wait(board):
+            if how == "event":
+                await board.sent.wait()
+            else:
+                # Modal.wait() in a task of its own keeps the click's turn.
+                await asyncio.wait({asyncio.ensure_future(board.modal.wait())}, timeout=0.05)
+
+        board, asking = await self._opened(ask=wait)
+        adding = self._submit(board)
+        await asyncio.wait_for(asking, timeout=5)
+        assert board.log == ["add starts", "asked"]
+        removing = asyncio.create_task(click(board, "Remove"))
+        await until(lambda: board._clicks_received == 2)
+        board.go.set()
+        await asyncio.wait_for(asyncio.gather(adding, removing), timeout=5)
+
+        assert board.log == ["add starts", "asked", "added", "removed"]
+        assert board.rows == ["b", "c"]
+        assert not board._interaction_lock.locked()
+
+    async def test_every_dialog_beside_a_click_is_waited_for(self):
+        """The second of two keeps the turn once the first ends."""
+        gates = []
+
+        async def work(board):
+            gates.append(asyncio.Event())
+            await gates[-1].wait()
+
+        async def wait(board):
+            await until(lambda: len(gates) == 2)
+
+        board, asking = await self._opened(ask=wait, work=work)
+        adds = [
+            asyncio.create_task(board.modal.submit(stub_interaction(), {"Name": name}))
+            for name in ("c", "d")
+        ]
+        await asyncio.wait_for(asking, timeout=5)
+        removing = asyncio.create_task(click(board, "Remove"))
+        await until(lambda: board._clicks_received == 2)
+        gates[0].set()
+        await until(lambda: "added" in board.log)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert "removed" not in board.log
+        gates[1].set()
+        await asyncio.wait_for(asyncio.gather(removing, *adds), timeout=5)
+
+        assert board.log[-2:] == ["added", "removed"]
+
+    async def test_a_dialog_that_waits_for_a_press_gives_the_turn_up(self, caplog, monkeypatch):
+        """It ran beside the press before modals took turns, so holding on would
+        stop a working bot's panel for good."""
+        from cascadeui.views import _interaction
+
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARN_SECONDS", 0.05)
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARNED", set())
+        board, _ = await self._opened()
+        adding = self._submit(board)
+        await until(lambda: "add starts" in board.log)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            # Remove sets the event the modal waits for.
+            await asyncio.wait_for(asyncio.gather(click(board, "Remove"), adding), timeout=5)
+
+        assert board.log == ["asked", "add starts", "removed", "added"]
+        [record] = [r for r in caplog.records if "waited" in r.getMessage()]
+        assert "the modal 'Row'" in record.getMessage()
+        assert not board._interaction_lock.locked()
+
+    async def test_a_click_taking_its_turn_back_is_not_kept_out_for_good(self, monkeypatch):
+        """The modal waits for the rest of a click that gave its turn up, which
+        waits for the modal's turn."""
+        from cascadeui.views import _interaction
+
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARN_SECONDS", 0.05)
+
+        async def wait(board):
+            async with board.release_turn():
+                await board.sent.wait()
+            board.go.set()
+
+        board, asking = await self._opened(ask=wait)
+        adding = self._submit(board)
+        await asyncio.wait_for(asyncio.gather(asking, adding), timeout=5)
+
+        assert board.log == ["add starts", "asked", "added"]
+
+    async def test_a_click_waiting_for_a_dialog_it_did_not_open_gets_it(self, caplog, monkeypatch):
+        """The modal waited for the click's turn and the click for the modal, for good."""
+        from cascadeui.views import _interaction
+
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARN_SECONDS", 0.05)
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARNED", set())
+        board, _ = await self._opened()
+
+        async def reveal(interaction):
+            await board.sent.wait()
+            board.log.append("revealed")
+            board.go.set()
+
+        board.add_item(ActionRow(StatefulButton(label="Reveal", callback=reveal)))
+        await board.refresh()
+        revealing = asyncio.create_task(click(board, "Reveal"))
+        await until(lambda: board._active_turn is not None)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await asyncio.wait_for(asyncio.gather(revealing, self._submit(board)), timeout=5)
+
+        assert board.log == ["asked", "add starts", "revealed", "added"]
+        [record] = [r for r in caplog.records if "waited" in r.getMessage()]
+        assert "The modal 'Row'" in record.getMessage() and "'Reveal'" in record.getMessage()
+        assert not board._interaction_lock.locked()
+
+    async def test_a_press_in_line_since_before_a_dialog_took_the_turn_is_served(self, monkeypatch):
+        """Its timer fired while a click still held the turn, and was not set again."""
+        from cascadeui.views import _interaction
+
+        monkeypatch.setattr(_interaction, "_TURN_WAIT_WARN_SECONDS", 0.05)
+
+        async def wait(board):
+            await board.sent.wait()
+
+        board, asking = await self._opened(ask=wait)
+        # Remove sets the event the modal waits for.
+        removing = asyncio.create_task(click(board, "Remove"))
+        await until(lambda: board._clicks_received == 2)
+        await asyncio.sleep(0.15)
+        adding = self._submit(board)
+        await asyncio.wait_for(asyncio.gather(asking, adding, removing), timeout=5)
+
+        assert board.log == ["add starts", "asked", "removed", "added"]
+
+    @pytest.mark.parametrize("click_ends", ["inside the block", "after the dialog"])
+    async def test_a_dialog_beside_its_click_can_give_its_place_up(self, click_ends):
+        """release_turn() did nothing for it, and it inherited the turn inside the block."""
+        finish = asyncio.Event()
+
+        async def wait(board):
+            await finish.wait()
+
+        async def work(board):
+            async with board.release_turn():
+                board.log.append("released")
+                if click_ends == "inside the block":
+                    await board.go.wait()
+            board.log.append("back")
+
+        board, asking = await self._opened(ask=wait, work=work)
+        adding = self._submit(board)
+        await until(lambda: "released" in board.log)
+        if click_ends == "inside the block":
+            finish.set()
+            await asking
+            # Runs at once, though the modal has not finished.
+            await asyncio.wait_for(click(board, "Remove"), timeout=5)
+            await asyncio.wait_for(adding, timeout=5)
+            assert board.log == ["add starts", "released", "asked", "removed", "back", "added"]
+        else:
+            await asyncio.wait_for(adding, timeout=5)
+            finish.set()
+            await asking
+            assert board.log == ["add starts", "released", "back", "added", "asked"]
+        assert not board._interaction_lock.locked() and not board._paused_turns
+
+    async def test_an_error_part_way_through_a_rebuild_sends_no_half_built_panel(self):
+        """The error reply first redraws the panel a pick opened the modal from, and
+        compared the tree with itself, so it sent what the failed callback left."""
+        shown = []
+
+        class _Choices(StatefulLayoutView):
+            half = False
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("whole"))
+                options = [discord.SelectOption(label="Rename", value="rename")]
+                self.add_item(
+                    ActionRow(StatefulSelect(options=options, callback=self.pick, custom_id="s"))
+                )
+
+            async def pick(self, interaction, values):
+                self.modal = Modal("Rename", [TextInput("Name")], callback=self.rename)
+                await self.open_modal(interaction, self.modal)
+
+            async def rename(self, interaction, values):
+                if self.half:
+                    self.clear_items()
+                    self.add_item(TextDisplay("half"))
+                raise ConnectionError("the save failed")
+
+        for half in (False, True):
+            view = _Choices(interaction=stub_interaction())
+            view.half = half
+            await view.send()
+            await pick(view, "s", ["rename"])
+            submit = stub_interaction(message=view._message)
+            field = {"type": 4, "custom_id": next(iter(view.modal.inputs)), "value": "a"}
+            await view.modal._scheduled_task(submit, [{"type": 18, "component": field}], {})
+            shown.append((len(submit.edits), submit.sends[-1]["embed"].title))
+
+        # The whole panel is drawn back over the pick; a half-built one is not sent.
+        assert shown == [(1, "Something went wrong"), (0, "Something went wrong")]
+
+    async def test_a_dialog_that_just_took_the_turn_keeps_it(self, monkeypatch):
+        """The bound is the modal's own: a press that had waited behind an earlier
+        click would otherwise cut short a modal that had only begun."""
+        from cascadeui.views import _interaction
+
+        board, _ = await self._opened()
+        adding = self._submit(board)
+        await until(lambda: "add starts" in board.log)
+        left = _interaction._warn_turn_waited(board)
+
+        assert 0 < left <= _interaction._TURN_WAIT_WARN_SECONDS
+        assert board._interaction_lock.locked()
+        board.go.set()
+        await adding
+
+    async def test_two_submits_in_line_each_hand_over_their_own_values(self):
+        """submit() wrote its values before it waited, so the last one's reached both."""
+        board, _ = await self._opened()
+        got, release = [], asyncio.Event()
+
+        async def keep(interaction, values):
+            got.append(values["input_name"])
+
+        modal = Modal("Row", [TextInput("Name")], callback=keep)
+        modal._opened_by = board
+        async with board._interaction_turn(stub_interaction()):
+            # In tasks with a context of their own: not this click's code.
+            waiting = [
+                contextvars.Context().run(
+                    asyncio.ensure_future, modal.submit(stub_interaction(), {"Name": name})
+                )
+                for name in ("one", "two")
+            ]
+            for _ in range(10):
+                await asyncio.sleep(0)
+        await asyncio.wait_for(asyncio.gather(*waiting), timeout=5)
+
+        assert got == ["one", "two"]
+
+    async def test_a_go_to_dialog_whose_view_closed_in_line_says_so(self):
+        from cascadeui import PaginatedLayoutView
+
+        pages = PaginatedLayoutView(pages=["one", "two", "three"], interaction=stub_interaction())
+        await pages.send()
+        opening = make_interaction()
+        await pages._open_goto_modal(opening)
+        modal = opening.response.send_modal.call_args.args[0]
+        modal.page_input._value = "3"
+        submit = stub_interaction(message=pages._message)
+        async with pages._interaction_turn(stub_interaction()):
+            going = contextvars.Context().run(asyncio.ensure_future, modal.on_submit(submit))
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert pages.current_page == 0
+            await pages.exit()
+        await asyncio.wait_for(going, timeout=5)
+
+        assert pages.current_page == 0
+        assert submit.replies == ["This session has ended."]
+
+    @pytest.mark.parametrize("first", [0, 1])
+    async def test_two_dialogs_beside_a_click_may_end_in_either_order(self, first):
+        from cascadeui.views import _interaction
+
+        gates = []
+
+        async def work(board):
+            gates.append(asyncio.Event())
+            await gates[-1].wait()
+
+        async def wait(board):
+            await until(lambda: len(gates) == 2)
+
+        board, asking = await self._opened(ask=wait, work=work)
+        adds = [
+            asyncio.create_task(board.modal.submit(stub_interaction(), {"Name": name}))
+            for name in ("c", "d")
+        ]
+        await asyncio.wait_for(asking, timeout=5)
+        # The one that inherited the turn starts its own 30 seconds with it.
+        assert _interaction._warn_turn_waited(board) > 0
+        assert board._interaction_lock.locked()
+        gates[first].set()
+        await until(lambda: "added" in board.log)
+        gates[1 - first].set()
+
+        assert await asyncio.wait_for(asyncio.gather(*adds), timeout=5) == [True, True]
+        assert not board._interaction_lock.locked()
+
+
+class TestClickCarriesTheServer:
+    """Discord sends the server with every click; a pushed screen built from the
+    click had none, so a test took the branch for a direct message."""
+
+    async def test_a_click_and_the_screen_it_pushes_have_the_panels_server(self):
+        server = types.SimpleNamespace(id=2, name="Home")
+        seen = []
+
+        class _Next(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(ActionRow(StatefulButton(label="Look", callback=self.look)))
+
+            async def look(self, interaction):
+                seen.append(interaction.guild)
+
+        class _First(_Next):
+            async def look(self, interaction):
+                seen.append(interaction.guild)
+                await self.push(_Next, interaction)
+
+        first = _First(interaction=stub_interaction(guild=server))
+        await first.send()
+        await click(first, "Look")
+        await click(first.current_view, "Look")
+
+        assert seen == [server, server]
+
+    async def test_a_panel_with_no_server_object_clicks_with_none(self):
+        view = StatefulLayoutView(interaction=stub_interaction())
+        button = StatefulButton(label="Go", callback=AsyncMock())
+        view.add_item(ActionRow(button))
+        await view.send()
+
+        assert (await click(view, "Go")).guild is None
+
+
+class TestStubFollowupEditsById:
+    async def test_it_edits_the_message_clicked_and_its_reply_and_no_other(self):
+        from cascadeui.testing import StubMessage
+
+        interaction = stub_interaction(type=discord.InteractionType.component)
+        clicked = interaction.message = StubMessage(888)
+        await interaction.response.send_message("Working on it")
+        reply = await interaction.original_response()
+
+        assert await interaction.followup.edit_message(clicked.id, content="Done") is clicked
+        assert await interaction.followup.edit_message(reply.id, content="Ready") is reply
+        assert (clicked.content, reply.content) == ("Done", "Ready")
+        assert interaction.edits == [{"content": "Done"}, {"content": "Ready"}]
+        with pytest.raises(discord.NotFound):
+            await interaction.followup.edit_message(1, content="x")
 
 
 class TestStubMessage:
@@ -2717,12 +3255,14 @@ class TestWhatAClickCarriesAndFinds:
         update = discord.role.Role._update
 
         def reads_more(self, data):
-            data["a_later_key"]
+            # The picked role alone: the server's own roles are read before it.
+            if data["id"] == "21":
+                data["a_later_key"]
             return update(self, data)
 
         monkeypatch.setattr(discord.role.Role, "_update", reads_more)
 
-        with pytest.raises(RuntimeError, match="'a_later_key'"):
+        with pytest.raises(RuntimeError, match="resolved data .*'a_later_key'"):
             await pick(view, "role", [21])
         assert got == []
 
@@ -2877,7 +3417,7 @@ class TestAClickThatFailsFailsTheTest:
             await click(view, "Go")
 
     async def test_a_post_event_hook_error_the_click_set_off_raises(self):
-        """on_page_changed() and its siblings are logged and the render goes on,
+        """on_page_changed() and its siblings were logged and the render went on,
         so a test turning the page passed over the crash."""
         from cascadeui import PaginatedLayoutView
         from cascadeui.testing import click
@@ -2896,7 +3436,7 @@ class TestAClickThatFailsFailsTheTest:
 
         with pytest.raises(ValueError, match="page hook broke"):
             await click(view, forward)
-        assert view.current_page == 1
+        assert view.current_page == 0
 
     async def test_a_refusal_hook_error_on_a_dynamic_button_raises(self, clean_dynamic):
         from cascadeui import DynamicPersistentButton
@@ -2952,7 +3492,9 @@ class TestAClickThatFailsFailsTheTest:
             async def wait(self, interaction):
                 self.slow = True
                 async with self.release_turn():
-                    await self.reload()
+                    # Holds the turn without drawing, so the only render that
+                    # breaks is the held one this click releases.
+                    await self.load()
 
             async def bump(self, interaction):
                 self.bumped = True
@@ -3283,6 +3825,420 @@ class TestPushed:
 
         with pytest.raises(TypeError, match="takes a CascadeUI view"):
             await pushed(object(), _Detail)
+
+
+class TestAnInputKey:
+    """``key=`` names an input apart from its label: it is the input's
+    custom_id and its key in the callback's ``values``, so the label can be
+    reworded without changing the code that reads the answer."""
+
+    OPTS = [{"label": "Red", "value": "red"}, {"label": "Blue", "value": "blue"}]
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: TextInput("Display name", key="name"),
+            lambda: Checkbox("Display name", key="name"),
+            lambda: CheckboxGroup("Display name", TestAnInputKey.OPTS, key="name"),
+            lambda: RadioGroup("Display name", TestAnInputKey.OPTS, key="name"),
+            lambda: FileUpload("Display name", key="name"),
+        ],
+        ids=["text", "checkbox", "group", "radio", "upload"],
+    )
+    def test_each_input_takes_its_key_as_its_custom_id(self, build):
+        item = build()
+
+        assert item.custom_id == "name"
+        assert item.key == "name"
+
+    async def test_the_callback_and_validators_read_the_answer_under_the_key(self):
+        seen = []
+
+        async def cb(interaction, values):
+            seen.append(values)
+
+        modal = Modal(
+            title="Profile",
+            inputs=[
+                TextInput("Display name", key="name", validators=[min_length(3)]),
+                Checkbox("Subscribe", key="news"),
+                RadioGroup("Colour", self.OPTS, key="colour"),
+                TextInput("Bio", required=False),
+            ],
+            callback=cb,
+        )
+
+        assert await modal.submit(stub_interaction(), {"name": "Ka"}) is False
+        assert await modal.submit(
+            stub_interaction(), {"name": "Kael", "news": True, "colour": "blue"}
+        )
+        assert seen[-1] == {"name": "Kael", "news": True, "colour": "blue", "input_bio": ""}
+
+    async def test_submit_still_takes_a_keyed_inputs_label(self):
+        seen = []
+
+        async def cb(interaction, values):
+            seen.append(values)
+
+        modal = Modal(title="T", inputs=[TextInput("Display name", key="name")], callback=cb)
+
+        assert await modal.submit(stub_interaction(), {"Display name": "Kael"}) is True
+        assert seen == [{"name": "Kael"}]
+
+    @pytest.mark.parametrize(
+        "second",
+        [lambda: TextInput("Other", key="name"), lambda: TextInput("Other", key="input_name")],
+        ids=["same-key", "key-is-anothers-id"],
+    )
+    def test_a_key_another_input_holds_is_refused_naming_it(self, second):
+        first = TextInput("Name") if second().key == "input_name" else TextInput("A", key="name")
+        item = second()
+
+        with pytest.raises(ValueError, match=f"the key {item.key!r} is already the custom_id"):
+            Modal(title="T", inputs=[first, item])
+
+    @pytest.mark.parametrize(
+        "key, error",
+        [(5, TypeError), ("", ValueError), ("   ", ValueError), ("k" * 101, ValueError)],
+        ids=["int", "empty", "spaces", "too-long"],
+    )
+    def test_a_key_that_cannot_be_a_custom_id_is_refused(self, key, error):
+        with pytest.raises(error, match="TextInput 'Name' key"):
+            TextInput("Name", key=key)
+
+
+class TestModalParseStep:
+    """A modal can read its answers as typed values before its validators run:
+    validators and the callback see the parsed value, and an answer that does
+    not parse is refused like a failing validator, skipping that field's own."""
+
+    @staticmethod
+    def _age_modal(seen, checked):
+        def at_least_13(value, field, all_values):
+            checked.append(value)
+            return ValidationResult(value >= 13, "Must be 13 or older.")
+
+        class _Typed(Modal):
+            def _parse_values(self, values):
+                raw = values.get("age")
+                try:
+                    return {**values, "age": int(raw)}, {}
+                except (TypeError, ValueError):
+                    return values, {"age": [ValidationResult(False, "Enter a whole number.")]}
+
+        async def on_submitted(interaction, values):
+            seen.append(values)
+
+        age = TextInput("Age", key="age", validators=[at_least_13])
+        return _Typed(title="Profile", inputs=[age], callback=on_submitted)
+
+    async def test_validators_and_the_callback_see_the_parsed_value(self):
+        seen, checked = [], []
+        modal = self._age_modal(seen, checked)
+
+        assert await modal.submit(stub_interaction(), {"age": "27"}) is True
+        assert checked == [27] and seen == [{"age": 27}]
+
+    async def test_an_answer_that_does_not_parse_is_refused_naming_its_field(self):
+        seen, checked = [], []
+        modal = self._age_modal(seen, checked)
+        interaction = stub_interaction()
+
+        assert await modal.submit(interaction, {"age": "abc"}) is False
+        assert seen == [] and checked == []
+        assert interaction.replies == ["**Age**: Enter a whole number."]
+
+    async def test_a_plain_modal_hands_its_answers_over_as_submitted(self):
+        seen = []
+
+        async def on_submitted(interaction, values):
+            seen.append(values)
+
+        modal = Modal(title="T", inputs=[TextInput("Age", key="age")], callback=on_submitted)
+
+        assert await modal.submit(stub_interaction(), {"age": "27"}) is True
+        assert seen == [{"age": "27"}]
+
+
+def _options(count):
+    return [{"label": f"Option {i}", "value": f"v{i}"} for i in range(count)]
+
+
+class TestModalFromFields:
+    """``Modal.from_fields`` turns the field list a form takes into a modal:
+    one input per field, keyed by field id, with each answer parsed by its
+    field's type before the validators and the callback see it."""
+
+    @staticmethod
+    def _modal(fields, seen=None, **kwargs):
+        async def on_submitted(interaction, values):
+            if seen is not None:
+                seen.append(values)
+
+        return Modal.from_fields("Profile", fields, callback=on_submitted, **kwargs)
+
+    @pytest.mark.parametrize(
+        "field, kind, answer, parsed",
+        [
+            ({"type": "text"}, "TextInput", " Ada ", "Ada"),
+            ({"type": "integer"}, "TextInput", "27", 27),
+            ({"type": "float"}, "TextInput", "1.5", 1.5),
+            ({"type": "date"}, "TextInput", "2026-01-02", "2026-01-02"),
+            ({"type": "boolean"}, "RadioGroup", "no", False),
+            ({"type": "select", "options": _options(3)}, "RadioGroup", "v1", "v1"),
+            ({"type": "select", "options": _options(12)}, "Label", ["v7"], "v7"),
+            ({"type": "multi_select", "options": _options(3)}, "CheckboxGroup", ["v0", "v2"], None),
+        ],
+        ids=["text", "integer", "float", "date", "boolean", "radio", "dropdown", "multi"],
+    )
+    async def test_each_field_type_reaches_the_callback_parsed(self, field, kind, answer, parsed):
+        seen = []
+        modal = self._modal([{"id": "answer", "label": "Answer", **field}], seen)
+
+        assert [type(item).__name__ for item in modal.inputs.values()] == [kind]
+        assert await modal.submit(stub_interaction(), {"answer": answer}) is True
+        assert seen == [{"answer": answer if parsed is None else parsed}]
+        assert type(seen[0]["answer"]) is type(answer if parsed is None else parsed)
+
+    async def test_a_field_left_blank_reads_none(self):
+        seen = []
+        fields = [
+            {"id": "age", "label": "Age", "type": "integer"},
+            {"id": "role", "label": "Role", "type": "select", "options": _options(3)},
+            {"id": "news", "label": "Newsletter", "type": "boolean"},
+        ]
+
+        assert await self._modal(fields, seen).submit(stub_interaction(), {"age": ""}) is True
+        assert seen == [{"age": None, "role": None, "news": None}]
+
+    async def test_text_that_does_not_parse_is_refused_naming_the_fields_label(self):
+        seen = []
+        modal = self._modal([{"id": "age", "label": "Your age", "type": "integer"}], seen)
+        interaction = stub_interaction()
+
+        assert await modal.submit(interaction, {"age": "abc"}) is False
+        assert seen == []
+        assert interaction.replies == ["**Your age**: Must be a whole number, got 'abc'"]
+
+    async def test_validators_run_on_the_parsed_answer(self):
+        seen, checked = [], []
+
+        def at_least_13(value, field, all_values):
+            checked.append(value)
+            return ValidationResult(value >= 13, "Must be 13 or older.")
+
+        field = {"id": "age", "label": "Age", "type": "integer", "validators": [at_least_13]}
+        interaction = stub_interaction()
+
+        assert await self._modal([field], seen).submit(interaction, {"age": "12"}) is False
+        assert checked == [12] and seen == []
+        assert interaction.replies == ["**Age**: Must be 13 or older."]
+        assert await self._modal([field], seen).submit(stub_interaction(), {"age": "27"}) is True
+        assert seen == [{"age": 27}]
+
+    async def test_a_dropdowns_failing_validator_names_its_label(self):
+        def never(value, field, all_values):
+            return ValidationResult(False, f"Not {value}.")
+
+        field = {"id": "role", "label": "Role", "type": "select", "options": _options(12)}
+        modal = self._modal([{**field, "validators": [never]}])
+        interaction = stub_interaction()
+
+        assert await modal.submit(interaction, {"role": ["v3"]}) is False
+        assert interaction.replies == ["**Role**: Not v3."]
+
+    def test_the_dialog_opens_on_values_and_then_on_defaults(self):
+        fields = [
+            {"id": "name", "label": "Name", "default": "Ada", "max_length": 8},
+            {"id": "age", "label": "Age", "type": "integer", "default": "7"},
+            {"id": "born", "label": "Born", "type": "date"},
+            {"id": "role", "label": "Role", "type": "select", "options": _options(3)},
+            {
+                "id": "tags",
+                "label": "Tags",
+                "type": "multi_select",
+                "options": _options(3),
+                "default": ["v0"],
+            },
+        ]
+        values = {"age": 36, "born": datetime.date(2026, 1, 2), "role": "v2"}
+
+        modal = self._modal(fields, values=values)
+        marked = {
+            key: [option.value for option in modal.inputs[key].options if option.default]
+            for key in ("role", "tags")
+        }
+
+        assert [modal.inputs[key].default for key in ("name", "age", "born")] == [
+            "Ada",
+            "36",
+            "2026-01-02",
+        ]
+        assert marked == {"role": ["v2"], "tags": ["v0"]}
+        # Text past the field's length bounds would be refused by Discord at the open.
+        assert self._modal(fields, values={"name": "x" * 9}).inputs["name"].default is None
+
+    def test_a_current_answer_no_option_can_show_opens_unmarked(self):
+        fields = [
+            {"id": "role", "label": "Role", "type": "select", "options": _options(3)},
+            {"id": "tags", "label": "Tags", "type": "multi_select", "options": _options(3)},
+            {"id": "more", "label": "More", "type": "multi_select", "options": _options(3)},
+        ]
+
+        modal = self._modal(fields, values={"role": ["v1"], "tags": 5, "more": "v1"})
+
+        assert [
+            [option.value for option in modal.inputs[key].options if option.default]
+            for key in ("role", "tags", "more")
+        ] == [[], [], ["v1"]]
+
+    def test_a_values_key_that_is_no_fields_id_is_refused(self):
+        with pytest.raises(ValueError, match=r"values names 'nmae', which is no field's id"):
+            self._modal([{"id": "name", "label": "Name"}], values={"nmae": "Ada"})
+
+    def test_values_that_is_no_mapping_is_refused(self):
+        with pytest.raises(TypeError, match=r"from_fields\(\.\.\.\) values must be a mapping"):
+            self._modal([{"id": "name", "label": "Name"}], values=[("name", "Ada")])
+
+    @pytest.mark.parametrize(
+        "fields, error, match",
+        [
+            ([], ValueError, "got no fields"),
+            (
+                [{"id": f"f{i}", "label": f"F{i}"} for i in range(6)],
+                ValueError,
+                r"caps at 5 inputs, and it was given 6",
+            ),
+            (
+                [{"id": "a", "label": "A", "type": "select", "options": _options(26)}],
+                ValueError,
+                r"field 'a' has 26 options, and its dropdown in the modal holds 25",
+            ),
+            (
+                [{"id": "a", "label": "A", "group": "Basics"}],
+                ValueError,
+                r"field 'a' sets group='Basics', which has no meaning in a modal",
+            ),
+            (
+                [{"id": "a", "label": "A", "secret": True}],
+                ValueError,
+                r"field 'a' sets secret=True, which has no meaning in a modal",
+            ),
+            ([{"id": 5, "label": "A"}], TypeError, r"fields\[0\]\.id must be a non-empty string"),
+            (
+                [{"id": "k" * 101, "label": "A"}],
+                ValueError,
+                r"fields\[0\]\.id .* cannot name a modal input",
+            ),
+            (
+                [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}],
+                ValueError,
+                r"fields\[0\] and fields\[1\] share the id 'a'",
+            ),
+            (
+                [{"id": "a", "label": "Same"}, {"id": "b", "label": "Same"}],
+                ValueError,
+                "has two fields with the label 'Same'",
+            ),
+            (
+                [{"id": "a", "label": "A", "type": "integer", "default": "abc"}],
+                ValueError,
+                r"field 'a' has default 'abc', which the field refuses",
+            ),
+            ([{"id": "a", "lable": "A"}], TypeError, "lable"),
+            ("name", TypeError, "fields must be a list"),
+            ([("name", "Name")], TypeError, "field entries must be FormField or dict"),
+        ],
+        ids=[
+            "none",
+            "six",
+            "options",
+            "group",
+            "secret",
+            "id-type",
+            "id-length",
+            "shared-id",
+            "shared-label",
+            "default",
+            "misspelled",
+            "not-a-list",
+            "not-a-field",
+        ],
+    )
+    def test_a_list_one_dialog_cannot_hold_is_refused_when_built(self, fields, error, match):
+        with pytest.raises(error, match=match) as refusal:
+            Modal.from_fields("Profile", fields)
+        assert "Modal.from_fields(...)" in str(refusal.value)
+
+    async def test_formfield_entries_are_taken_as_a_form_takes_them(self):
+        seen = []
+        fields = [
+            FormField(id="name", label="Name"),
+            FormField(id="age", label="Age", type="float"),
+        ]
+
+        assert await self._modal(fields, seen).submit(stub_interaction(), {"age": "2.5"}) is True
+        assert seen == [{"name": None, "age": 2.5}]
+
+    def test_a_subclass_builds_itself(self):
+        class _Mine(Modal):
+            pass
+
+        assert type(_Mine.from_fields("Profile", [{"id": "name", "label": "Name"}])) is _Mine
+
+    def test_the_known_field_keys_are_formfields_own(self):
+        assert _FIELD_KEYS == tuple(f.name for f in dataclasses.fields(FormField))
+
+    async def test_a_form_and_a_dialog_read_one_field_list_alike(self):
+        fields = [
+            {"id": "name", "label": "Name", "required": True},
+            {"id": "age", "label": "Age", "type": "integer"},
+            {"id": "role", "label": "Role", "type": "select", "options": _options(12)},
+            {"id": "tags", "label": "Tags", "type": "multi_select", "options": _options(3)},
+            {"id": "news", "label": "Newsletter", "type": "boolean"},
+        ]
+        answers = {
+            "Name": " Ada ",
+            "Age": "036",
+            "Role": ["v4"],
+            "Tags": ["v2"],
+            "Newsletter": "yes",
+        }
+        seen = []
+
+        class _InDialog(FormLayoutView):
+            fields_in_modal = True
+
+        form = _InDialog(interaction=make_interaction(), fields=fields)
+        form._update_form_display = AsyncMock()
+        form_modal = _build_form_modal(form, "Profile", form.fields)
+        dialog = self._modal(fields, seen)
+
+        assert await form_modal.submit(stub_interaction(), answers) is True
+        assert await dialog.submit(stub_interaction(), answers) is True
+        assert seen == [form.values]
+        assert seen[0] == {"name": "Ada", "age": 36, "role": "v4", "tags": ["v2"], "news": True}
+        # Only the modal built from fields names its inputs by field id.
+        assert list(form_modal.inputs)[:2] == ["input_name", "input_age"]
+        assert list(dialog.inputs) == ["name", "age", "role", "tags", "news"]
+
+    @pytest.mark.parametrize("held, marked", [(True, ["yes"]), (False, ["no"]), (None, [])])
+    def test_a_boolean_opens_on_its_current_answer(self, held, marked):
+        fields = [{"id": "news", "label": "News", "type": "boolean"}]
+        modal = Modal.from_fields("Prefs", fields, values={} if held is None else {"news": held})
+
+        assert [o.value for o in modal.inputs["news"].options if o.default] == marked
+
+    @pytest.mark.parametrize("required", [True, False])
+    def test_a_choices_fewest_picks_follow_required(self, required):
+        def built(kind, count):
+            options = [{"label": str(n), "value": str(n)} for n in range(count)]
+            field = {"id": "f", "label": "F", "type": kind, "required": required}
+            return Modal.from_fields("Prefs", [{**field, "options": options}]).inputs["f"]
+
+        dropdown = built("select", 12).component
+        assert (dropdown.min_values, dropdown.required) == (int(required), required)
+        assert built("multi_select", 3).min_values == (None if required else 0)
 
 
 class TestModalSubmit:
@@ -4095,7 +5051,43 @@ class TestSubmissionToAClosedView:
         assert await modal.submit(submit, {"Name": "Kael"}) is True
 
         assert seen  # a callback doing its own work is not skipped
-        assert self._sent(submit) == ["This session has ended."]
+        assert self._sent(submit) == ["This panel had already closed when you sent your answer."]
+
+    @pytest.mark.parametrize("own", ["Closed. Run /setup again.", None])
+    async def test_a_message_of_the_bots_own_is_sent_as_it_is(self, own):
+        async def on_submitted(interaction, values):
+            pass
+
+        view, modal = await self._opened(on_submitted)
+        view.session_ended_message = own
+        await view.exit()
+        submit = make_interaction()
+
+        await modal.submit(submit, {"Name": "Kael"})
+
+        assert self._sent(submit) == ([own] if own else [])
+
+    async def test_an_answer_no_code_of_the_bots_took_is_told_the_session_ended(self):
+        """A form's own Edit modal writes to the form, which has closed, so
+        the session is what the person is told has ended."""
+        from cascadeui import FormLayoutView
+        from cascadeui.testing import click, stub_interaction
+
+        form = FormLayoutView(
+            interaction=stub_interaction(),
+            fields=[{"id": "name", "label": "Name", "type": "text"}],
+        )
+        await form.send()
+        [edit] = [
+            i for i in form.walk_children() if (getattr(i, "label", None) or "").startswith("Edit")
+        ]
+        [dialog] = (await click(form, edit)).modals
+        await form.exit()
+        submit = stub_interaction(message=form.message)
+
+        await dialog.submit(submit, {"Name": "Kael"})
+
+        assert submit.replies == ["This session has ended."]
 
     async def test_a_callback_that_replied_gets_no_second_message(self):
         async def on_submitted(interaction, values):
@@ -4131,7 +5123,7 @@ class TestSubmissionToAClosedView:
 
         await modal.submit(submit, {"Name": "Kael"})
 
-        assert "This session has ended." not in self._sent(submit)
+        assert "This panel had already closed when you sent your answer." not in self._sent(submit)
         assert submit.followup.send.await_count == 1
 
     async def test_a_callback_that_deferred_itself_is_left_to_reply(self):
@@ -4164,13 +5156,16 @@ class TestSubmissionToAClosedView:
         await modal.submit(submit, {"Name": "Kael"})
 
         submit.response.defer.assert_awaited_once()
-        assert self._sent(submit) == ["This session has ended."]
+        assert self._sent(submit) == ["This panel had already closed when you sent your answer."]
 
     async def test_a_real_submission_the_backstop_deferred_is_still_told(self):
-        """Through the dispatch, which arms its backstop before on_submit runs."""
+        """Through the dispatch, which arms its backstop before on_submit runs. The
+        callback is held until the backstop has deferred, so the order is the test's,
+        not a race between two sleeps on a loaded machine."""
+        held = asyncio.Event()
 
         async def slow(interaction, values):
-            await asyncio.sleep(0.05)
+            await held.wait()
 
         view, modal = await self._opened(slow)
         modal.auto_defer_delay = 0.01
@@ -4178,10 +5173,15 @@ class TestSubmissionToAClosedView:
         submit = make_interaction()
         submit.type = discord.InteractionType.modal_submit
 
-        await modal._scheduled_task(submit, [], {})
+        running = asyncio.create_task(modal._scheduled_task(submit, [], {}))
+        try:
+            await until(lambda: submit.response.defer.await_count == 1, timeout=5)
+        finally:
+            held.set()
+        await running
 
         submit.response.defer.assert_awaited_once()
-        assert self._sent(submit) == ["This session has ended."]
+        assert self._sent(submit) == ["This panel had already closed when you sent your answer."]
 
     async def test_invalid_input_to_a_closed_view_gets_the_notice_not_the_errors(self):
         view, modal = await self._opened(validators=[min_length(3)])
@@ -4243,8 +5243,11 @@ class TestSubmissionToAClosedView:
         assert seen == [submit]
         assert self._sent(submit) == ["Session over, run /panel again."]
 
-    async def test_an_on_session_ended_that_raises_still_acknowledges(self):
+    @pytest.mark.parametrize("message", ["It broke.", None], ids=["told", "quiet"])
+    async def test_an_on_session_ended_that_raises_is_answered(self, message):
+        """Only the log heard of it, and the modal closed with no word."""
         view, modal = await self._opened(lambda interaction, values: None)
+        view.set_class_attribute("error_message", message)
 
         def ended(interaction):
             raise RuntimeError("boom")
@@ -4255,7 +5258,32 @@ class TestSubmissionToAClosedView:
 
         await modal.submit(submit, {"Name": "Kael"})
 
-        submit.response.defer.assert_awaited()
+        if message is None:
+            submit.response.defer.assert_awaited()
+        else:
+            embed = submit.response.send_message.call_args.kwargs["embed"]
+            assert embed.description == message
+
+    async def test_an_on_error_that_fails_too_is_answered_for(self):
+        view, modal = await self._opened(lambda interaction, values: None)
+        items = []
+
+        def ended(interaction):
+            raise RuntimeError("boom")
+
+        async def on_error(interaction, error, item):
+            items.append(item)
+            raise ValueError("and again")
+
+        view.on_session_ended, view.on_error = ended, on_error
+        await view.exit()
+        submit = make_interaction()
+
+        await modal.submit(submit, {"Name": "Kael"})
+
+        assert isinstance(items[0], discord.ui.TextInput), "discord.py always passes an item"
+        embed = submit.response.send_message.call_args.kwargs["embed"]
+        assert embed.description == view.error_message
 
     async def test_a_session_ended_message_of_none_sends_nothing(self):
         view, modal = await self._opened(lambda interaction, values: None)
@@ -4359,12 +5387,12 @@ class TestSubmissionToAClosedView:
         view, modal = await self._opened(slow)
         modal.auto_defer_delay = 0.01
         await view.exit()
-        submit = stub_interaction()
+        submit = stub_interaction(user_id=100)
 
         assert await modal.submit(submit, {"Name": "Kael"}) is True
 
         assert submit.deferred
-        assert submit.replies == ["This session has ended."]
+        assert submit.replies == ["This panel had already closed when you sent your answer."]
 
 
 class TestModalRerenderAnswersTheSubmission:
@@ -4440,9 +5468,8 @@ class TestModalRerenderAnswersTheSubmission:
         submit.response.defer.assert_not_awaited()
 
     async def test_a_submission_leaves_the_answer_while_a_click_holds_the_view(self):
-        """A submission runs outside the view's interaction lock, so the click
-        holding it may be mid-rebuild, and the answer would carry a half-built
-        tree."""
+        """A submission the opening click waits for runs beside that click, which
+        may be mid-rebuild, and the answer would carry a half-built tree."""
 
         async def on_submitted(interaction, values):
             await view.refresh()
@@ -4450,7 +5477,7 @@ class TestModalRerenderAnswersTheSubmission:
         view, modal, submit = await self._opened(on_submitted)
 
         # Bounded: an answer that waited for the lock would wait on this test.
-        async with view._interaction_lock:
+        async with view._interaction_turn(make_interaction()):
             await asyncio.wait_for(modal.submit(submit, {"Name": "Kael"}), timeout=5)
 
         submit.response.edit_message.assert_not_awaited()
@@ -4510,7 +5537,10 @@ class TestModalRerenderAnswersTheSubmission:
 
         submit.response.edit_message.assert_not_awaited()
         submit.response.send_message.assert_awaited_once()
-        assert submit.response.send_message.call_args.args[0] == "This session has ended."
+        assert (
+            submit.response.send_message.call_args.args[0]
+            == "This panel had already closed when you sent your answer."
+        )
 
     async def test_a_rerender_whose_answer_stalls_is_sent_once_the_submission_is_answered(self):
         async def on_submitted(interaction, values):
@@ -4576,7 +5606,7 @@ class TestModalRerenderAnswersTheSubmission:
             await modal.submit(submit, {"Name": "Kael"})
 
         assert order == ["edit"]
-        assert not submit.response.is_done()
+        submit.response.send_message.assert_awaited_once()
 
     async def test_a_view_closed_during_the_dispatch_is_answered_with_the_notice(self):
         """Whether to answer with a render was decided before the
@@ -4600,7 +5630,10 @@ class TestModalRerenderAnswersTheSubmission:
 
         submit.response.edit_message.assert_not_awaited()
         submit.response.send_message.assert_awaited_once()
-        assert submit.response.send_message.call_args.args[0] == "This session has ended."
+        assert (
+            submit.response.send_message.call_args.args[0]
+            == "This panel had already closed when you sent your answer."
+        )
 
 
 class TestModalDuplicateInputs:
@@ -4688,6 +5721,20 @@ class TestModalTimeout:
         modal = Modal(title="T", inputs=[TextInput(label="Name")], timeout=value)
 
         assert modal.timeout == value
+
+
+class TestOpenModalTakesABuiltModal:
+    """Something else raised Python's own error about ``vars()``."""
+
+    async def test_a_class_or_another_value_is_refused(self):
+        from cascadeui.utils.responses import open_modal_safe
+
+        view = StatefulLayoutView(interaction=make_interaction())
+        for bad, named in ((3, "3"), (Modal, "the class Modal")):
+            with pytest.raises(TypeError, match=rf"must be a built Modal, got {named}"):
+                await view.open_modal(make_interaction(), bad)
+            with pytest.raises(TypeError, match=rf"must be a built Modal, got {named}"):
+                await open_modal_safe(make_interaction(), bad)
 
 
 class TestOpenModalEmptyGuard:
@@ -4815,7 +5862,7 @@ class TestOpenModalChecksRawItems:
 class TestAModalTakesOneSubmission:
     """discord.py stops a modal once a submission returns, a rejected one
     included, and never stores a finished modal again: opened a second time,
-    the dialog showed and what the person sent was dropped."""
+    the modal showed and what the person sent was dropped."""
 
     @staticmethod
     async def _submitted(modal, value):
@@ -4950,7 +5997,7 @@ class TestASubmissionFromSomeoneElse:
 
 
 class TestAClosedModalLeavesTheStore:
-    """Discord sends nothing when a dialog closes unsubmitted, and a modal's
+    """Discord sends nothing when a modal closes unsubmitted, and a modal's
     default timeout is None, so discord.py kept every dismissed modal, with
     its callback and the view that opened it, for the life of the process."""
 
@@ -5315,7 +6362,7 @@ class TestAnOptionKeyIsChecked:
 class TestModalWaitGivesUpTheClickTurn:
     """A callback awaiting a library modal's ``wait()`` lets other clicks on its view run.
 
-    Discord sends nothing when a person closes a dialog, so a dismissed
+    Discord sends nothing when a person closes a modal, so a dismissed
     modal's ``wait()`` never returns, and holding the view's click turn
     through it stopped every later click on the view, for everyone.
     """
@@ -5518,7 +6565,7 @@ class TestModalWaitGivesUpTheClickTurn:
 
         def recording(delay, callback, *args, **kwargs):
             handle = call_later(delay, callback, *args, **kwargs)
-            if callback is _interaction._warn_turn_waited:
+            if delay == _interaction._TURN_WAIT_WARN_SECONDS:
                 timers.append(handle)
             return handle
 
@@ -5584,7 +6631,7 @@ class TestModalWaitGivesUpTheClickTurn:
             await first
 
     async def test_a_dialog_the_person_replaced_stops_counting_as_paused(self):
-        """Opening another dialog closes the first, so its click no longer holds answers back."""
+        """Opening another modal closes the first, so its click no longer holds answers back."""
         from cascadeui.utils.responses import _note_modal_shown
 
         view = await self._sent(self._waits)
@@ -5754,3 +6801,819 @@ class TestAModalAnsweringAModal:
         second.add_item(discord.ui.TextInput(label="More"))
         assert await open_modal_safe(interaction, second) is True
         assert interaction.modals == [second]
+
+
+class TestASubmissionPassesTheOpenersAccess:
+    """A modal was checked against the panel only at the click that opened it,
+    so a person removed from the panel, or one who lost a permission it
+    requires, could still act through a modal left open, and a modal opened
+    from someone the panel would refuse took their submission."""
+
+    @staticmethod
+    async def _panel(**attrs):
+        from cascadeui.views.layout import StatefulLayoutView
+
+        class Panel(StatefulLayoutView):
+            pass
+
+        for name, value in attrs.items():
+            setattr(Panel, name, value)
+        view = Panel(interaction=make_interaction(user_id=100))
+        view.add_item(discord.ui.TextDisplay("panel"))
+        await view.send()
+        return view
+
+    @staticmethod
+    def _modal(ran):
+        async def save(interaction, values):
+            ran.append(interaction.user.id)
+
+        return Modal(title="Edit", inputs=[TextInput("Name")], callback=save)
+
+    @staticmethod
+    def _submission(user_id, permissions=None):
+        interaction = make_interaction(user_id=user_id, permissions=permissions)
+        interaction.type = discord.InteractionType.modal_submit
+        payload = [{"type": 18, "component": {"type": 4, "custom_id": "input_name", "value": "x"}}]
+        return interaction, payload
+
+    @staticmethod
+    def _replies(interaction):
+        calls = (
+            interaction.response.send_message.call_args_list
+            + interaction.followup.send.call_args_list
+        )
+        return [c.args[0] if c.args else c.kwargs.get("content") for c in calls]
+
+    async def test_someone_removed_from_the_panel_is_refused_as_a_click_is(self):
+        ran = []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=100), modal)
+        view.allowed_users = {999}
+
+        interaction, payload = self._submission(100)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+        assert self._replies(interaction) == [view.unauthorized_message]
+
+    async def test_a_permission_lost_while_the_dialog_was_open_is_refused(self):
+        manage = discord.Permissions(manage_messages=True)
+        ran = []
+        view = await self._panel(owner_only=False, required_permissions=manage)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=100, permissions=manage), modal)
+
+        interaction, payload = self._submission(100, permissions=discord.Permissions.none())
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+        assert "Manage Messages" in self._replies(interaction)[0]
+
+    async def test_a_dialog_opened_for_someone_the_panel_refuses_is_refused(self):
+        ran = []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=555), modal)
+
+        interaction, payload = self._submission(555)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+
+    async def test_someone_the_panel_admits_still_submits(self):
+        ran = []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=100), modal)
+
+        interaction, payload = self._submission(100)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == [100]
+
+    async def test_the_screen_now_on_the_panel_decides(self):
+        from cascadeui.testing import pushed
+        from cascadeui.views.layout import StatefulLayoutView
+
+        class Locked(StatefulLayoutView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.allowed_users = {999}
+                self.add_item(discord.ui.TextDisplay("locked"))
+
+        ran = []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=100), modal)
+        await pushed(view, Locked)
+
+        interaction, payload = self._submission(100)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+
+    async def test_a_closed_panel_still_refuses(self):
+        ran = []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=100), modal)
+        view.allowed_users = {999}
+        await view.exit()
+
+        interaction, payload = self._submission(100)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+        assert self._replies(interaction) == [view.unauthorized_message]
+
+    async def test_a_check_that_raises_runs_nothing_and_reports(self):
+        ran, reported = [], []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+
+        async def on_error(interaction, error):
+            reported.append(str(error))
+
+        modal.on_error = on_error
+
+        async def broken(interaction):
+            raise RuntimeError("lookup failed")
+
+        await view.open_modal(make_interaction(user_id=100), modal)
+        view.interaction_check = broken
+
+        interaction, payload = self._submission(100)
+        await modal._scheduled_task(interaction, payload, {})
+
+        assert ran == []
+        assert reported == ["lookup failed"]
+        assert interaction.response.is_done()
+
+    async def test_submit_runs_the_openers_check(self):
+        from cascadeui.testing import stub_interaction
+
+        ran = []
+        view = await self._panel(owner_only=True)
+        modal = self._modal(ran)
+        await view.open_modal(make_interaction(user_id=100), modal)
+        view.allowed_users = {999}
+
+        assert await modal.submit(stub_interaction(user_id=100), {"Name": "x"}) is False
+        assert ran == []
+
+    async def test_submit_refuses_someone_the_modal_was_not_opened_for(self):
+        from cascadeui.testing import stub_interaction
+        from cascadeui.utils.responses import open_modal_safe
+
+        ran = []
+        modal = self._modal(ran)
+        # Opened with no view, so only the person it was opened for decides.
+        await open_modal_safe(make_interaction(user_id=100), modal)
+
+        other = stub_interaction(user_id=777)
+        assert await modal.submit(other, {"Name": "x"}) is False
+        assert ran == [] and other.replies == [Modal.stale_submission_message]
+        assert await modal.submit(stub_interaction(user_id=100), {"Name": "x"}) is True
+
+    async def test_submit_runs_the_modals_own_check(self):
+        from cascadeui.testing import stub_interaction
+
+        ran = []
+
+        class Refusing(Modal):
+            async def interaction_check(self, interaction):
+                return False
+
+        async def save(interaction, values):
+            ran.append(1)
+
+        modal = Refusing(title="Edit", inputs=[TextInput("Name")], callback=save)
+
+        refused = stub_interaction()
+        assert await modal.submit(refused, {"Name": "x"}) is False
+        assert ran == [] and refused.answered
+
+
+class TestAnyDialogOpenModalOpensTakesTheSameSteps:
+    """A plain ``discord.ui.Modal`` opened through ``open_modal()`` skipped what a
+    ``Modal`` gets: the access check on its submission, its turn among the panel's
+    clicks, an answer to an error, and a ``wait()`` that leaves the panel usable.
+    The library's own go-to modals are plain ones."""
+
+    MANAGE = discord.Permissions(manage_guild=True)
+
+    class _Plain(discord.ui.Modal, title="Plain"):
+        name = discord.ui.TextInput(label="Name", custom_id="name")
+
+        def __init__(self, work, **kwargs):
+            super().__init__(**kwargs)
+            self.work = work
+
+        async def on_submit(self, interaction):
+            await self.work(interaction)
+
+    class _Panel(StatefulLayoutView):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.log = []
+            self.modal = self.after = None
+
+        def build_ui(self):
+            self.clear_items()
+            self.add_item(TextDisplay(f"{len(self.log)} saved"))
+            self.add_item(
+                ActionRow(
+                    StatefulButton(label="Open", callback=self.open),
+                    StatefulButton(label="Other", callback=self.other),
+                )
+            )
+
+        async def open(self, interaction):
+            await self.open_modal(interaction, self.modal)
+            if self.after is not None:
+                await self.after()
+
+        async def other(self, interaction):
+            self.log.append("other")
+
+    async def _opened(self, work, *, make=None, user_id=None, **attrs):
+        panel = type("Panel", (self._Panel,), attrs)(
+            interaction=stub_interaction(permissions=self.MANAGE)
+        )
+        await panel.send()
+        panel.modal = (make or self._Plain)(work)
+        await click(panel, "Open", permissions=self.MANAGE)
+        return panel
+
+    @staticmethod
+    def _submission(panel, **kwargs):
+        """A submission of the panel's modal through discord.py's own dispatch."""
+        interaction = stub_interaction(message=panel._message, **kwargs)
+        interaction.type = discord.InteractionType.modal_submit
+        return interaction, asyncio.create_task(
+            panel.modal._scheduled_task(
+                interaction,
+                [{"type": 1, "components": [{"type": 4, "custom_id": "name", "value": "Ada"}]}],
+                {},
+            )
+        )
+
+    async def test_someone_who_lost_the_permission_is_refused(self):
+        ran = []
+
+        async def work(interaction):
+            ran.append(1)
+
+        panel = await self._opened(work, required_permissions=self.MANAGE)
+        refused, task = self._submission(panel)
+        await task
+        assert ran == []
+        assert refused.replies == ["You need the **Manage Server** permission to use this."]
+
+        _, task = self._submission(panel, permissions=self.MANAGE)
+        await task
+        assert ran == [1] and panel.modal.name.value == "Ada"
+
+    async def test_a_silent_refusal_still_answers_the_dialog(self):
+        async def work(interaction):
+            raise AssertionError("ran for someone refused")
+
+        panel = await self._opened(
+            work, required_permissions=self.MANAGE, missing_permissions_message=None
+        )
+        refused, task = self._submission(panel)
+        await task
+
+        assert refused.replies == [] and refused.answered
+
+    async def test_a_slow_check_is_acknowledged_in_time_and_its_refusal_still_arrives(self):
+        async def interaction_check(view, interaction):
+            if interaction.type is discord.InteractionType.modal_submit:
+                await asyncio.sleep(0.15)
+                await view.respond(interaction, "Not you.", ephemeral=True)
+                return False
+            return True
+
+        panel = await self._opened(None, interaction_check=interaction_check)
+        panel.set_class_attribute("auto_defer_delay", 0.05)
+        refused, task = self._submission(panel)
+        await until(lambda: refused.response.is_done())
+        assert refused.replies == []
+        await task
+
+        assert refused.replies == ["Not you."]
+
+    async def test_it_takes_its_turn_with_the_panels_clicks(self):
+        gate, log = asyncio.Event(), []
+
+        async def work(interaction):
+            log.append("saving")
+            await gate.wait()
+            log.append("saved")
+
+        panel = await self._opened(work)
+        panel.log = log
+        _, saving = self._submission(panel)
+        await until(lambda: log == ["saving"])
+        pressing = asyncio.create_task(click(panel, "Other"))
+        await until(lambda: panel._clicks_received == 2)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert log == ["saving"]
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(saving, pressing), timeout=5)
+
+        assert log == ["saving", "saved", "other"]
+
+    async def test_waiting_on_one_nobody_submits_leaves_the_panel_usable(self):
+        panel = self._Panel(interaction=stub_interaction())
+        await panel.send()
+        panel.modal = self._Plain(None)
+        panel.after = lambda: panel.modal.wait()
+        opening = asyncio.create_task(click(panel, "Open"))
+        await until(lambda: panel._paused_turns)
+        try:
+            await asyncio.wait_for(click(panel, "Other"), timeout=5)
+        finally:
+            panel.modal.stop()
+            await asyncio.wait_for(opening, timeout=5)
+
+        assert panel.log == ["other"]
+
+    async def test_waiting_on_one_that_is_submitted_goes_on_after_it(self):
+        async def work(interaction):
+            panel.log.append("saved")
+
+        panel = self._Panel(interaction=stub_interaction())
+        await panel.send()
+        panel.modal = self._Plain(work)
+
+        async def after():
+            assert await panel.modal.wait() is False
+            panel.log.append("went on")
+
+        panel.after = after
+        opening = asyncio.create_task(click(panel, "Open"))
+        await until(lambda: panel._paused_turns)
+        _, task = self._submission(panel)
+        await asyncio.wait_for(asyncio.gather(task, opening), timeout=5)
+
+        assert panel.log == ["saved", "went on"]
+
+    async def test_an_error_is_answered_with_the_panels_words_and_logged(self, caplog):
+        async def work(interaction):
+            raise ConnectionError("the database is down")
+
+        panel = await self._opened(work, error_message="The panel could not save.")
+        failed, task = self._submission(panel)
+        with caplog.at_level(logging.ERROR):
+            await task
+
+        assert failed.sends[0]["embed"].description == "The panel could not save."
+        assert any(
+            r.exc_info and isinstance(r.exc_info[1], ConnectionError) for r in caplog.records
+        )
+
+    @pytest.mark.parametrize("answers", [True, False], ids=["answers", "silent"])
+    async def test_an_on_error_of_its_own_is_the_only_one_heard(self, answers):
+        """Left silent, the modal stays unacknowledged, so Discord says it went wrong."""
+        seen = []
+
+        class Own(self._Plain, title="Own"):
+            async def on_error(self, interaction, error):
+                seen.append(str(error))
+                if answers:
+                    await interaction.response.send_message("Mine.")
+
+        async def work(interaction):
+            raise RuntimeError("boom")
+
+        panel = await self._opened(work, make=Own)
+        failed, task = self._submission(panel)
+        await task
+
+        assert seen == ["boom"]
+        assert failed.replies == (["Mine."] if answers else [])
+        assert failed.answered is answers
+
+    async def test_a_redraw_answers_it_and_a_quiet_one_is_acknowledged(self):
+        async def work(interaction):
+            panel.log.append("saved")
+            await panel.redraw()
+
+        panel = await self._opened(work)
+        drawn, task = self._submission(panel)
+        await task
+        assert drawn.answered and drawn.replies == []
+        assert "1 saved" in [c.content for c in panel._message.components if hasattr(c, "content")]
+
+        async def quiet(interaction):
+            pass
+
+        panel = await self._opened(quiet)
+        done, task = self._submission(panel)
+        await task
+        assert done.answered and done.replies == []
+
+    @pytest.mark.parametrize("answer", ["reply", "defer"])
+    async def test_a_redraw_leaves_the_response_to_its_own_code(self, answer):
+        """The redraw answered the submission, so the discord.py line after it raised."""
+
+        async def work(interaction):
+            panel.log.append("saved")
+            await panel.redraw()
+            if answer == "reply":
+                await interaction.response.send_message("Saved.")
+            else:
+                await interaction.response.defer()
+
+        panel = await self._opened(work)
+        submission, task = self._submission(panel)
+        await task
+        assert submission.replies == (["Saved."] if answer == "reply" else [])
+        assert "1 saved" in [c.content for c in panel._message.components if hasattr(c, "content")]
+
+    async def test_one_submitted_to_a_closed_panel_says_so(self):
+        ran = []
+
+        async def work(interaction):
+            ran.append(1)
+
+        panel = await self._opened(work)
+        message = panel._message
+        await panel.exit()
+        panel._message = message
+        late, task = self._submission(panel)
+        await task
+
+        assert ran == [1]
+        assert late.replies == ["This panel had already closed when you sent your answer."]
+
+    async def test_one_persons_answers_never_reach_anothers_dialog(self):
+        """discord.py files a modal by its custom_id alone, so a class with a fixed
+        one hands a submission to whichever was opened last."""
+        ran = []
+
+        async def work(interaction):
+            ran.append(interaction.user.id)
+
+        panel = await self._opened(work, owner_only=False)
+        other, task = self._submission(panel, user_id=2)
+        await task
+
+        assert ran == []
+        assert other.replies == [Modal.stale_submission_message]
+
+    async def test_what_the_callers_class_stores_is_left_alone(self):
+        ran = []
+
+        class Own(self._Plain, title="Own"):
+            def __init__(self, work):
+                super().__init__(work)
+                self._opened_by, self._opened_for, self._opener = "Ada", "a ticket", "staff"
+
+        async def work(interaction):
+            ran.append(1)
+
+        panel = await self._opened(work, make=Own)
+        _, task = self._submission(panel)
+        await task
+
+        modal = panel.modal
+        assert ran == [1]
+        assert (modal._opened_by, modal._opened_for, modal._opener) == ("Ada", "a ticket", "staff")
+
+    async def test_opened_again_it_is_checked_and_run_once_per_submission(self):
+        ran = []
+
+        async def interaction_check(view, interaction):
+            if interaction.type is discord.InteractionType.modal_submit:
+                ran.append("checked")
+            return True
+
+        async def work(interaction):
+            ran.append("ran")
+
+        panel = await self._opened(work, interaction_check=interaction_check)
+        await click(panel, "Open")
+        _, task = self._submission(panel)
+        await task
+
+        assert ran == ["checked", "ran"]
+
+    @pytest.mark.parametrize("kind", ["v1", "v2", "region"])
+    async def test_the_go_to_dialog_turns_no_page_for_someone_who_lost_the_permission(self, kind):
+        from cascadeui import PaginatedLayoutView, PaginatedRegion, PaginatedView, card
+
+        MANAGE = self.MANAGE
+        if kind == "region":
+
+            class Pages(StatefulLayoutView):
+                required_permissions = MANAGE
+
+                def build_ui(self):
+                    if not hasattr(self, "region"):
+                        self.region = PaginatedRegion(items=list(range(80)), per_page=5, key="r")
+                    self.clear_items()
+                    self.add_item(card(str(self.region.page_items), *self.region.controls(self)))
+
+            view, control = Pages(interaction=stub_interaction()), "region_r_goto"
+            page = lambda: view.region.page
+        else:
+            base = PaginatedView if kind == "v1" else PaginatedLayoutView
+            cls = type("Pages", (base,), {"required_permissions": MANAGE})
+            view = cls(pages=[f"page {n}" for n in range(20)], interaction=stub_interaction())
+            control = "paginated_goto"
+            page = lambda: view.current_page
+        await view.send()
+        view.modal = (await click(view, control, permissions=MANAGE)).modals[0]
+        view.modal.page_input.custom_id = "name"
+        payload = [{"type": 1, "components": [{"type": 4, "custom_id": "name", "value": "7"}]}]
+
+        refused = stub_interaction(message=view.message)
+        await view.modal._scheduled_task(refused, payload, {})
+        assert page() == 0
+        assert refused.replies == ["You need the **Manage Server** permission to use this."]
+
+        await view.modal._scheduled_task(
+            stub_interaction(message=view.message, permissions=MANAGE), payload, {}
+        )
+        assert page() == 6
+
+
+class TestOpenModalSafe:
+    """A command has no view, and ``interaction.response.send_modal()`` skipped the
+    checks and the fallback a view's ``open_modal()`` makes."""
+
+    async def test_a_commands_dialog_opens_and_its_error_is_answered(self):
+        from cascadeui import open_modal_safe
+
+        class Report(discord.ui.Modal, title="Report"):
+            reason = discord.ui.TextInput(label="Reason", required=False)
+
+            async def on_submit(self, interaction):
+                raise RuntimeError("boom")
+
+        command, modal = stub_interaction(), Report()
+        assert await open_modal_safe(command, modal) is True
+        assert command.modals == [modal]
+
+        failed = stub_interaction()
+        await modal._scheduled_task(failed, [], {})
+        assert failed.sends[0]["embed"].description == Modal.error_message
+
+    async def test_a_command_already_answered_gets_the_fallback(self):
+        from cascadeui import open_modal_safe
+
+        command = stub_interaction()
+        await command.response.defer()
+
+        opened = await open_modal_safe(
+            command, Modal("Report", [TextInput("Reason")]), fallback_message="Try again."
+        )
+
+        assert opened is False and command.replies == ["Try again."]
+
+
+class TestModalReleaseTurn:
+    """A ``Modal`` subclass had no public way to its view, so its long work kept the
+    panel waiting unless the view was handed to it."""
+
+    async def test_other_clicks_run_while_its_work_waits(self):
+        gate = asyncio.Event()
+
+        class Delete(Modal):
+            async def on_submit(self, interaction):
+                async with self.release_turn():
+                    await gate.wait()
+                board.ran.append("deleted")
+
+        board = await _sent_board()
+        modal = Delete("Delete", [TextInput("Reason", required=False)])
+        await board.open_modal(stub_interaction(message=board.message), modal)
+        task = asyncio.create_task(
+            modal._scheduled_task(stub_interaction(message=board.message), [], {})
+        )
+        await until(lambda: board._paused_turns)
+        await asyncio.wait_for(click(board, "go"), timeout=5)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5)
+
+        assert board.ran == [("go", 1), "deleted"]
+
+    async def test_a_dialog_no_view_opened_has_no_turn_to_give(self):
+        async with Modal("Report", [TextInput("Reason")]).release_turn():
+            pass
+
+
+class TestSubmitRunsOnError:
+    """``submit()`` raised without running ``on_error()``, where ``click()`` and
+    ``pick()`` run it, so a test could not reach the reply an error gets."""
+
+    @staticmethod
+    async def _raises(interaction, values):
+        raise ConnectionError("the database is down")
+
+    @staticmethod
+    def _refuses(value, field, values):
+        raise ConnectionError("the database is down")
+
+    @pytest.mark.parametrize("where", ["callback", "validator", "check", "opener"])
+    async def test_the_reply_is_sent_once_whatever_raised(self, where):
+        validators = [self._refuses] if where == "validator" else []
+        modal = Modal("Edit", [TextInput("Name", validators=validators)], callback=self._raises)
+        if where == "check":
+            modal.interaction_check = lambda interaction: self._raises(interaction, None)
+        if where == "opener":
+            board = await _sent_board()
+            await board.open_modal(stub_interaction(message=board.message), modal)
+            board.interaction_check = lambda interaction: self._raises(interaction, None)
+
+        interaction = stub_interaction()
+        assert await modal.submit(interaction, {"Name": "a"}, raise_errors=False) is False
+        assert len(interaction.sends) == 1
+
+        with pytest.raises(ConnectionError, match="the database is down"):
+            await modal.submit(stub_interaction(), {"Name": "a"})
+
+    async def test_an_error_on_error_raises_itself_is_raised_either_way(self):
+        class Broken(Modal):
+            async def on_error(self, interaction, error):
+                raise ValueError("on_error is broken")
+
+        modal = Broken("Edit", [TextInput("Name")], callback=self._raises)
+
+        with pytest.raises(ValueError, match="on_error is broken"):
+            await modal.submit(stub_interaction(), {"Name": "a"}, raise_errors=False)
+
+    async def test_a_mistake_in_the_test_is_raised_and_not_answered(self):
+        """A bad key is the test's own mistake, which no submission can make."""
+        modal, interaction = Modal("Edit", [TextInput("Name")]), stub_interaction()
+
+        with pytest.raises(ValueError, match="no input named"):
+            await modal.submit(interaction, {"Nmae": "a"}, raise_errors=False)
+        with pytest.raises(TypeError, match="raise_errors must be a bool"):
+            await modal.submit(interaction, {"Name": "a"}, raise_errors="no")
+        assert interaction.sends == []
+
+    @pytest.mark.parametrize("plain", [False, True], ids=["Modal", "discord.ui.Modal"])
+    async def test_an_answer_that_came_too_late_says_why_it_failed(
+        self, plain, caplog, monkeypatch
+    ):
+        # Python 3.10 has no notes on an error: the log says it, once per class.
+        monkeypatch.setattr("cascadeui.utils.responses._LATE_ANSWER_EXPLAINED", set())
+
+        async def late(interaction, values=None):
+            await interaction.response.defer()
+            await interaction.response.send_message("Saved.")
+
+        modal = Modal("Edit", [TextInput("Name", required=False)], callback=late)
+        if plain:
+
+            class Edit(discord.ui.Modal, title="Edit"):
+                name = discord.ui.TextInput(label="Name", required=False)
+                on_submit = staticmethod(late)
+
+            modal = Edit()
+        board = await _sent_board()
+        await board.open_modal(stub_interaction(message=board.message), modal)
+        with caplog.at_level(logging.WARNING):
+            await modal._scheduled_task(stub_interaction(message=board.message), [], {})
+
+        [error] = {r.exc_info[1] for r in caplog.records if r.exc_info}
+        assert "already acknowledged" in caplog.text + "".join(getattr(error, "__notes__", []))
+
+
+class TestPushedHoldsPermissions:
+    """``pushed()`` clicked with no permissions and no server, and handed back a
+    screen that never opened when the screen required one."""
+
+    MANAGE = discord.Permissions(manage_messages=True)
+
+    class _Staff(StatefulLayoutView):
+        required_permissions = discord.Permissions(manage_messages=True)
+
+        def build_ui(self):
+            self.clear_items()
+            self.add_item(TextDisplay("staff"))
+
+    async def test_a_holder_reaches_the_screen(self):
+        from cascadeui.testing import pushed
+
+        hub = await _sent_board()
+        shown = hub.message
+
+        staff = await pushed(hub, self._Staff, permissions=self.MANAGE)
+
+        assert staff.message is shown and hub.current_view is staff
+
+    async def test_a_refused_push_raises_and_leaves_the_parent_working(self):
+        from cascadeui.testing import click, pushed
+
+        hub = await _sent_board()
+
+        with pytest.raises(RuntimeError, match="_Staff: it requires manage_messages"):
+            await pushed(hub, self._Staff)
+
+        await click(hub, "go")
+        assert hub.ran == [("go", 1)]
+
+    async def test_the_click_carries_the_parents_server_and_client(self):
+        from cascadeui.testing import pushed, stub_client
+
+        guild = types.SimpleNamespace(id=5, name="Guild", me=None)
+        client = stub_client()
+        hub = _Board(interaction=stub_interaction(guild=guild, guild_id=5, client=client))
+        await hub.send()
+
+        detail = await pushed(hub, _Detail)
+
+        assert detail.interaction.guild is guild and detail.interaction.client is client
+
+
+class TestADialogMethodWrittenAsADef:
+    """discord.py awaits a modal's methods itself, so a plain ``def`` failed on its return value."""
+
+    @staticmethod
+    def _submission(modal):
+        sent = stub_interaction(type=discord.InteractionType.modal_submit)
+        inner = next(iter(modal.children))
+        box = getattr(inner, "component", inner)
+        return sent, [
+            {"type": 1, "components": [{"type": 4, "custom_id": box.custom_id, "value": "Ada"}]}
+        ]
+
+    @pytest.mark.parametrize("plain", [False, True], ids=["Modal", "discord.ui.Modal"])
+    async def test_on_error(self, plain):
+        from cascadeui import open_modal_safe
+
+        heard = []
+
+        if plain:
+
+            class Ask(discord.ui.Modal, title="Ask"):
+                name = discord.ui.TextInput(label="Name")
+
+                async def on_submit(self, interaction):
+                    raise ValueError("no")
+
+                def on_error(self, interaction, error):
+                    heard.append(type(error))
+
+            modal = Ask()
+        else:
+
+            class Own(Modal):
+                def on_error(self, interaction, error):
+                    heard.append(type(error))
+
+            async def saved(interaction, values):
+                raise ValueError("no")
+
+            modal = Own("Ask", [TextInput("Name")], callback=saved)
+        await open_modal_safe(stub_interaction(), modal)
+        sent, payload = self._submission(modal)
+
+        await modal._scheduled_task(sent, payload, {})
+
+        assert heard == [ValueError]
+
+    @pytest.mark.parametrize("plain", [False, True], ids=["Modal", "discord.ui.Modal"])
+    async def test_interaction_check(self, plain):
+        from cascadeui import open_modal_safe
+
+        ran, errors = [], []
+
+        class Refuses:
+            def interaction_check(self, interaction):
+                return False
+
+            async def on_error(self, interaction, error):
+                errors.append(error)
+
+        if plain:
+
+            class Ask(Refuses, discord.ui.Modal, title="Ask"):
+                name = discord.ui.TextInput(label="Name")
+
+                async def on_submit(self, interaction):
+                    ran.append(1)
+
+            modal = Ask()
+        else:
+
+            class Own(Refuses, Modal):
+                pass
+
+            async def saved(interaction, values):
+                ran.append(1)
+
+            modal = Own("Ask", [TextInput("Name")], callback=saved)
+        await open_modal_safe(stub_interaction(), modal)
+        sent, payload = self._submission(modal)
+
+        await modal._scheduled_task(sent, payload, {})
+
+        assert (ran, errors) == ([], [])

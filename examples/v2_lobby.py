@@ -1,36 +1,20 @@
 """
-V2 Lobby -- CascadeUI Open-Join Multi-User Pattern
-===================================================
+V2 Lobby -- Anyone Can Join, the Host Decides
+=============================================
 
-A Werewolf/trivia-style lobby demonstrating the open-join multi-user
-pattern with V2 components:
+A lobby for a game: people join and leave one card, and the host starts it.
 
-    - ``participant_limit`` for view-capacity enforcement (max 8 players)
-    - ``auto_register_participants = False`` -- joining is an explicit
-      user action, not implied by membership in ``allowed_users``
-    - ``register_participant`` bool-return contract: a single check
-      handles both per-user session collisions and full-lobby rejection
-    - ``on_participant_limit`` override that mentions the joiner so they
-      see a personalized "lobby is full" message
-    - Host vs participant authority distinction: anyone can Join/Leave,
-      only the host (``user_id``) can Start Game or Disband
-    - Live participant card refresh on every join/leave via ``redraw()``
-    - ``unregister_participant`` for the Leave path -- the library owns
-      both the join and leave directions, so users never touch the
-      participant set or the instance index directly
-    - ``on_pre_send`` veto gate -- aborts the open in a DM before any
-      work happens, with the response slot still open to explain why
-    - ``protect_attached = False`` -- a lobby is a staging area, not
-      a committed game. When the host opens a new lobby, the old one is
-      replaced and ``on_replaced`` pings each waiting participant
-    - Single status-colored lobby card: an ``image_section`` host header
-      (avatar thumbnail, no fetches), ``key_value`` + ``progress_bar``
-      fill state, a roster whose open slots render as ``-#`` subtext
-      lines, and the control row as a card child
-    - Custom reducer tracking lobby completions in application state
+Three things to notice:
+    - ``register_participant()`` answers with one bool. ``False`` covers a full
+      lobby and a player already in another one, and the library has told the
+      player which. ``unregister_participant()`` is the way out.
+    - Join and Leave are for everyone, Start Game and Disband for the host:
+      ``owner_only=True`` sits on the two buttons, not on the view.
+    - A lobby never just disappears on people who are waiting. It says when it
+      expired, was disbanded, or was replaced by the host's next one.
 
 Commands:
-    /lobby [max_players]    Open a new lobby (host = invoker, max 2-8)
+    /lobby [max_players]   Open a lobby (2 to 8 players, you are the host)
 
 Usage:
     Load this cog in your bot. Requires: pip install pycascadeui discord.py
@@ -47,11 +31,9 @@ from discord.ext.commands import Context
 from cascadeui import (
     RowButton,
     StatefulLayoutView,
-    access_slot,
     alert,
     button_row,
     card,
-    cascade_reducer,
     divider,
     image_section,
     key_value,
@@ -66,29 +48,6 @@ DEFAULT_MAX_PLAYERS = 8
 COLOR_OPEN = discord.Color.green()
 COLOR_FULL = discord.Color.gold()
 COLOR_CLOSED = discord.Color.dark_grey()
-
-
-# // ========================================( Reducer )======================================== // #
-
-
-def _lobby_stats_default():
-    return {"started": 0, "disbanded": 0}
-
-
-@cascade_reducer("LOBBY_STARTED")
-async def lobby_started_reducer(action, state):
-    """Track lobby completions in application state."""
-    stats = access_slot(state, "lobby", "stats", default_factory=_lobby_stats_default)
-    stats["started"] += 1
-    return state
-
-
-@cascade_reducer("LOBBY_DISBANDED")
-async def lobby_disbanded_reducer(action, state):
-    """Track lobby disbands in application state."""
-    stats = access_slot(state, "lobby", "stats", default_factory=_lobby_stats_default)
-    stats["disbanded"] += 1
-    return state
 
 
 # // ========================================( Lobby View )======================================== // #
@@ -114,7 +73,7 @@ class LobbyView(StatefulLayoutView):
 
     # No allowed_users -- open join. interaction_check passes everyone.
     owner_only = False
-    # Sent when someone other than the host presses Start Game or Disband,
+    # Sent when someone other than the host clicks Start Game or Disband,
     # the two buttons that set owner_only=True.
     unauthorized_message = "Only the host can start or disband the lobby."
     participant_limit = DEFAULT_MAX_PLAYERS
@@ -125,7 +84,8 @@ class LobbyView(StatefulLayoutView):
     # leave it, whether they host that lobby or joined it.
     instance_limit_message = "You're already in a lobby. Leave it first."
     timeout = LOBBY_TIMEOUT
-    exit_policy = "delete"
+    # A lobby that ends leaves its last card, so the players see what happened.
+    exit_policy = "disable"
     # The roster rebuilds on every Join and Leave, so without this each
     # click re-notifies everyone already listed. The full-lobby and
     # replacement notices are separate sends and still ping.
@@ -137,14 +97,6 @@ class LobbyView(StatefulLayoutView):
     replace_policy = "delete"  # replacing a lobby deletes the old message
     # Replacement proceeds with players waiting; on_replaced notifies them.
     protect_attached = False
-    # ``state_scope = None`` because lobby stats live under custom reducers
-    # written to the global state tree, not under any built-in scope key.
-    state_scope = None
-    # The lobby rebuilds from instance state in its own callbacks; the
-    # LOBBY_STARTED / LOBBY_DISBANDED dispatches are stat side effects
-    # this view never observes.
-    subscribed_actions = set()
-    auto_defer = True
 
     def __init__(
         self,
@@ -163,16 +115,13 @@ class LobbyView(StatefulLayoutView):
         # the invoking author, so no fetch or cache lookup happens here.
         self._host_avatar_url = host_avatar_url
         self._started = False
-        self.build_ui()
+        # How the lobby ended without a game, as its last card says it.
+        self._ended = None
 
     # // ==================( UI )================== // #
 
     def build_ui(self) -> None:
-        """Render the lobby as one status-colored card, or the started recap.
-
-        Both states branch on ``_started`` here, so every caller renders
-        the right panel through ``redraw()``.
-        """
+        """Draw the lobby, or the card it leaves behind when it ends."""
         self.clear_items()
 
         host_mention = f"<@{self.user_id}>"
@@ -188,6 +137,17 @@ class LobbyView(StatefulLayoutView):
                     f"**Players:** {players}\n"
                     f"-# Lobby closed \N{MIDDLE DOT} good luck!",
                     level="success",
+                )
+            )
+            return
+
+        if self._ended:
+            self.add_item(
+                card(
+                    "## \N{GAME DIE} Game Lobby",
+                    f"{host_mention}'s lobby {self._ended}",
+                    "-# Open a new one with /lobby.",
+                    color=COLOR_CLOSED,
                 )
             )
             return
@@ -214,7 +174,7 @@ class LobbyView(StatefulLayoutView):
             else header_text
         )
 
-        # Filled slots are numbered mention lines; open slots render as
+        # Filled places are numbered mention lines; open ones render as
         # subtext so the remaining capacity is visible at a glance. The
         # heading shares the roster TextDisplay instead of adding its own,
         # so a growing roster stays clear of the 40-component message cap.
@@ -247,7 +207,7 @@ class LobbyView(StatefulLayoutView):
                             emoji="\N{HEAVY PLUS SIGN}",
                             style=discord.ButtonStyle.success,
                         ),
-                        RowButton("Leave", self._leave, emoji="\N{HEAVY MINUS SIGN}"),
+                        RowButton("Leave", self._leave),
                         # Join and Leave are open to everyone; these two stay with the host.
                         RowButton(
                             "Start Game",
@@ -255,11 +215,12 @@ class LobbyView(StatefulLayoutView):
                             emoji="\N{BLACK RIGHT-POINTING TRIANGLE}\N{VARIATION SELECTOR-16}",
                             style=discord.ButtonStyle.primary,
                             owner_only=True,
+                            # Nobody to play with yet.
+                            disabled=not self.participants,
                         ),
                         RowButton(
                             "Disband",
                             self._disband,
-                            emoji="\N{CROSS MARK}",
                             style=discord.ButtonStyle.danger,
                             owner_only=True,
                         ),
@@ -312,6 +273,12 @@ class LobbyView(StatefulLayoutView):
                 f"{mentions} - the host opened a new lobby. This one has been closed."
             )
 
+    async def on_timeout(self):
+        """Say the lobby is closed: frozen as it stood, it would still read Open."""
+        self._ended = "closed after 10 quiet minutes."
+        self.build_ui()
+        await super().on_timeout()
+
     # // ==================( Actions )================== // #
 
     async def _join(self, interaction: discord.Interaction):
@@ -352,18 +319,16 @@ class LobbyView(StatefulLayoutView):
         # the host. ``on_unauthorized`` (default: send
         # ``unauthorized_message``) handles non-host clicks.
         self._started = True
-        await self.dispatch("LOBBY_STARTED", {"players": len(self.participants) + 1})
-
-        # build_ui renders the started recap once the flag is set.
         await self.redraw()
-        # Close the lobby so every player can host or join another. The
-        # argument keeps the recap on screen, overriding exit_policy = "delete".
-        await self.exit(delete_message=False)
+        # The game starts here: send its view with the players in it, as
+        # v2_tictactoe.py does, e.g.
+        #     GameView(interaction=interaction, allowed_users={self.user_id, *self.participants})
+        # Closing the lobby lets every player host or join another.
+        await self.exit()
 
     async def _disband(self, interaction: discord.Interaction):
-        # Host-only auth declared on the button; see ``_start``.
-        await self.dispatch("LOBBY_DISBANDED", {})
-        # exit_policy = "delete" handles the deletion -- no inline arg needed.
+        self._ended = "was disbanded by the host."
+        await self.redraw()
         await self.exit()
 
 

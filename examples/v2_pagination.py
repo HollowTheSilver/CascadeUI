@@ -28,8 +28,8 @@ Two construction modes:
       (database, HTTP API).
 
 Each mode has its own view class. ``instance_limit`` is keyed on the
-class, so one shared class would mean the two commands compete for a
-single slot.
+class, so one shared class would mean the two commands compete for one
+open browser.
 
 Commands:
     /v2pages    Browse the inventory in eager mode (from_data)
@@ -98,7 +98,12 @@ RARITY_COLORS = {
     "Legendary": discord.Color.gold(),
 }
 
+# Lowest to highest. A rarity named in neither table ranks lowest and draws grey.
 RARITY_ORDER = ["Common", "Uncommon", "Rare", "Legendary"]
+
+
+def _rank(rarity: str) -> int:
+    return RARITY_ORDER.index(rarity) if rarity in RARITY_ORDER else -1
 
 
 # // ========================================( View )======================================== // #
@@ -111,12 +116,11 @@ class InventoryView(PaginatedLayoutView):
     instance_limit = 1
     instance_scope = "user_guild"
     instance_policy = "reject"
-    instance_limit_message = (
-        "You already have an eager browser open. Close it before opening another."
-    )
+    instance_limit_message = "Your inventory is already open. Close it before opening another."
     # A disposable browse session, so Exit removes the message rather than
     # leaving a frozen card behind.
     exit_policy = "delete"
+    timeout = 300.0
     state_scope = None
     # Adds the Exit button below the navigation row and keeps it there as
     # the pages turn.
@@ -124,18 +128,14 @@ class InventoryView(PaginatedLayoutView):
 
 
 class CursorInventoryView(InventoryView):
-    """Cursor-mode browser, subclassed so it holds its own instance slot.
+    """Cursor-mode browser, subclassed so it has an instance limit of its own.
 
     ``instance_limit`` is keyed on the class, not on the command that
     opened the view. Both commands here construct one browser each, so
-    sharing a class would let ``/v2pages`` occupy the only slot and turn
+    sharing a class would let ``/v2pages`` use up the limit and turn
     the first ``/v2cursor`` into a rejection naming a browser the user
     did not knowingly open.
     """
-
-    instance_limit_message = (
-        "You already have a cursor browser open. Close it before opening another."
-    )
 
 
 # // ========================================( Formatter )======================================== // #
@@ -148,12 +148,16 @@ def format_page(items: list) -> list:
     summary footer. The accent color matches the highest rarity
     item on the page.
     """
+    if not items:
+        # Rows deleted since the count was taken can leave the last page empty.
+        return [card("## Inventory", "Nothing is left on this page.")]
+
     lines = []
     best_rarity = "Common"
 
     for item in items:
         rarity = item["rarity"]
-        if RARITY_ORDER.index(rarity) > RARITY_ORDER.index(best_rarity):
+        if _rank(rarity) > _rank(best_rarity):
             best_rarity = rarity
 
         rarity_tag = f"` {rarity} `"
@@ -167,7 +171,10 @@ def format_page(items: list) -> list:
             "## Inventory",
             TextDisplay("\n".join(lines)),
             divider(),
-            TextDisplay(f"-# {len(items)} items | Page value: {total_value:,}g"),
+            TextDisplay(
+                f"-# {len(items)} item{'s' if len(items) != 1 else ''} "
+                f"\N{MIDDLE DOT} worth {total_value:,}g"
+            ),
             color=color,
         )
     ]

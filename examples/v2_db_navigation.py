@@ -1,50 +1,23 @@
 """
-V2 Database-Backed Navigation -- on_load + reload-on-render
-===========================================================
+V2 Tasks -- Screens That Load From a Database
+=============================================
 
-A repo-backed task list: a root list view, a pushed detail view, and a
-"new task" modal, all reading their rows from a repository instead of
-carrying them in constructor kwargs. The source of truth is the repo;
-the views never cache rows.
+A shared task list: a paged list with a filter, a screen for one task, and a
+modal that adds one. The rows live in the database, and a view holds them only
+until its next load.
 
-The pattern:
-    - The repo is a stable, process-lifetime handle passed as a ``db=``
-      constructor kwarg, so ``pop()`` can rebuild a view with it. No *rows*
-      ride in kwargs, only the handle.
-    - Each view loads its rows in ``async def on_load(self)`` and builds
-      its tree there. CascadeUI calls ``on_load`` automatically before the
-      first send and on every push/pop edit, so a view always renders
-      against current data.
-    - After a mutation, ``reload()`` (``on_load`` + ``refresh``) re-fetches
-      and re-renders in one call.
-
-Reload-on-render payoff:
-    The detail view deletes a task and ``pop()``s. The root view's
-    ``on_load`` runs on the way back, re-reads the repo, and shows the
-    list without the deleted task, with no manual refresh of the root and
-    no ``rebuild=`` on the navigation call. Compare ``navigation.py``
-    (V1), where each destination names a ``nav_rebuild`` so the push has
-    something to rebuild it with: a V1 view carries an embed the edit has
-    to be handed. A V2 view is its own content, and ``on_load`` runs on
-    the way back, so neither the call nor the class names a rebuild.
-
-Handing a result back:
-    The delete's ``pop(result=...)`` passes the task's title to the root's
-    ``on_return()``, which runs before its ``on_load``, so the list shows
-    which task went. Back hands back ``None``.
-
-Also shown: a ``PaginatedRegion`` pages the row list inside the root view.
-``on_load`` feeds it the current rows and renders one page's slice, so a
-page turn re-slices against fresh repo data. ``get_nav_state`` carries the
-page across a push, so Back returns to the page the user left.
-
-And ``current_view``: the cog keeps the view ``/tasks`` sent, and
-``/tasks_close`` closes the panel through ``current_view``, which is the
-screen on the message now (the list, or a task the user opened from it).
+Three things to notice:
+    - Each screen reads its rows in ``on_load()`` and draws them in
+      ``build_ui()``. The library runs both before the first send and on every
+      push and pop, so deleting a task and going back shows a list without it.
+    - A load can fail. Choosing a filter goes through
+      ``restore_on_dropped_render()``, so when the database does not answer, the
+      list on screen, the choice, and the rows behind it still agree.
+    - Everyone shares the list. A button says what it will do ("Mark Done")
+      and does that, whatever someone else changed since it was drawn.
 
 Commands:
-    /tasks         Open the task list
-    /tasks_close   Close your task list, whichever screen it shows
+    /tasks   Open the task list
 
 Usage:
     Load this cog in your bot. Requires: pip install pycascadeui discord.py
@@ -54,6 +27,7 @@ Usage:
 
 
 import asyncio
+import functools
 
 import discord
 from discord.ext import commands
@@ -65,9 +39,10 @@ from cascadeui import (
     PaginatedRegion,
     StatefulButton,
     StatefulLayoutView,
-    TextInput,
     action_section,
     card,
+    choice_row,
+    divider,
     key_value,
 )
 
@@ -81,46 +56,53 @@ _TODO_BOX = "\N{WHITE LARGE SQUARE}"
 
 
 class _TaskRepo:
-    """In-memory stand-in for an async database repository.
+    """In-memory stand-in for a database.
 
-    Every method is ``async`` with a no-op ``await`` marking where real
-    database I/O would happen (a Postgres query, an HTTP call). A real bot
-    builds one of these from its connection pool once and hands it to the
-    views via the ``db=`` kwarg.
+    Every method is ``async`` with a no-op ``await`` where a real one would
+    query. A real bot builds one from its connection pool when it starts and
+    hands it to the views as ``db=``.
     """
 
     def __init__(self) -> None:
         self._tasks = {
-            1: {"title": "Write the migration", "done": True},
-            2: {"title": "Review the open PR", "done": False},
-            3: {"title": "Ship the release", "done": False},
-            4: {"title": "Draft the changelog", "done": True},
-            5: {"title": "Update the docs site", "done": False},
-            6: {"title": "Triage the bug queue", "done": False},
-            7: {"title": "Plan the next sprint", "done": False},
+            1: {"title": "Write the migration", "by": "Mira", "done": True},
+            2: {"title": "Review the open PR", "by": "Kael", "done": False},
+            3: {"title": "Ship the release", "by": "Mira", "done": False},
+            4: {"title": "Draft the changelog", "by": "Tomas", "done": True},
+            5: {"title": "Update the docs site", "by": "Kael", "done": False},
+            6: {"title": "Triage the bug queue", "by": "Tomas", "done": False},
+            7: {"title": "Plan the next sprint", "by": "Mira", "done": False},
         }
         self._next_id = 8
 
-    async def list_tasks(self):
-        await asyncio.sleep(0)  # where a real SELECT awaits
-        return [(tid, dict(task)) for tid, task in sorted(self._tasks.items())]
+    async def list_tasks(self, show="all"):
+        await asyncio.sleep(0)  # where a real SELECT ... WHERE done = $1 awaits
+        return [
+            (task_id, dict(task))
+            for task_id, task in sorted(self._tasks.items())
+            if show == "all" or task["done"] == (show == "done")
+        ]
 
     async def get_task(self, task_id):
         await asyncio.sleep(0)
         task = self._tasks.get(task_id)
         return dict(task) if task else None
 
-    async def add_task(self, title):
+    async def count_to_do(self):
         await asyncio.sleep(0)
-        task_id = self._next_id
-        self._next_id += 1
-        self._tasks[task_id] = {"title": title, "done": False}
-        return task_id
+        return sum(not task["done"] for task in self._tasks.values())
 
-    async def toggle_task(self, task_id):
+    async def add_task(self, title, by):
+        await asyncio.sleep(0)
+        self._tasks[self._next_id] = {"title": title, "by": by, "done": False}
+        self._next_id += 1
+
+    async def set_done(self, task_id, done):
+        # Sets the value it is given. A "flip it" would undo the first of two
+        # people who both click Mark Done.
         await asyncio.sleep(0)
         if task_id in self._tasks:
-            self._tasks[task_id]["done"] = not self._tasks[task_id]["done"]
+            self._tasks[task_id]["done"] = done
 
     async def delete_task(self, task_id):
         # Returns the row it removed, as DELETE ... RETURNING does, or None.
@@ -128,16 +110,11 @@ class _TaskRepo:
         return self._tasks.pop(task_id, None)
 
 
-# // ========================================( Views )======================================== // #
+# // ========================================( Task List )======================================== // #
 
 
 class TaskListView(StatefulLayoutView):
-    """Root list, rebuilt from the repo every time it is displayed.
-
-    ``on_load`` reads the rows fresh on the first send and on every return
-    via ``pop()``, so the list is never stale -- a child that deleted or
-    added a task is reflected the moment navigation lands back here.
-    """
+    """The list: a filter, four tasks a page, and New."""
 
     owner_only = True
     instance_limit = 1
@@ -145,188 +122,197 @@ class TaskListView(StatefulLayoutView):
     instance_policy = "replace"
     replace_policy = "delete"
     exit_policy = "delete"
-    # Rows live in the repo, not Redux -- no scoped state, no subscriptions.
-    state_scope = None
-    subscribed_actions = set()
-    # The library acks each click, so no callback defers.
-    auto_defer = True
     timeout = 300.0
+    # Anyone can add a task, so its title is anyone's text: a title of
+    # @everyone notifies nobody.
+    allowed_mentions = discord.AllowedMentions.none()
 
     def __init__(self, *args, db, **kwargs):
-        # ``db`` is an ordinary constructor argument, so pop() rebuilds the
-        # view with it. The repo is a cheap, stable handle -- rows are NOT
-        # carried here; on_load() fetches them.
+        # An ordinary keyword, so pop() rebuilds the view with it. The rows are
+        # not passed around: on_load() reads them.
         self.db = db
-        # Pages the row list inside this view. on_load feeds it the current
-        # rows; controls(self) returns the Prev/Next row (first/last + goto
-        # appear automatically once the page count reaches jump_threshold).
-        self.tasks_pager = PaginatedRegion(per_page=4)
+        self.show = "all"
+        self.rows = []
+        self.to_do = 0
         # The title of a task just deleted on the detail screen, shown once.
         self.deleted_title = None
+        self.pager = PaginatedRegion(per_page=4)
         super().__init__(*args, **kwargs)
 
     async def on_return(self, result) -> None:
-        # Runs on the rebuilt list before on_load(), only for a pop given
-        # result=: the detail's delete passes the title (None when the task was
-        # already gone). Back passes no result, so this does not run.
+        # The detail screen's delete hands the title back with pop(result=...).
+        # Back passes no result, so this does not run for it.
         self.deleted_title = result
 
     async def on_load(self) -> None:
-        # Runs before the first send and on every navigation edit back to this
-        # view; clear_items() resets the tree before each rebuild.
-        tasks = await self.db.list_tasks()
-        self.clear_items()
-        # Read once, so a page turn after the return draws the list alone.
-        deleted, self.deleted_title = self.deleted_title, None
-        # Titles are typed by users, so each is escaped wherever it shows:
-        # a * or _ in one cannot break the formatting around it.
-        notice = [f'*Deleted "{discord.utils.escape_markdown(deleted)}".*'] if deleted else []
+        rows, to_do = await self.db.list_tasks(self.show), await self.db.count_to_do()
+        # Both together, once both reads have worked.
+        self.rows, self.to_do = rows, to_do
 
-        # The pager owns the page index; a page turn re-runs on_load (via
-        # reload()) and re-slices the list automatically.
-        self.tasks_pager.items = tasks
+    def build_ui(self) -> None:
+        self.clear_items()
+        self.pager.items = self.rows
+        # Read once, so the next redraw draws the list alone.
+        deleted, self.deleted_title = self.deleted_title, None
+
+        # Typed text is escaped wherever it shows, so a * in a title is a *.
+        shown = discord.utils.escape_markdown
+        notice = [f'-# Deleted "{shown(deleted)}".'] if deleted else []
         rows = [
             action_section(
-                f"{_DONE_BOX if task['done'] else _TODO_BOX} "
-                f"**{discord.utils.escape_markdown(task['title'])}**",
+                f"{_DONE_BOX if task['done'] else _TODO_BOX} **{shown(task['title'])}**\n"
+                f"-# Added by {shown(task['by'])}",
                 label="Open",
-                callback=self._make_open(task_id),
+                style=discord.ButtonStyle.primary,
+                # The id goes with the button, so it opens this task on any page.
+                callback=functools.partial(self.open_task, task_id),
             )
-            for task_id, task in self.tasks_pager.page_items
+            for task_id, task in self.pager.page_items
         ]
-        # controls() runs even with no rows: it attaches the pager to this
-        # view, which show_page() needs when the first task arrives. On a
-        # single page it adds no buttons.
+        empty = "Nothing here." if self.show != "all" else "No tasks yet."
         self.add_item(
             card(
-                "## Tasks",
-                *notice,
-                *(rows or ["*No tasks yet -- add one below.*"]),
-                *self.tasks_pager.controls(self),
-            )
-        )
-
-        # The footer carries New Task beside Exit, so it is built by hand
-        # rather than with make_nav_row().
-        self.add_item(
-            ActionRow(
-                StatefulButton(
-                    label="New Task",
-                    style=discord.ButtonStyle.success,
+                "## \N{CLIPBOARD} Tasks",
+                "What the team is working on.",
+                divider(),
+                action_section(
+                    f"**{self.to_do}** to do",
+                    label="New",
                     emoji="\N{HEAVY PLUS SIGN}",
-                    callback=self._new_task,
+                    style=discord.ButtonStyle.success,
+                    callback=self.new_task,
+                    # New and the filter do the same on every page, so each has
+                    # an id of its own and still answers as the page turns.
+                    custom_id="new_task",
                 ),
-                self.make_exit_button(),
             )
         )
+        self.add_item(
+            card(
+                choice_row(
+                    {"All": "all", "To Do": "todo", "Done": "done"},
+                    on_select=self.choose,
+                    selected=self.show,
+                    custom_id="filter",
+                ),
+                *notice,
+                *(rows or [f"-# {empty}"]),
+                *self.pager.controls(self),
+            )
+        )
+        self.add_exit_button()
 
+    # pop() builds a new list, so the filter and the page are carried back to it.
     def get_nav_state(self) -> dict:
-        # The pager is rebuilt with the view on pop(), so its page would reset
-        # to the first. Carrying it returns the user to the page they left.
-        return {"page": self.tasks_pager.page}
+        return {"show": self.show, "page": self.pager.page}
 
     def restore_nav_state(self, state: dict) -> None:
-        self.tasks_pager.set_page(state.get("page", 0))
+        self.show = state.get("show", "all")
+        self.pager.set_page(state.get("page", 0))
 
-    def _make_open(self, task_id):
-        # The task id is bound at build time so each row's button opens its
-        # own detail view. Only the id and the repo travel, never the row --
-        # the detail's on_load re-fetches by id, so it shows the latest state
-        # even if another action changed the task after this build.
-        async def _open(interaction):
-            await self.push(TaskDetailView, interaction, db=self.db, task_id=task_id)
+    async def show_tasks(self, show, page=0) -> None:
+        # The load can fail, and so can the edit after it. Either way the old
+        # list is still on screen, so the choice and its rows go back to it.
+        with self.restore_on_dropped_render("show", "rows", "to_do", rebuild=self.build_ui):
+            self.show = show
+            await self.load()
+            await self.pager.show_page(page)
 
-        return _open
+    async def choose(self, interaction, show):
+        await self.show_tasks(show)
 
-    async def _new_task(self, interaction):
-        # required=True refuses an empty box, and the Modal refuses one of only
-        # spaces, so the callback always receives a title.
-        title_input = TextInput(
-            label="Task title",
-            placeholder="What needs doing?",
-            required=True,
-            max_length=80,
-        )
+    async def open_task(self, task_id, interaction):
+        # Only the id travels. The next screen reads the task itself, so it
+        # shows what the task is now.
+        await self.push(TaskDetailView, interaction, db=self.db, task_id=task_id)
 
-        async def on_submitted(modal_interaction, values):
-            await self.db.add_task(title_input.value.strip())
-            # The new row lands last, so move to the last page and re-render
-            # in one call: one read, one edit.
-            await self.tasks_pager.show_page(-1)
+    async def new_task(self, interaction):
+        async def add(modal_interaction, values):
+            await self.db.add_task(values["title"], by=modal_interaction.user.display_name)
+            # On the last page of All, where the new task is.
+            await self.show_tasks("all", page=-1)
 
-        await self.open_modal(
-            interaction,
-            Modal(title="New Task", inputs=[title_input], callback=on_submitted),
-        )
+        # The field list a FormView takes, as a modal of its own. A required
+        # field refuses an empty box, so add() always gets a title.
+        fields = [
+            {
+                "id": "title",
+                "label": "Task title",
+                "placeholder": "What needs doing?",
+                "required": True,
+                "max_length": 80,
+            }
+        ]
+        await self.open_modal(interaction, Modal.from_fields("New Task", fields, callback=add))
+
+
+# // ========================================( Task Detail )======================================== // #
 
 
 class TaskDetailView(StatefulLayoutView):
-    """Detail for one task, loaded by id from the repo.
-
-    No row data is passed in -- only the ``task_id`` and the ``db`` handle.
-    ``on_load`` fetches the row, so the detail reflects the latest state
-    even if another view changed it. ``make_nav_row()`` supplies the
-    Back + Exit footer; Back needs no ``rebuild=`` callback because the
-    restored parent reloads through its own ``on_load``.
-    """
+    """One task, read by its id."""
 
     owner_only = True
-    state_scope = None
-    subscribed_actions = set()
-    exit_policy = "delete"  # drop the detail message on exit, matching the root
-    # Toggle reloads in place; the library acks each click.
-    auto_defer = True
+    exit_policy = "delete"
     timeout = 300.0
-    # No instance_* policies: a pushed view counts against the root's
-    # instance_limit, under the root's instance_scope.
+    allowed_mentions = discord.AllowedMentions.none()
+    # No instance_* settings: a pushed screen counts as the list that opened it.
 
     def __init__(self, *args, db, task_id, **kwargs):
         self.db = db
         self.task_id = task_id
+        self.task = None
         super().__init__(*args, **kwargs)
 
     async def on_load(self) -> None:
-        task = await self.db.get_task(self.task_id)
-        self.clear_items()
+        self.task = await self.db.get_task(self.task_id)
 
-        if task is None:
-            self.add_item(card("## Task removed", "*This task no longer exists.*"))
+    def build_ui(self) -> None:
+        self.clear_items()
+        if self.task is None:
+            self.add_item(card("## Task Removed", "*This task no longer exists.*"))
             self.add_item(self.make_nav_row())
             return
 
-        status = (
-            "\N{WHITE HEAVY CHECK MARK} Done" if task["done"] else "\N{WHITE LARGE SQUARE} Not done"
-        )
-        title = discord.utils.escape_markdown(task["title"])
-        self.add_item(card(f"## {title}", key_value({"Status": status})))
+        done, shown = self.task["done"], discord.utils.escape_markdown
         self.add_item(
-            ActionRow(
-                StatefulButton(
-                    label="Toggle Done",
-                    style=discord.ButtonStyle.primary,
-                    callback=self._toggle,
+            card(
+                f"## {_DONE_BOX if done else _TODO_BOX} {shown(self.task['title'])}",
+                divider(),
+                key_value(
+                    {"Status": "Done" if done else "To do", "Added by": shown(self.task["by"])}
                 ),
-                StatefulButton(
-                    label="Delete",
-                    style=discord.ButtonStyle.danger,
-                    callback=self._delete,
+                action_section(
+                    "Not finished after all?" if done else "All finished?",
+                    label="Mark To Do" if done else "Mark Done",
+                    style=discord.ButtonStyle.secondary if done else discord.ButtonStyle.success,
+                    # The answer goes with the button, as its label says it.
+                    callback=functools.partial(self.set_done, not done),
                 ),
             )
         )
-        # make_nav_row() returns one ActionRow with Back + Exit. Back pops
-        # the stack; the restored parent reloads via its own on_load.
+        self.add_item(
+            card(
+                "### \N{WASTEBASKET}\N{VARIATION SELECTOR-16} Delete Task",
+                action_section(
+                    "Removes it for everyone.",
+                    label="Delete",
+                    style=discord.ButtonStyle.danger,
+                    callback=self.delete,
+                ),
+            )
+        )
+        # Back and Exit. Going back runs the list's on_load(), so it needs no
+        # telling what changed here.
         self.add_item(self.make_nav_row())
 
-    async def _toggle(self, interaction):
-        await self.db.toggle_task(self.task_id)
-        await self.reload()  # re-fetch this task and re-render in place
+    async def set_done(self, done, interaction):
+        await self.db.set_done(self.task_id, done)
+        await self.reload()
 
-    async def _delete(self, interaction):
-        # None when another user deleted the task first: the repo is shared,
-        # and this screen still showed it.
+    async def delete(self, interaction):
+        # None when somebody else deleted it first.
         task = await self.db.delete_task(self.task_id)
-        # pop() runs the root's on_load on the way back, so the list reappears
-        # without the deleted task. result= hands the title to its on_return().
         await self.pop(interaction, result=task["title"] if task else None)
 
 
@@ -334,35 +320,16 @@ class TaskDetailView(StatefulLayoutView):
 
 
 class DatabaseNavigationExample(commands.Cog, name="db_navigation_example"):
-    """Repo-backed navigation demo: on_load preload + reload-on-render."""
+    """A shared task list whose screens read a database."""
 
     def __init__(self, bot) -> None:
         self.bot = bot
-        # One repo per process, built at cog load and shared by every view.
-        self.repo = _TaskRepo()
-        # The panel each user opened with /tasks, for /tasks_close.
-        self.panels = {}
+        # One for the whole bot, shared by every view.
+        self.db = _TaskRepo()
 
-    @commands.hybrid_command(name="tasks", description="Open the repo-backed task list.")
+    @commands.hybrid_command(name="tasks", description="Open the task list.")
     async def tasks(self, context: Context) -> None:
-        view = TaskListView(context=context, db=self.repo)
-        if await view.send():
-            self.panels[context.author.id] = view
-
-    @commands.hybrid_command(
-        name="tasks_close", description="Close your task list, whichever screen it shows."
-    )
-    async def tasks_close(self, context: Context) -> None:
-        panel = self.panels.pop(context.author.id, None)
-        # Opening a task hands the message to the detail view, so the list
-        # this cog kept no longer owns it and its exit() would close nothing.
-        # current_view is the screen on the message now.
-        screen = panel.current_view if panel is not None else None
-        if screen is None or screen.is_finished():
-            await context.send("You have no task list open.", ephemeral=True)
-            return
-        await screen.exit()
-        await context.send("Closed your task list.", ephemeral=True)
+        await TaskListView(context=context, db=self.db).send()
 
 
 async def setup(bot) -> None:

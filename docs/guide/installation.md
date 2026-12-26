@@ -32,10 +32,11 @@ quotes reach pip as part of the name. Double quotes work in every shell.
 
 [`PersistenceMiddleware()`](../api/persistence.md#persistencemiddleware) given no backend saves to a SQLite file named `cascadeui.db`, so it needs the
 `sqlite` extra: without it, [`setup_middleware()`](../api/store.md#setup_middleware) raises [`PersistenceInitError`](../api/errors.md#persistenceiniterror) naming the install command.
+Importing `SQLiteBackend` or `PostgresBackend` without its extra raises `ImportError`, naming the command too.
 [`InMemoryBackend`](../api/persistence.md#inmemorybackend) needs no extra, and keeps everything in memory, for tests.
 [Choosing an Approach](persistence/choosing.md) and [Backends](persistence/backends.md) cover which to use.
 
-Upgrading a bot written for 3.x? [Upgrading from 3.x](../upgrading.md) lists what changed and what to do.
+Upgrading a bot? [Upgrading](../upgrading.md) lists what to check, whether it runs 3.x or an earlier 4.x.
 
 ## Check It Worked { #verify-installation }
 

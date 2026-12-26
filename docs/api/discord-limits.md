@@ -55,15 +55,16 @@ lines it holds.
 | Option label, value, and description | 100 each | Before the send. When built, for a modal input's options |
 | `TextDisplay` content | 4000 | Before the send |
 | Text of spaces, tabs, or line breaks alone, in a `TextDisplay`, a button label, or an option label | Counts as empty | When built, for `card()` and the other text builders, `button_row`, and `tab_nav`. Before the send, for the rest |
-| All `TextDisplay` content in one V2 message | 4000 | Not refused. The send or edit that takes a message past it logs a warning naming the total |
+| All `TextDisplay` content in one V2 message | 4000 (`MAX_MESSAGE_CHARACTERS`) | Before the send |
 | Media description, on a thumbnail or a gallery item | 1024 (`MAX_MEDIA_DESCRIPTION_CHARACTERS`) | Before the send |
 
-The two 4000 figures are discord.py's, and Discord's component reference gives neither. A display past 4000 is refused
-before the send. The total only warns, since a refusal there could turn away a message Discord accepts.
+Discord adds up a message's text displays, so splitting a long text into several does not make it fit. An edit is held to
+the same total.
 
 `content_length()` gives a V2 view's running total and [`count_characters()`](views.md#count_characters) what a part
-would add, to compare against `MAX_MESSAGE_CHARACTERS`. Both count `TextDisplay` content only: a button's label or an
-option's text fills the message without reaching either total.
+would add, to compare against `MAX_MESSAGE_CHARACTERS`. Both count `TextDisplay` content only, not a button's label or an
+option's text. [`validate_view()`](views.md#validate_view) checks a whole view against this page's message limits, one from
+plain discord.py included.
 
 ## Messages { #messages }
 
@@ -101,6 +102,7 @@ of the 6000.
 |---|---|---|
 | Components in a modal | 1 to 5 | When built, for a sixth (discord.py). At [`open_modal()`](views.md#open_modal), for none |
 | Title | 45 characters | When built |
+| All `TextDisplay` content in one modal | 4000 | At `open_modal()` |
 | An input's label | 45 characters | When built |
 | An input's description | 100 characters | When built |
 | A `TextInput`'s placeholder | 100 characters | When built |

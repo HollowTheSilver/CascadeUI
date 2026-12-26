@@ -6,10 +6,11 @@ from typing import Callable, List, Optional
 import discord
 from discord import ButtonStyle, Interaction
 
-from ...utils.guards import _items_of, _require_custom_id
+from ...utils.deprecation import renamed_attribute, take_renamed_keyword
+from ...utils.guards import _UNSET, _items_of, _require_custom_id
 from ...utils.hooks import await_maybe
 from ...utils.responses import trailing_ack
-from ..base import StatefulButton, _answer_buttons, require_value_callback
+from ..base import StatefulButton, _answer_buttons, _change_own_face, require_value_callback
 from ..v1_composition import CompositeComponent, register_component
 from .v2 import _check_composed_ids, _progress_shown, _stamp_custom_id
 
@@ -95,9 +96,10 @@ def _page_step_button(controls: "PaginationControls", step: str, **button_kwargs
 class PaginationControls(CompositeComponent):
     """Navigation controls for paginated content.
 
-    ``on_page_change`` takes ``(interaction, page)`` and receives the new
+    ``on_page_changed`` takes ``(interaction, page)`` and receives the new
     zero-based page after each move. When it raises, the controls return to
-    the page they left before the exception propagates. ``custom_id`` is
+    the page they left before the exception propagates. Its old name,
+    ``on_page_change``, still works and warns. ``custom_id`` is
     the base of the three buttons' ids, ``{custom_id}_prev``,
     ``{custom_id}_indicator``, and ``{custom_id}_next``; a ``PersistentView``
     needs it, since generated ids do not survive a restart. Controls a
@@ -107,21 +109,34 @@ class PaginationControls(CompositeComponent):
     ``on_restore()``.
 
     Raises:
-        TypeError: ``on_page_change`` cannot accept ``(interaction, page)``,
+        TypeError: ``on_page_changed`` cannot accept ``(interaction, page)``,
             ``page_count`` or ``current_page`` is not an int, or
             ``custom_id`` is not a str.
         ValueError: ``custom_id`` is too long for its suffixed ids to fit
             Discord's 100-character cap.
     """
 
+    on_page_change = renamed_attribute("on_page_changed", since="4.3.0")
+
     def __init__(
         self,
         page_count: int,
         current_page: int = 0,
-        on_page_change: Optional[Callable] = None,
+        on_page_changed: Optional[Callable] = None,
         custom_id: Optional[str] = None,
+        *,
+        on_page_change: Optional[Callable] = _UNSET,
     ) -> None:
         super().__init__()
+        if on_page_change is not _UNSET:
+            on_page_changed = take_renamed_keyword(
+                "PaginationControls",
+                "on_page_changed",
+                _UNSET if on_page_changed is None else on_page_changed,
+                "on_page_change",
+                on_page_change,
+                since="4.3.0",
+            )
         # Both clamp, so any int is accepted; a float page_count would show as
         # "Page 1/2.5".
         for name, value in (("page_count", page_count), ("current_page", current_page)):
@@ -133,9 +148,9 @@ class PaginationControls(CompositeComponent):
         _require_custom_id(custom_id, "PaginationControls")
         self.page_count = max(1, page_count)
         self.current_page = min(max(0, current_page), self.page_count - 1)
-        self.on_page_change = on_page_change
+        self.on_page_changed = on_page_changed
         require_value_callback(
-            on_page_change, "PaginationControls", "on_page_change", "page", optional=True
+            on_page_changed, "PaginationControls", "on_page_changed", "page", optional=True
         )
 
         # The longest suffix first: a base too long for any of the three is
@@ -175,7 +190,7 @@ class PaginationControls(CompositeComponent):
 
     async def _on_prev(self, interaction: Interaction) -> None:
         """Handle previous button click."""
-        # The click still needs an ack when on_page_change is None or it hits
+        # The click still needs an ack when on_page_changed is None or it hits
         # the boundary, though no rebuild is owed. trailing_ack treats an ack
         # the auto-defer backstop made meanwhile as done.
         if self.current_page > 0:
@@ -191,7 +206,7 @@ class PaginationControls(CompositeComponent):
             await trailing_ack(interaction, owner=type(self).__name__)
 
     async def _move(self, interaction: Interaction, page: int) -> None:
-        """Move to ``page`` and hand the render to ``on_page_change``.
+        """Move to ``page`` and hand the render to ``on_page_changed``.
 
         A raise from the callback puts the cursor and buttons back before it
         propagates: the callback draws the page, and a raise most often means
@@ -201,9 +216,9 @@ class PaginationControls(CompositeComponent):
         previous = self.current_page
         self.current_page = page
         self._update_buttons()
-        if self.on_page_change:
+        if self.on_page_changed:
             try:
-                await await_maybe(self.on_page_change(interaction, self.current_page))
+                await await_maybe(self.on_page_changed(interaction, self.current_page))
             except Exception:
                 self.current_page = previous
                 self._update_buttons()
@@ -231,7 +246,7 @@ class ToggleGroup(CompositeComponent):
     Usage:
         group = ToggleGroup(
             options=["Easy", "Medium", "Hard"],
-            on_select=my_handler,
+            on_select=on_difficulty,
             default="Medium",
         )
         group.add_to_view(my_view)
@@ -281,9 +296,6 @@ class ToggleGroup(CompositeComponent):
             "shorten key, or the option label the id is built from",
         )
         self.selected = default or options[0]
-        # Captured by add_to_view so callbacks can refresh the host view
-        # after mutating button styles in place.
-        self._view = None
         self._buttons: List[StatefulButton] = []
 
         for option in options:
@@ -292,19 +304,19 @@ class ToggleGroup(CompositeComponent):
 
             def make_callback(opt=option):
                 async def callback(interaction: Interaction):
-                    self.selected = opt
-                    for btn in self._buttons:
-                        btn.style = (
-                            ButtonStyle.primary if btn.label == opt else ButtonStyle.secondary
-                        )
+                    async def call(answered: bool) -> None:
+                        # The click's answer carries the restyle, as for the other
+                        # controls that change their own face; a plain discord.py
+                        # view has no such answer, so the click is acknowledged.
+                        if self.on_select:
+                            await await_maybe(self.on_select(interaction, opt))
+                        elif not answered:
+                            await trailing_ack(interaction, owner=type(self).__name__)
 
-                    if self._view is not None and not self._view.is_finished():
-                        await self._view.refresh()
-
-                    if self.on_select:
-                        await await_maybe(self.on_select(interaction, opt))
-                    else:
-                        await trailing_ack(interaction, owner=type(self).__name__)
+                    clicked = next((btn for btn in self._buttons if btn.label == opt), None)
+                    await _change_own_face(
+                        clicked, interaction, lambda: self.selected, self._show_selected, opt, call
+                    )
 
                 return callback
 
@@ -315,13 +327,15 @@ class ToggleGroup(CompositeComponent):
                 row=row,
                 callback=make_callback(option),
             )
+            button._cascadeui_flips_itself = True
             self._buttons.append(button)
             self.add_component(button)
 
-    def add_to_view(self, view, row=None):
-        """Capture the host view so click callbacks can refresh it."""
-        self._view = view
-        return super().add_to_view(view, row=row)
+    def _show_selected(self, option: str) -> None:
+        self.selected = option
+        for button in self._buttons:
+            active = button.label == option
+            button.style = ButtonStyle.primary if active else ButtonStyle.secondary
 
 
 register_component("toggle_group", ToggleGroup)

@@ -163,8 +163,9 @@ class ActionCreators:
         """Create an APPLICATION_SLOTS_PRUNED action payload.
 
         Fires after the persistence manager deletes application slots.
-        ``deleted`` is the row count removed; ``cutoff`` is the ``expires_at``
-        threshold used (epoch seconds) or ``None`` for a single-slot prune;
+        ``deleted`` is the number of slots removed from storage; ``cutoff`` is
+        the ``expires_at`` threshold used (epoch seconds) or ``None`` for a
+        single-slot prune;
         ``slots`` names the slots removed from the running bot, which happens
         before the action is dispatched.
         """

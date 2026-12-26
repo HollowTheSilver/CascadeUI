@@ -20,7 +20,6 @@ class Board(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.cells = [[EMPTY] * 3 for _ in range(3)]
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -62,9 +61,10 @@ to the view.
   runs to 6 for five columns, 8 for four, or 20 for one. The rest of the panel counts toward the same 40: a
   five-by-five board in a card with a heading takes 32.
 
-Each button gets its own id from its callback, the values the callback carries, and its label, so the cells
-stay apart. A cell whose label changes, as the board's do when they are marked, gets a new id, and a click
-sent from the board before is dropped and the board drawn again. See [Generated Ids](layout-rules.md#generated-ids).
+Each button gets its own id from its callback, the values the callback carries, and its label, so the
+cells stay apart. A cell whose label changes, as the board's do when they are marked, gets a new id, and a
+click sent from the board before is dropped and the board redrawn. See [Generated
+Ids](layout-rules.md#generated-ids).
 
 ### A Pick Board { #a-pick-board }
 
@@ -91,7 +91,6 @@ class Chest(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.opened = []
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -137,8 +136,9 @@ line. `pick()` never checks how many picks are left. Two clicks sent together on
 when the second one's turn comes its cell is disabled, so it runs nothing (see
 [Clicks Take Turns](../views/responding.md#clicks-take-turns)).
 
-The picks live on the view, so each `/daily_chest` opens a new chest. A bot that allows one chest a day keeps
-the picks where they last, such as [scoped state](../state/scoped.md).
+The picks live on the view, so each `/daily_chest` here opens a new chest. The example cog
+[v2_grids.py](../../examples.md#v2_gridspy) makes it one chest a day: it keeps the picks in
+[scoped state](../state/scoped.md), under the player's id.
 
 ## A Board Drawn in Text { #a-board-drawn-in-text }
 

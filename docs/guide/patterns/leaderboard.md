@@ -49,7 +49,8 @@ async def rankings(interaction: discord.Interaction):
    each part a row is built from.
 4. A grey line under the title, on every page.
 5. A line at the foot of the card.
-6. Ten players, each user id mapped to their stats. A real board reads these from the bot's own records.
+6. Ten players, each user id mapped to their stats. These ids are made up, so pasted as it is the board shows unknown
+   users with Discord's default avatar. A real board reads both from the bot's own records.
 7. The board ranks entries in the order it gets them, so sort them first.
 
 The panel is one card: the title, a grey line with the season's numbers, the first five players with their wins and
@@ -148,10 +149,17 @@ Hooks draw the parts per page. Each takes `page`, counted from 0, so a part can 
 The title, header, and footer hooks may return a component, a list of them, text, or `None`, and
 `build_subtitle` text or `None`. Anything else raises `TypeError` naming the hook.
 
-`ranked_entries` holds the ranked entries, the first `leaderboard_top_n`, for a header or footer that counts or
-sums them. `get_entries()` returns every entry. A board draws its pages again when its entries change or one of
-its attributes does (those on this page and the row settings), so a hook that reads anything else shows a change
-after [`reload(force=True)`](../../api/views.md#reload).
+A page is built the first time it is shown, so a board ranking thousands of players runs these hooks and the row
+hooks for one page, not every page. A hook that raises for a later page raises when someone turns to it, and the
+board stays on the page before it.
+
+`ranked_entries` holds the ranked entries, the first `leaderboard_top_n`, for a header or footer that counts or sums
+them. `get_entries()` returns every entry. A board rebuilds its pages when its entries change, or one of the
+attributes on this page or a row setting does.
+
+A hook that reads anything else needs [`reload(force=True)`](../../api/views.md#reload) to show a change. A page
+opened for the first time reads the entries as they are then, so stats changed in place show there first, and a page
+already shown catches up at the next redraw.
 
 A heading that changes with each load, such as a tournament's name and round, keeps the banner when it is the
 `title`: set `self.title` in `on_load()` before `super().on_load()`. `build_title()` replaces the banner along
@@ -200,23 +208,21 @@ avatars with its bot: without one its rows cost one each.
 ### Loading Avatars Later { #avatar-backfill }
 
 Players missing from the bot's cache show Discord's default avatar. With `avatar_backfill = True` the board shows
-the page at once, then fetches the missing avatars and draws the page again once with them.
+the page at once, then fetches the missing avatars and redraws the page once with them.
 
-![Kael opens the board: three rows show the default avatar. A moment later the board draws again with the real avatars, and one player whose account no longer exists keeps the default](../../assets/guide/patterns/leaderboard/backfill.svg)
+![Kael opens the board: three rows show the default avatar. A moment later the board redraws with the real avatars, and one player whose account no longer exists keeps the default](../../assets/guide/patterns/leaderboard/backfill.svg)
 
-The fetch runs once for each set of entries and needs a bot. A player it cannot fetch, such as a deleted account,
+The fetch asks for the players on the page shown, once for each set of players a page holds, and needs a bot. A player it cannot fetch, such as a deleted account,
 keeps the default avatar.
 
 By default the avatars it finds stay with the board that found them. Set `avatar_cache_seconds` (3600 for an hour) to
 share them with every board on the same bot for that long, so the next board anyone opens shows them at once, with
 no second draw. Up to 5,000 players are kept per bot, the oldest leaving first.
 
-A board that overrides `resolve_avatar_urls()` (to show each member's server profile picture, say) shares what it
-finds only with boards using the same override in the same server, and every other board still runs its own. That
-includes what the override takes from `super()`: the library cannot tell those global avatars from the override's
-own pictures, so a board on every server keeps one copy per server. A
-board keeps what it found for itself, and on any other board a player the bot can see shows their avatar as it is
-now.
+A board that overrides `resolve_avatar_urls()`, to show each member's server profile picture for instance, shares what
+it finds only with boards using the same override in the same server. The library cannot tell which pictures the
+override got from `super()`, so those are kept once per server too. A board keeps what it found for itself, and on any
+other board a player the bot can see shows their avatar as it is now.
 
 `resolve_avatar_urls(user_ids)` does the fetching: it gets the ids that missed and returns `{user_id: url}` for
 the ones it found. The default fetches the players one at a time. A guild's member search finds them in one
@@ -273,11 +279,12 @@ class DuelBoard(LeaderboardLayoutView):
         return sorted(scores.items(), key=lambda row: row[1].get("wins", 0), reverse=True)
 ```
 
-Each dispatch the board hears reads `get_entries()` once, and draws again only when the entries changed: the same
+Each action the board subscribes to reads `get_entries()` once, and redraws only when the entries changed: the same
 players with the same stats, in the same order, skip the redraw.
 
-`get_entries()` may be `async`, to query a database. It then runs on every action the board hears, so a board
-that hears many fetches at those moments instead: load in [`on_load()`](../../api/views.md#on_load), keep the rows, and return them.
+`get_entries()` may be `async`, to query a database. It then runs on every action the board subscribes to, so a board
+subscribed to many fetches at those moments instead: load in [`on_load()`](../../api/views.md#on_load), keep the rows,
+and return them.
 
 ```python
 class GuildRankings(LeaderboardLayoutView):
@@ -325,7 +332,7 @@ await ServerBoard(context=ctx, persistence_key=f"board:{ctx.guild.id}").send()
 1. Saves the scoped data the board reads, so the ranking comes back with the board. See
    [Saving Data](../persistence/saving-data.md).
 
-Each time the board comes back it reads `get_entries()` and draws again. It gets the bot when it is sent and when
+Each time the board comes back it reads `get_entries()` and redraws. It gets the bot when it is sent and when
 it comes back, so avatars work without `bot=`. A `discord.File` banner is saved as the upload already on the
 message, with its description, and a board sent to a new message after a restart reads the image back from the
 old one. Setting up persistence is covered in [Panels That Survive Restarts](../persistence/panels.md).

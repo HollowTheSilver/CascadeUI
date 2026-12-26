@@ -50,7 +50,7 @@ class _RenderOrderMixin:
         if self._arriving_from is not None:
             self._defer_render()
             return False
-        if self._torn_down() or self._refresh_armed:
+        if self._torn_down() or self._continue_armed:
             return False
         if self._closing:
             # An exit() or replace() is closing the view; one cut off before
@@ -244,8 +244,8 @@ class _RenderOrderMixin:
                 self._deliver_later(self._reclaim_message(render=False))
         if self._arm_after_close and not self._closed():
             self._arm_after_close = False
-            if not self._refresh_armed:
-                self._schedule_ephemeral_refresh()
+            if not self._continue_armed:
+                self._schedule_continue_button()
 
     def _deliver_later(self, delivery: Awaitable[Any]) -> None:
         """Schedule ``delivery`` of what was deferred for the message: a replay or a redraw.
@@ -271,7 +271,7 @@ class _RenderOrderMixin:
         notification it stands in for would have been.
 
         An armed view ships its tree as it stands, since a rebuild would
-        replace the refresh button. The render owed is then an edit the view
+        replace the Continue button. The render owed is then an edit the view
         could not make, such as the arming edit's retry held while a push or
         pop from it was in flight.
 
@@ -307,7 +307,7 @@ class _RenderOrderMixin:
         held, self._held = self._held, {}
         origin, self._deferred_origin = self._deferred_origin, 0
         redraw, self._redraw_owed = self._redraw_owed, None
-        if self._refresh_armed:
+        if self._continue_armed:
             try:
                 await self.refresh()
             except Exception as e:
@@ -378,13 +378,13 @@ class _RenderOrderMixin:
     def _redraws_from_state(self) -> bool:
         """Whether this view's redraw is its state render: V1 content no ``nav_rebuild`` names.
 
-        An armed view is left out, since its tree is the refresh button and a
+        An armed view is left out, since its tree is the Continue button and a
         state render would replace it.
         """
         return (
             not self._is_layout()
             and getattr(self, "nav_rebuild", None) is None
-            and not self._refresh_armed
+            and not self._continue_armed
         )
 
     async def _ship_held(self, held: Dict[str, Tuple[Dict[str, Any], int]]) -> None:

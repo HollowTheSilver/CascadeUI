@@ -23,7 +23,7 @@ from typing import Final, NamedTuple
 
 CURRENT_SCHEMA_VERSIONS: Final[dict[str, int]] = {
     "cascadeui_persistent_views": 2,
-    "cascadeui_application_slots": 1,
+    "cascadeui_application_slots": 2,
     "cascadeui_schema": 1,
     "cascadeui_kv": 1,
 }
@@ -39,6 +39,11 @@ TABLE_PERSISTENT_VIEWS: Final[str] = "cascadeui_persistent_views"
 TABLE_APPLICATION_SLOTS: Final[str] = "cascadeui_application_slots"
 TABLE_SCHEMA_META: Final[str] = "cascadeui_schema"
 TABLE_KV: Final[str] = "cascadeui_kv"
+
+# The slots table's key columns, in primary-key order. SLOT_BASE_KEY is the
+# slot_key of a slot's base row.
+SLOT_KEY_COLUMNS: Final[tuple[str, ...]] = ("slot_name", "slot_key")
+SLOT_BASE_KEY: Final[str] = ""
 
 ALL_TABLES: Final[tuple[str, ...]] = (
     TABLE_PERSISTENT_VIEWS,
@@ -141,13 +146,17 @@ CREATE INDEX IF NOT EXISTS idx_cascadeui_persistent_views_message
 """
 
 
+# One row per saved slot under slot_key '', the base row. The second key
+# column lets an entry of a dict slot hold a row of its own.
 DDL_APPLICATION_SLOTS: Final[str] = """
 CREATE TABLE IF NOT EXISTS cascadeui_application_slots (
-    slot_name TEXT PRIMARY KEY,
+    slot_name TEXT,
+    slot_key TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL,
     schema_version INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL,
-    expires_at INTEGER
+    expires_at INTEGER,
+    PRIMARY KEY (slot_name, slot_key)
 )
 """
 

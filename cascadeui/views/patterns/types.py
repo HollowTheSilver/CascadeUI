@@ -22,18 +22,24 @@ Public exports (also re-exported from ``cascadeui``):
 
 import hashlib
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import discord
 
+from ...components._fields import (
+    _FIELD_KEYS,
+    _checked_field,
+    _refuse_shared_ids,
+    _validate_field_options,
+    _validate_field_values,
+)
 from ...components.base import _check_button_styles, _describe_callback
 from ...utils.guards import (
     _CUSTOM_ID_MAX_CHARS,
     _called_too_soon,
-    _is_blank,
     _refuse_misspelled_keys,
     _require_nonempty_str,
     coerce_colour,
@@ -44,91 +50,6 @@ from ...utils.strings import slugify
 from ...validation import _check_validators
 
 # // ========================================( FormField )======================================== // #
-
-
-_FIELD_TYPES: FrozenSet[str] = frozenset(
-    {"text", "integer", "float", "date", "boolean", "select", "multi_select"}
-)
-
-
-def _validate_field_values(label: str, field_id, field_label, field_type) -> None:
-    """Check one form field's identity and type, whatever declared it.
-
-    Shared by :class:`FormField` and the raw-dict path. An unrecognised
-    type rendered no control and a missing id surfaced wherever the value
-    was first keyed, so the dict form failed later and more quietly than
-    the typed one for the same mistake.
-    """
-    _require_nonempty_str(field_id, f"{label}.id must be a non-empty string (got {field_id!r})")
-    _require_nonempty_str(
-        field_label,
-        f"{label}.label must be a non-empty string (field id={field_id!r}, got {field_label!r})",
-    )
-    message = (
-        f"{label}.type={field_type!r} is not a valid type. "
-        f"Valid types: {sorted(_FIELD_TYPES)}. (field id={field_id!r})"
-    )
-    # An unhashable type would fail inside the membership test.
-    if not isinstance(field_type, str):
-        raise TypeError(message)
-    if field_type not in _FIELD_TYPES:
-        raise ValueError(message)
-
-
-def _validate_field_options(label: str, field_id, field_type, options) -> None:
-    """Check a select field's options, whatever declared the field.
-
-    The form reads each option with ``.get``, so a str, a pair, or a
-    ``SelectOption`` would raise ``AttributeError`` naming neither the field
-    nor the option, and it reads the list on every render, so a generator
-    would render once and then come back empty.
-    """
-    if field_type not in ("select", "multi_select") or options is None:
-        return
-    if isinstance(options, (str, bytes)) or not isinstance(options, Sequence):
-        raise TypeError(
-            f"{label}.options must be a list of dicts (field id={field_id!r}), "
-            f"got {type(options).__name__}: {options!r:.60}"
-        )
-    for index, option in enumerate(options):
-        if not isinstance(option, dict):
-            raise TypeError(
-                f"{label}.options[{index}] must be a dict (field id={field_id!r}), "
-                f"got {type(option).__name__}: {option!r}\n"
-                f"  Fix: pass {{'label': ..., 'value': ...}} per option."
-            )
-        # "valeu" stored the label, which the value defaults to.
-        _refuse_misspelled_keys(
-            f"{label}.options[{index}]", option, ("label", "value", "description")
-        )
-        # Discord refuses an option with no label when the form is sent, and
-        # sends a pick back as text, so a non-string value never matches the
-        # value the form compares it with.
-        for key in ("label", "value"):
-            if key == "value" and key not in option:
-                continue  # the value defaults to the label
-            text = option.get(key)
-            # Discord refuses a label of spaces alone as it does an empty one.
-            if isinstance(text, str) and text and not (key == "label" and _is_blank(text)):
-                continue
-            raise (ValueError if isinstance(text, str) else TypeError)(
-                f"{label}.options[{index}] {key} must be a non-empty string "
-                f"(field id={field_id!r}), got {text!r}\n"
-                f"  Fix: pass {{'label': 'Shown text', 'value': 'stored_value'}}; "
-                f"'value' defaults to the label."
-            )
-    # A pick comes back as its value, so two options sharing one cannot be told
-    # apart, and Discord refuses a select whose options share a value.
-    seen: Dict[Any, Any] = {}
-    for option in options:
-        value = option.get("value", option.get("label"))
-        if value in seen:
-            raise ValueError(
-                f"{label} options {seen[value]!r} and {option.get('label')!r} share the "
-                f"value {value!r} (field id={field_id!r}), so a pick of either reads the same.\n"
-                f"  Fix: give each option its own value."
-            )
-        seen[value] = option.get("label")
 
 
 @dataclass
@@ -143,10 +64,8 @@ class FormField:
         ]
         FormView(fields=fields)
 
-    The dataclass lowers to the same dict the pattern has always consumed
-    via :meth:`to_dict`, so every existing helper (``_collect_modal_fields``,
-    ``_parse_field_value``, ``_format_field_value``) keeps working without
-    modification.
+    The form reads each field through :meth:`to_dict`, so a ``FormField``
+    and the dict it returns behave the same.
 
     Validation runs in ``__post_init__``: unknown ``type`` values raise
     ``ValueError`` at construction time rather than at first click.
@@ -193,9 +112,8 @@ class FormField:
     def to_dict(self) -> Dict[str, Any]:
         """Return the dict shape the form pattern consumes internally.
 
-        Keys whose value is ``None`` are stripped so the dict matches the
-        hand-written shape the pattern has always accepted. ``validators``
-        and ``options`` are kept as ``None`` only when explicitly absent.
+        Keys whose value is ``None`` are left out, as in a field written as
+        a dict.
         """
         out: Dict[str, Any] = {}
         for f in dataclass_fields(self):
@@ -221,7 +139,7 @@ _STEP_CALLS = {
     "validator": (
         0,
         "no arguments",
-        "the wizard calls it with no arguments when Next is pressed; read the "
+        "the wizard calls it with no arguments when Next is clicked; read the "
         "step's inputs from the view (a bound method).",
     ),
     "condition": (
@@ -334,9 +252,9 @@ class WizardStep:
         ]
         WizardView(steps=steps)
 
-    The dataclass lowers to the same dict the pattern has always consumed
-    via :meth:`to_dict`. ``builder`` is required; ``validator`` and
-    ``condition`` are optional and match the dict-API semantics exactly.
+    The wizard reads each step through :meth:`to_dict`, so a ``WizardStep``
+    and the dict it returns behave the same. ``builder`` is required;
+    ``validator`` and ``condition`` are optional.
     """
 
     name: str
@@ -384,7 +302,7 @@ class FormSchema:
     def get_fields(self) -> List[FormField]:
         """Subclasses return the list of ``FormField`` instances."""
         raise NotImplementedError(
-            f"{type(self).__name__} must override get_fields() " f"to return a list[FormField]."
+            f"{type(self).__name__} must override get_fields() to return a list[FormField]."
         )
 
 
@@ -416,7 +334,7 @@ class WizardSchema:
     def get_steps(self) -> List[WizardStep]:
         """Subclasses return the list of ``WizardStep`` instances."""
         raise NotImplementedError(
-            f"{type(self).__name__} must override get_steps() " f"to return a list[WizardStep]."
+            f"{type(self).__name__} must override get_steps() to return a list[WizardStep]."
         )
 
 
@@ -584,8 +502,22 @@ class RoleCategory:
 # // ========================================( Module Helpers )======================================== // #
 
 
-_FIELD_KEYS = tuple(f.name for f in dataclass_fields(FormField))
 _STEP_KEYS = tuple(f.name for f in dataclass_fields(WizardStep))
+
+
+def _refuse_unread(cls, name: str, pattern: str, noun: str) -> None:
+    """Raise when ``name`` is set in the class body and none was passed.
+
+    A pattern reads its content from its constructor alone, so a list written
+    in the class body showed an empty panel.
+    """
+    if cls._declarations().get(name):
+        raise TypeError(
+            f"{cls.__name__}.{name} is set in the class body, which the {pattern} does "
+            f"not read, and no {noun} were passed.\n"
+            f"  Fix: pass them when the view is built, as "
+            f"super().__init__(*args, {name}=..., **kwargs)."
+        )
 
 
 def _normalize_fields(
@@ -618,47 +550,13 @@ def _normalize_fields(
         if isinstance(item, FormField):
             out.append(item.to_dict())
         elif isinstance(item, dict):
-            _refuse_misspelled_keys(f"{cls_name} fields[{len(out)}]", item, _FIELD_KEYS)
-            # A dict with no "type" renders no control at all; FormField
-            # defaults type="text", so fill it to match rather than mutate
-            # the caller's dict.
-            resolved = item if "type" in item else {**item, "type": "text"}
-            # The label falls back to the id, as the form reads it.
-            _validate_field_values(
-                f"{cls_name} fields[{len(out)}]",
-                resolved.get("id"),
-                resolved.get("label", resolved.get("id")),
-                resolved.get("type"),
-            )
-            _validate_field_options(
-                f"{cls_name} fields[{len(out)}]",
-                resolved.get("id"),
-                resolved.get("type"),
-                resolved.get("options"),
-            )
-            if resolved.get("validators") is not None:
-                checked = _check_validators(
-                    f"{cls_name} fields[{len(out)}] (field id={resolved.get('id')!r})",
-                    resolved["validators"],
-                )
-                resolved = {**resolved, "validators": checked}
-            out.append(resolved)
+            out.append(_checked_field(f"{cls_name} fields[{len(out)}]", item))
         else:
             raise TypeError(
                 f"{cls_name} field entries must be FormField or dict "
                 f"(got {type(item).__name__})."
             )
-    # A field keeps its value under its id, so a second field with the same
-    # id would overwrite the first one's value with nothing to show it.
-    first: Dict[str, int] = {}
-    for index, entry in enumerate(out):
-        if entry["id"] in first:
-            raise ValueError(
-                f"{cls_name} fields[{first[entry['id']]}] and fields[{index}] share the "
-                f"id {entry['id']!r}; each field keeps its value under its id.\n"
-                f"  Fix: give each field its own id."
-            )
-        first[entry["id"]] = index
+    _refuse_shared_ids(cls_name, out)
     return out
 
 

@@ -31,7 +31,7 @@ async def time_reducers(action, state, next_fn):
 
 Each middleware wraps the one installed after it. With two installed, the first one's code before `next_fn` runs,
 then the second one's, then the reducer, then the second one's code after `next_fn`, then the first one's.
-Subscribers and [`store.on()`](../api/store.md#on) hooks hear the action once the whole chain has returned.
+Subscribers and [`store.on()`](../api/store.md#on) hooks get the action once the whole chain has returned.
 
 What a middleware returns goes back to the middleware before it and is not stored, and [`dispatch()`](../api/views.md#dispatch) returns the
 store's state. To change the state, pass on an action a reducer handles.
@@ -41,8 +41,8 @@ stops it.
 
 ## Changing an Action { #changing-an-action }
 
-The action a middleware passes on is the action. Its type picks the reducer, and subscribers, hooks, undo,
-persistence, and `store.history` all get it. Build a new action rather than changing the one you were handed,
+Whatever action a middleware passes on takes the original's place. Its type picks the reducer, and subscribers, hooks,
+undo, persistence, and `store.history` all get it. Build a new action rather than changing the one you were handed,
 whose payload is the caller's own dict:
 
 ```python
@@ -53,10 +53,10 @@ async def clamp_scores(action, state, next_fn):
     return await next_fn(action, state)
 ```
 
-A `SCORE_UPDATED` dispatched with a score of `-5` reaches the reducer, every listener, and the history with `0`,
+A `SCORE_UPDATED` dispatched with a score of `-5` reaches the reducer, every subscriber and hook, and the history with `0`,
 and the dict the caller passed still holds `-5`.
 
-- A new type runs that type's reducer and reaches that type's listeners. Renaming `PLUS` to `ADD` runs the `ADD`
+- A new type runs that type's reducer and reaches that type's subscribers and hooks. Renaming `PLUS` to `ADD` runs the `ADD`
   reducer, and hooks for `PLUS` do not run.
 - An action built with only a `type` keeps the dispatch's `source` (the view that dispatched it, which redraws
   first) and `timestamp`, and its `payload` is `{}`.
@@ -79,12 +79,16 @@ async def block_spam(action, state, next_fn):
 A stopped action changes nothing and is not announced: no subscriber is told and no `store.on()` hook runs. It
 stays in `store.history` as it was dispatched.
 
-Stop only your own action types. The library keeps its record of views, sessions, and persistent panels through
-actions of its own, and stopping one would leave a closed view holding its instance slot for good, or a panel
-missing from the registry after a restart. So a middleware that returns without passing one of these on, or
-passes it on under another type, raises `RuntimeError`, naming the middleware and the action:
-[`SESSION_CREATED`](../api/actions.md#session_created), [`VIEW_CREATED`](../api/actions.md#view_created), [`VIEW_UPDATED`](../api/actions.md#view_updated), [`VIEW_DESTROYED`](../api/actions.md#view_destroyed), [`PERSISTENT_VIEW_REGISTERED`](../api/actions.md#persistent_view_registered),
-[`PERSISTENT_VIEW_UNREGISTERED`](../api/actions.md#persistent_view_unregistered), [`REGISTRY_PRUNED`](../api/actions.md#registry_pruned), and [`INSPECTOR_PURGED_STALE`](../api/actions.md#inspector_purged_stale).
+Stop only your own action types. The library keeps its record of views, sessions, and persistent panels through actions
+of its own, and stopping one would leave a closed view holding its place in its instance limit for good, or a panel
+missing from the registry after a restart. So a middleware that returns without passing one of these on, or passes it on
+under another type, raises `RuntimeError`, naming the middleware and the action:
+[`SESSION_CREATED`](../api/actions.md#session_created), [`VIEW_CREATED`](../api/actions.md#view_created),
+[`VIEW_UPDATED`](../api/actions.md#view_updated), [`VIEW_DESTROYED`](../api/actions.md#view_destroyed),
+[`PERSISTENT_VIEW_REGISTERED`](../api/actions.md#persistent_view_registered),
+[`PERSISTENT_VIEW_UNREGISTERED`](../api/actions.md#persistent_view_unregistered),
+[`REGISTRY_PRUNED`](../api/actions.md#registry_pruned), and
+[`INSPECTOR_PURGED_STALE`](../api/actions.md#inspector_purged_stale).
 
 The send that registers a view raises it. Once Discord has accepted the message, and during a close, it is
 logged at ERROR instead, and a close keeps the view registered.
@@ -159,7 +163,7 @@ that closes before either has the next call's middleware added beside the old on
 
 - A middleware that keeps state of its own starts fresh when a call passes a new instance. Pass the same object
   to keep it.
-- [`UndoMiddleware`](../api/store.md#undomiddleware), `PersistenceMiddleware`, and [`LoggingMiddleware`](../api/store.md#loggingmiddleware) are one per store: a new one always takes
+- [`UndoMiddleware`](../api/store.md#undomiddleware), `PersistenceMiddleware`, [`LoggingMiddleware`](../api/store.md#loggingmiddleware), and [`DirectWriteCheck`](../api/store.md#directwritecheck) are one per store: a new one always takes
   the installed one's place. `PersistenceMiddleware` keeps its open backends and takes the new instance's bot.
 - [`store.has_middleware()`](../api/store.md#has_middleware) answers whether one is installed. Given a class, any instance of it or of a subclass counts.
   Given a function, one built from the same code counts, and a `functools.partial` counts as the function it wraps.
@@ -176,6 +180,7 @@ that closes before either has the next call's middleware added beside the old on
 | `LoggingMiddleware` | Logs every action | [below](#logging-middleware) |
 | `UndoMiddleware` | Records each change a view's actions make | [Undo and Redo](state/undo.md#undo-middleware) |
 | `PersistenceMiddleware` | Saves state and restores panels after a restart | [Setup and Shutdown](persistence/setup.md) |
+| `DirectWriteCheck` | Reports state changed without an action, while you develop | [below](#direct-write-check) |
 
 ### Logging Middleware { #logging-middleware }
 
@@ -190,6 +195,24 @@ logger, at `INFO` by default. The `level` is the level the lines are written at,
 `LoggingMiddleware(level="DEBUG")` keeps routine traffic out of an INFO log. [`setup_logging()`](../api/utilities.md#setup_logging) installs one at
 `INFO` when none is installed (`actions=False` leaves it out, and `actions="DEBUG"` picks the level), so a
 `setup_middleware(LoggingMiddleware(level="DEBUG"))` after it takes its place.
+
+### Finding Direct Writes { #direct-write-check }
+
+`self.scoped_state["count"] = 99` changes the store with no action behind it, so nothing redraws, undo cannot take
+it back, and it may never be saved. Nothing raises either, which makes it hard to find. Turn the check on while you
+develop:
+
+```python
+from cascadeui import DirectWriteCheck, setup_middleware
+
+await setup_middleware(DirectWriteCheck())
+```
+
+At the next action it logs an error naming what changed, such as `application['scoped']['user:1']['count']`, and
+never the values. A slot added, replaced, or deleted whole (`store.state["application"]["score"] = 5`) is named too. A
+write made to a scoped entry that does not exist yet goes nowhere, so there is nothing to find.
+
+It about doubles what an action costs, so leave it off a live bot.
 
 ## Custom Middleware Examples { #custom-middleware-examples }
 

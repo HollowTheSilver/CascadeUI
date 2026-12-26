@@ -88,14 +88,10 @@ toward it while still occupying the message. A screen built mostly of
 labelled controls can therefore approach the cap while the total reads
 well under it.
 
-Nothing enforces it. discord.py documents the limit (Discord's component
-reference states no number for it) and exposes the counter without raising
-on it, so a tree over the cap builds cleanly, passes the placement
-validator, and may be refused at send. The library warns
-at its ship seams rather than raising, because the enforcing side of this
-one is unobserved: refusing a tree Discord would have accepted is the
-worse error. Compare ``content_length()`` against this constant to check a
-budget before composing.
+Discord refuses a message or a modal over it, an edit included, naming no
+component. discord.py counts the text and raises nothing, so the library
+checks it at every send and edit and when a modal opens. Compare
+``content_length()`` against this constant to check a budget before composing.
 """
 
 MAX_MEDIA_DESCRIPTION_CHARACTERS = 1024

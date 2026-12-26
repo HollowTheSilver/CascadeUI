@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 
 import pytest
 
@@ -23,6 +24,59 @@ def reset_state_store():
 
     StateStore._instance = None
     singleton._store_instance = None
+
+
+@pytest.fixture(autouse=True)
+def forget_click_ages():
+    """Clear the click ages the backstop learns the host's clock offset from, per test."""
+    from cascadeui.utils import responses
+
+    base = responses._clock_base
+    responses._recent_ages.clear()
+    yield
+    responses._recent_ages.clear()
+    responses._clock_base = base
+
+
+@pytest.fixture(autouse=True)
+def forget_saved_slot_names():
+    """Drop the slot names a test marked as saved, a mark that otherwise lasts the process."""
+    from cascadeui.state import slots
+
+    marked = set(slots._PERSISTENT_SLOTS)
+    yield
+    slots._PERSISTENT_SLOTS.clear()
+    slots._PERSISTENT_SLOTS.update(marked)
+
+
+def _once_only_records():
+    """Each ``(module, name)`` the library keeps to give a warning once per process.
+
+    Found by the names it gives them (``_slow_render_warned``), so a new one is
+    covered; ``TestAWarnOnceWarningIsUnspentInEveryTest`` checks that it is emptied.
+    """
+    for module in [m for n, m in sorted(sys.modules.items()) if n.split(".")[0] == "cascadeui"]:
+        for name in vars(module):
+            if name.startswith("_") and name.lower().endswith(("_warned", "_explained")):
+                yield module, name
+
+
+@pytest.fixture(autouse=True)
+def forget_spent_warnings():
+    """Let every test meet a warn-once warning unspent, whatever ran before it.
+
+    Kept, one test's warning silenced the next one's, so a test asserting that
+    nothing was logged passed or failed by which tests shared its worker.
+    """
+    for module, name in list(_once_only_records()):
+        record = getattr(module, name)
+        if isinstance(record, bool):
+            setattr(module, name, False)
+        elif isinstance(record, set):
+            record.clear()
+        else:
+            record.__init__()
+    yield
 
 
 # Longer than the library's own holds on a cancel (5s), so a task that holds

@@ -59,6 +59,7 @@ class _PersistentMixin:
     # it to the caller, for a swap confirmed before the old one comes down.
     retire_previous_on_send: bool = True
     _BOOL_ATTRS: ClassVar[tuple] = ("retire_previous_on_send",)
+    _HOOK_CALLS: ClassVar[dict] = {"on_bind": "bot", "on_restore": "bot"}
     # Describes the constructor's shape, which is the class's.
     _CLASS_ONLY_ATTRS: ClassVar[tuple] = ("kwargs_schema_version",)
 
@@ -120,8 +121,8 @@ class _PersistentMixin:
                 f"persistent class key {key!r}, so stored rows cannot say which class "
                 f"wrote them and would all reattach as one."
                 f"\n  Fix: give each class its own session_class_key. If one of them is "
-                f"the old definition of a class you moved, delete that one rather than "
-                f"changing the pin -- the pin has to keep matching what the rows hold."
+                f"the old definition of a class you moved, delete that one and keep the "
+                f"pin, which has to match what the rows hold."
             )
         super().__init_subclass__(**kwargs)
         _persistent_view_classes[key] = cls
@@ -183,9 +184,9 @@ class _PersistentMixin:
                 continue
             if self._id_not_given(item):
                 raise ValueError(
-                    f"Component {item!r} in {self.__class__.__name__} is missing a custom_id. "
-                    "All interactive components in a persistent view must have an explicit "
-                    "custom_id so discord.py can re-attach them after a restart."
+                    f"Component {item!r} in {self.__class__.__name__} is missing a custom_id, "
+                    "which discord.py routes its clicks by after a restart.\n"
+                    "  Fix: pass custom_id= on every button and select of a persistent view."
                 )
 
     async def _cleanup_orphan_message(self, old_message):
@@ -284,7 +285,7 @@ class _PersistentMixin:
                     # One holder's exit can retire another (a paired panel), and
                     # a holder can hand its place on; counted as retired either
                     # way, so the orphan-message fallback below is not owed.
-                    if await old_view._exit_or_successor():
+                    if await old_view._exit_or_successor(reason="replaced"):
                         logger.info(
                             f"Exited previous view instance for persistence_key "
                             f"'{self.persistence_key}'"
@@ -358,7 +359,7 @@ class _PersistentMixin:
         through ``PersistentView`` or ``PersistentLayoutView``.
         ``*args`` / ``**kwargs`` propagate intact to whichever concrete
         ``send()`` sits below this mixin in MRO (V1 takes
-        ``content``/``embed``/``embeds``; V2 takes only ``ephemeral``).
+        ``content``/``embed``/``embeds``; V2 takes no content of its own).
         """
         if ephemeral:
             raise ValueError(
@@ -550,7 +551,8 @@ class _PersistentMixin:
         :meth:`on_restore` both run after it), so a ``refresh()`` or
         ``send()`` call from the hook is premature. A send runs
         :meth:`on_load`, but a restore does not: a restored panel loads its
-        data in :meth:`on_restore` (``await self.load()`` runs ``on_load``).
+        data in :meth:`on_restore`, where ``await self.reload()`` runs
+        ``on_load`` and draws the panel with what it fetched.
 
         Args:
             bot: The discord.py Bot instance.
@@ -657,9 +659,9 @@ class PersistentView(_PersistentMixin, StatefulView):
             custom_id = getattr(item, "custom_id", None)
             if custom_id is None or self._id_not_given(item):
                 raise ValueError(
-                    f"Component {item!r} in {self.__class__.__name__} is missing a custom_id. "
-                    "All components in a PersistentView must have an explicit custom_id "
-                    "so discord.py can re-attach them after a restart."
+                    f"Component {item!r} in {self.__class__.__name__} is missing a custom_id, "
+                    "which discord.py routes its clicks by after a restart.\n"
+                    "  Fix: pass custom_id= on every button and select of a persistent view."
                 )
 
 

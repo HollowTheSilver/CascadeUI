@@ -22,7 +22,7 @@ Each is raised at the first point the library can judge the value:
 
 | What is checked | When it raises |
 |---|---|
-| A class attribute (`instance_policy`, `timeout`, `owner_only`, ...) and the hooks a class declares, in the class body or a plain mixin | When the class is defined, usually at import |
+| A class attribute (`instance_policy`, `timeout`, `owner_only`, `error_message`, ...), and a hook that cannot take the arguments the library passes it, in the class body or a plain mixin | When the class is defined, usually at import |
 | A name that starts with an underscore and replaces one the library's base class uses, in a shape the library cannot call (see [`PrivateNameWarning`](#privatenamewarning)) | When the class is defined |
 | A constructor or builder argument (`card()`, `choice_row()`, `Dropdown(...)`, `FormField(...)`) | When the object is built |
 | A view whose `__init__` never reaches the library's, such as one that skips `super().__init__()` | When the view is built |
@@ -48,8 +48,10 @@ themselves forever, so the library refuses them with a message naming the call a
   way from inside a navigation of a view attached to it.
 - `push()`, `pop()`, or `replace()` from inside the view's own `send()` (its `on_pre_send()`, `on_load()`, or
   `seed_initial_state()`).
-- `PaginatedRegion.show_page()` before the host has rendered the region, or from inside the host's `on_load()`, where
-  `set_page()` is the call to make.
+- `PaginatedRegion.show_page()` before the host has rendered the region, or from inside the `on_load()` of a host
+  that has no `build_ui()` and so draws by running it, where `set_page()` is the call to make.
+- A wizard's [`show_step()`](patterns.md#show_step) from a step's builder, which is drawing the step on screen. Call
+  it from a button callback or from `on_step_entered()`.
 
 **A view that is done.**
 
@@ -82,8 +84,9 @@ on one not built by `from_cursor()`. Each message names the call to make instead
   `super().on_submit(interaction)`, so the validators never ran and no verdict was recorded, and on an input whose
   value property has no storage behind it to write to, which means a discord.py release moved the attribute.
 
-**A wrapped callback.** A callback under `with_loading_state` that answers through `interaction.response`, which the
-loading state already used. Reply with `self.respond()` or `interaction.followup.send()`.
+**A wrapped callback on a plain discord.py view.** A callback under `with_loading_state` that answers through
+`interaction.response`, which the loading state already used there. Reply with `interaction.followup.send()`. On a
+CascadeUI view the callback still has the click's answer.
 
 **Testing.**
 
@@ -115,7 +118,7 @@ loading state already used. Reply with `self.respond()` or `interaction.followup
 
 ## Exception Classes { #exception-classes }
 
-Seven classes, all importable from the package root:
+Eight classes, all importable from the package root:
 
 ```text
 Exception
@@ -136,11 +139,15 @@ Exception
 
 <a id="instancelimiterror-2"></a>
 
-`send()` builds one when the view's `instance_limit` refuses it: under `instance_policy = "reject"` once the limit is
-reached, and under `"replace"` when too few of the user's own views can be replaced (a view the user only takes part
-in is not theirs to replace, and with `protect_attached` neither is one other users are attached to) or when one to
-replace is a persistent panel and the new view is not. `register_participant()` builds one when the joining user
-already fills the root class's limit, as the owner or a participant of other views.
+`send()` builds one when the view's `instance_limit` refuses it:
+
+- under `instance_policy = "reject"`, once the limit is reached
+- under `"replace"`, when too few of the person's own views can be replaced. A view they only take part in is not
+  theirs to replace, and with `protect_attached`, neither is one other people are attached to
+- under `"replace"`, when a view to replace is a persistent panel and the new view is not
+
+`register_participant()` builds one when the person joining already fills the root class's limit, as the owner or a
+participant of other views.
 
 Either way the error goes to [`on_instance_limit()`](views.md#on_instance_limit), and the call reports the refusal
 without raising: `send()` returns `None` and `register_participant()` returns `False`. The default hook replies with
@@ -154,12 +161,12 @@ An override raises it to hand the refusal to its caller.
 
 - `view_type` (str): the class name of the view that was refused
 - `limit` (int): the limit that was reached
-- `blocked_user_id` (int or `None`): the joining user, for a refusal from `register_participant()`. `None` for one
+- `blocked_user_id` (int or `None`): the person joining, for a refusal from `register_participant()`. `None` for one
   from `send()`
 - `scope` (str or `None`): the `instance_scope` the limit was counted under. `None` for a refusal from
   `register_participant()`
 - `default_message` (str, read-only): a rejection worded for who the limit counts: a joiner already taking part
-  elsewhere, the server for `"guild"`, everyone for `"global"`, and otherwise the user. It names no class
+  elsewhere, the server for `"guild"`, everyone for `"global"`, and otherwise the person. It names no class
 
 ### Persistence Errors { #persistence-errors }
 
@@ -170,9 +177,9 @@ An override raises it to hand the refusal to its caller.
 | Class | Raised when |
 |---|---|
 | <a id="persistenceerror"></a>`PersistenceError` | Never raised itself. Catch it to handle any persistence failure |
-| <a id="persistenceconfigerror"></a>`PersistenceConfigError` | A namespace config (`RegistryPersistence`, `ApplicationPersistence`) or `register_slot_policy()` needs a capability the backend does not declare, such as a persistent slot policy with `ttl_days` on a backend without `Capability.TTL_INDEX`, or, at setup, a pending schema migration needs a backend declaring neither `Capability.OPEN_ROWS` nor `Capability.RAW_SQL` |
+| <a id="persistenceconfigerror"></a>`PersistenceConfigError` | A namespace config (`RegistryPersistence`, `ApplicationPersistence`) or `register_slot_policy()` needs a capability the backend does not declare, such as a saved slot's policy with `ttl_days` on a backend without `Capability.TTL_INDEX`, or, at setup, a pending schema migration needs a backend declaring neither `Capability.OPEN_ROWS` nor `Capability.RAW_SQL` |
 | <a id="persistenceiniterror"></a>`PersistenceInitError` | At setup, a backend's `initialize()` failed (the driver's error is its `__cause__`), or a `PersistenceMiddleware()` with no backend configured needs the optional `aiosqlite`, which is not installed |
-| <a id="persistenceschemaerror"></a>`PersistenceSchemaError` | At setup, the stored schema is newer than the library, a migration step has no migrator, a migrator raised, or renaming a table from its unprefixed name failed. A failed migrator or rename leaves the database as it was, and the step runs again on the next start |
+| <a id="persistenceschemaerror"></a>`PersistenceSchemaError` | At setup, the stored schema is newer than the library, a migration step has no migrator, a migrator raised, renaming a table from its unprefixed name failed, or a backend storing the slots table in fixed columns has no `slot_key` column yet ([Writing a Backend](../guide/persistence/custom-backends.md#writing-a-custom-backend)). A failed migrator or rename leaves the database as it was, and the step runs again on the next start |
 | <a id="persistencerehydrateerror"></a>`PersistenceRehydrateError` | At setup, reading the registry or the application slots failed, or a stored slot payload is not valid JSON. A registry row that cannot be restored is not raised: it is skipped and listed under `failed` in [`last_reattach_summary`](persistence.md#last_reattach_summary-and-total_reattach_summary) |
 
 ```python
@@ -231,7 +238,7 @@ from cascadeui import PrivateNameWarning
 warnings.filterwarnings("ignore", category=PrivateNameWarning)
 ```
 
-Code that uses a name a later major release removes gets a deprecation warning, attributed to its own line:
+Code that uses a name a later release removes gets a deprecation warning, attributed to its own line:
 
 | Class | Issued when |
 |---|---|
@@ -246,12 +253,13 @@ The exceptions a Discord API call raises when the call itself fails, as a tuple 
 - `discord.HTTPException`: Discord answered with an error status
 - `discord.RateLimited`: a rate limit would wait longer than the client's `max_ratelimit_timeout` (raised only when
   the client sets one)
-- `aiohttp.ClientError`: the request never reached Discord, such as a dropped connection
+- `aiohttp.ClientError`: the connection failed before Discord answered
+- `ConnectionError`: the same, when the connection's own error arrives unwrapped (a reset, a broken pipe)
 - `asyncio.TimeoutError`: Discord never answered. discord.py sets no timeout of its own, so a request with no reply
   ends after aiohttp's five-minute default
 
-The library catches with it wherever a failed call must not stop the work around it. The last three are siblings of
-`HTTPException`, not subclasses, so `except discord.HTTPException` lets them escape.
+The library catches with it wherever a failed call must not stop the work around it. All but the first are siblings
+of `HTTPException`, not subclasses, so `except discord.HTTPException` lets them escape.
 
 ```python
 from cascadeui import DISCORD_CALL_ERRORS
@@ -268,6 +276,18 @@ inside the block is caught with the rest, so a block that handles its own timeou
 `asyncio.TimeoutError` in a clause above this one. `discord.InteractionResponded` is not in the tuple: it means the
 response slot is already used, which a caller answers with a followup (`respond()` does) rather than tolerates.
 
+Keep database calls out of the block. A database the bot cannot reach often raises `ConnectionError` too, and it
+would be handled as a message that did not send:
+
+```python
+row = await db.fetchrow("SELECT text FROM notices WHERE user_id = $1", member.id)  # raises as itself
+
+try:
+    await member.send(row["text"])
+except DISCORD_CALL_ERRORS as e:
+    logger.debug(f"Notice not delivered: {e}")
+```
+
 ## Raised or Logged { #raised-or-logged }
 
 <a id="what-is-raised-and-what-is-logged"></a>
@@ -277,12 +297,17 @@ Some failures happen where no caller is waiting to receive them, so the library 
 | Failure | What happens |
 |---|---|
 | A component callback raises | The view's [`on_error()`](views.md#on_error) runs: it logs the error with its traceback and answers the click with `error_message` |
+| A modal's validator or callback, or a dynamic button's `on_click()`, raises | Its own `on_error()` ([`Modal`](components.md#modal-on_error), [`DynamicPersistentButton`](components.md#dynamic-on_error)) does the same |
 | A render from a state change raises (`on_state_changed()`, `build_ui()`, or the refresh it makes) | Logged with its traceback. `dispatch()` does not raise it |
-| A post-event hook raises (`on_page_changed`, `on_tab_switched`, `on_step_entered`, `on_step_exited`, `on_field_changed`, `on_replaced`) | Logged, and what fired it goes ahead |
+| A hook that runs for a move or an answer raises (`on_page_changed`, `on_tab_switched`, `on_step_entered`, `on_step_exited`, `on_toggle`, `on_field_changed`) | The page, tab, step, section, or answer goes back to what it was, the hook runs once more for what is kept (`on_step_exited` does not), and the error goes where a component callback's goes. From `show_page()`, `show_tab()`, or `show_step()`, it raises to the caller |
+| A hook that answers the person raises (`on_validation_failed`, `on_session_ended`, `on_continue_failure`) | The view's `on_error()` runs, so they get `error_message` instead |
+| `on_replaced`, `get_nav_state()`, or `restore_nav_state()` raises | Logged as an error with its traceback, and the send or navigation goes ahead |
+| `on_closed()` raises | Logged as an error with its traceback, and the close finishes |
 | `refresh()` or `reload()` meets a deleted message, a 429, a stalled edit, a dropped connection, or an expired ephemeral token | Nothing is raised: the call returns a [`RenderOutcome`](views.md#renderoutcome), a deleted message closes the view, and a dropped connection also sets [`refresh_degraded`](views.md#refresh_degraded). Any other Discord error, such as a 400 or a 403, is raised |
 | `send()` meets a Discord error | The send rolls back, leaving no state and no live view, and the error is raised. A failure in the bookkeeping after the message is live is logged instead, and `send()` returns the message |
 | `push()` or `pop()` meets a Discord error | The navigation rolls back, and the current view stays live on the message. A body Discord refused (code 50035) is then raised. Any other failure is not: the call returns the view it discarded, and [Known Limitations](../guide/known-limitations.md#transport-failures-degrade-quietly) lists the routes it tries first |
+| A saved slot holds a value JSON cannot, such as a `set` | That entry is left out of the save and logged as an error naming it, and the rest of the slot is saved |
 | A persistence write fails | Logged, reported to an [`on_error` hook](persistence.md#register_hook), and retried with backoff while the rows stay queued. After five failures in a row the retries pause until the next change. Nothing is raised into `dispatch()` |
 
-Library logging is silent until a handler is attached, and [`setup_logging()`](utilities.md#setup_logging) attaches
-one.
+Errors go to discord.py's log, which `bot.run()` shows, until [`setup_logging()`](utilities.md#setup_logging) or a
+handler of your own listens to the library's. Warnings and the rest are silent until then.

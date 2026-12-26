@@ -1,7 +1,7 @@
 # // ========================================( Modules )======================================== // #
 
 
-from typing import Any, List, Tuple, Type
+from typing import Any, List, Tuple, Type, Union
 
 from discord.ui import (
     ActionRow,
@@ -13,7 +13,9 @@ from discord.ui import (
     File,
     FileUpload,
     Label,
+    LayoutView,
     MediaGallery,
+    Modal,
     RadioGroup,
     Section,
     Select,
@@ -21,8 +23,10 @@ from discord.ui import (
     TextDisplay,
     TextInput,
     Thumbnail,
+    View,
 )
 from discord.ui.select import BaseSelect
+from discord.ui.view import BaseView
 
 from ..components.types import (
     MAX_COMPONENT_ID,
@@ -40,6 +44,8 @@ from ..utils.guards import (
     _SELECT_VALUES_MAX,
     _TEXTDISPLAY_MAX_CHARS,
     _check_emoji,
+    _check_modal_items,
+    _check_text_total,
     _is_blank,
 )
 
@@ -76,6 +82,91 @@ _CONTAINER_MIN_CHILDREN = 1
 # An empty ActionRow renders nothing. A select must have its row to itself,
 # which discord.py misses when the select is added first.
 _ACTION_ROW_MIN_CHILDREN = 1
+
+# // ========================================( Every Check )======================================== // #
+
+
+def validate_view(view: Union[View, LayoutView, Modal]) -> None:
+    """Raise ``ValueError`` when Discord would refuse this view, plain discord.py ones included.
+
+    A library view runs these checks at every send and edit. A plain
+    ``discord.ui.LayoutView`` or ``discord.ui.View`` gets none of them, so a
+    tree Discord refuses is found when it is posted. This runs them on any
+    view, with no connection::
+
+        from cascadeui import validate_view
+
+        def test_the_fullest_summary_fits():
+            validate_view(summary_card(entries=longest_entries()))
+
+    A modal is checked as it is when a library view opens it. A library view
+    is checked by its own :meth:`validate`, so its ``validate_placement`` and a
+    persistent panel's ``custom_id`` rule apply.
+
+    Not checked: whether a file an ``attachment://`` reference names is sent
+    along, since the files travel with the send.
+
+    Args:
+        view: The view or modal, with its components added.
+
+    Raises:
+        TypeError: The argument is no view, such as a component or a view class.
+        ValueError: The first violation found, naming the component and the fix.
+    """
+    from .base import _StatefulMixin
+
+    if isinstance(view, _StatefulMixin):
+        view.validate()
+    elif isinstance(view, Modal):
+        _check_modal_items(view)
+    elif isinstance(view, BaseView):
+        run_checks(view, placement=isinstance(view, LayoutView))
+    else:
+        given = f"the class {view.__name__}" if isinstance(view, type) else type(view).__name__
+        raise TypeError(
+            f"validate_view expects a view or a modal, got {given}.\n"
+            f"  Fix: pass a built view, with its components added."
+        )
+
+
+def run_checks(view, *, placement: bool) -> None:
+    """Run every check on ``view``'s tree, the V2 placement walk only where ``placement`` asks.
+
+    The V2 walk goes first: its message for an overlong custom_id or option
+    value names the component's path, which the walks after it cannot. Those
+    run on every tree, since Discord refuses what they find in either version.
+    The text total goes last, so one text too long is named rather than summed.
+    """
+    if placement:
+        validate_placement(view)
+    else:
+        validate_text_caps(view)
+    validate_unique_custom_ids(view)
+    # ``id`` is legal on every component in either tree, so a V1 view can
+    # carry a duplicate just as a V2 one can.
+    validate_unique_ids(view)
+    validate_unique_option_values(view)
+    validate_select_bounds(view)
+    validate_button_faces(view)
+    validate_text_total(view)
+
+
+def validate_text_total(view) -> None:
+    """Raise ``ValueError`` when a V2 view's text displays together pass Discord's cap.
+
+    No one text has to be over its own cap for the sum to cross the
+    message's. Discord refuses such a message with HTTP 400 (code 50035,
+    "Components displayable text size exceeds maximum size of 4000"), which
+    names no component; discord.py counts the text and raises nothing.
+    """
+    if isinstance(view, LayoutView):
+        _check_text_total(
+            type(view).__name__,
+            view.walk_children(),
+            holder="message",
+            fix="shorten the text, page a long list, or move part of it to a second message.",
+        )
+
 
 # // ========================================( V2 Placement Validator )======================================== // #
 
@@ -115,7 +206,7 @@ def validate_placement(view) -> None:
         # library view has on_load(); the last branch serves a plain
         # discord.py LayoutView handed to validate_placement().
         if callable(getattr(view, "build_ui", None)):
-            fix = "build_ui() must add at least one top-level component (e.g. a card())."
+            fix = "add at least one top-level component in build_ui() (e.g. a card())."
         elif getattr(view, "_persistent", False) is True:
             # A restore runs no on_load(), so on_load() is no home for a panel's controls.
             fix = (
@@ -198,29 +289,28 @@ def _validate_top_level(item, path: List[str]) -> None:
             path,
             type(item).__name__,
             "LayoutView",
-            f"{type(item).__name__} is a Modal-only component. Move it inside a "
-            "discord.ui.Modal subclass; LayoutView trees do not accept it.",
+            f"add it to a modal instead; {type(item).__name__} is a modal-only component.",
         )
     if isinstance(item, Button):
         _raise_placement_error(
             path,
             "Button",
             "LayoutView",
-            "Wrap the Button in an ActionRow before adding it to the LayoutView.",
+            "wrap the Button in an ActionRow before adding it to the LayoutView.",
         )
     if isinstance(item, BaseSelect):
         _raise_placement_error(
             path,
             type(item).__name__,
             "LayoutView",
-            "Wrap the Select in an ActionRow before adding it to the LayoutView.",
+            "wrap the Select in an ActionRow before adding it to the LayoutView.",
         )
     if isinstance(item, Thumbnail):
         _raise_placement_error(
             path,
             "Thumbnail",
             "LayoutView",
-            "Thumbnail can only be used as a Section's accessory; wrap it in a Section.",
+            "pass it as a Section's accessory, as image_section() does.",
         )
     # Unknown Item subclass: silently allow. Could be a future Discord
     # type that the matrix has not been updated for yet.
@@ -247,8 +337,8 @@ def _validate_container(container: Container, path: List[str]) -> None:
                 child_path,
                 "Container",
                 "Container",
-                "Containers cannot nest. Move the inner Container's children up to the "
-                "outer Container, or split into a separate top-level Container.",
+                "move the inner Container's children up to the outer one, or add the inner "
+                "Container to the LayoutView itself; Containers cannot nest.",
             )
         if isinstance(child, Section):
             _validate_section(child, child_path)
@@ -274,29 +364,28 @@ def _validate_container(container: Container, path: List[str]) -> None:
                 child_path,
                 type(child).__name__,
                 "Container",
-                f"{type(child).__name__} is a Modal-only component. Move it inside a "
-                "discord.ui.Modal subclass; Container trees do not accept it.",
+                f"add it to a modal instead; {type(child).__name__} is a modal-only component.",
             )
         if isinstance(child, Button):
             _raise_placement_error(
                 child_path,
                 "Button",
                 "Container",
-                "Buttons must be wrapped in an ActionRow before being added to a Container.",
+                "wrap the Button in an ActionRow before adding it to the Container.",
             )
         if isinstance(child, BaseSelect):
             _raise_placement_error(
                 child_path,
                 type(child).__name__,
                 "Container",
-                "Selects must be wrapped in an ActionRow before being added to a Container.",
+                "wrap the Select in an ActionRow before adding it to the Container.",
             )
         if isinstance(child, Thumbnail):
             _raise_placement_error(
                 child_path,
                 "Thumbnail",
                 "Container",
-                "Thumbnail can only be used as a Section's accessory; wrap it in a Section.",
+                "pass it as a Section's accessory, as image_section() does.",
             )
         # Unknown Item subclass: silently allow.
 
@@ -323,8 +412,8 @@ def _validate_section(section: Section, path: List[str]) -> None:
                 child_path,
                 "Section",
                 "Section",
-                "Sections cannot nest. Move the inner Section's content up to the "
-                "outer Container, or replace one of the Sections with a TextDisplay.",
+                "add the inner Section beside the outer one, or give the outer one its text "
+                "as a TextDisplay; Sections cannot nest.",
             )
         if isinstance(child, TextDisplay):
             _check_textdisplay_size(child, child_path)
@@ -339,8 +428,8 @@ def _validate_section(section: Section, path: List[str]) -> None:
                 child_path,
                 type(child).__name__,
                 "Section.children",
-                "Section's left column accepts only TextDisplay (or strings, which "
-                "auto-wrap to TextDisplay at construction).",
+                "add it beside the Section; a Section takes only text (TextDisplay or a string) "
+                "and one accessory.",
             )
 
     accessory = _unwrap(section.accessory)
@@ -366,9 +455,9 @@ def _validate_section(section: Section, path: List[str]) -> None:
             accessory_path,
             type(accessory).__name__,
             "Section.accessory",
-            "Section's right-side accessory must be a Button or a Thumbnail. "
-            "Use image_section() for a Thumbnail accessory or action_section() / "
-            "toggle_section() / link_section() for a Button accessory.",
+            "pass a Button or a Thumbnail as the accessory: image_section() builds a Section "
+            "with a Thumbnail, and action_section(), toggle_section(), and link_section() one "
+            "with a Button.",
         )
 
 
@@ -400,7 +489,7 @@ def _validate_action_row(row: ActionRow, path: List[str]) -> None:
                 child_path,
                 type(child).__name__,
                 "ActionRow",
-                "ActionRow children must be Buttons or Selects.",
+                "add it outside the row; an ActionRow takes only Buttons and Selects.",
             )
         # Unknown Item subclass: silently allow.
 
@@ -436,7 +525,7 @@ def _check_textdisplay_size(item: TextDisplay, path: List[str]) -> None:
             f"  Discord requires a non-empty content on a text display and "
             f"rejects the whole message with HTTP 400, so one blank line takes "
             f"down every component beside it.\n"
-            f"  Fix: Skip the TextDisplay when its text is empty, rather than "
+            f"  Fix: skip the TextDisplay when its text is empty, rather than "
             f"adding it with an empty string."
         )
     if length > _TEXTDISPLAY_MAX_CHARS:
@@ -445,7 +534,8 @@ def _check_textdisplay_size(item: TextDisplay, path: List[str]) -> None:
             f"over Discord's {_TEXTDISPLAY_MAX_CHARS}-character cap.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Shorten the TextDisplay, or split it across several."
+            f"  Fix: shorten the text, page it, or move part of it to a second message. "
+            f"Splitting it into several still counts as one total."
         )
 
 
@@ -467,7 +557,7 @@ def _check_custom_id(item: Any, path: List[str], prefix: str = _V2_PLACEMENT) ->
         f"{_CUSTOM_ID_MAX_CHARS}-character cap.\n"
         f"  Path: {' -> '.join(path)}\n"
         f"  Discord rejects this composition with HTTP 400.\n"
-        f"  Fix: Shorten the custom_id to {_CUSTOM_ID_MAX_CHARS} characters or fewer."
+        f"  Fix: shorten the custom_id to {_CUSTOM_ID_MAX_CHARS} characters or fewer."
     )
 
 
@@ -490,7 +580,7 @@ def _check_button_label(button: Button, path: List[str], prefix: str = _V2_PLACE
                 f"{prefix}: Button url is empty.\n"
                 f"  Path: {' -> '.join(path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Supply a non-empty URL, or drop the url to make it "
+                f"  Fix: supply a non-empty URL, or drop the url to make it "
                 f"an ordinary button."
             )
         if len(url) > _BUTTON_URL_MAX:
@@ -499,7 +589,7 @@ def _check_button_label(button: Button, path: List[str], prefix: str = _V2_PLACE
                 f"over Discord's {_BUTTON_URL_MAX}-character cap.\n"
                 f"  Path: {' -> '.join(path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the URL to {_BUTTON_URL_MAX} characters or "
+                f"  Fix: shorten the URL to {_BUTTON_URL_MAX} characters or "
                 f"fewer."
             )
     label = getattr(button, "label", None)
@@ -512,7 +602,7 @@ def _check_button_label(button: Button, path: List[str], prefix: str = _V2_PLACE
             f"over Discord's {_BUTTON_LABEL_MAX_CHARS}-character cap.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Shorten the Button label to {_BUTTON_LABEL_MAX_CHARS} characters or fewer."
+            f"  Fix: shorten the Button label to {_BUTTON_LABEL_MAX_CHARS} characters or fewer."
         )
 
 
@@ -534,7 +624,7 @@ def _check_select_text(select: BaseSelect, path: List[str], prefix: str = _V2_PL
             f"over Discord's {_SELECT_PLACEHOLDER_MAX}-character cap.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Shorten the Select placeholder to {_SELECT_PLACEHOLDER_MAX} characters or fewer."
+            f"  Fix: shorten the Select placeholder to {_SELECT_PLACEHOLDER_MAX} characters or fewer."
         )
     for index, option in enumerate(getattr(select, "options", [])):
         option_path = path + [f"options[{index}]"]
@@ -555,7 +645,7 @@ def _check_select_text(select: BaseSelect, path: List[str], prefix: str = _V2_PL
                     f"  Path: {' -> '.join(option_path)}\n"
                     f"  Discord requires a non-empty {field} on every select "
                     f"option and rejects the whole message with HTTP 400.\n"
-                    f"  Fix: Skip the option when its {field} is empty, or "
+                    f"  Fix: skip the option when its {field} is empty, or "
                     f"supply a placeholder string."
                 )
         _check_emoji(
@@ -568,7 +658,7 @@ def _check_select_text(select: BaseSelect, path: List[str], prefix: str = _V2_PL
                 f"over Discord's {_OPTION_TEXT_MAX_CHARS}-character cap.\n"
                 f"  Path: {' -> '.join(option_path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the SelectOption label to {_OPTION_TEXT_MAX_CHARS} characters or fewer."
+                f"  Fix: shorten the SelectOption label to {_OPTION_TEXT_MAX_CHARS} characters or fewer."
             )
         value = getattr(option, "value", None)
         if isinstance(value, str) and len(value) > _OPTION_TEXT_MAX_CHARS:
@@ -577,7 +667,7 @@ def _check_select_text(select: BaseSelect, path: List[str], prefix: str = _V2_PL
                 f"over Discord's {_OPTION_TEXT_MAX_CHARS}-character cap.\n"
                 f"  Path: {' -> '.join(option_path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the SelectOption value to {_OPTION_TEXT_MAX_CHARS} characters or fewer."
+                f"  Fix: shorten the SelectOption value to {_OPTION_TEXT_MAX_CHARS} characters or fewer."
             )
         description = getattr(option, "description", None)
         if isinstance(description, str) and len(description) > _OPTION_TEXT_MAX_CHARS:
@@ -586,7 +676,7 @@ def _check_select_text(select: BaseSelect, path: List[str], prefix: str = _V2_PL
                 f"characters, over Discord's {_OPTION_TEXT_MAX_CHARS}-character cap.\n"
                 f"  Path: {' -> '.join(option_path)}\n"
                 f"  Discord rejects this composition with HTTP 400.\n"
-                f"  Fix: Shorten the SelectOption description to {_OPTION_TEXT_MAX_CHARS} "
+                f"  Fix: shorten the SelectOption description to {_OPTION_TEXT_MAX_CHARS} "
                 f"characters or fewer."
             )
 
@@ -616,7 +706,7 @@ def _check_media(media, path: List[str], component: str) -> None:
         f"Invalid V2 placement: {component} media URL is empty.\n"
         f"  Path: {' -> '.join(path)}\n"
         f"  Discord rejects this composition with HTTP 400.\n"
-        f"  Fix: Supply a non-empty URL or attachment:// reference, or drop "
+        f"  Fix: supply a non-empty URL or attachment:// reference, or drop "
         f"the component when there is no media to show."
     )
 
@@ -634,7 +724,7 @@ def _check_file_media(item, path: List[str]) -> None:
         f"Invalid V2 placement: File media URL is {url!r}.\n"
         f"  Path: {' -> '.join(path)}\n"
         f"  Discord's File component shows only a file uploaded with the message.\n"
-        f"  Fix: Reference the file as '{_ATTACHMENT_SCHEME}<filename>' and send it "
+        f"  Fix: reference the file as '{_ATTACHMENT_SCHEME}<filename>' and send it "
         f"with the view, or show an image from a link with a MediaGallery or Thumbnail."
     )
 
@@ -654,7 +744,7 @@ def _check_media_description(obj, path: List[str], component: str) -> None:
         f"{MAX_MEDIA_DESCRIPTION_CHARACTERS}-character cap.\n"
         f"  Path: {' -> '.join(path)}\n"
         f"  Discord rejects this composition with HTTP 400.\n"
-        f"  Fix: Shorten the description to {MAX_MEDIA_DESCRIPTION_CHARACTERS} "
+        f"  Fix: shorten the description to {MAX_MEDIA_DESCRIPTION_CHARACTERS} "
         f"characters or fewer (MAX_MEDIA_DESCRIPTION_CHARACTERS)."
     )
 
@@ -692,7 +782,7 @@ def _check_media_gallery_size(gallery: MediaGallery, path: List[str]) -> None:
             f"{_MEDIA_GALLERY_MAX_ITEMS} items).\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Add at least one MediaGalleryItem, or omit the "
+            f"  Fix: add at least one MediaGalleryItem, or omit the "
             f"MediaGallery entirely."
         )
     if count > _MEDIA_GALLERY_MAX_ITEMS:
@@ -701,7 +791,7 @@ def _check_media_gallery_size(gallery: MediaGallery, path: List[str]) -> None:
             f"{_MEDIA_GALLERY_MAX_ITEMS}-item cap (got {count}).\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Split the gallery into multiple MediaGallery "
+            f"  Fix: split the gallery into multiple MediaGallery "
             f"components, each holding at most {_MEDIA_GALLERY_MAX_ITEMS} items."
         )
 
@@ -723,7 +813,7 @@ def _check_container_size(container: Container, path: List[str]) -> None:
             f"Invalid V2 placement: Container has no children.\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  A Container without children has no content to render.\n"
-            f"  Fix: Add at least one child to the Container, or remove "
+            f"  Fix: add at least one child to the Container, or remove "
             f"the empty Container from the tree."
         )
 
@@ -747,7 +837,7 @@ def _check_section_size(section: Section, path: List[str]) -> None:
             f"(Discord requires at least {_SECTION_MIN_CHILDREN}).\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Add at least one TextDisplay child to the Section, or "
+            f"  Fix: add at least one TextDisplay child to the Section, or "
             f"replace the Section with the accessory component alone."
         )
 
@@ -769,7 +859,7 @@ def _check_action_row_size(row: ActionRow, path: List[str]) -> None:
             f"(Discord requires at least {_ACTION_ROW_MIN_CHILDREN}).\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Add at least one Button or Select to the ActionRow, "
+            f"  Fix: add at least one Button or Select to the ActionRow, "
             f"or remove the empty ActionRow from the tree."
         )
     # A DynamicItem carries its select on .item, and discord.py counts it as
@@ -781,7 +871,7 @@ def _check_action_row_size(row: ActionRow, path: List[str]) -> None:
             f"Select per row).\n"
             f"  Path: {' -> '.join(path)}\n"
             f"  Discord rejects this composition with HTTP 400.\n"
-            f"  Fix: Put the Select in an ActionRow of its own."
+            f"  Fix: put the Select in an ActionRow of its own."
         )
 
 
@@ -841,7 +931,7 @@ def validate_unique_custom_ids(view) -> None:
                 f"custom_id is empty on a {type(item).__name__} in {type(view).__name__}; "
                 f"Discord takes 1 to {_CUSTOM_ID_MAX_CHARS} characters.\n"
                 f"  Discord rejects this message with HTTP 400.\n"
-                f"  Fix: Pass a non-empty id, or leave custom_id out to have one generated."
+                f"  Fix: pass a non-empty id, or leave custom_id out to have one generated."
             )
         # Here as well as in the V2 walk: only this walk runs for V1 views and
         # visits DynamicItem, which the per-node checks miss. An id built from
@@ -852,7 +942,7 @@ def validate_unique_custom_ids(view) -> None:
                 f"{_CUSTOM_ID_MAX_CHARS}-character cap: {custom_id!r}\n"
                 f"  Component: {type(item).__name__} in {type(view).__name__}\n"
                 f"  Discord rejects this message with HTTP 400.\n"
-                f"  Fix: Shorten the id, or the data it is composed from."
+                f"  Fix: shorten the id, or the data it is composed from."
             )
         if custom_id in seen:
             raise ValueError(
@@ -860,7 +950,7 @@ def validate_unique_custom_ids(view) -> None:
                 f"in {type(view).__name__}.\n"
                 f"  Discord rejects this message with HTTP 400 "
                 f"(code 50035: component custom id cannot be duplicated).\n"
-                f"  Fix: Give each component a distinct custom_id. A builder used more "
+                f"  Fix: give each component a distinct custom_id. A builder used more "
                 f"than once needs a distinct key= (PaginatedRegion, Collapsible), or in "
                 f"a persistent view a distinct custom_id= (choice_row, button_row, tab_nav)."
             )
@@ -901,7 +991,7 @@ def validate_unique_ids(view) -> None:
                 f"{type(component_id).__name__}: {component_id!r}\n"
                 f"  Component: {type(item).__name__} in {type(view).__name__}\n"
                 f"  Discord rejects this message with HTTP 400.\n"
-                f"  Fix: Pass an int between 1 and {MAX_COMPONENT_ID}, or omit "
+                f"  Fix: pass an int between 1 and {MAX_COMPONENT_ID}, or omit "
                 f"id= and let Discord assign one."
             )
         if not 1 <= component_id <= MAX_COMPONENT_ID:
@@ -910,7 +1000,7 @@ def validate_unique_ids(view) -> None:
                 f"(1 to {MAX_COMPONENT_ID}).\n"
                 f"  Component: {type(item).__name__} in {type(view).__name__}\n"
                 f"  Discord treats 0 as absent and rejects the rest with HTTP 400.\n"
-                f"  Fix: Pass an id in range, or omit id= to have Discord assign one."
+                f"  Fix: pass an id in range, or omit id= to have Discord assign one."
             )
         if component_id in seen:
             raise ValueError(
@@ -918,7 +1008,7 @@ def validate_unique_ids(view) -> None:
                 f"in {type(view).__name__}.\n"
                 f"  Discord requires every id in a message to be unique and "
                 f"rejects this message with HTTP 400.\n"
-                f"  Fix: Give each component a distinct id, or omit id= on the "
+                f"  Fix: give each component a distinct id, or omit id= on the "
                 f"ones that do not need a stable identity."
             )
         seen.add(component_id)
@@ -1102,6 +1192,6 @@ def validate_unique_option_values(view) -> None:
                     f"{select.custom_id!r} of {type(view).__name__}.\n"
                     f"  Discord rejects this message with HTTP 400 "
                     f"(code 50035: the specified option value is already used).\n"
-                    f"  Fix: Give each option of the select its own value."
+                    f"  Fix: give each option of the select its own value."
                 )
             labels[option.value] = option.label

@@ -3,14 +3,15 @@
 A roles panel lets members give themselves roles. Each category of roles is a card of buttons, and a click adds the
 role or takes it away, under the rules of its category: one color at a time, at least one pronoun.
 
-!!! warning "Deprecated, removed in 5.0.0"
+!!! warning "Deprecated since 4.0.0"
 
-    The roles pattern works through 4.x, and a panel class defined on it warns with a `DeprecationWarning`. A role
-    panel changes the server rather than showing something, so it belongs in the bot: build one from a
+    The roles pattern keeps working until its [deprecation window](../../stability.md#deprecations) ends, and a panel
+    class defined on it warns with a `DeprecationWarning`. A role panel changes the server rather than showing
+    something, so it belongs in the bot: build one from a
     [`PersistentLayoutView`](../../api/views.md#persistentlayoutview) whose buttons add or remove the role, with a
     [`DynamicPersistentButton`](../persistence/dynamic-buttons.md) to keep each button working after a restart.
 
-![Kael's roles show Red. Kael clicks Blue on the Color Roles card: the reply reads "Switched to Blue (removed Red)" and the roles now show Blue. Kael then clicks She/Her, the only pronoun role held, and the reply says at least one Pronoun Roles role must stay](../../assets/guide/patterns/roles/swap.svg)
+![Kael's roles show Red and She/Her. Kael clicks Blue on the Color Roles card: the reply reads "Switched to Blue (removed Red)" and the roles now show Blue and She/Her. Kael then clicks She/Her, the only pronoun role held, and the reply says at least one Pronoun Roles role must stay](../../assets/guide/patterns/roles/swap.svg)
 
 <a id="roleslayoutview-persistentroleslayoutview"></a>
 <a id="minimal-example_1"></a>
@@ -197,8 +198,8 @@ A label of `""` or `None` with an emoji shows the emoji alone, for a row of icon
 `ValueError` when its card is built, naming the role and category.
 
 A message holds 40 components. The title and subtitle take one each, and a card of five roles nine (the card, its
-heading, its divider, its button row, and five buttons), plus one for a hint and one for a description. Four such
-cards fit beside the title. A panel that does not fit raises `ValueError` when it is built, naming the category
+heading, its divider, its button row, and five buttons), plus one for a description and one for a hint, which an
+`exclusive` or `required` category has by default. Four cards of nine fit beside the title, or three with a hint. A panel that does not fit raises `ValueError` when it is built, naming the category
 that does not fit, so split the categories between two panel classes.
 
 ## After a Click { #after-a-click }
@@ -234,7 +235,7 @@ interaction directly. Written as a plain method, one raises `TypeError` when the
 plain `def` or `async def`. A reply of your own goes through [`respond_safe(interaction, ...)`](../../api/views.md#respond_safe) (`from cascadeui
 import respond_safe`), which sends a followup when the click was already acknowledged.
 
-`on_role_error` hears only a change that could not be made. An error raised by another hook, after the role
+`on_role_error` runs only for a change that could not be made. An error raised by another hook, after the role
 changed, propagates instead, so the member is not told a change failed that went through.
 
 A click runs the hooks and replies of the class of the live panel it came from, so a subclass's overrides answer
@@ -277,10 +278,11 @@ characters raises `ValueError` when it is built, naming how long a key may be.
 Both let everyone click (`owner_only = False`). A `RolesLayoutView` times out 180 seconds after its last click or edit, and
 its buttons are disabled.
 
-For the panel to work after a restart, install [`PersistenceMiddleware(bot=...)`](../../api/persistence.md#persistencemiddleware) (see
-[Panels That Survive Restarts](../persistence/panels.md)). Its restore registers the role buttons with the bot, so
-their clicks route again, and draws each panel again from the current `categories`: a new role or a new label shows
-without posting the panel again. Each restore costs one edit per panel.
+For the panel to work after a restart, install
+[`PersistenceMiddleware(bot=...)`](../../api/persistence.md#persistencemiddleware) (see [Panels That Survive
+Restarts](../persistence/panels.md)). Its restore registers the role buttons with the bot, so their clicks route again,
+and redraws each panel from the current `categories`: a new role or a new label shows without posting the panel again.
+Each restore costs one edit per panel.
 
 ## Related
 

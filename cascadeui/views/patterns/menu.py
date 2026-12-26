@@ -20,14 +20,37 @@ from ...utils.guards import (
     _refuse_misspelled_keys,
 )
 from ...utils.hooks import await_maybe, can_accept_positional
-from ..base import _library_load, _StatefulMixin
+from ..base import RenderOutcome, _library_load, _StatefulMixin
 from ..layout import StatefulLayoutView
 from ..view import StatefulView
+from .types import _refuse_unread
 
 # // ========================================( Shared Mixin )======================================== // #
 
 
 _CATEGORY_KEYS = ("label", "view", "emoji", "description", "style", "rebuild")
+
+
+def _drawn_with_build_ui(fallback):
+    """``fallback`` for a V1 page that also has a ``build_ui()``, run as the push runs the two.
+
+    The push runs a page's ``build_ui()`` beside the menu's fallback, whose
+    dict wins. Kept alone, the fallback would name the embed on the way back
+    to the page and leave its buttons as ``__init__`` built them.
+    """
+
+    async def draw(view):
+        hooked = await await_maybe(fallback(view))
+        owned = await await_maybe(view.build_ui())
+        body = dict(owned) if isinstance(owned, dict) else {}
+        if isinstance(hooked, dict):
+            if {"embed", "embeds"} & hooked.keys():
+                body.pop("embed", None)
+                body.pop("embeds", None)
+            body.update(hooked)
+        return body
+
+    return draw
 
 
 class _BaseMenuMixin:
@@ -50,6 +73,7 @@ class _BaseMenuMixin:
     # fallback stays clear of it. V1 and V2 subclasses each name theirs.
     _category_render_hook: ClassVar[str] = ""
 
+    _HOOK_CALLS: ClassVar[dict] = {"on_category_selected": "category, index, interaction"}
     _BUTTON_STYLE_ATTRS: ClassVar[tuple] = (
         *_StatefulMixin._BUTTON_STYLE_ATTRS,
         "menu_style",
@@ -106,13 +130,7 @@ class _BaseMenuMixin:
             )
         if categories:
             return categories
-        if "categories" in cls._declarations():
-            raise TypeError(
-                f"{cls.__name__}.categories is set in the class body, which the menu does "
-                f"not read, and no categories were passed.\n"
-                f"  Fix: pass them when the view is built, as "
-                f"super().__init__(*args, categories=..., **kwargs)."
-            )
+        _refuse_unread(cls, "categories", "menu", "categories")
         if categories is None:
             raise TypeError(f"{cls.__name__} needs categories=[...]; it was given none.")
         raise ValueError(f"{cls.__name__} was given no categories; a menu needs at least one.")
@@ -194,8 +212,8 @@ class _BaseMenuMixin:
             raise TypeError(
                 f"{type(self).__name__} is {source} and category "
                 f"{category.get('label')!r} points at {view_cls.__name__}, "
-                f"which is {target}. A menu cannot push across versions. "
-                f"Fix: give the category a {source} view."
+                f"which is {target}. A menu cannot push across versions."
+                f"\n  Fix: give the category a {source} view."
             )
         # Each category is one button and a V1 message holds 25, the auto Exit
         # included; past that, discord.py's row error would name neither the
@@ -225,13 +243,15 @@ class _BaseMenuMixin:
             and getattr(view_cls, "nav_rebuild", None) is None
             and hasattr(view_cls, self._category_render_hook)
         ):
-            fallback = type(self).nav_rebuild
+            kept = fallback = type(self).nav_rebuild
+            if self._category_render_hook != "build_ui" and hasattr(view_cls, "build_ui"):
+                kept = _drawn_with_build_ui(fallback)
 
             def rebuild(view):
                 # Kept as the destination's own, so the edits it makes later
                 # (a redraw after a failed push, its close, a pop back to it)
                 # render it the way this push did.
-                view.nav_rebuild = fallback
+                view.nav_rebuild = kept
                 return fallback(view)
 
         async def callback(interaction: Interaction):
@@ -310,6 +330,13 @@ class MenuView(_BaseMenuMixin, StatefulView):
         if "embeds" in body or body["embed"] is not None:
             send_kwargs.update(body)
 
+    async def _reload_render(self) -> Optional[RenderOutcome]:
+        # The hub card is the menu's content, so a reload ships it with the
+        # buttons; a bare refresh() would leave the card the message already has.
+        return await self.refresh(
+            **_as_embed_body(self.build_embed(), type(self).__name__, "build_embed")
+        )
+
     def __init__(
         self,
         *args,
@@ -343,7 +370,7 @@ class MenuView(_BaseMenuMixin, StatefulView):
         """
         pass
 
-    _build_extra_items = renamed_from("build_extra_items")
+    _build_extra_items = renamed_from("build_extra_items", since="4.0.0")
 
     def build_category_button(self, category: Dict[str, Any], index: int) -> StatefulButton:
         """Build a single category button.
@@ -358,7 +385,7 @@ class MenuView(_BaseMenuMixin, StatefulView):
             callback=self._make_push_callback(category, index),
         )
 
-    _build_category_button = renamed_from("build_category_button")
+    _build_category_button = renamed_from("build_category_button", since="4.0.0")
 
     def build_embed(self) -> discord.Embed:
         """Build the hub embed displayed alongside category buttons.
@@ -497,7 +524,7 @@ class MenuLayoutView(_BaseMenuMixin, StatefulLayoutView):
             style=category.get("style", self.menu_style),
         )
 
-    _build_category_item = renamed_from("build_category_item")
+    _build_category_item = renamed_from("build_category_item", since="4.0.0")
 
     def build_menu_card(self, items):
         """Wrap the category action_section items in a V2 card.
@@ -509,7 +536,7 @@ class MenuLayoutView(_BaseMenuMixin, StatefulLayoutView):
         """
         return card(*items)
 
-    _build_category_card = renamed_from("build_menu_card")
+    _build_category_card = renamed_from("build_menu_card", since="4.0.0")
 
     def build_ui(self):
         """Rebuild the full component tree from header, categories, footer."""

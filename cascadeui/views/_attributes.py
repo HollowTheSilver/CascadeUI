@@ -10,11 +10,13 @@ import discord
 
 from ..components.base import _check_button_styles, _describe_callback
 from ..state.store import _checked_action_type
+from ..utils.deprecation import renamed_attribute_target
 from ..utils.guards import (
     _called_too_soon,
     _check_button_label,
     _check_emoji,
     _check_format_template,
+    _check_message_text,
     _checked_permissions,
     _class_declarations,
     _require_int,
@@ -42,6 +44,7 @@ class _AttributesMixin:
         "instance_scope": {"user", "guild", "user_guild", "global"},
         "replace_policy": {"delete", "disable"},
         "exit_policy": {"delete", "disable"},
+        "timeout_policy": {"delete", "disable"},
         "state_scope": {None, "user", "guild", "user_guild", "global"},
     }
     # Attributes that must be a positive int, or None for no limit.
@@ -53,7 +56,7 @@ class _AttributesMixin:
     )
     # Attributes that must be a positive int, with no None: a reader does
     # arithmetic with the value.
-    _REQUIRED_POSITIVE_INT_ATTRS: ClassVar[tuple] = ("refresh_warning_seconds",)
+    _REQUIRED_POSITIVE_INT_ATTRS: ClassVar[tuple] = ("continue_warning_seconds",)
     # Ack-backstop delays: a positive number under Discord's 3s ack deadline.
     _ACK_DELAY_ATTRS: ClassVar[tuple] = ("auto_defer_delay",)
     # Attributes that must be a positive float/int or None (None = disabled).
@@ -71,16 +74,27 @@ class _AttributesMixin:
         "session_continuity",
     )
     # Attributes that must be a bool or None (None = "derive" sentinel).
-    _OPTIONAL_BOOL_ATTRS: ClassVar[tuple] = ("auto_refresh_ephemeral",)
+    _OPTIONAL_BOOL_ATTRS: ClassVar[tuple] = ("auto_continue_button",)
     # Attributes that must be a ``discord.ButtonStyle`` enum value. Empty on
     # the mixin; pattern subclasses (Wizard/Tab/Paginated) declare their own
     # button-style attributes here so the validator path is shared.
-    _BUTTON_STYLE_ATTRS: ClassVar[tuple] = ("refresh_button_style",)
+    _BUTTON_STYLE_ATTRS: ClassVar[tuple] = ("continue_button_style",)
     # Button label / emoji triples. Patterns extend these the same way they
     # extend _BUTTON_STYLE_ATTRS, so all three members of a button's triple
     # are checked at class-definition time rather than only the style.
-    _STR_OR_NONE_ATTRS: ClassVar[tuple] = ("refresh_button_label",)
-    _EMOJI_ATTRS: ClassVar[tuple] = ("refresh_button_emoji",)
+    _STR_OR_NONE_ATTRS: ClassVar[tuple] = ("continue_button_label",)
+    # Sent to a person as they are, so an object that gives its own text (a
+    # lazily translated string) is taken beside a str.
+    _MESSAGE_ATTRS: ClassVar[tuple] = (
+        "continue_failure_message",
+        "error_message",
+        "instance_limit_message",
+        "participant_limit_message",
+        "replaced_message",
+        "session_ended_message",
+        "unauthorized_message",
+    )
+    _EMOJI_ATTRS: ClassVar[tuple] = ("continue_button_emoji",)
     # ``str.format`` templates, mapped to test kwargs of the render-time
     # types: a spec can suit one type and not another (``{n:.2f}``).
     _FORMAT_ATTRS: ClassVar[dict] = {
@@ -111,10 +125,26 @@ class _AttributesMixin:
         "on_state_changed": "state",
         "on_message_delete": "",
         "on_message_gone": "",
+        "on_closed": "reason",
+        "on_load": "",
+        "on_pre_send": "interaction",
+        "seed_initial_state": "state",
+        "on_timeout": "",
+        "on_error": "interaction, error, item",
+        "interaction_check": "interaction",
+        "on_unauthorized": "interaction",
+        "on_missing_permissions": "interaction, missing",
+        "on_instance_limit": "error",
+        "on_participant_limit": "user_id, interaction=None",
+        "on_continue_failure": "interaction, error",
+        "get_nav_state": "",
+        "restore_nav_state": "state",
+        "get_theme": "",
+        "get_files": "",
     }
     # Hooks the library calls while it builds or draws the view, where
     # nothing awaits them. Patterns add their own; unioned over the MRO.
-    _SYNC_HOOKS: ClassVar[tuple] = ()
+    _SYNC_HOOKS: ClassVar[tuple] = ("get_theme",)
 
     # // ==================( Validation )================== // #
 
@@ -169,9 +199,8 @@ class _AttributesMixin:
         Single source of truth for class-attribute validation rules.
         Both ``_validate_class_attributes`` (definition-time) and
         ``set_class_attribute`` (per-instance override) dispatch through
-        here so the two paths can never drift apart. Names not present
-        in any table silently no-op -- free-form attributes like
-        ``*_message`` strings have no rule to enforce.
+        here so the two paths can never drift apart. A name in no
+        table has no rule and passes.
         """
         enum_attrs = cls._effective_table("_ENUM_ATTRS")
         if name in enum_attrs:
@@ -223,7 +252,7 @@ class _AttributesMixin:
                 return
             if not isinstance(value, bool):
                 raise TypeError(
-                    f"{cls.__name__}.{name} must be a bool or None, " f"got {type(value).__name__}"
+                    f"{cls.__name__}.{name} must be a bool or None, got {type(value).__name__}"
                 )
             return
         if name in cls._effective_table("_BUTTON_STYLE_ATTRS"):
@@ -261,6 +290,9 @@ class _AttributesMixin:
             return
         if name in cls._effective_table("_STR_OR_NONE_ATTRS"):
             cls._validate_str_or_none(name, value)
+            return
+        if name in cls._effective_table("_MESSAGE_ATTRS"):
+            _check_message_text(f"{cls.__name__}.{name}", value)
             return
         if name in cls._effective_table("_EMOJI_ATTRS"):
             cls._validate_emoji(name, value)
@@ -326,6 +358,7 @@ class _AttributesMixin:
             ("_OPTIONAL_BOOL_ATTRS", cls._validate_attribute_value),
             ("_BUTTON_STYLE_ATTRS", cls._validate_attribute_value),
             ("_STR_OR_NONE_ATTRS", cls._validate_str_or_none),
+            ("_MESSAGE_ATTRS", cls._validate_attribute_value),
             ("_EMOJI_ATTRS", cls._validate_emoji),
             ("_FORMAT_ATTRS", cls._validate_format),
         ):
@@ -546,9 +579,8 @@ class _AttributesMixin:
         Snowflake-domain instance data (``user_id``, ``guild_id``,
         ``allowed_users``) is intentionally rejected -- those have their
         own coercion paths and supported mutation idioms, and they are
-        not class-level policy. Free-form attributes like ``*_message``
-        strings are accepted without validation because there is no
-        rule to enforce.
+        not class-level policy. An attribute the library has no rule for is
+        set as given.
 
         The override takes effect from the view's next render: a pattern
         rebuilds the buttons and layout built from it then, and undo tracking
@@ -579,6 +611,7 @@ class _AttributesMixin:
         right type that is not allowed.
         """
         cls = type(self)
+        name = renamed_attribute_target(cls, name)
         if name in cls._INSTANCE_DATA_ATTRS:
             raise ValueError(
                 f"{name!r} is instance data, not a class-level policy attribute. "

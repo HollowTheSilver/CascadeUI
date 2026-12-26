@@ -12,8 +12,11 @@ though the underlying object still imports from its own subpackage.
 import ast
 import importlib
 import os
+import pathlib
 import pkgutil
 import re
+import subprocess
+import sys
 
 import pytest
 
@@ -172,7 +175,13 @@ _INTERNAL_NAMES = frozenset(
         "answer_with_skipped_render",
         "ship_stalled_renders",
         # The deprecation helpers library code uses when it retires a name
-        "REMOVED_IN",
+        "removal_note",
+        "take_renamed_keyword",
+        "overridable_property",
+        "renamed_attribute",
+        "map_late_assignments",
+        "map_renamed_attributes",
+        "renamed_attribute_target",
         "warn_deprecated",
         "renamed_from",
         "refuse_removed",
@@ -220,13 +229,14 @@ _INTERNAL_NAMES = frozenset(
         "KwargsMigrator",
         "Migrator",
         "get_kwargs_migrator",
+        "check_slot_keys",
         "get_schema_migrator",
+        "split_slot_rows",
         "is_persistent_slot",
         # Postgres backend LISTEN/NOTIFY channel name; only surfaces when asyncpg is installed
         "CHANNEL_INVALIDATION",
         "BatchContext",
         # Theming context managers (get_current_theme is exported; these are not)
-        "set_current_theme",
         "theme_context",
         # Logging internals (setup_logging + ColorScheme/FormatTemplate/JSONFormatter export)
         "COLOR_SCHEMES",
@@ -508,6 +518,7 @@ class TestTheErrorsPageNamesEveryError:
 
     def test_the_tuple_members_listed_are_the_tuple(self):
         import asyncio
+        import builtins
 
         import aiohttp
         import discord
@@ -516,7 +527,8 @@ class TestTheErrorsPageNamesEveryError:
             for module in (discord, aiohttp, asyncio):
                 if getattr(module, cls.__name__, None) is cls:
                     return f"{module.__name__}.{cls.__name__}"
-            raise AssertionError(f"{cls!r} is not reachable from discord, aiohttp, or asyncio")
+            assert getattr(builtins, cls.__name__, None) is cls, f"{cls!r} has no public spelling"
+            return cls.__name__
 
         members = {spelled(cls) for cls in cascadeui.DISCORD_CALL_ERRORS}
         section = self._section("### `DISCORD_CALL_ERRORS`", "\n## ")
@@ -524,3 +536,35 @@ class TestTheErrorsPageNamesEveryError:
 
         assert len(members) == len(cascadeui.DISCORD_CALL_ERRORS)
         assert listed == members
+
+
+# // ========================================( Class )======================================== // #
+
+
+class TestABackendWithoutItsDriver:
+    """An import statement turned the missing name into a bare "cannot import name",
+    which says nothing about what to install."""
+
+    @pytest.mark.parametrize("module", ["cascadeui", "cascadeui.persistence"])
+    @pytest.mark.parametrize(
+        "backend, driver, extra",
+        [("SQLiteBackend", "aiosqlite", "sqlite"), ("PostgresBackend", "asyncpg", "postgres")],
+    )
+    def test_importing_it_names_the_extra(self, module, backend, driver, extra):
+        code = (
+            f"import sys; sys.modules[{driver!r}] = None\n"
+            f"try:\n    from {module} import {backend}\n"
+            f"except ImportError as error:\n    print(error)\n"
+            f"import {module} as package\n"
+            f"print(hasattr(package, 'no_such_name'), hasattr(package, {backend!r}))"
+        )
+        root = pathlib.Path(cascadeui.__file__).parents[1]
+        shown = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            cwd=root,
+            env={**os.environ, "PYTHONPATH": str(root)},
+        )
+        assert f'pip install "pycascadeui[{extra}]"' in shown.stdout, shown.stderr
+        assert shown.stdout.strip().endswith("False False"), shown.stderr

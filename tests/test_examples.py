@@ -10,6 +10,7 @@ refuses, fails here instead of in a running bot.
 # // ========================================( Modules )======================================== // #
 
 
+import ast
 import importlib.util
 import io
 import itertools
@@ -21,6 +22,7 @@ import sys
 import discord
 import pytest
 from discord.ext import commands
+from discord.ui import TextDisplay
 
 from cascadeui import (
     InMemoryBackend,
@@ -30,9 +32,12 @@ from cascadeui import (
     setup_middleware,
 )
 from cascadeui.testing import (
+    StubInteraction,
     StubMessage,
     _refuse_as_discord_does,
+    click,
     flush_notifications,
+    pick,
     stub_interaction,
 )
 
@@ -63,14 +68,13 @@ EXAMPLE_COMMANDS = {
     },
     "v2_computed": {"poll": None},
     "v2_dashboard": {"v2dashboard": None},
-    "v2_db_navigation": {"tasks": None, "tasks_close": None},
+    "v2_db_navigation": {"tasks": None},
     "v2_form": {"v2form": None},
     "v2_grids": {
         "button_grid": lambda run: {"rows": 3, "cols": 3},
         "daily_chest": None,
         "emoji_grid": lambda run: {"rows": 5, "cols": 5},
         "grid_gallery": None,
-        "image_gallery": None,
     },
     "v2_hello_world": {"hello": None},
     "v2_leaderboard": {"leaderboard": None},
@@ -83,6 +87,7 @@ EXAMPLE_COMMANDS = {
         "v2visits": None,
     },
     "v2_player": {"player": None},
+    "v2_server_setup": {"serversetup": None},
     "v2_settings": {"v2settings": None},
     "v2_tictactoe": {
         "tictactoe leaderboard": None,
@@ -182,14 +187,15 @@ class _Run:
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.guild = discord.Guild(
-            data={"id": str(next(_IDS)), "name": "Example Guild"}, state=bot._connection
+            data={"id": str(next(_IDS)), "name": "Example_*Guild*"}, state=bot._connection
         )
         self.channel = _Channel(self.guild)
         self.author = self.person()
 
     def person(self) -> discord.User:
         uid = next(_IDS)
-        data = {"id": str(uid), "username": f"user{uid % 1000}", "discriminator": "0"}
+        # Markdown in the name, as people have, so one shown unescaped is seen.
+        data = {"id": str(uid), "username": f"user_*{uid % 1000}*", "discriminator": "0"}
         return discord.User(state=self.bot._connection, data={**data, "avatar": None})
 
     def context(self, command, slash: bool) -> commands.Context:
@@ -225,7 +231,7 @@ class TestExamplesImport:
     def test_examples_directory_is_populated(self):
         # Guards the parametrize below: an empty glob would make every other
         # test in this file vacuously pass.
-        assert len(EXAMPLE_PATHS) >= 19, f"found only {len(EXAMPLE_PATHS)} examples"
+        assert len(EXAMPLE_PATHS) >= 20, f"found only {len(EXAMPLE_PATHS)} examples"
 
     @pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=EXAMPLE_IDS)
     def test_example_imports(self, path):
@@ -235,72 +241,6 @@ class TestExamplesImport:
 
 
 # // ========================================( Class )======================================== // #
-
-
-class TestAttachmentExampleViews:
-    """``v2_attachments`` view constructors accept what its commands build.
-
-    An import check cannot see this: the arguments are assembled inside the
-    command callback, so a producer/consumer mismatch between the two halves
-    of one file stays invisible until the command is invoked.
-    """
-
-    @pytest.fixture()
-    def module(self):
-        return load_example(EXAMPLES_DIR / "v2_attachments.py")
-
-    def test_command_labels_feed_the_view(self, module):
-        # The seam that actually broke: the command built newline-joined
-        # strings while the view unpacked (name, role) pairs. Both halves were
-        # valid on their own, so only running them together catches it.
-        labels = module._section_labels("Invoker Name", "Bot Name")
-        view = module._SectionView(
-            user_id=1,
-            guild_id=2,
-            files=[_png("a.png"), _png("b.png")],
-            labels=labels,
-        )
-        assert len(view.children) >= 1
-
-    def test_section_view_takes_two_part_labels(self, module):
-        # ``attach_section`` builds (name, role) pairs and the view unpacks
-        # them into image_section's two text children. A single newline-joined
-        # string raises "too many values to unpack".
-        view = module._SectionView(
-            user_id=1,
-            guild_id=2,
-            files=[_png("a.png"), _png("b.png")],
-            labels=[("**Invoker**", "Invoker"), ("**Bot**", "Bot")],
-        )
-        texts = [
-            item.content
-            for item in view.walk_children()
-            if isinstance(item, discord.ui.TextDisplay)
-        ]
-        assert "**Invoker**" in texts
-        assert "Invoker" in texts
-
-    def test_section_view_rejects_newline_joined_labels(self, module):
-        # The pre-fix shape. Kept so a revert to newline-joined strings fails
-        # here instead of at the slash command.
-        with pytest.raises(ValueError):
-            module._SectionView(
-                user_id=1,
-                guild_id=2,
-                files=[_png("a.png"), _png("b.png")],
-                labels=["**Invoker**\nInvoker", "**Bot**\nBot"],
-            )
-
-    def test_section_view_passes_placement_validation(self, module):
-        from cascadeui.views._placement import validate_placement
-
-        view = module._SectionView(
-            user_id=1,
-            guild_id=2,
-            files=[_png("a.png"), _png("b.png")],
-            labels=[("**Invoker**", "Invoker"), ("**Bot**", "Bot")],
-        )
-        validate_placement(view)
 
 
 class TestTheHelpDeskPause:
@@ -333,7 +273,7 @@ class TestTheHelpDeskPause:
         return [c.args[0] if c.args else c.kwargs.get("content") for c in calls]
 
     async def test_a_member_without_manage_messages_is_refused(self, module):
-        button = module.PauseButton(guild_id=self.GUILD)
+        button = module.PauseButton(action="pause", guild_id=self.GUILD)
         refused = self._click()
 
         assert await button.interaction_check(refused) is False
@@ -349,7 +289,7 @@ class TestTheHelpDeskPause:
         )
         await panel.send()
         staff = self._click(discord.Permissions(manage_messages=True))
-        button = module.PauseButton(guild_id=self.GUILD)
+        button = module.PauseButton(action="pause", guild_id=self.GUILD)
 
         assert await button.interaction_check(staff) is True
         await button.on_click(staff)
@@ -361,7 +301,7 @@ class TestTheHelpDeskPause:
         assert "## Help Desk (paused)" in shown
         # A dynamic button wraps the discord.py button that carries the label.
         switch = [i.item.label for i in panel.walk_children() if isinstance(i, module.PauseButton)]
-        assert switch == ["Reopen desk"]
+        assert switch == ["Reopen Desk"]
         asker = self._click()
         await module.TopicButton(topic="faq").on_click(asker)
         assert self._replies(asker) == ["The help desk is paused. Staff will reopen it soon."]
@@ -382,7 +322,7 @@ class TestTheHelpDeskPause:
         shown = [i.content for i in panel.walk_children() if isinstance(i, discord.ui.TextDisplay)]
         assert "## Help Desk (paused)" in shown
         switch = [i.item.label for i in panel.walk_children() if isinstance(i, module.PauseButton)]
-        assert switch == ["Reopen desk"]
+        assert switch == ["Reopen Desk"]
 
     async def test_a_pause_in_another_server_leaves_this_desk_alone(self, module):
         panel = module.HelpDeskPanel(
@@ -409,6 +349,327 @@ class TestTheHelpDeskPause:
 
 
 # // ========================================( Class )======================================== // #
+
+
+class TestTheExamplesUnderTwoPeopleAndFailures:
+    """What a reader copies has to hold when a load fails, when two people press at
+    once, and when the bot starts again, not only on the first click."""
+
+    @staticmethod
+    def _texts(view):
+        return [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+
+    async def test_a_task_filter_whose_load_fails_keeps_the_list_on_screen(self):
+        module = load_example(EXAMPLES_DIR / "v2_db_navigation.py")
+        db = module._TaskRepo()
+        view = module.TaskListView(interaction=stub_interaction(), db=db)
+        await view.send()
+        before = self._texts(view)
+
+        async def down(show="all"):
+            raise ConnectionError("database")
+
+        db.list_tasks = down
+        await click(view, "Done", raise_errors=False)
+
+        assert (view.show, len(view.rows)) == ("all", 7)
+        view.build_ui()
+        assert self._texts(view) == before
+
+    async def test_two_people_who_mark_one_task_done_leave_it_done(self):
+        module = load_example(EXAMPLES_DIR / "v2_db_navigation.py")
+        db = module._TaskRepo()
+        details = []
+        for user_id in (1, 2):
+            view = module.TaskListView(interaction=stub_interaction(user_id), db=db)
+            await view.send()
+            details.append(
+                await view.push(
+                    module.TaskDetailView,
+                    stub_interaction(user_id, message=view.message),
+                    db=db,
+                    task_id=2,
+                )
+            )
+
+        for user_id, detail in zip((1, 2), details):
+            await click(detail, "Mark Done", user_id=user_id)
+
+        assert (await db.get_task(2))["done"] is True
+
+    async def test_a_second_moderator_on_an_older_screen_does_not_reopen_the_desk(self):
+        module = load_example(EXAMPLES_DIR / "v2_persistence.py")
+
+        for user_id in (1, 2):
+            await module.PauseButton(action="pause", guild_id=9).on_click(stub_interaction(user_id))
+
+        assert module.desk_paused(9) is True
+
+    async def test_the_chest_is_the_same_one_all_day_and_a_new_one_tomorrow(self):
+        module = load_example(EXAMPLES_DIR / "v2_grids.py")
+
+        async def opened():
+            view = module.DailyChestView(interaction=stub_interaction())
+            await view.send()
+            return view
+
+        view = await opened()
+        for cell in (4, 0, 8):
+            await click(view, [i for i in view.walk_children() if hasattr(i, "label")][cell])
+        rewards = self._texts(view)[-1]
+
+        again = await opened()
+        assert self._texts(again)[-1] == rewards != "**Rewards:** nothing yet"
+        assert all(i.disabled for i in again.walk_children() if hasattr(i, "label"))
+        again.day = again.day.replace(year=again.day.year + 1)
+        again.build_ui()
+        assert "Pick 3 more!" in self._texts(again)
+
+    async def test_a_poll_counts_one_vote_each_and_starts_the_next_one_empty(self):
+        module = load_example(EXAMPLES_DIR / "v2_computed.py")
+        poll = module.PollView(interaction=stub_interaction())
+        await poll.send()
+
+        for user_id, choice in ((1, 0), (2, 1), (1, 1)):
+            button = [i for i in poll.walk_children() if hasattr(i, "label")][choice]
+            await click(poll, button, user_id=user_id)
+        assert "2 votes" in self._texts(poll)[-1] and "Rust is leading" in self._texts(poll)[-1]
+
+        await poll.on_timeout()
+        assert "Poll closed" in self._texts(poll)[-1] and "Rust won" in self._texts(poll)[-1]
+        following = module.PollView(interaction=stub_interaction())
+        await following.send()
+        assert self._texts(following)[-1] == "-# 0 votes"
+
+    async def test_a_channel_the_bot_cannot_post_in_is_refused_and_not_saved(self):
+        module = load_example(EXAMPLES_DIR / "v2_server_setup.py")
+        manager = discord.Permissions(manage_guild=True)
+        view = module.ServerSetupView(interaction=stub_interaction(permissions=manager))
+        await view.send(ephemeral=True)
+        channels = next(i for i in view.walk_children() if isinstance(i, module.ChannelSelect))
+
+        async def picked(bot_may):
+            return await pick(view, channels, [55], permissions=manager, app_permissions=bot_may)
+
+        refused = await picked(discord.Permissions.none())
+        assert "can't post" in str(refused.replies)
+        assert module.server_setup(view.guild_id) == {}
+
+        channels = next(i for i in view.walk_children() if isinstance(i, module.ChannelSelect))
+        await picked(discord.Permissions(view_channel=True, send_messages=True))
+        assert module.server_setup(view.guild_id) == {"welcome_channel": 55}
+
+    async def test_a_refused_battleship_match_leaves_no_ships_in_the_store(self):
+        from unittest.mock import MagicMock
+
+        from cascadeui import read_slot
+
+        module = load_example(EXAMPLES_DIR / "v2_battleship.py")
+        busy = module.BattleshipView(
+            interaction=stub_interaction(), user_id=1, guild_id=2, opponent_id=3
+        )
+        await busy.send()
+        opponent = MagicMock(id=3, display_name="Tomas")
+        opponent.display_avatar.with_size.return_value.url = "https://example.com/tomas.png"
+        challenge = module.BattleshipChallengeView(
+            interaction=stub_interaction(9, 2), opponent=opponent, challenger_id=9
+        )
+        await challenge.send()
+
+        await click(challenge, "Accept", user_id=3)
+
+        assert len(read_slot(get_store().state, "battleship")) == 1
+
+
+# // ========================================( Class )======================================== // #
+
+
+class TestEditingFromTheReviewStep:
+    """``v2_wizard``'s Edit buttons: one step opens, and Continue returns to the
+    review only while every later answer still holds."""
+
+    @pytest.fixture()
+    async def creator(self):
+        module = load_example(EXAMPLES_DIR / "v2_wizard.py")
+        view = module.CharacterCreatorView(interaction=StubInteraction(user_id=7))
+        view._name, view._race, view._class = "Lyra", "Elf", "Wizard"
+        view._subclass = module.SUBCLASSES_BY_CLASS["Wizard"][0]
+        view._alignment, view._languages = "Neutral Good", ["Common"]
+        view._backstory = "Raised in a lighthouse by the sea."
+        for step in range(module.POINT_POOL):
+            view._scores[module.ABILITIES[step % len(module.ABILITIES)]] += 1
+        await view.show_step(view.step_count - 1, notify=False)
+        await view.send()
+        return view
+
+    @pytest.mark.parametrize("step", ["Identity", "Class", "Attributes", "Background"])
+    async def test_continue_returns_to_the_review(self, creator, step):
+        review = creator.current_step
+        await click(creator, step, user_id=7)
+        assert creator.current_step == ["Identity", "Class", "Attributes", "Background"].index(step)
+
+        answered = await click(creator, "Continue", user_id=7)
+        assert creator.current_step == review and len(answered.edits) == 1
+
+    async def test_an_edit_that_undoes_a_later_answer_stops_there(self, creator):
+        await click(creator, "Identity", user_id=7)
+        await click(creator, "Dwarf", user_id=7)
+        await click(creator, "Continue", user_id=7)
+        assert creator.current_step == 1 and creator._class == ""
+
+    async def test_a_later_answer_the_edit_leaves_standing_is_kept(self, creator):
+        """Any new race cleared the class, one it allows too, and the languages picked."""
+        creator._class, creator._languages = "Fighter", ["Common", "Draconic", "Elvish"]
+        await click(creator, "Identity", user_id=7)
+        await click(creator, "Dwarf", user_id=7)
+        assert creator._class == "Fighter"
+        assert creator._languages == ["Common", "Draconic", "Dwarvish"]
+
+    async def test_the_step_the_edit_undid_leads_back_in_one_continue(self, creator):
+        await click(creator, "Identity", user_id=7)
+        await click(creator, "Dwarf", user_id=7)
+        await click(creator, "Continue", user_id=7)
+        creator._class, creator._subclass = "Fighter", "Champion"
+        await click(creator, "Continue", user_id=7)
+        assert creator.current_step == creator.step_count - 1
+
+    async def test_a_typed_name_pings_nobody(self, creator):
+        assert creator.allowed_mentions.everyone is False
+
+    async def test_previous_still_goes_back_one_step(self, creator):
+        await click(creator, "Class", user_id=7)
+        await click(creator, "Previous", user_id=7)
+        assert creator.current_step == 0
+
+
+class TestABattleshipMatch:
+    @pytest.fixture()
+    async def board(self):
+        module = load_example(EXAMPLES_DIR / "v2_battleship.py")
+        view = module.BattleshipView(interaction=StubInteraction(user_id=1), opponent_id=2)
+        await view.send()
+        for player in (1, 2):
+            await click(view, "Ready", user_id=player)
+        return view
+
+    @staticmethod
+    def _select(view, nth):
+        return [i for i in view.walk_children() if isinstance(i, discord.ui.Select)][nth]
+
+    async def test_the_waiting_player_cannot_move_the_target(self, board):
+        """Either player's pick moved the one target, and the shot landed there."""
+        await pick(board, self._select(board, 0), ["0"], user_id=1)
+        refused = await pick(board, self._select(board, 0), ["9"], user_id=2)
+        assert board._selected_row == 0
+        assert refused.replies == ["It's <@1>'s turn!"]
+
+    @pytest.mark.parametrize("close", ["exit", "on_timeout"])
+    async def test_a_closed_board_leaves_nothing_in_the_store(self, board, close):
+        """Every custom reducer copies the state, so old matches slowed the whole bot."""
+        matches = get_store().state["application"]["battleship"]
+        assert len(matches) == 1
+        await getattr(board, close)()
+        assert get_store().state["application"]["battleship"] == {}
+
+
+def shown(view) -> str:
+    return "\n".join(i.content for i in view.walk_children() if isinstance(i, TextDisplay))
+
+
+class TestAnIdleGameSaysSo:
+    @pytest.mark.parametrize(
+        "stem, name", [("v2_tictactoe", "TicTacToeView"), ("v2_battleship", "BattleshipView")]
+    )
+    async def test_an_unfinished_board_closes_with_no_result(self, stem, name):
+        """It froze as it stood, still naming whose turn it was."""
+        module = load_example(EXAMPLES_DIR / f"{stem}.py")
+        view = getattr(module, name)(interaction=StubInteraction(user_id=1), opponent_id=2)
+        await view.send()
+        view.phase = "active"
+        await view.on_timeout()
+        assert "No result: nobody moved for 10 minutes." in shown(view)
+        assert view.timeout == 600.0
+
+    async def test_the_largest_board_still_fits_a_message(self):
+        module = load_example(EXAMPLES_DIR / "v2_tictactoe.py")
+        view = module.TicTacToeView(
+            interaction=StubInteraction(user_id=1), opponent_id=2, size=5, win_length=4
+        )
+        await view.send()
+        await view.on_timeout()
+        assert "No result" in shown(view)
+
+
+class TestTheLobby:
+    @pytest.fixture()
+    async def lobby(self):
+        module = load_example(EXAMPLES_DIR / "v2_lobby.py")
+        view = module.LobbyView(interaction=StubInteraction(user_id=1))
+        await view.send()
+        return view
+
+    @staticmethod
+    def _start(view):
+        return next(b for b in view.walk_children() if getattr(b, "label", None) == "Start Game")
+
+    async def test_the_host_cannot_start_alone(self, lobby):
+        assert self._start(lobby).disabled
+        await click(lobby, "Join", user_id=2)
+        assert not self._start(lobby).disabled
+
+    async def test_an_expired_lobby_no_longer_reads_open(self, lobby):
+        await lobby.on_timeout()
+        assert "lobby closed after 10 quiet minutes" in shown(lobby)
+        assert "Open\n" not in shown(lobby)
+
+
+class TestTheDashboardsSave:
+    async def test_the_next_dashboard_opens_with_what_was_saved(self):
+        """Save answered "Preferences saved." and kept nothing."""
+        module = load_example(EXAMPLES_DIR / "v2_dashboard.py")
+        first = module.DashboardView(interaction=StubInteraction(user_id=1))
+        await first.send()
+        await first.show_tab(next(name for name in first._tab_names if "Controls" in name))
+        await click(first, "Replies", user_id=1)
+        await click(first, "Save", user_id=1)
+
+        again = module.DashboardView(interaction=StubInteraction(user_id=1))
+        other = module.DashboardView(interaction=StubInteraction(user_id=2))
+        assert again._prefs["notif_types"] == ["Mentions", "DMs", "Replies"]
+        assert other._prefs["notif_types"] == ["Mentions", "DMs"]
+
+
+class TestExamplesTeachOneWay:
+    """The examples are copied from, so each thing is done one way across all of them."""
+
+    @pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=EXAMPLE_IDS)
+    def test_the_library_draws_the_first_message(self, path):
+        """``send()`` runs ``build_ui()``, after ``on_load()``: a constructor that
+        draws is a line to copy for nothing, and shows nothing ``on_load()`` loads."""
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        inits = [n for n in ast.walk(tree) if getattr(n, "name", None) == "__init__"]
+        calls = [ast.unparse(n) for init in inits for n in ast.walk(init)]
+        assert "self.build_ui()" not in calls
+
+    @pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=EXAMPLE_IDS)
+    def test_nothing_a_person_reads_shows_a_double_dash(self, path):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+        texts = [
+            n.value
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in prose
+        ]
+        assert [t for t in texts if " -- " in t] == []
+
+
+class TestSettingsOutlastARestart:
+    @pytest.mark.parametrize(
+        "stem, hub", [("settings_menu", "SettingsHubView"), ("v2_settings", "V2SettingsHubView")]
+    )
+    async def test_the_hub_opts_its_settings_in(self, stem, hub):
+        module = load_example(EXAMPLES_DIR / f"{stem}.py")
+        assert getattr(module, hub).persistent_slots == ("scoped",)
 
 
 class TestExampleCommandsRun:
@@ -447,13 +708,21 @@ class TestExampleCommandsRun:
         self, stem, name, slash, caplog, monkeypatch
     ):
         bot = await _bot_with(stem)
+
+        async def fetch(url, filename, **kwargs):
+            # A command that downloads before it answers misses its 3 seconds. One whose
+            # view downloads in on_load() is acknowledged by the send.
+            in_command = "fetch_as_file" in command.callback.__code__.co_names
+            assert not (slash and in_command) or ctx.interaction.response.is_done()
+            return await _offline_fetch(url, filename, **kwargs)
+
         try:
             run = _Run(bot)
             command = bot.get_command(name)
             # An example that fetches its images reads them over the network; the run stays offline.
             # The callback's globals are its module's, so its views' fetches take this too.
             if "fetch_as_file" in command.callback.__globals__:
-                monkeypatch.setitem(command.callback.__globals__, "fetch_as_file", _offline_fetch)
+                monkeypatch.setitem(command.callback.__globals__, "fetch_as_file", fetch)
             arguments = EXAMPLE_COMMANDS[stem][name]
             ctx = run.context(command, slash)
             caplog.set_level(logging.WARNING, logger="cascadeui")
@@ -473,6 +742,9 @@ class TestExampleCommandsRun:
             assert sent, "the command sent nothing"
             for view in get_store().get_active_views().values():
                 json.dumps(view.to_components())
+                for item in view.walk_children():
+                    if isinstance(item, discord.ui.TextDisplay):
+                        assert "user_*" not in item.content and "_*Guild" not in item.content
         finally:
             await bot.close()
 

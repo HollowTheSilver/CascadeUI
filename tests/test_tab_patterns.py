@@ -170,28 +170,28 @@ class TestOnTabSwitchedHook:
         result = await view.on_tab_switched(0)
         assert result is None
 
-    async def test_raising_hook_does_not_abort_switch(self):
-        """A raising on_tab_switched override is swallowed so the tab switch
-        and its refresh still complete."""
+    async def test_raising_hook_leaves_the_tab_as_it_was(self):
+        """The tab drawn over a failed load would show the last tab's data."""
 
         class RaisingTabs(TabLayoutView):
             async def on_tab_switched(self, index):
                 raise RuntimeError("boom")
 
+        from cascadeui.testing import stub_interaction
+
         view = RaisingTabs(
-            interaction=_make_interaction(),
+            interaction=stub_interaction(),
             tabs={"A": _builder, "B": _builder},
         )
-        view._message = MagicMock()
-        view._message.edit = AsyncMock()
+        message = await view.send()
 
-        callback = view._make_switch_callback(1)
-        await callback(_make_interaction())  # must not raise
+        with pytest.raises(RuntimeError, match="boom"):
+            await view.show_tab(1)
 
-        assert view._active_tab == 1
-        assert view._message.edit.called
+        assert view._active_tab == 0
+        assert message.edits == []
 
-    async def test_hook_fires_on_switch_tab(self):
+    async def test_hook_fires_on_show_tab(self):
         calls = []
 
         class TrackedTabs(TabLayoutView):
@@ -205,11 +205,50 @@ class TestOnTabSwitchedHook:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
 
-        await view.switch_tab("B")
+        await view.show_tab("B")
 
         assert calls == [1]
 
-    async def test_switch_tab_without_notify_renders_without_the_hook(self):
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView])
+    async def test_the_old_name_warns_and_opens_the_tab(self, cls):
+        """Published code passes the tab by position or as ``name=``."""
+        view = cls(tabs={"A": lambda: None, "B": lambda: None}, user_id=1, guild_id=2)
+        view.refresh = AsyncMock()
+
+        with pytest.warns(DeprecationWarning, match=r"switch_tab\(\) .* call show_tab\(\) instead"):
+            await view.switch_tab("B")
+        assert (view.active_tab, view.current_tab, view.tab_count) == ("B", 1, 2)
+        with pytest.warns(DeprecationWarning, match="show_tab"):
+            await view.switch_tab(name="A", notify=False)
+        assert view.current_tab == 0
+
+    async def test_an_override_of_the_old_name_is_called_through_the_new_one(self):
+        opened = []
+        with pytest.warns(DeprecationWarning, match=r"rename it show_tab\(\)"):
+
+            class Legacy(TabLayoutView):
+                async def switch_tab(self, name, *, notify=True):
+                    opened.append(name)
+
+        await Legacy(tabs={"A": lambda: None}, user_id=1, guild_id=2).show_tab("A")
+        assert opened == ["A"]
+
+    async def test_a_subclass_with_its_own_current_tab_keeps_it(self):
+        """A plain property would refuse the assignment a 4.2 bot already makes."""
+
+        class Panel(TabLayoutView):
+            tab_count = 9
+
+            def __init__(self, **kwargs):
+                super().__init__(tabs={"A": lambda: None, "B": lambda: None}, **kwargs)
+                self.current_tab = "mine"
+
+        view = Panel(user_id=1, guild_id=2)
+        view.refresh = AsyncMock()
+        await view.show_tab("B")
+        assert (view.current_tab, view.tab_count, view.active_tab) == ("mine", 9, "B")
+
+    async def test_show_tab_without_notify_renders_without_the_hook(self):
         calls = []
 
         class TrackedTabs(TabLayoutView):
@@ -223,7 +262,7 @@ class TestOnTabSwitchedHook:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
 
-        await view.switch_tab("B", notify=False)
+        await view.show_tab("B", notify=False)
 
         assert calls == []
         assert view._active_tab == 1
@@ -249,12 +288,44 @@ class TestOnTabSwitchedHook:
         view._message.edit = AsyncMock()
 
         await view._make_switch_callback(0)(_make_interaction())
-        await view.switch_tab("A")
+        await view.show_tab("A")
         assert calls == []
         assert len(drawn) == 2
 
-        await view.switch_tab("B")
+        await view.show_tab("B")
         assert calls == [1]
+
+    @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
+    async def test_show_tab_takes_the_index_its_hook_reports(self, cls):
+        """show_tab(1) raised "Tab '1' not found" while show_step(1) and show_page(1) worked."""
+        calls = []
+
+        class Tracked(cls):
+            async def on_tab_switched(self, index):
+                calls.append(index)
+
+        def builder():
+            return discord.Embed(title="t") if cls is TabView else [Container(TextDisplay("t"))]
+
+        view = Tracked(interaction=_make_interaction(), tabs={"A": builder, "B": builder})
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+
+        await view.show_tab(1)
+        assert calls == [1] and view.active_tab == "B"
+
+        with pytest.raises(
+            ValueError, match=r"show_tab: tab 2 is out of range; this view has tabs 0 to 1"
+        ):
+            await view.show_tab(2)
+        for wrong in (True, None, 1.0):
+            with pytest.raises(
+                TypeError, match=r"show_tab: tab must be an int index or a tab name"
+            ):
+                await view.show_tab(wrong)
+        with pytest.raises(ValueError, match=r"show_tab: no tab is named 'C'"):
+            await view.show_tab("C")
+        assert calls == [1] and view.active_tab == "B"
 
 
 # // ========================================( V2 button identity parity )======================================== // #
@@ -951,18 +1022,18 @@ class TestTabRedraw:
 
     async def test_a_tab_render_leaves_an_armed_view_on_its_refresh_button(self):
         """A background update that re-rendered the active tab rebuilt the tree
-        over the refresh button, and an armed view drops every notification
+        over the Continue button, and an armed view drops every notification
         that could put it back."""
 
         async def tab():
             return TextDisplay("content")
 
         class Tabs(TabLayoutView):
-            auto_refresh_ephemeral = True
+            auto_continue_button = True
 
         view = Tabs(interaction=_make_interaction(), tabs={"A": tab, "B": tab}, timeout=None)
         await view.send(ephemeral=True)
-        await view._arm_refresh_button()
+        await view._arm_continue_button()
         armed_tree = [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
 
         await view.redraw()
@@ -1195,7 +1266,8 @@ class TestATabRenderThatOutlastsAClose:
     while the close had frozen the tab buttons with no content under them.
     The finished tab goes out with the controls as the close left them,
     unless a render asked for after it began has landed or stalled, before
-    or after the close."""
+    or after the close. A slow V2 render builds new content: one that
+    rebuilt what the freeze showed would have nothing to send."""
 
     @staticmethod
     async def _closed_mid_build(version, after_close=None, before_close=None):
@@ -1203,12 +1275,14 @@ class TestATabRenderThatOutlastsAClose:
         slow = []
 
         async def tab_a():
+            body = "A body"
             if slow:
                 building.set()
                 await release.wait()
+                body = "A finished"
             if version == "v1":
                 return discord.Embed(title="A")
-            return [Container(TextDisplay("A body"))]
+            return [Container(TextDisplay(body))]
 
         cls = TabView if version == "v1" else TabLayoutView
         view = cls(interaction=_make_interaction(), tabs={"A": tab_a, "B": tab_a})
@@ -1235,7 +1309,7 @@ class TestATabRenderThatOutlastsAClose:
             assert shipped[0]["embed"].title == "A"
             assert shipped[0]["buttons"] == []  # an exit strips a V1 panel's controls
         else:
-            assert "A body" in shipped[0]["texts"]
+            assert "A finished" in shipped[0]["texts"]
             assert shipped[0]["buttons"] and all(shipped[0]["buttons"])
 
     async def test_a_final_card_sent_after_the_close_is_not_covered(self):
@@ -1578,7 +1652,7 @@ class TestATabRenderThatOutlastsAClose:
         view = TabLayoutView(interaction=_make_interaction(), tabs={"A": tab_a, "B": tab_b})
         await view.send()
         shipped = _snapshot_edits(view)
-        switch = asyncio.create_task(view.switch_tab("B"))
+        switch = asyncio.create_task(view.show_tab("B"))
         await asyncio.wait_for(building.wait(), 2)
         await view.on_timeout()
         release.set()
@@ -1707,7 +1781,7 @@ class TestWhatATabBuilderReturns:
             match=rf"TabLayoutView tab 'B'\.builder\(\) must return V2 components or "
             rf"strings, got {kind}",
         ):
-            await view.switch_tab("B")
+            await view.show_tab("B")
 
     async def test_v1_a_list_of_embeds_ships_as_embeds(self):
         interaction = _make_interaction()
@@ -1749,7 +1823,7 @@ class TestWhatATabBuilderReturns:
         with pytest.raises(
             TypeError, match=r"TabView tab 'B'\.builder\(\) must return a discord\.Embed"
         ):
-            await view.switch_tab("B")
+            await view.show_tab("B")
 
 
 # // ========================================( A tab view with no tabs )======================================== // #
@@ -1812,7 +1886,7 @@ class TestWhatTabsTakes:
 
     @pytest.mark.parametrize("cls", [TabView, TabLayoutView], ids=["V1", "V2"])
     def test_a_name_past_the_label_cap_is_refused(self, cls):
-        with pytest.raises(ValueError, match=r"is 81 characters, over the 80"):
+        with pytest.raises(ValueError, match=r"is 81 characters, over Discord's 80"):
             cls(interaction=_make_interaction(), tabs={"x" * 81: _builder})
 
         view = cls(interaction=_make_interaction(), tabs={"x" * 80: _builder})

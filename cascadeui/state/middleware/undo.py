@@ -299,7 +299,7 @@ def _entry_seq(entry: Any) -> int:
 def _step_types(records: list, session_id: Optional[str]) -> Tuple[str, ...]:
     """The action types of the batch records whose changes reach a view's entry.
 
-    An undo of the entry is heard by the views that hear one of them. A record
+    An undo of the entry reaches the views subscribed to one of them. A record
     reaches the entry with a slot change, or a change to the view's own session.
     """
     return tuple(
@@ -722,6 +722,6 @@ class UndoMiddleware:
         new_view = {**view, "undo_stack": new_undo_stack, "redo_stack": []}
 
         logger.debug(
-            f"Undo snapshot pushed for view {view_id} " f"(stack depth: {len(new_undo_stack)})"
+            f"Undo snapshot pushed for view {view_id} (stack depth: {len(new_undo_stack)})"
         )
         return {**views, view_id: new_view}

@@ -2,7 +2,7 @@
 V2 Settings Menu -- CascadeUI V2 Feature Showcase
 ==================================================
 
-The V2 counterpart of ``settings_menu.py``. A mock server settings panel
+The V2 counterpart of ``settings_menu.py``. A mock settings panel
 demonstrating most of CascadeUI's core features using V2 components:
 
     - ``MenuLayoutView``  (category-based hub with auto-wired push callbacks)
@@ -23,6 +23,9 @@ Commands:
 
 Usage:
     Load this cog in your bot. Requires: pip install pycascadeui discord.py
+
+    Undo and Redo need UndoMiddleware, and settings outlast a restart with
+    PersistenceMiddleware: setup() at the end of this file shows both.
 """
 
 # // ========================================( Modules )======================================== // #
@@ -59,7 +62,7 @@ from cascadeui import (
 # both panels live if both are open simultaneously -- they share the same
 # ``"user"`` scope bucket for the theme, notification, and locale keys.
 @cascade_reducer("SETTINGS_UPDATED")
-async def settings_reducer(action, state):
+def settings_reducer(action, state):
     """Merge settings changes into the user's scoped state.
 
     Decodes the canonical ``{"scope", "identifiers", "data"}`` payload
@@ -147,10 +150,12 @@ class V2SettingsHubView(MenuLayoutView):
     exit_policy = "disable"
     auto_defer = True
     timeout = 600.0
-    # The hub reads multiple scopes but does not write directly -- setting
-    # state_scope = None keeps dispatch_scoped() unavailable (intentional;
-    # writes go through the SETTINGS_UPDATED reducer for cross-view reactivity).
+    # The hub reads two scopes and has none of its own, so each read and write
+    # names the scope it means.
     state_scope = None
+    # Saves every view's scoped data once PersistenceMiddleware is installed
+    # (see setup() below). Without it, settings last until the bot stops.
+    persistent_slots = ("scoped",)
     # Named-action subscription is the cross-view reactivity gate: a
     # settings change made anywhere (this hub's Reset All, the same user's
     # panel in another server, the V1 /settings panel) re-renders every open
@@ -218,7 +223,8 @@ class V2SettingsHubView(MenuLayoutView):
 
         return [
             card(
-                "## \N{GEAR}\N{VARIATION SELECTOR-16} Server Settings",
+                "## \N{GEAR}\N{VARIATION SELECTOR-16} Settings",
+                "-# One panel per person in each server.",
                 divider(),
                 key_value(
                     {
@@ -242,16 +248,11 @@ class V2SettingsHubView(MenuLayoutView):
         ]
 
     def build_footer(self):
-        """Footer with the instance-limit note and Reset All + Exit buttons.
+        """Footer with the Reset All and Exit buttons.
 
         ``with_confirmation`` wraps the Reset All button in an ephemeral
         confirmation prompt. The wrapped callback is only invoked after
         the user confirms.
-
-        The instance-limit note is wrapped in a ``card()`` so it reads as
-        a final panel of the view rather than floating unstyled below the
-        cards; its accent follows the user-selected theme automatically,
-        the same as the header and categories.
         """
         reset_button = StatefulButton(
             label="Reset All",
@@ -260,9 +261,6 @@ class V2SettingsHubView(MenuLayoutView):
             callback=self.reset_all,
         )
         return [
-            card(
-                TextDisplay("-# Only one settings panel per user per server."),
-            ),
             ActionRow(
                 with_confirmation(
                     reset_button,
@@ -302,14 +300,11 @@ class V2SettingsHubView(MenuLayoutView):
     async def reset_all(self, interaction):
         # ``with_confirmation`` already consumed ``interaction.response``,
         # so no reply is sent here; dispatching is enough.
-        # ``self.batch()`` groups all dispatches into a single subscriber
-        # notification: reducers still run for each action, but subscribers
-        # are only notified once at the end.
+        # The two scopes take a dispatch each, and ``self.batch()`` groups
+        # them: both reducers run, and subscribers are notified once.
         async with self.batch():
-            for key, value in DEFAULT_SETTINGS.items():
-                await self.dispatch_scoped_as("SETTINGS_UPDATED", {key: value}, scope="user")
-            for key, value in GUILD_DEFAULTS.items():
-                await self.dispatch_scoped_as("SETTINGS_UPDATED", {key: value}, scope="user_guild")
+            await self.dispatch_scoped_as("SETTINGS_UPDATED", DEFAULT_SETTINGS, scope="user")
+            await self.dispatch_scoped_as("SETTINGS_UPDATED", GUILD_DEFAULTS, scope="user_guild")
 
 
 # // ========================================( Appearance )======================================== // #
@@ -340,10 +335,6 @@ class V2AppearanceView(StatefulLayoutView):
         ("Light", "light", "\N{SUN WITH FACE}"),
     ]
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()
-
     def get_theme(self):
         """Per-user theme from scoped state -- same idiom as the hub."""
         s = _read_settings(self.scoped_state)
@@ -351,45 +342,33 @@ class V2AppearanceView(StatefulLayoutView):
 
     def state_selector(self, state):
         """Only re-render when the theme value changes."""
-        return (
-            StateStore.get_scoped_from(state, "user", user_id=self.user_id)
-            .get("settings", {})
-            .get("theme")
-        )
+        return self.scoped_state_from(state).get("settings", {}).get("theme")
 
     def build_ui(self):
         self.clear_items()
 
         s = _read_settings(self.scoped_state)
 
+        # ``default=True`` on the matching SelectOption preserves the visual
+        # selection highlight across V2 immediate-mode rebuilds.
+        theme_select = StatefulSelect(
+            placeholder="Choose a theme...",
+            options=[
+                discord.SelectOption(
+                    label=label,
+                    value=value,
+                    emoji=emoji,
+                    default=(s["theme"] == value),
+                )
+                for label, value, emoji in self._THEME_OPTIONS
+            ],
+            callback=self.on_theme_select,
+        )
         self.add_item(
             card(
                 "## \N{ARTIST PALETTE} Appearance",
-                TextDisplay(
-                    f"Current theme: **{s['theme'].title()}**\n\n"
-                    "Select a theme below. The card's accent color\n"
-                    "updates instantly via the shared state subscription."
-                ),
-            )
-        )
-
-        # ``default=True`` on the matching SelectOption preserves the visual
-        # selection highlight across V2 immediate-mode rebuilds.
-        self.add_item(
-            ActionRow(
-                StatefulSelect(
-                    placeholder="Choose a theme...",
-                    options=[
-                        discord.SelectOption(
-                            label=label,
-                            value=value,
-                            emoji=emoji,
-                            default=(s["theme"] == value),
-                        )
-                        for label, value, emoji in self._THEME_OPTIONS
-                    ],
-                    callback=self.on_theme_select,
-                )
+                "Pick the color of your settings cards. This one changes with it.",
+                ActionRow(theme_select),
             )
         )
 
@@ -408,7 +387,7 @@ class V2NotificationsView(StatefulLayoutView):
     """Notification preferences sub-page.
 
     Features demonstrated:
-        - Undo/redo with stack depth display
+        - Undo and Redo, each greyed out when it has nothing to do
         - ``toggle_section()`` for green/red toggle buttons
         - State selector narrowed to notification keys only
     """
@@ -421,7 +400,7 @@ class V2NotificationsView(StatefulLayoutView):
     enable_undo = True
     undo_limit = 10
     # An undo reaches this view, whose history it is, and every view that
-    # lists SETTINGS_UPDATED, the action it takes back, so UNDO and REDO
+    # subscribes to SETTINGS_UPDATED, the action it takes back, so UNDO and REDO
     # need no entry here.
     subscribed_actions = {"SETTINGS_UPDATED"}
 
@@ -433,22 +412,15 @@ class V2NotificationsView(StatefulLayoutView):
         ("notifications_tips", "Tips & Tricks", "Periodic usage tips and shortcuts"),
     ]
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()
-
     def state_selector(self, state):
         """Only re-render when notification toggle values change."""
-        s = StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("settings", {})
+        s = self.scoped_state_from(state).get("settings", {})
         return tuple(s.get(k) for k, _, _ in self._TOGGLES)
 
     def build_ui(self):
         self.clear_items()
 
         s = _read_settings(self.scoped_state)
-
-        undo_depth = self.undo_depth
-        redo_depth = self.redo_depth
 
         # Build toggle sections from the config list
         toggles = []
@@ -457,7 +429,7 @@ class V2NotificationsView(StatefulLayoutView):
                 toggle_section(
                     f"**{label}**\n{description}",
                     active=s[key],
-                    callback=self._make_toggle(key),
+                    on_toggle=self._make_toggle(key),
                 )
             )
 
@@ -469,8 +441,6 @@ class V2NotificationsView(StatefulLayoutView):
                 ),
                 divider(),
                 *toggles,
-                divider(),
-                TextDisplay(f"-# Undo: {undo_depth} | Redo: {redo_depth}"),
                 color=discord.Color.og_blurple(),
             )
         )
@@ -481,12 +451,14 @@ class V2NotificationsView(StatefulLayoutView):
                     label="Undo",
                     style=discord.ButtonStyle.secondary,
                     emoji="\N{LEFTWARDS ARROW WITH HOOK}",
+                    disabled=not self.undo_depth,
                     callback=self.do_undo,
                 ),
                 StatefulButton(
                     label="Redo",
                     style=discord.ButtonStyle.secondary,
                     emoji="\N{RIGHTWARDS ARROW WITH HOOK}",
+                    disabled=not self.redo_depth,
                     callback=self.do_redo,
                 ),
                 self.make_back_button(),
@@ -546,13 +518,9 @@ class V2LocaleView(StatefulLayoutView):
         ("Asia/Tokyo", "Asia/Tokyo"),
     ]
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()
-
     def state_selector(self, state):
         """Only re-render when language or timezone changes."""
-        s = StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("settings", {})
+        s = self.scoped_state_from(state).get("settings", {})
         return (s.get("language"), s.get("timezone"))
 
     def build_ui(self):
@@ -639,15 +607,9 @@ class V2GuildPrefsView(StatefulLayoutView):
         ("compact_mode", "Compact Mode", "Reduce spacing and use smaller cards"),
     ]
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()
-
     def state_selector(self, state):
         """Only re-render when guild-scoped toggle values change."""
-        s = StateStore.get_scoped_from(
-            state, "user_guild", user_id=self.user_id, guild_id=self.guild_id
-        ).get("settings", {})
+        s = self.scoped_state_from(state).get("settings", {})
         return tuple(s.get(k) for k, _, _ in self._TOGGLES)
 
     def build_ui(self):
@@ -661,7 +623,7 @@ class V2GuildPrefsView(StatefulLayoutView):
                 toggle_section(
                     f"**{label}**\n{description}",
                     active=s[key],
-                    callback=self._make_toggle(key),
+                    on_toggle=self._make_toggle(key),
                 )
             )
 
@@ -705,7 +667,7 @@ class V2SettingsMenuExample(commands.Cog, name="v2_settings_menu_example"):
 
     @commands.hybrid_command(
         name="v2settings",
-        description="Open the V2 server settings panel.",
+        description="Open the V2 settings panel.",
     )
     # The Server page keeps each person's settings per server, so the command runs only in servers.
     @commands.guild_only()
@@ -720,11 +682,17 @@ class V2SettingsMenuExample(commands.Cog, name="v2_settings_menu_example"):
 
 
 async def setup(bot) -> None:
-    # UndoMiddleware is required for this cog's undo/redo buttons.
-    # Install it from your bot's setup_hook::
+    # UndoMiddleware is required for this cog's undo/redo buttons, and
+    # PersistenceMiddleware keeps everyone's settings across a restart.
+    # Install both from your bot's setup_hook::
     #
-    #     from cascadeui import UndoMiddleware, setup_middleware
-    #     await setup_middleware(UndoMiddleware())
+    #     from cascadeui import (
+    #         PersistenceMiddleware, SQLiteBackend, UndoMiddleware, setup_middleware
+    #     )
+    #     await setup_middleware(
+    #         UndoMiddleware(),
+    #         PersistenceMiddleware(backend=SQLiteBackend("cascadeui.db"), bot=self),
+    #     )
     #
     # Cogs should not install middleware themselves -- that's the bot
     # author's decision, not the cog's.

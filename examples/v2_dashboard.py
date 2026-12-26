@@ -13,8 +13,9 @@ impossible with V1 embeds:
     - Module toggles held on the view, with live visual feedback
     - The V2 builder set on the Controls tab: ``tab_nav`` inner navigation,
       ``button_row`` with ``RowButton`` entries, ``toggle_button``,
-      ``cycle_button``, and a
-      ``choice_row`` dropdown placed inside a card
+      ``cycle_button``, and a ``choice_row`` dropdown placed inside a card
+    - A Save button that keeps those preferences for the user's next
+      dashboard with ``dispatch_scoped(..., scope="user")``
     - A ``Collapsible`` revealing a ``confirm_section`` for a reveal-on-click
       reset, re-rendering through the tab's own rebuild path when toggled
     - ``link_section`` for text paired with a link button (About tab)
@@ -30,6 +31,9 @@ Commands:
 
 Usage:
     Load this cog in your bot. Requires: pip install pycascadeui discord.py
+
+    Saved preferences outlast a restart once PersistenceMiddleware is
+    installed; setup() at the end of this file shows how.
 """
 
 # // ========================================( Modules )======================================== // #
@@ -63,13 +67,22 @@ from cascadeui import (
     toggle_section,
 )
 
-# Default module enablement, restored by the Controls > Reset action.
+# Default module enablement, restored by the Modules tab's reset.
+# Seven modules fit: with the reset open they reach the 40 components a message holds.
 _MODULE_DEFAULTS = {
     "Moderation": True,
     "Logging": True,
     "Welcome Messages": False,
     "Auto-Role": False,
     "Leveling": True,
+}
+
+# What the Controls tab starts from, and what its Reset button returns to.
+_PREF_DEFAULTS = {
+    "notifications": True,
+    "notif_types": ["Mentions", "DMs"],
+    "refresh_interval": "30s",
+    "theme_preset": "Default",
 }
 
 # Controls-tab option sets. The theme presets map a label to the accent
@@ -90,7 +103,7 @@ _THEME_PRESETS = {
 
 
 @cascade_reducer("DASHBOARD_TAB_VISITED")
-async def _dashboard_tab_visited(action, state):
+def _dashboard_tab_visited(action, state):
     """Track per-tab visit counts in the visiting guild's own bucket.
 
     The visits dict lives at
@@ -145,10 +158,12 @@ class DashboardView(TabLayoutView):
     instance_policy = "replace"
     replace_policy = "delete"
     exit_policy = "delete"
+    timeout = 600.0
     auto_defer = True
-    # ``state_scope = None`` because module toggles live on the instance; tab
-    # visits travel through application state via the custom reducer above and
-    # are read in build_overview.
+    # The saved preferences are scoped data, so they are written to disk.
+    persistent_slots = ("scoped",)
+    # No one scope fits: module toggles live on the instance, tab visits go
+    # through the custom reducer above, and Save names the user scope itself.
     state_scope = None
 
     # // ----( Tab styling )---- // #
@@ -157,29 +172,24 @@ class DashboardView(TabLayoutView):
     inactive_tab_style = discord.ButtonStyle.secondary
 
     def __init__(self, *args, **kwargs):
-        # Module toggles and Controls-tab preferences are instance state, not
-        # Redux. Visit counts live in the store so the ``@computed`` aggregate
-        # above has a stable read path (``dashboard_total_visits``).
+        # Module toggles are instance state. Visit counts live in the store so
+        # the ``@computed`` aggregate above has a stable read path
+        # (``dashboard_total_visits``).
         self._modules = dict(_MODULE_DEFAULTS)
 
-        # Controls-tab state: which inner sub-view ``tab_nav`` shows, plus
-        # the preferences the builders drive.
+        # Which inner sub-view of the Controls tab ``tab_nav`` shows.
         self._controls_view = "Preferences"
-        self._notifications = True
-        self._notif_types = {"Mentions", "DMs"}
-        self._refresh_interval = "30s"
-        self._theme_preset = "Default"
 
         # The Modules reset confirm hides behind a ``Collapsible`` (see
         # ``build_modules``); the trigger reveals a ``confirm_section`` inline.
         self._reset_zone = Collapsible(
-            label="Danger zone",
+            label="Reset Modules",
             expanded_label="Hide",
             style=discord.ButtonStyle.danger,
             reveal=self._reset_reveal,
             # ``summary`` flips the trigger into an in-card action_section: the
             # button sits beside this one-line summary instead of standing alone.
-            summary="Reset all modules to defaults?",
+            summary="Return every module to its default.",
             key="reset",
         )
 
@@ -190,6 +200,8 @@ class DashboardView(TabLayoutView):
             "\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} About": self.build_about,
         }
         super().__init__(*args, tabs=tabs, **kwargs)
+        # The preferences this user last saved, over the defaults.
+        self._prefs = {**_PREF_DEFAULTS, **self.user_scoped_state().get("dashboard_prefs", {})}
 
     # // ==================( Override hooks )================== // #
 
@@ -239,7 +251,7 @@ class DashboardView(TabLayoutView):
             - @computed read via ``store.computed["dashboard_total_visits"]``
         """
         guild = self._guild
-        name = guild.name if guild else "Unknown Server"
+        name = discord.utils.escape_markdown(guild.name) if guild else "Unknown Server"
         members = guild.member_count if guild else "?"
         channels = len(guild.channels) if guild else "?"
         roles = len(guild.roles) if guild else "?"
@@ -297,7 +309,7 @@ class DashboardView(TabLayoutView):
 
     async def _go_to_modules(self, interaction):
         """Switch to the Modules tab from the Overview quick action."""
-        await self.switch_tab("\N{JIGSAW PUZZLE PIECE} Modules")
+        await self.show_tab("\N{JIGSAW PUZZLE PIECE} Modules")
 
     # // ==================( Modules Tab )================== // #
 
@@ -319,7 +331,7 @@ class DashboardView(TabLayoutView):
                 toggle_section(
                     f"{emoji} **{name}**",
                     active=active,
-                    callback=self._make_toggle(name),
+                    on_toggle=self._make_toggle(name),
                 )
             )
 
@@ -347,16 +359,16 @@ class DashboardView(TabLayoutView):
     def _reset_reveal(self):
         """Build the confirm prompt the reset Collapsible reveals when open."""
         return confirm_section(
-            "Reset every module to its default state?",
+            "Are you sure?",
             on_confirm=self._on_reset_modules,
             on_cancel=self._on_cancel_reset,
             confirm_label="Reset",
             cancel_label="Keep",
-            # The defaults read confirm-is-good, cancel-is-bad, which is
-            # backwards when confirming is the destructive choice: Reset
-            # would render green beside a red Keep.
+            confirm_emoji=None,
+            cancel_emoji=None,
+            # Confirm is green by default, which suits an answer that adds
+            # something. Reset throws settings away, so it is red.
             confirm_style=discord.ButtonStyle.danger,
-            cancel_style=discord.ButtonStyle.secondary,
         )
 
     async def _on_reset_modules(self, interaction):
@@ -402,8 +414,8 @@ class DashboardView(TabLayoutView):
                 "## Preferences",
                 key_value(
                     {
-                        "Notifications": "On" if self._notifications else "Off",
-                        "Refresh interval": self._refresh_interval,
+                        "Notifications": "On" if self._prefs["notifications"] else "Off",
+                        "Refresh interval": self._prefs["refresh_interval"],
                     }
                 ),
                 # A standalone toggle and a value-cycler share one ActionRow.
@@ -411,17 +423,27 @@ class DashboardView(TabLayoutView):
                 # view stores rather than going back to its first.
                 ActionRow(
                     toggle_button(
-                        active=self._notifications,
+                        active=self._prefs["notifications"],
                         on_toggle=self._on_notifications,
                         labels=("Notifications On", "Notifications Off"),
                     ),
                     cycle_button(
                         values=_REFRESH_INTERVALS,
-                        selected=self._refresh_interval,
+                        selected=self._prefs["refresh_interval"],
                         on_change=self._on_interval,
                         emoji="\N{ANTICLOCKWISE DOWNWARDS AND UPWARDS OPEN CIRCLE ARROWS}",
                     ),
                 ),
+                # choice_row(multi=True) renders one toggle button per type
+                # (4 <= the 5-button threshold).
+                TextDisplay("Notify me about:"),
+                choice_row(
+                    {t: t for t in _NOTIF_TYPES},
+                    selected=self._prefs["notif_types"],
+                    on_select=self._on_notif_types,
+                    multi=True,
+                ),
+                divider(),
                 # button_row turns entries into one ActionRow. A RowButton
                 # entry sets its own style or emoji; the row's style covers
                 # the rest.
@@ -436,16 +458,6 @@ class DashboardView(TabLayoutView):
                     ],
                     style=discord.ButtonStyle.secondary,
                 ),
-                # choice_row(multi=True) renders one toggle button per type
-                # (4 <= the 5-button threshold). on_select receives the full
-                # selected list, which _on_notif_types stores as a set.
-                TextDisplay("Notify me about:"),
-                choice_row(
-                    {t: t for t in _NOTIF_TYPES},
-                    selected=self._notif_types,
-                    on_select=self._on_notif_types,
-                    multi=True,
-                ),
                 color=discord.Color.blurple(),
             )
         ]
@@ -459,10 +471,10 @@ class DashboardView(TabLayoutView):
                 TextDisplay("Theme preset:"),
                 choice_row(
                     {name: name for name in _THEME_PRESETS},
-                    selected=self._theme_preset,
+                    selected=self._prefs["theme_preset"],
                     on_select=self._on_theme,
                 ),
-                color=_THEME_PRESETS[self._theme_preset],
+                color=_THEME_PRESETS[self._prefs["theme_preset"]],
             )
         ]
 
@@ -475,30 +487,29 @@ class DashboardView(TabLayoutView):
         await self.redraw()
 
     async def _on_notifications(self, interaction, active):
-        self._notifications = active
+        self._prefs["notifications"] = active
         await self.redraw()
 
     async def _on_notif_types(self, interaction, values):
         # multi=True hands on_select the full selected list, not one value.
-        self._notif_types = set(values)
+        self._prefs["notif_types"] = values
         await self.redraw()
 
     async def _on_interval(self, interaction, value):
-        self._refresh_interval = value
+        self._prefs["refresh_interval"] = value
         await self.redraw()
 
     async def _on_theme(self, interaction, value):
-        self._theme_preset = value
+        self._prefs["theme_preset"] = value
         await self.redraw()
 
     async def _on_save(self, interaction):
+        # Kept under the user's own scope, so the next /v2dashboard opens with them.
+        await self.dispatch_scoped({"dashboard_prefs": dict(self._prefs)}, scope="user")
         await self.respond(interaction, "Preferences saved.", ephemeral=True)
 
     async def _on_reset_prefs(self, interaction):
-        self._notifications = True
-        self._notif_types = {"Mentions", "DMs"}
-        self._refresh_interval = "30s"
-        self._theme_preset = "Default"
+        self._prefs = dict(_PREF_DEFAULTS)
         await self.redraw()
 
     # // ==================( About Tab )================== // #
@@ -585,4 +596,10 @@ class V2DashboardExample(commands.Cog, name="v2_dashboard_example"):
 
 
 async def setup(bot) -> None:
+    # Saves the preferences to disk. Install it from your bot's setup_hook::
+    #
+    #     from cascadeui import PersistenceMiddleware, SQLiteBackend, setup_middleware
+    #     await setup_middleware(
+    #         PersistenceMiddleware(backend=SQLiteBackend("cascadeui.db"), bot=self),
+    #     )
     await bot.add_cog(V2DashboardExample(bot=bot))

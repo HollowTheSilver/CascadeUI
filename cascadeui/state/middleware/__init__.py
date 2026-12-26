@@ -1,6 +1,7 @@
 # // ========================================( Modules )======================================== // #
 
 
+from .direct_writes import DirectWriteCheck
 from .logging import LoggingMiddleware
 from .persistence import PersistenceMiddleware
 from .undo import UndoMiddleware
@@ -9,6 +10,7 @@ from .undo import UndoMiddleware
 
 
 __all__ = [
+    "DirectWriteCheck",
     "LoggingMiddleware",
     "PersistenceMiddleware",
     "UndoMiddleware",

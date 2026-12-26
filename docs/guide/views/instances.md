@@ -44,6 +44,10 @@ they do in each server. `"guild"` has nothing to count in a DM, so its limit doe
 logs a warning once for the class. A command whose panel only makes sense in a server takes
 `@commands.guild_only()`, which also keeps its slash command out of DMs.
 
+A view with no owner, such as one sent with `context=channel`, has no person to count for, so `"user_guild"` and
+`"user"` count nothing and the library logs a warning once for the class. Use `"guild"` or `"global"` there, or pass
+`user_id=`.
+
 ### When the Limit Is Reached { #instance-policy }
 
 **`"replace"`** closes the person's oldest panels to make room, then sends the new one. [`replace_policy`](../../api/views.md#shared-class-attributes) sets
@@ -57,7 +61,7 @@ Replace closes only panels the same person owns. When the count is full of panel
 `"guild"` or `"global"`, or of games the person is playing in, the new send is refused, as under `"reject"`.
 
 **`"reject"`** refuses the new panel. Nothing is posted, `send()` returns `None`, and the person who ran the
-command is told, in a reply only they see:
+command is told, in a reply only they see (a prefix command's reply is public, as Discord has no private one there):
 
 | Scope | `instance_limit = 1` | `instance_limit = 3` |
 |---|---|---|
@@ -184,7 +188,8 @@ same count `register_participant()` makes on the pushed game. A hub that sets `s
 value instead.
 
 ??? note "Less common cases"
-    **A panel sent to a channel.** A view built with `context=channel` has no one to tell privately, so a refusal
+    **A panel sent to a channel.** A view built with `context=channel` and counted by `"guild"` or `"global"` has no
+    one to tell privately, so a refusal
     raises `InstanceLimitError` from `send()` for the code that sent it to handle.
 
     **A persistent panel in the count.** Replace never closes a persistent panel to make room for a view that is

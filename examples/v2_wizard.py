@@ -3,8 +3,7 @@ V2 Wizard -- D&D Character Creator
 ==================================
 
 A multi-step character creator that demonstrates ``WizardLayoutView``
-handling the full range of wizard features in a single, richly composed
-flow:
+with most of the wizard's features in one flow:
 
     - A live character-sheet preview card, shown on every step, that fills
       in as choices are made (portrait via ``image_section``, re-rollable)
@@ -22,6 +21,8 @@ flow:
     - Per-step validators that block progression with fail-loud errors
     - Navigation-button customization via the
       ``back/next/finish_button_{label,emoji,style}`` triples
+    - Edit buttons on the review step that open one step with ``show_step()``
+      and come straight back, unless the edit undid a later answer
     - ``on_finish`` as a method hook that posts the finished sheet
     - A Cancel button added once through ``build_extra_items``, kept on
       every step
@@ -38,6 +39,7 @@ Usage:
 
 import logging
 import uuid
+from typing import Optional
 from urllib.parse import quote
 
 import discord
@@ -58,6 +60,7 @@ from cascadeui import (
     WizardLayoutView,
     WizardStep,
     action_section,
+    button_row,
     card,
     choice_row,
     divider,
@@ -187,8 +190,11 @@ class CharacterCreatorView(WizardLayoutView):
         "starting another."
     )
     # A name or backstory modal submitted after the creator closed is answered
-    # with this instead of the default "This session has ended."
+    # with this instead of the library's own words.
     session_ended_message = "This character creator has closed. Run /v2wizard to start again."
+    # The sheet shows text the user typed, in a channel others read: a name
+    # such as @everyone is drawn and pings nobody, on every redraw.
+    allowed_mentions = discord.AllowedMentions.none()
 
     # // ----( Progress header )---- // #
     # ``show_progress_bar = True`` tells ``WizardLayoutView`` to render each
@@ -268,19 +274,30 @@ class CharacterCreatorView(WizardLayoutView):
             ),
             WizardStep(name="\N{WHITE HEAVY CHECK MARK} Review", builder=self.build_review),
         ]
-        # Validator rejections per step, counted by on_validation_failed below.
-        self._validation_failures: dict[int, int] = {}
+        # The review's Edit buttons are made from the steps themselves.
+        self._creator_steps = steps
+        # The step an Edit button opened, until Continue has brought the user back.
+        self._editing: Optional[int] = None
         super().__init__(*args, steps=steps, **kwargs)
 
     # // ========================================( Lifecycle hooks )======================================== // #
 
     async def on_step_entered(self, step_index: int):
-        """Fires when Next or Back moves to a step, before its builder runs.
+        """Fires when Next, Back, or ``show_step()`` moves to a step, before
+        its builder runs.
 
-        It logs the step the user asked for: if that step's render fails,
-        the wizard stays where it was without calling this again.
-        Exceptions raised here are logged and do not block navigation.
+        If this raises, the wizard stays on the step it was on and the user is told.
         """
+        if self._editing is not None and step_index > self._editing:
+            # Continue after an edit: straight back to the review, unless the
+            # edit undid a later answer (another race can rule the class out),
+            # whose step is then the one being edited.
+            target = await self._first_unfinished_step()
+            self._editing = target if target < self.step_count - 1 else None
+            if target != step_index:
+                # notify=False, or the jump would call this hook again.
+                await self.show_step(target, notify=False)
+                step_index = target
         logger.info(
             f"Wizard step entered: user={self.user_id} step={step_index + 1}/{self.step_count}"
         )
@@ -288,13 +305,13 @@ class CharacterCreatorView(WizardLayoutView):
     async def on_validation_failed(self, step_index: int, error: str, interaction):
         """Fires when the current step's validator returns ``(False, error)``.
 
-        The counter here is additive analytics. The ``super()`` call is what
-        preserves the built-in behavior: the base hook sends ``error`` to the
-        user as an ephemeral response. An override that skips it silently hides
-        why the wizard will not advance, so always call up unless you replace
+        The log line is an addition. The ``super()`` call is what preserves
+        the built-in behavior: the base hook sends ``error`` to the user as
+        an ephemeral response. An override that skips it silently hides why
+        the wizard will not advance, so always call up unless you replace
         the feedback yourself with ``self.respond(interaction, ...)``.
         """
-        self._validation_failures[step_index] = self._validation_failures.get(step_index, 0) + 1
+        logger.info(f"Wizard step refused: user={self.user_id} step={step_index + 1}: {error}")
         await super().on_validation_failed(step_index, error, interaction)
 
     def build_extra_items(self):
@@ -348,7 +365,8 @@ class CharacterCreatorView(WizardLayoutView):
         Only fields that have been filled render, so the card grows as the
         flow progresses.
         """
-        name = self._name or "Unnamed Hero"
+        # Escaped, a * or _ in the name shows as typed.
+        name = discord.utils.escape_markdown(self._name) or "Unnamed Hero"
         lineage = f"{self._race} {self._class}".strip()
         subclass = f" \N{MIDDLE DOT} {self._subclass}" if self._subclass else ""
         summary = f"*{lineage}{subclass}*" if self._race else "*Pick a race to begin your legend.*"
@@ -399,7 +417,7 @@ class CharacterCreatorView(WizardLayoutView):
 
     async def build_identity(self):
         """Name (a modal, opened from an ``action_section``) + race as a choice_row."""
-        name_summary = f"**Name:** {self._name}" if self._name else "**Name:** _not set_"
+        shown = discord.utils.escape_markdown(self._name) or "_not set_"
 
         controls = card(
             TextDisplay(
@@ -408,7 +426,7 @@ class CharacterCreatorView(WizardLayoutView):
             ),
             divider(),
             action_section(
-                name_summary,
+                f"**Name:** {shown}",
                 label="Edit Name" if self._name else "Enter Name",
                 callback=self._open_name_modal,
                 style=discord.ButtonStyle.primary,
@@ -431,6 +449,7 @@ class CharacterCreatorView(WizardLayoutView):
         """
         name_input = TextInput(
             label="Character Name",
+            key="name",
             placeholder="e.g. Kael Ironbeard",
             default=self._name or None,
             required=True,
@@ -439,6 +458,7 @@ class CharacterCreatorView(WizardLayoutView):
         )
         portrait_input = FileUpload(
             label="Portrait",
+            key="portrait",
             description="Optional: upload an image to replace the generated portrait.",
             required=False,
             max_values=1,
@@ -446,12 +466,10 @@ class CharacterCreatorView(WizardLayoutView):
         )
 
         async def on_submitted(modal_interaction, values):
-            # The wrapper instances are captured by this closure at modal
-            # construction time; ``.value`` / ``.values`` hold the submitted
-            # payload after Discord delivers it.
-            self._name = (name_input.value or "").strip()
-            if portrait_input.values:
-                self._portrait = portrait_input.values[0].url
+            # Each answer under its input's key.
+            self._name = values["name"].strip()
+            if values["portrait"]:
+                self._portrait = values["portrait"][0].url
             await self.redraw()
 
         return Modal(
@@ -465,12 +483,15 @@ class CharacterCreatorView(WizardLayoutView):
 
     async def _on_race_selected(self, interaction, value):
         if value != self._race:
-            # The class pool is gated by race, so a race change clears the
-            # class and subclass, and swaps in the new race's languages.
+            # The old race's languages go and the new one's come; any the user
+            # picked besides them stay.
+            chosen = set(self._languages) - set(RACIAL_LANGUAGES.get(self._race, ()))
             self._race = value
-            self._class = ""
-            self._subclass = ""
-            self._languages = sorted({"Common"} | set(RACIAL_LANGUAGES[value]))
+            self._languages = sorted({"Common"} | chosen | set(RACIAL_LANGUAGES[value]))
+            # The class pool is gated by race: one the new race rules out is
+            # cleared, and the step asks again.
+            if self._class not in self._available_classes():
+                self._class = self._subclass = ""
         await self.redraw()
 
     async def validate_identity(self):
@@ -569,7 +590,7 @@ class CharacterCreatorView(WizardLayoutView):
         controls = card(
             TextDisplay(
                 f"Every attribute starts at {STARTING_SCORE}. Spend all {POINT_POOL} "
-                f"points; scores cap at {MAX_SCORE}. Continue unlocks when the pool is empty."
+                f"points to continue; scores cap at {MAX_SCORE}."
             ),
             divider(),
             TextDisplay(lines),
@@ -652,7 +673,7 @@ class CharacterCreatorView(WizardLayoutView):
             toggle_section(
                 "**Heroic Destiny** - fate has marked this character for greatness",
                 active=self._heroic_destiny,
-                callback=self._on_destiny_toggled,
+                on_toggle=self._on_destiny_toggled,
             ),
             color=discord.Color.dark_purple(),
         )
@@ -666,6 +687,7 @@ class CharacterCreatorView(WizardLayoutView):
         """
         backstory_input = TextInput(
             label="Backstory",
+            key="backstory",
             placeholder="Where did your character come from? What drives them?",
             default=self._backstory or None,
             required=True,
@@ -675,11 +697,13 @@ class CharacterCreatorView(WizardLayoutView):
         )
         origin_input = RadioGroup(
             label="Origin",
+            key="origin",
             required=False,
             options=[{"label": o, "value": o, "default": o == self._origin} for o in ORIGINS],
         )
         tools_input = CheckboxGroup(
             label="Tool Proficiencies",
+            key="tools",
             description="Pick up to two.",
             required=False,
             max_values=2,
@@ -687,16 +711,17 @@ class CharacterCreatorView(WizardLayoutView):
         )
         haunted_input = Checkbox(
             label="Haunted Past",
+            key="haunted",
             description="Something from long ago still follows this character.",
             default=self._haunted,
         )
 
         async def on_submitted(modal_interaction, values):
             # Kept as typed, so the Edit modal's prefill always fits its min_length.
-            self._backstory = backstory_input.value or ""
-            self._origin = origin_input.value or ""
-            self._tools = list(tools_input.values or [])
-            self._haunted = bool(haunted_input.value)
+            self._backstory = values["backstory"]
+            self._origin = values["origin"] or ""
+            self._tools = list(values["tools"] or [])
+            self._haunted = bool(values["haunted"])
             await self.redraw()
 
         return Modal(
@@ -738,13 +763,14 @@ class CharacterCreatorView(WizardLayoutView):
 
         Reached via ``condition=lambda v: v._heroic_destiny`` on the step
         definition. No validator -- a user who flips Heroic Destiny off on an
-        earlier back-nav simply stops seeing this step on re-entry.
+        earlier back-nav no longer sees this step.
         """
         return [
             self._build_sheet_preview(),
             card(
                 TextDisplay(
-                    f"A prophecy has marked **{self._name}** for greatness. "
+                    f"A prophecy has marked **{discord.utils.escape_markdown(self._name)}** "
+                    "for greatness. "
                     "When the campaign begins, the DM will consult the "
                     "*Book of Fates* and assign a personal destiny arc "
                     "tied to the character's chosen alignment."
@@ -766,15 +792,44 @@ class CharacterCreatorView(WizardLayoutView):
             backstory = backstory[:597] + "..."
 
         detail = card(
-            TextDisplay(f"**Backstory**\n> {backstory}"),
+            # >>> quotes every line that follows, and a backstory can hold several.
+            TextDisplay(f"**Backstory**\n>>> {backstory}"),
             divider(),
-            TextDisplay(
-                "-# Press **Create Character** to finalize the sheet, or "
-                "**Previous** to revisit any earlier step."
+            TextDisplay("-# Edit a step, or press **Create Character** to finish."),
+            button_row(
+                {
+                    # The step's name without the emoji it starts with.
+                    step.name.split(" ", 1)[1]: self._make_edit(step_index)
+                    for step_index, step in enumerate(self._creator_steps)
+                    if step.validator
+                },
+                emoji="\N{PENCIL}\N{VARIATION SELECTOR-16}",
             ),
             color=discord.Color.green(),
         )
         return [self._build_sheet_preview(), detail]
+
+    def _make_edit(self, step_index: int):
+        """Factory for an Edit callback bound to one step."""
+
+        async def edit(interaction):
+            self._editing = step_index
+            await self.show_step(step_index)
+
+        return edit
+
+    async def _first_unfinished_step(self) -> int:
+        """The first step whose answers no longer pass, or the review.
+
+        ``show_step()`` runs no validator, so they are asked here.
+        """
+        for step_index, step in enumerate(self._creator_steps):
+            if step.validator is None or (step.condition and not step.condition(self)):
+                continue
+            passed, _ = await step.validator()
+            if not passed:
+                return step_index
+        return self.step_count - 1
 
     # // ========================================( Finish )======================================== // #
 
@@ -789,8 +844,11 @@ class CharacterCreatorView(WizardLayoutView):
         destiny_tag = " *(Hero of Destiny)*" if self._heroic_destiny else ""
 
         body = card(
-            f"## \N{GAME DIE} {self._name}{destiny_tag}",
-            TextDisplay(f"*{self._race} {self._class} - {self._subclass}*"),
+            image_section(
+                f"## \N{GAME DIE} {discord.utils.escape_markdown(self._name)}{destiny_tag}",
+                f"*{self._race} {self._class} \N{MIDDLE DOT} {self._subclass}*",
+                url=self._portrait or self._portrait_url(),
+            ),
             divider(),
             key_value(
                 {
@@ -802,7 +860,7 @@ class CharacterCreatorView(WizardLayoutView):
                 }
             ),
             divider(),
-            TextDisplay("-# Character created successfully."),
+            TextDisplay("-# Your character is ready."),
             color=discord.Color.green(),
         )
         # send() registers the summary with the inspector, instance limits, and

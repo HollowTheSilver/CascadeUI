@@ -83,13 +83,16 @@ class _SessionMixin:
 
         Shared data lives on the session and is visible to every view
         attached to the same ``session_id``. Before the view's send opens
-        its session, returns what ``update_session()`` has written so far;
-        once the session has ended, an empty dict.
+        its session, returns what ``update_session()`` has written so far.
+        Once the session has ended, an empty dict, except inside the view's
+        own ``on_closed()``, which reads what it held.
         """
         seed = self._session_seed()
         if seed is not None:
             return seed
-        session = self.state_store.state.get("sessions", {}).get(self.session_id, {})
+        session = self.state_store.state.get("sessions", {}).get(self.session_id)
+        if session is None:
+            return self._session_data_at_close or {}
         return session.get("shared_data", {})
 
     async def update_session(self, **data) -> Any:
@@ -306,8 +309,8 @@ class _SessionMixin:
                 raise ValueError(
                     f"Circular attachment: {type(child_view).__name__}({child_view.id}) "
                     f"is already an ancestor of {type(self).__name__}({self.id}). "
-                    f"Chain: {path} -> {type(child_view).__name__}({child_view.id}). "
-                    f"Fix: detach the existing link, or attach to a view outside this chain."
+                    f"Chain: {path} -> {type(child_view).__name__}({child_view.id})."
+                    f"\n  Fix: detach the existing link, or attach to a view outside this chain."
                 )
             chain.append(ancestor)
             ancestor = ancestor._attached_to
@@ -335,6 +338,10 @@ class _SessionMixin:
         Args:
             child_view: The child view to attach.
         """
+        if not hasattr(child_view, "_last_successor"):
+            raise TypeError(
+                f"attach_child() takes a CascadeUI view, got {type(child_view).__name__}"
+            )
         parent = self._last_successor()
         child_view = child_view._last_successor()
         parent._check_attachment(child_view)
@@ -396,9 +403,9 @@ class _SessionMixin:
         """Exit all tracked child views that are still alive.
 
         Finished entries are dropped silently. Stale references can accumulate
-        across long-lived parents (e.g. a game view whose ephemeral fleet
-        panels were refreshed via ``auto_refresh_ephemeral``); pruning here
-        keeps the list bounded without requiring callers to manually untrack.
+        across long-lived parents (e.g. a game view that opens an ephemeral
+        fleet panel for each round); pruning here keeps the list bounded
+        without requiring callers to manually untrack.
 
         Each child stays in the list until its close returns, so another
         cascade running at the same time (the parent's own exit during an

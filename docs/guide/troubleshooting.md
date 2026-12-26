@@ -4,7 +4,7 @@ Find what you saw: something on Discord, a line in the bot's log, or an exceptio
 what causes it and links the page that explains it in full. The library's quieter lines, such as a dropped click,
 log at `DEBUG`, which [`setup_logging(level="DEBUG")`](../api/utilities.md#logging) shows.
 
-## On Discord { #on-discord }
+## Messages on Discord { #on-discord }
 
 ### "*Your bot* didn't respond in time" { #this-interaction-failed }
 
@@ -33,32 +33,6 @@ When it still appears, the cause is one of these:
 - **A dynamic button that cannot be rebuilt from its id**, such as one with letters in a group named for an id.
   discord.py logs the error. See [Template Rules](persistence/dynamic-buttons.md#template-rules).
 
-### A Click That Does Nothing { #a-click-that-does-nothing }
-
-The library answered the click without running its callback, and logged why at `DEBUG`:
-
-```text
-Dropped a click on FleetPanel ('fleet_place'): the view has closed
-```
-
-The click was a second click while the person's first was still running
-([Double Clicks](views/responding.md#double-clicks)), it was sent from an older screen for a control the view has
-since disabled or removed, or the view had closed. A counter that misses quick clicks needs
-`allow_double_click=True`.
-[Where to Look](devtools.md#debugging-tips) shows how to follow a click further.
-
-### The Panel Does Not Change After a Click { #the-panel-does-not-change }
-
-The callback ran and the click was answered, but the panel looks the same:
-
-- The callback changed the view's data and called `refresh()`, which sends the panel as it stands. Call
-  [`redraw()`](../api/views.md#redraw), which runs `build_ui()` first.
-- The callback dispatched an action the view does not list in
-  [`subscribed_actions`](../api/views.md#shared-class-attributes), so the view did not redraw.
-- The view went out through discord.py's own `send_message(view=...)`, a followup, or `channel.send(view=...)`
-  instead of its own `send()`, so it has no message to edit. The first click on such a view logs a warning
-  naming its class (once per class).
-
 ### "You cannot interact with this." { #you-cannot-interact-with-this }
 
 The panel answers only its owner ([`owner_only`](../api/views.md#shared-class-attributes), on by default) or the people in [`allowed_users`](../api/views.md#shared-class-attributes). Set
@@ -77,17 +51,78 @@ panels filling the count are not this person's to replace. The words follow the 
 "One of these is already open in this server." See
 [When the Limit Is Reached](views/instances.md#instance-policy).
 
+### "Something went wrong" { #something-went-wrong }
+
+A private red card with this title, reading "That didn't work because of an error in the bot.",
+means the code behind the click or modal raised. The log holds the traceback at `ERROR`, starting
+`Error in <item> of view <Class>:` for a panel, `Error in a click on <Class>` for a dynamic button, and
+`Error in the modal '<title>'` for a modal. Once [`setup_logging()`](../api/utilities.md#setup_logging) has run,
+that is the library's log, and before it discord.py's.
+
+See [When a Callback Raises](views/lifecycle.md#when-a-callback-raises).
+
+### "This session has ended." { #this-session-has-ended }
+
+A `with_confirmation` Yes was clicked, or a modal's answer refused, after the view that opened it closed, so nothing
+ran. A [Continue button](#only-a-continue-button) clicked once its view is gone, as after a restart, says it too, and is
+disabled.
+
+### "This panel had already closed when you sent your answer." { #panel-had-already-closed }
+
+A modal was submitted after the view that opened it closed. Its callback ran, and gave no reply of its own: see
+[When the View Closes First](components/modals.md#when-the-view-closes-first).
+
+### "Could not continue this session. Try again, or reopen it from the original command." { #could-not-refresh-this-view }
+
+The panel did not come back at a Continue: `on_load()` or its redraw raised (the log holds the error), or
+Discord refused the edit. The Continue button stays, so clicking it again tries again. See
+[When the Continue Fails](views/ephemeral.md#handling-refresh-failures-on_reopen_failure).
+
+### "This form is no longer open. Please open it again." { #this-form-is-no-longer-open }
+
+A modal opened for one person was submitted by someone else, which modals sharing a fixed `custom_id` allow. See
+[Modals and Inputs](components/modals.md#less-common-cases).
+
+## Panels on Discord { #panels-on-discord }
+
+### A Click That Does Nothing { #a-click-that-does-nothing }
+
+The library answered the click without running its callback, and logged why at `DEBUG`:
+
+```text
+Dropped a click on FleetPanel ('fleet_place'): the view has closed
+```
+
+One of these happened:
+
+- It was a second click while the person's first was still running ([Double
+  Clicks](views/responding.md#double-clicks)).
+- It came from an older screen, for a control the view has since disabled or removed.
+- It was made on a page, tab, or step the view was turning from ([When the Page
+  Turns](components/layout-rules.md#when-the-page-turns)).
+- The view had closed. A button that does the
+same on every page needs a `custom_id` of its own. A counter that misses quick clicks needs
+`allow_double_click=True`.
+[Where to Look](devtools.md#debugging-tips) shows how to follow a click further.
+
+### The Panel Does Not Change After a Click { #the-panel-does-not-change }
+
+The callback ran and the click was answered, but the panel looks the same:
+
+- The callback changed the view's data and called `refresh()`, which sends the panel as it stands. Call
+  [`redraw()`](../api/views.md#redraw), which runs `build_ui()` first.
+- The callback dispatched an action the view does not list in
+  [`subscribed_actions`](../api/views.md#shared-class-attributes), so the view did not redraw.
+- It wrote to `self.scoped_state` directly. Use [`dispatch_scoped()`](state/scoped.md#writing). [`DirectWriteCheck`](middleware.md#direct-write-check) finds these.
+- The view went out through discord.py's own `send_message(view=...)`, a followup, or `channel.send(view=...)`
+  instead of its own `send()`, so it has no message to edit. The first click on such a view logs a warning
+  naming its class (once per class).
+
 ### The Old Panel Disappeared { #the-old-panel-disappeared }
 
 A view with an `instance_limit` and the default `instance_policy = "replace"` closes the person's oldest panel to
 make room, and the default `replace_policy = "delete"` deletes its message. `"disable"` leaves it in place, closed.
 See [When the Limit Is Reached](views/instances.md#instance-policy).
-
-### "Something went wrong" { #something-went-wrong }
-
-A private red card with this title, reading "An unexpected error occurred while processing your interaction.",
-means the callback raised. The log holds the traceback at `ERROR`, starting `Error in <item> of view <Class>:`.
-See [When a Callback Raises](views/lifecycle.md#when-a-callback-raises).
 
 ### The Buttons Turned Grey { #the-buttons-turned-grey }
 
@@ -101,26 +136,10 @@ A private panel meant to outlast Discord's 15-minute limit is replaced by a Cont
 pass without a click, and a click brings the panel back on the same message. See
 [The Continue Button](views/ephemeral.md#auto-refresh-for-long-lived-ephemerals).
 
-### "This session has ended." { #this-session-has-ended }
-
-A modal was submitted, or a `with_confirmation` Yes clicked, after the view that opened it closed. A submission
-still ran: see [When the View Closes First](components/modals.md#when-the-view-closes-first).
-
-### "Could not refresh this view. Try again, or reopen it from the original command." { #could-not-refresh-this-view }
-
-The panel did not come back at a Continue: `on_load()` or its redraw raised (the log holds the error), or
-Discord refused the edit. The Continue button stays, so clicking it again tries again. See
-[When the Continue Fails](views/ephemeral.md#handling-refresh-failures-on_reopen_failure).
-
-### "This form is no longer open. Please open it again." { #this-form-is-no-longer-open }
-
-A modal opened for one person was submitted by someone else, which modals sharing a fixed `custom_id` allow. See
-[Modals and Inputs](components/modals.md#less-common-cases).
-
 ### Buttons Stop Working After a Restart { #buttons-stop-working-after-a-restart }
 
 Only a persistent panel comes back. A click on any other panel sent before the restart fails with "*your bot*
-didn't respond in time". For a persistent panel that still does not answer, check that:
+didn't respond in time" (a Continue button answers [This session has ended.](#this-session-has-ended)). For a persistent panel that still does not answer, check that:
 
 - persistence is installed with `bot=` in `setup_hook` ([Setup](persistence/setup.md#setup))
 - every control has a `custom_id` ([Requirements](persistence/panels.md#requirements))
@@ -158,7 +177,7 @@ A slash command reaches Discord through `await bot.tree.sync()`, as in
 
 ### `No reducer found for action type ...` { #no-reducer-found }
 
-`WARNING`. An action was dispatched that no reducer handles and nothing listens for, most often a misspelled
+`WARNING`. An action was dispatched that has no reducer, hook, or subscriber, most often a misspelled
 type. See [Action History](state/store.md#action-history).
 
 ### `Overwriting existing reducer for action type ...` { #overwriting-existing-reducer }
@@ -186,9 +205,12 @@ says when starts wait.
 
 ### `A click on <Class> has waited 30s for its turn: ...` { #click-waited-for-its-turn }
 
-`WARNING`, once per view class and control. Clicks on a view run one at a time, and a callback still running holds
-every later click, here one waiting on `bot.wait_for()`, a dialog, or another view. Wrap that wait in
-`async with self.release_turn():`, or give it a timeout. See [Clicks Take Turns](views/responding.md#clicks-take-turns).
+`WARNING`, once per view class and control. Clicks and modals on a view run one at a time, and a callback still running
+holds every later click, here one waiting on `bot.wait_for()`, a modal, or another view. Wrap that wait in `async with
+self.release_turn():`, or give it a timeout. See [Clicks Take Turns](views/responding.md#clicks-take-turns).
+
+The line starts `The modal '<title>' on <Class>` when a submitted modal waited, and that modal then runs beside the
+click.
 
 ### `<Class> received a click but was never sent through its own send() ...` { #never-sent-through-its-own-send }
 
@@ -197,10 +219,15 @@ every later click, here one waiting on `bot.wait_for()`, a dialog, or another vi
 
 ### `<Class> defines state_selector() but subscribed_actions is empty ...` { #selector-hears-nothing }
 
-`WARNING` when the view is first shown (sent, pushed or popped to, or restored), once per view class. The view
-hears no action, so its selector never runs. List the actions
-it redraws for in `subscribed_actions`, or set it to `None` to hear every action. See
-[Selectors](state/subscribers-slots.md#selectors).
+`WARNING` when the view is first shown (sent, pushed or popped to, or restored), once per view class. The view gets no
+action, so its selector never runs. List the actions it redraws for in `subscribed_actions`, or set it to `None` to get
+every action. See [Selectors](state/subscribers-slots.md#selectors).
+
+### `<Class> could not go back after a move that failed ...` { #could-not-go-back }
+
+`ERROR`. A page, tab, or step was put back, and its hook failed again for the one kept. The view loads that data
+before the next click uses it. See
+[Pages, Steps, and Tabs Step Back](known-limitations.md#pages-steps-and-tabs-step-back).
 
 ### `This was raised while pop() rebuilt <Class> ...` { #raised-while-pop-rebuilt }
 
@@ -208,10 +235,11 @@ A note on an error, printed with its traceback from Python 3.11, and on 3.10 a `
 built the view below again, and something in that build raised. See
 [What Comes Back on pop()](views/navigation.md#what-a-pop-restores-and-what-it-does-not).
 
-### `<Class> was restored with no components ...` { #restored-with-no-components }
+### `<Class> was restored with nothing to click ...` { #restored-with-no-components }
 
-`WARNING`, once per view class. The panel draws only in `on_load()`, which a restore does not run, so its message's
-buttons reach nothing until something draws it. Draw the controls in `__init__` or `build_ui()`. See
+`WARNING`, once per view class. The panel draws its buttons only once `on_load()` has run, which a restore does not
+do, so clicks on its message reach nothing until something draws them. Draw the controls in `__init__` or
+`build_ui()`, a "Loading" text beside them if the data is not there yet. See
 [What a Restart Does](persistence/panels.md#what-a-restart-does).
 
 ### `This was raised while a restore drew <Class> from build_ui() ...` { #raised-while-a-restore-drew }

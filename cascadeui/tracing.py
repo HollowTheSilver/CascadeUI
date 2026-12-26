@@ -11,7 +11,8 @@ whose ``_view`` reference was nulled by an unexpected code path), the
 click is silently discarded.
 
 This module wraps ``ViewStore.dispatch_view`` to log the full dispatch
-table when a miss occurs.  Activated by ``setup_logging(trace=True)``.
+table when a miss occurs, and the ids a message's controls have when a click
+names none of them, which discord.py drops without a word.  Activated by ``setup_logging(trace=True)``.
 """
 
 import logging
@@ -82,6 +83,16 @@ def _install_viewstore_trace() -> None:
         if item is None:
             item = self._views.get(None, {}).get(inner_key)
 
+        if item is None and not any(
+            pattern.fullmatch(custom_id) for pattern in getattr(self, "_dynamic_items", {})
+        ):
+            known = sorted(cid for _, cid in self._views.get(message_id, {}))
+            logger.warning(
+                f"[viewstore-trace] dispatch_view found no control for "
+                f"component_type={component_type} interaction.message.id={message_id} "
+                f"custom_id={custom_id!r}, so discord.py drops the click. This message's "
+                f"controls: {', '.join(map(repr, known)) or 'none, no view holds it'}"
+            )
         if item is not None and item.view is None:
             entries = []
             for mid, inner in self._views.items():

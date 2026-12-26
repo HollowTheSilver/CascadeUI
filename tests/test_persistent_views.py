@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import discord
 import pytest
+from helpers import forget_screen
 
 from cascadeui import RenderOutcome
 from cascadeui.components.base import StatefulButton
@@ -1177,7 +1178,7 @@ class TestRealViewStoreRepair:
 
         live_view._message = MagicMock()
         live_view._message.edit = AsyncMock(side_effect=_edit_drops_the_dynamic_button)
-        live_view._last_tree_digest = None
+        forget_screen(live_view)
 
         outcome = await live_view.refresh()
 
@@ -2354,7 +2355,7 @@ class TestRegistrationOwnershipSeams:
 
     @staticmethod
     def _gone(view):
-        view._last_tree_digest = None
+        forget_screen(view)
         view._check_placement = lambda: None
         view._message.edit = AsyncMock(
             side_effect=discord.NotFound(MagicMock(status=404), "Unknown Message")

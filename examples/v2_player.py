@@ -9,7 +9,7 @@ person who opened it. Demonstrates:
     - ``create_task(key=)`` for a timer the view owns, cancelled when it closes,
       and kept to one timer however often ``on_load()`` runs
     - ``redraw()`` from that timer, which sends nothing while the card is
-      unchanged (a paused player)
+      unchanged (a paused player), and a timer that outlives one failed edit
     - ``Collapsible`` for a queue that opens inside the card
     - ``render_progress()``, ``gallery()``, and ``button_row()`` with
       emoji-only buttons
@@ -37,6 +37,7 @@ from discord.ext import commands
 from discord.ext.commands import Context
 
 from cascadeui import (
+    DISCORD_CALL_ERRORS,
     Collapsible,
     RowButton,
     StatefulLayoutView,
@@ -88,14 +89,13 @@ class NowPlaying(StatefulLayoutView):
     # Every tick that lands counts as activity, so a playing card stays open.
     # A paused one sends nothing, and closes ten minutes after its last click
     # or change.
-    timeout = 600
+    timeout = 600.0
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.index, self.started, self.paused_at = 0, time.monotonic(), None
         # Built once; each redraw, the timer's included, renders this same queue.
         self.queue = Collapsible(label="Up Next", expanded_label="Hide", reveal=self.up_next)
-        self.build_ui()
 
     @property
     def elapsed(self):
@@ -112,12 +112,17 @@ class NowPlaying(StatefulLayoutView):
             length = TRACKS[self.index][2]
             # One cell of the bar: about every 14 seconds for a 3:45 song.
             await asyncio.sleep(length / CELLS)
-            if self.paused_at is None and self.elapsed >= length:
-                # After the last song the card waits on the first, paused.
-                await self.play(self.index + 1, paused=self.index + 1 == len(TRACKS))
-            else:
-                # Sends nothing while the card is unchanged, as when paused.
-                await self.redraw()
+            try:
+                if self.paused_at is None and self.elapsed >= length:
+                    # After the last song the card waits on the first, paused.
+                    await self.play(self.index + 1, paused=self.index + 1 == len(TRACKS))
+                else:
+                    # Sends nothing while the card is unchanged, as when paused.
+                    await self.redraw()
+            except DISCORD_CALL_ERRORS:
+                # Discord refused this one edit. Raised out of the loop, it would
+                # end the timer, and the clock would stand still for good.
+                pass
 
     def build_ui(self):
         title, artist, length, cover = TRACKS[self.index]
@@ -139,7 +144,9 @@ class NowPlaying(StatefulLayoutView):
                 f"`{clock(elapsed)} {bar} {clock(length)}`",
                 button_row(
                     [
-                        RowButton(None, self.back, emoji=BACK),
+                        # Two quick clicks move two songs. By default the second
+                        # click of a double-click is dropped.
+                        RowButton(None, self.back, emoji=BACK, allow_double_click=True),
                         # Separate callbacks, so a click does what its face
                         # showed, even after a later redraw replaced it.
                         RowButton(
@@ -147,7 +154,7 @@ class NowPlaying(StatefulLayoutView):
                             self.pause if playing else self.resume,
                             emoji=PAUSE if playing else PLAY,
                         ),
-                        RowButton(None, self.skip, emoji=SKIP),
+                        RowButton(None, self.skip, emoji=SKIP, allow_double_click=True),
                     ]
                 ),
                 # The queue's trigger, and the list under it once it is open.
@@ -195,8 +202,8 @@ class PlayerCog(commands.Cog):
         self.bot = bot
 
     @commands.hybrid_command(name="player", description="Open the music player")
-    async def player(self, ctx: Context):
-        await NowPlaying(context=ctx).send()
+    async def player(self, context: Context):
+        await NowPlaying(context=context).send()
 
 
 async def setup(bot) -> None:

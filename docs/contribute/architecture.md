@@ -4,6 +4,6 @@
 
 --8<-- "ARCHITECTURE.md:flow"
 
-![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Settings and is refused: who can click, Pillar 1, owner_only. Kael clicks Settings, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](../assets/learn/pillars/life.svg)
+![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Open and is refused: who can click, Pillar 1, owner_only. Kael clicks Open, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](../assets/learn/pillars/life.svg)
 
 --8<-- "ARCHITECTURE.md:rest"

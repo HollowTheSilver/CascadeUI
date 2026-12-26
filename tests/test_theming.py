@@ -375,28 +375,22 @@ class TestBuilderThemeFallback:
     def test_card_uses_theme_accent_when_no_color(self):
         """card() picks up accent_colour from theme context."""
         from cascadeui.components.patterns.v2 import card
-        from cascadeui.theming.context import _current_theme, set_current_theme
+        from cascadeui.theming.context import theme_context
 
         red = Theme("red", {"accent_colour": discord.Color.red()})
-        token = set_current_theme(red)
-        try:
+        with theme_context(red):
             c = card("test")
             assert c.accent_colour == discord.Color.red()
-        finally:
-            _current_theme.reset(token)
 
     def test_card_explicit_color_overrides_theme(self):
         """Explicit color= on card() takes precedence over theme context."""
         from cascadeui.components.patterns.v2 import card
-        from cascadeui.theming.context import _current_theme, set_current_theme
+        from cascadeui.theming.context import theme_context
 
         red = Theme("red", {"accent_colour": discord.Color.red()})
-        token = set_current_theme(red)
-        try:
+        with theme_context(red):
             c = card("test", color=discord.Color.green())
             assert c.accent_colour == discord.Color.green()
-        finally:
-            _current_theme.reset(token)
 
     def test_card_no_theme_no_color_gives_none(self):
         """card() with no theme context and no color= gives None accent."""
@@ -408,15 +402,12 @@ class TestBuilderThemeFallback:
     def test_stats_card_uses_theme_accent(self):
         """stats_card() picks up accent_colour from theme context."""
         from cascadeui.components.patterns.v2 import stats_card
-        from cascadeui.theming.context import _current_theme, set_current_theme
+        from cascadeui.theming.context import theme_context
 
         red = Theme("red", {"accent_colour": discord.Color.red()})
-        token = set_current_theme(red)
-        try:
+        with theme_context(red):
             c = stats_card("Title", {"A": 1})
             assert c.accent_colour == discord.Color.red()
-        finally:
-            _current_theme.reset(token)
 
     def test_build_ui_propagates_to_card(self):
         """card() called inside build_ui() automatically gets theme color."""

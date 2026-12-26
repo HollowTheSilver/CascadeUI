@@ -3,7 +3,7 @@
 A form collects answers. Choices show on the panel as buttons, dropdowns, and On/Off toggles, and text,
 numbers, and dates go into a modal behind an Edit button. Submit checks every field and hands you the values.
 
-![Kael fills the sign-up form. Kael clicks Coach under Role, and one request redraws the form with Coach highlighted. Kael turns Newsletter on. Kael clicks Edit beside Name and Age: one modal opens with both, and Kael types Ada and 36 and submits it, so the form shows both answers. Kael clicks Submit: on_submit() replies with a welcome and the form closes with its controls disabled](../../assets/guide/patterns/form/fill.svg)
+![Animation: the sign-up form beside its values. Kael clicks Coach, and values gains role: "coach". Kael turns Newsletter on, and news reads True. Edit opens one modal with Name and Age; Kael types Ada and 36 and submits it, and values holds name: "Ada" and age: 36, a number. Kael clicks Submit: on_submit() replies "Welcome, Ada!" and the form closes with its controls disabled.](../../assets/guide/patterns/form/fill.svg)
 
 ```python
 from cascadeui import FormField, FormLayoutView, min_length
@@ -64,16 +64,16 @@ whose buttons would take more than a message's
 clears an optional `select`, as Discord's own dropdown does. A `boolean` with no answer yet shows its toggle
 off with "Not set" under the label, and its first click turns it on.
 
-A form that passes 40 components even with dropdowns draws a denser card: each dropdown under its label, each
-`boolean` as one button that shows its answer (**Mod log: On**) and flips it, three to a row, and each group's
-Edit button beside Submit. When even the labels do not fit, each dropdown is named in its group's answers
-above it instead. A form too big for that raises when it is built, naming it,
-and so does a `set_class_attribute()` that would make it too big, before the setting lands. What a card takes
-depends on the fields, never on answers or errors, so a form that builds keeps its card.
+A form that passes 40 components even with dropdowns draws a denser card: each dropdown under its label, each `boolean`
+as one button that shows its answer (**Mod log: On**) and flips it, three to a row, and each group's Edit button beside
+Submit. When even the labels do not fit, each dropdown is named in its group's answers above it instead. A form too big
+for that raises when it is built, naming the form, and a `set_class_attribute()` that would make it too big raises and
+changes nothing. The card's size depends on the fields, never on answers or errors, so a form that builds keeps its
+card.
 
 The form shows a picked option by its label, and `values` holds its `value`. An answer longer than 100
 characters shows its start and an ellipsis, as does an error that quotes it, while `values` and the Edit
-dialog keep it whole.
+modal keep it whole.
 
 A field takes these keys:
 
@@ -84,7 +84,7 @@ A field takes these keys:
 | `type` | One of the types above. |
 | `required` | The field must have an answer before Submit passes. Marked with `*`. |
 | `default` | The answer the field starts with (see below). |
-| `placeholder` | The hint in an empty dropdown or modal input. |
+| `placeholder` | The hint in an empty dropdown or modal input. A number shows its range (`13 to 120`) and a date `YYYY-MM-DD` without one. |
 | `options` | For `select` and `multi_select`: a list of `{"label": ..., "value": ...}`. `value` defaults to the label, and `description` adds a second line. |
 | `max_values` | For `multi_select`: how many options can be picked. Defaults to all of them. |
 | `validators` | Checks run on the answer at Submit (see [Checking Answers](#inline-validation)). |
@@ -92,7 +92,7 @@ A field takes these keys:
 | [`min_value`](../../api/validation.md#min_valuen-msgnone) / [`max_value`](../../api/validation.md#max_valuen-msgnone) | For `integer` and `float`: the range a typed number must fall in. |
 | `style` | For the modal fields: `discord.TextStyle.short` (one line, the default) or `discord.TextStyle.paragraph`. |
 | `group` | A heading the field is shown under (see [Groups](#field-groups)). |
-| `secret` | Shows the answer as dots in the form and in the default Submit reply, for a password or a token. |
+| `secret` | Shows the answer as dots in the form and in the default Submit reply, for an invite code or a token. An error under the field leaves out what was typed. |
 
 A `default` must be an answer the person could have given: an option's `value` for a `select`, a list of
 them for a `multi_select` (one value becomes a one-item list), `True` or `False` for a `boolean`, and for
@@ -101,6 +101,8 @@ a modal field, text the field accepts. A typed default is stored the way typed i
 
 The form checks its fields when it is built, so a mistake raises there and never in front of the person:
 
+- `fields` set in the class body, which the form does not read: pass them to `super().__init__()`
+- a key a letter or two off one it reads, such as `validate` for `validators`
 - two fields with the same `id`, an unknown `type`, a `select` option with no text `label`, or two options of
   one field with the same `value`
 - a `default` the field could never hold, such as `"abc"` on an `integer` field
@@ -137,24 +139,26 @@ The form checks its fields when it is built, so a mistake raises there and never
 ## Text, Numbers, and Dates { #text-field-handling }
 
 Discord shows text inputs only in a modal, so a group's `text`, `integer`, `float`, and `date` fields show
-their answers beside one **Edit** button, which opens them in one modal. The modal is titled with the group's
-name, or for fields with no group **Edit Fields**, **Edit Text Fields** when every one of them is `text`, or
+their answers beside one **Edit** button, which opens them in one modal (a `FormView` has one for the whole form).
+The modal is titled with the group's name, or for fields with no group **Edit Fields**, **Edit Text Fields** when every one of them is `text`, or
 **Edit Name** when Name is the only one. The modal opens holding the current answers, as the
 person typed them: `0042` typed into an `integer` field is stored as `42` and reopens as `0042`. A value
 set from code whose text does not fit the field's `min_length` and `max_length` opens with the box empty,
 since Discord refuses a modal whose prefilled text breaks them.
 
 When the person submits the modal, each answer is read as its type: `"36"` becomes `36` on an `integer`
-field. An answer that does not read, such as `"abc"` for an age or `200` past `max_value`, shows its error
-under the field, and the field keeps its last good answer in `values`. What the person typed stays on
+field. An answer that does not parse, such as `"abc"` for an age, or that is out of range, such as `200` past `max_value`,
+shows its error under the field, and the field keeps its last good answer in `values`. What the person typed stays on
 screen and in the modal, so they fix it rather than type it again.
 
-An answer that reads is stored even when a validator then refuses it, with the validator's message under
-the field. Every mistake in one submit shows at once, the ones a type check finds beside the ones a
-validator finds.
+An answer that parses is stored even when a validator then refuses it, with the validator's message under the field.
+Every mistake in one submit shows at once, the ones a type check finds beside the ones a validator finds.
 
-A `secret` field hides its answer only in the form: Discord's modal has no hidden input, so the person sees
-what they type, and the modal shows it again when they reopen it.
+A `secret` field hides its answer on the panel and in the default reply, not in the modal, so never ask for a
+password: Discord's modal has no hidden input, so the person sees what they type, and sees it again when they reopen it.
+
+When the form closes while someone has its modal open, submitting it changes nothing, and they read "This session
+has ended." (see [When the View Closes First](../components/modals.md#when-the-view-closes-first)).
 
 ## Answers in the Modal { #fields-in-modal }
 
@@ -176,6 +180,7 @@ with `fields_in_modal` on or off. A `required` one cannot be submitted blank.
 ```python
 class SignUp(FormLayoutView):
     fields_in_modal = True
+    # The rest of SignUp stays as it was.
 ```
 
 Every change takes two clicks, Edit and the modal's Submit, where the card's own buttons take one, so it
@@ -186,15 +191,15 @@ turns it on for one form and checks the form the same way.
 
 ## Checking Answers { #inline-validation }
 
-Submit reads every field. A required field with no answer, an answer that did not read, and a validator
-that refuses each keep the form open, with each field's message under it and a line under the title naming the
+Submit checks every field. Three things keep the form open: a required field with no answer, an answer that did not
+parse, and a validator that refuses. Each field's message shows under it, and a line under the title names the
 required fields still empty. [`on_submit()`](../../api/patterns.md#on_submit) runs only when nothing is left.
 
 ![The form after a Submit that does not pass. A red line under the title names Role, a required field still empty. Under Name, which reads A, is a validator's message, and under Age, which reads 200 as typed, a message that it must be at most 120. on_submit() did not run, and the form stays open](../../assets/guide/patterns/form/failed.svg)
 
 A validator takes the answer, the field, and all the answers, and returns a [`ValidationResult`](../../api/validation.md#validationresult).
 `min_length`, `max_length`, [`regex`](../../api/validation.md#regexpattern-msgnone), [`choices`](../../api/validation.md#choicesallowed-msgnone), `min_value`, and `max_value` build the common ones (see
-[Validation](../validation.md#built-in-validators)).
+[Validation](../validation.md#built-in-validators)). They do not run on an optional field left blank.
 
 A check that spans fields belongs in `on_submit()`. Setting an error there keeps the form open with the
 message shown, and the next Submit checks again:
@@ -220,8 +225,8 @@ person meant.
 ## Groups { #field-groups }
 
 Fields with the same `group` show together under that heading, in the order they are declared, the typed
-answers first and the picks after them. A field without a `group` shows where it is declared, without a
-heading. Keep a group's fields together: a group split by another field shows twice.
+answers first and the picks after them. Fields without a `group` that follow each other show together the same
+way, without a heading. Keep a group's fields together: a group split by another field shows twice.
 
 ```python
 fields = [
@@ -255,26 +260,28 @@ when `on_submit()` already closed it or navigated to another screen. The default
 
 ## When a Field Changes { #on_field_changedfield_name-old-new }
 
-[`on_field_changed(field_name, old, new)`](../../api/patterns.md#on_field_changed) runs after a pick, a toggle, or a modal submit changes a field,
+[`on_field_changed(field_id, old, new)`](../../api/patterns.md#on_field_changed) runs after a pick, a toggle, or a modal submit changes a field,
 and only when the answer is different. `old` is `None` for a field that had no answer. It runs before the
 form redraws, so a change it makes to `self.values` shows at once:
 
 ```python
-async def on_field_changed(self, field_name, old, new):
-    if field_name == "class" and new == "mage":
+async def on_field_changed(self, field_id, old, new):
+    if field_id == "class" and new == "mage":
         self.values["weapon"] = "Staff"
 ```
 
-An exception it raises is logged, and the form redraws anyway. An override that cannot take
-`(field_name, old, new)` is refused when its class is defined, since every call to it would fail.
+When it raises, the old answer goes back and the person gets [`on_error()`](../../api/views.md#on_error)'s reply. It
+then runs once more, with the two answers the other way round, so what it loaded matches the answer kept. An answer
+typed in the Edit modal is there when the modal is opened again. An override that cannot take `(field_id, old, new)` is
+refused when its class is defined, since every call to it would fail.
 
 To change another field's settings rather than its answer, call
 [`update_field(field_id, **changes)`](../../api/patterns.md#update_field), which checks the new settings as the
 constructor would:
 
 ```python
-async def on_field_changed(self, field_name, old, new):
-    if field_name == "country":
+async def on_field_changed(self, field_id, old, new):
+    if field_id == "country":
         self.update_field("email", placeholder=f"you@example.{new}")
 ```
 
@@ -303,6 +310,8 @@ from cascadeui import FormLayoutView, LinkButton
 
 
 class SignUp(FormLayoutView):
+    # The rest of SignUp stays as it was.
+
     def build_extra_items(self):
         self.add_item(ActionRow(LinkButton(label="Rules", url="https://example.com/rules")))
 ```
@@ -313,19 +322,22 @@ class SignUp(FormLayoutView):
 embed field per field, or one per group, which goes on in a second field past Discord's 1,024 characters. The embed turns red and carries the form-level message when
 Submit finds errors.
 
-Its controls fit Discord's five rows: each `select` field (a dropdown) or `boolean` field (a **Yes** and a
-**No** button) takes a row of its own, and the Edit (reading the modal's title), Submit, and, with
-`auto_exit_button`, Exit buttons take the rows after, sharing the last row once all five are used. With
-`fields_in_modal` it shows only those buttons, and Edit reads **Edit** unless `text_edit_button_label` names
-it. A field or button that does not fit
-raises `ValueError` when the form is built, naming it, and so does a `set_class_attribute()` that would leave
-one, or a `build_extra_items()` item, without a row, before the setting lands. A `FormLayoutView` holds more: it is limited only by
-a message's [40 components](../components/layout-rules.md#counting-what-a-panel-holds), drawing its denser
-card before it gets there, and only a form past even that raises.
+Its controls have to fit Discord's five rows. Each `select` or `multi_select` (a dropdown) and each `boolean` (a
+**Yes** and a **No** button) takes a row of its own. The Edit button (labeled with the modal's title), Submit, and,
+with `auto_exit_button`, Exit take the rows after, and share the last row once all five are used. With
+`fields_in_modal` it shows only those buttons, and Edit reads **Edit** unless `text_edit_button_label` names it.
+
+A field or button that does not fit raises `ValueError` when the form is built, naming it, and so does a
+`set_class_attribute()` that would leave one, or a `build_extra_items()` item, without a row, before the setting
+lands. A `FormLayoutView` holds more: it is limited only by a message's [40
+components](../components/layout-rules.md#counting-what-a-panel-holds), drawing its denser card before it gets there,
+and only a form past even that raises.
 
 ## Related
 
 - [Validation](../validation.md): the validators and how to write your own.
 - [Modals and Inputs](../components/modals.md): a modal of your own, outside a form.
+- [A Modal From a Field List](../components/modals.md#from-fields): the form's fields as one modal, without a
+  panel.
 - [`FormLayoutView`](../../api/patterns.md#formlayoutview) and [`FormView`](../../api/patterns.md#formview):
   every parameter.

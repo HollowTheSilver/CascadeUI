@@ -4,7 +4,7 @@ A persistent panel keeps working after the bot restarts. Its message stays in th
 again the library builds the panel anew on that message, so the next click is answered as before. It suits what is
 posted once and used for a long time: a support desk, a role picker, a status board.
 
-![Animation: Kael posts the support desk, and its row is written to the database at once. Mira clicks Open Ticket, and the panel answers with "Ticket opened." The bot restarts while the message stays in the channel. At the start, setup_middleware() reads the row and puts the panel back on the same message. Ren clicks Open Ticket, and the panel answers again.](../../assets/guide/persistence/panels/restart.svg)
+![Animation: Kael posts the support desk, and its row, desk:22 on message 7001, is written to the database at once. Mira clicks Open Ticket, and the panel answers "Ticket opened." The bot stops: the message stays in the channel. At the next start setup_middleware() reads the row, and the panel is back on the same message, with no edit. Ren clicks Open Ticket, and the panel answers again.](../../assets/guide/persistence/panels/restart.svg)
 
 <a id="pattern-2-view-persistence-via-persistentview"></a>
 
@@ -75,8 +75,15 @@ again, so `on_restore` can run while the bot is up.
 A restore runs no [`on_load()`](../../api/views.md#on_load): it draws the panel from `__init__`, or from
 `build_ui()` when `__init__` drew nothing. So draw the controls from what `__init__` sets. A `build_ui()` that
 reads data only `on_load()` fetches raises at the restore, and controls added only in `on_load()` are missing,
-so the message's clicks reach nothing (the log says which panel). Load that data in `on_restore`, for example with `await self.load()`,
-which runs `on_load()` without editing the message.
+so the message's clicks reach nothing (the log names the class and the panel). Load that data in `on_restore`:
+
+```python
+async def on_restore(self, bot):
+    await self.reload()
+```
+
+[`reload()`](../../api/views.md#reload) runs `on_load()`, draws the panel, and edits the message, so buttons that needed the data answer clicks from
+then on. [`load()`](../../api/views.md#load) alone would fetch the data and leave them undrawn.
 
 ## What the Restore Reports { #what-the-restore-reports }
 
@@ -87,7 +94,7 @@ Each pass sorts the saved panels into five lists, logs their counts at INFO, and
 |---|---|---|
 | `restored` | The panel is back on its message | Kept |
 | `skipped` | No class is registered under the row's name (logged at DEBUG at the start, since a cog may import it later, and at WARNING on a later pass), or no kwargs migrator reaches the class's version (logged at WARNING) | Kept, tried again at the next start |
-| `failed` | The constructor or a kwargs migrator raised (logged at ERROR), or a row for a deleted message could not be deleted | Kept, tried again at the next start |
+| `failed` | The constructor, `build_ui()`, [`on_bind()`](../../api/views.md#on_bind), or a kwargs migrator raised, or a control has no `custom_id` (logged at ERROR), or a row for a deleted message could not be deleted | Kept, tried again at the next start |
 | `removed` | Discord answered 404 for the channel or the message | Deleted, and [`REGISTRY_PRUNED`](../../api/actions.md#registry_pruned) dispatched with `reason="gone"` and `source="reattach"` |
 | `unreachable` | The fetch failed another way: 403, a rate limit, a server error, a timeout, or a channel that holds no messages | Kept: the panel may still be there, so do not clean up records from this list |
 

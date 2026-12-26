@@ -5,6 +5,8 @@ import functools
 import types
 from typing import Any
 
+import discord
+
 # // ========================================( Constants )======================================== // #
 
 
@@ -106,14 +108,25 @@ def _signature_of(value: Any, item: Any, reading: tuple) -> Any:
     )
 
 
+def _face_of(button) -> str:
+    """What tells ``button`` from the others of its row on screen: its label, else its emoji."""
+    label = (button.label or "").strip()
+    if label or button.emoji is None:
+        return label
+    # Discord may send a unicode emoji back without its variation selector.
+    return str(button.emoji.id or button.emoji.name).replace("\ufe0f", "")
+
+
 def item_signature(item: Any) -> tuple:
     """What a click on ``item`` would do, as a value two renders can compare.
 
     Built from the item's class, its callback (the function's code, what
     its closure captured, its default arguments, a ``partial``'s bound
     arguments), and its own public attributes, which is where a
-    ``discord.ui.Button`` subclass keeps the row it acts on. Two items
-    whose signatures are equal would do the same thing when clicked.
+    ``discord.ui.Button`` subclass keeps the row it acts on. A string
+    select's options count too, by label and value: they are what a pick
+    names, so a pick made on one page's select is not one on the next page's.
+    Two items whose signatures are equal would do the same thing when clicked.
     """
     state = getattr(item, "__dict__", {})
     return (
@@ -125,5 +138,10 @@ def item_signature(item: Any) -> tuple:
                 for name, value in state.items()
                 if not name.startswith("_") and name not in _CALLBACK_ATTRS
             )
+        ),
+        (
+            tuple((option.label, option.value) for option in item.options)
+            if isinstance(item, discord.ui.Select)
+            else ()
         ),
     )

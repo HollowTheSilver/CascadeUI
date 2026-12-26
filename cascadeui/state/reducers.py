@@ -594,7 +594,7 @@ async def reduce_undo(action: Action, state: StateData) -> StateData:
     undo_diff = _applied_part(state, session_id, snapshot.get("application_slots", {}))
     redo_snapshot = {
         "application_slots": _build_inverse_diff(_undoable(state, session_id), undo_diff),
-        # The same step, so its redo is heard by the views that heard it.
+        # The same step, so its redo reaches the views the step reached.
         "types": snapshot.get("types", ()),
     }
     new_view = {

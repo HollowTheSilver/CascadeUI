@@ -1,8 +1,10 @@
 # // ========================================( Modules )======================================== // #
 
 
+import asyncio
 import logging
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import discord
 from discord.ui import ActionRow, Container, Item, LayoutView, Section, Separator, TextDisplay
@@ -10,7 +12,7 @@ from discord.ui.view import BaseView
 
 from ..components.base import StatefulButton
 from ..components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
-from ..utils.guards import _any_of
+from ..utils.guards import _any_of, _as_frame_items, _is_blank
 from ._common import _extras_source, _no_room
 from .base import _StatefulMixin
 
@@ -88,16 +90,14 @@ def count_components(item: Item) -> int:
         raise TypeError(
             f"count_components expects a component, got {type(item).__name__}, "
             f"which is a view.\n"
-            f"  Fix: read view.total_components -- a view is not a node in "
-            f"its own tree, and counting it here would report one more "
-            f"component than Discord does."
+            f"  Fix: read view.total_components, which leaves out the view itself "
+            f"as Discord does."
         )
     if not isinstance(item, Item):
         raise TypeError(
             f"count_components expects a component, got {type(item).__name__}.\n"
-            f"  Fix: measure the component, not what it will be built from "
-            f"-- a builder wraps a bare string into a node, and this would "
-            f"report one for it either way."
+            f"  Fix: build the component first (card(...), TextDisplay(...)), and "
+            f"count that."
         )
     walk = getattr(item, "walk_children", None)
     if walk is None:
@@ -173,15 +173,13 @@ def count_characters(item: Item) -> int:
         raise TypeError(
             f"count_characters expects a component, got {type(item).__name__}, "
             f"which is a view.\n"
-            f"  Fix: call view.content_length() -- discord.py supplies a "
-            f"view's own total."
+            f"  Fix: call view.content_length(), discord.py's total for a view."
         )
     if not isinstance(item, Item):
         raise TypeError(
             f"count_characters expects a component, got {type(item).__name__}.\n"
-            f"  Fix: measure the component, not what it will be built from "
-            f"-- a builder wraps a bare string into a node, and this would "
-            f"report zero for it either way."
+            f"  Fix: build the component first (card(...), TextDisplay(...)), and "
+            f"count that."
         )
     total = len(item.content) if isinstance(item, TextDisplay) else 0
     walk = getattr(item, "walk_children", None)
@@ -202,6 +200,12 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
 
     Interactive components (buttons, selects) must be wrapped in an
     ``ActionRow`` before being added to the view.
+
+    Ready-made views build on this one, each with its own controls:
+    ``PaginatedLayoutView`` (a list in pages), ``MenuLayoutView``,
+    ``TabLayoutView``, ``FormLayoutView``, ``WizardLayoutView``, and
+    ``LeaderboardLayoutView``. ``PersistentLayoutView`` keeps a panel
+    working after the bot restarts.
     """
 
     # Subclass config: before each send and edit, raise ValueError, naming the
@@ -350,8 +354,8 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         """The trims this tree and ``item`` offer, so the message names none it lacks."""
         return _trims_in([*self.children, item], adding=item)
 
-    def _install_refresh_button(self, button: StatefulButton) -> None:
-        """V2 wraps the refresh button in an ActionRow before adding it."""
+    def _install_continue_button(self, button: StatefulButton) -> None:
+        """V2 wraps the Continue button in an ActionRow before adding it."""
         self.add_item(ActionRow(button))
 
     # // ==================( V2 Layout Helpers )================== // #
@@ -459,17 +463,28 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         pass
 
 
-class DisplayLayoutView(StatefulLayoutView):
-    """No-subclass V2 view that renders a pre-built container.
+# How long a card with no controls and no timeout stays registered after its
+# last edit: the 15 minutes Discord lets a private one be edited.
+_CARD_KEPT_SECONDS = 900.0
 
-    Use when the goal is to ``send()`` a V2 component (typically as an
-    ephemeral response) without authoring a full ``StatefulLayoutView``
-    subclass. Interactive items inside the container still dispatch
-    through the normal pipeline -- this class trades per-instance state
-    for the ability to instantiate directly.
+
+class DisplayLayoutView(StatefulLayoutView):
+    """No-subclass V2 view that shows what it is given.
+
+    Use when the goal is to ``send()`` a V2 card (typically as an ephemeral
+    response) without authoring a full ``StatefulLayoutView`` subclass.
+    ``container`` is a component, text (shown in a card), or a list of them.
+    Buttons inside work as on any view. Assign :attr:`container` and call
+    ``redraw()`` to show something else.
 
     One default differs from ``StatefulLayoutView``: ``owner_only`` is
     ``False``, since a display card is usually public.
+
+    A card with no controls needs no cleanup: it closes at its
+    ``timeout`` with no edit, so it stays on screen as it is. With
+    ``timeout=None`` it closes 15 minutes after its last edit, since nothing
+    else would let it go before the bot restarts, and a private one never
+    gives its place to a Continue button.
 
     Example:
         body = card(
@@ -481,11 +496,90 @@ class DisplayLayoutView(StatefulLayoutView):
 
     owner_only = False
 
-    def __init__(self, *args, container: Item, **kwargs) -> None:
+    @classmethod
+    def _validate_class_attributes(cls) -> None:
+        super()._validate_class_attributes()
+        # Set in a class body, the name hides the property that holds the card.
+        own = cls._declarations().get("container")
+        if own is not None and not isinstance(own, property):
+            raise TypeError(
+                f"{cls.__name__}.container is set in the class body, where a DisplayLayoutView "
+                f"keeps the card it shows.\n"
+                f"  Fix: pass the card when the view is built, as container=..., or give an "
+                f"attribute of your own another name."
+            )
+
+    def __init__(self, *args, container: Union[Item, str, Iterable[Union[Item, str]]], **kwargs):
         super().__init__(*args, **kwargs)
-        self._container = container
+        self.container = container
         self._build_ui_sync()
+
+    @property
+    def container(self) -> Union[Item, List[Item]]:
+        """What the card shows: the component it was given, or the list of them.
+
+        Text reads back as the card it is shown in. Assigning takes what the
+        constructor takes, and the next ``redraw()`` shows it, as it shows a
+        change made to the component or the list itself.
+        """
+        return self._cascadeui_container
+
+    @container.setter
+    def container(self, value: Union[Item, str, Iterable[Union[Item, str]]]) -> None:
+        from ..components.patterns.v2 import card
+
+        name = type(self).__name__
+        if isinstance(value, str) and not _is_blank(value):
+            items = [card(value)]
+        else:
+            items = _as_frame_items(value, name, "container", takes=f"{name}(container=) takes")
+        if not items:
+            raise ValueError(
+                f"{name}(container=) got nothing to show ({value!r}).\n"
+                f"  Fix: pass card(...), text, or a list of components."
+            )
+        # One component reads back as itself, so a subclass that keeps its card
+        # under this name can go on adding to it.
+        self._cascadeui_container = shown = items[0] if isinstance(value, (Item, str)) else items
+        # A pop() back to the card builds it again from its keywords, which
+        # hold what it shows now (and a generator would be spent).
+        if "_init_kwargs" in self.__dict__:
+            self._init_kwargs["container"] = shown
 
     def build_ui(self) -> None:
         self.clear_items()
-        self.add_item(self._container)
+        shown = self._cascadeui_container
+        for item in shown if isinstance(shown, list) else [shown]:
+            self.add_item(item)
+
+    def _nothing_to_continue(self) -> bool:
+        # A subclass drawing its own tree may still change it from the store.
+        return type(self).build_ui is DisplayLayoutView.build_ui and not self.is_dispatchable()
+
+    def _note_landed(self) -> None:
+        super()._note_landed()
+        # A subclass is the developer's own view, and a card attached to
+        # another view closes with it: both keep the timeout they declare.
+        if (
+            self._idle_timer is None
+            and not self.timeout
+            and not self.is_finished()
+            and type(self) is DisplayLayoutView
+            and self._nothing_to_continue()
+        ):
+            self._idle_timer = asyncio.get_running_loop().call_later(
+                _CARD_KEPT_SECONDS, self._let_go
+            )
+
+    def _let_go(self) -> None:
+        """Close a card with no controls and no timeout, ``_CARD_KEPT_SECONDS`` after its last edit."""
+        self._idle_timer = None
+        if self.is_finished() or self.timeout or self.parent is not None:
+            return
+        if not self._nothing_to_continue():
+            return
+        left = self._last_landed + _CARD_KEPT_SECONDS - time.monotonic()
+        if left > 0:
+            self._idle_timer = asyncio.get_running_loop().call_later(left, self._let_go)
+            return
+        self._dispatch_timeout()

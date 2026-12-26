@@ -29,6 +29,7 @@ from helpers import (
     refused_by_closed_session,
     schedule_bounded_waits_as_before_312,
     until,
+    whole_slot_rows,
 )
 
 from cascadeui import setup_middleware
@@ -60,20 +61,6 @@ from cascadeui.persistence.schema import (
 from cascadeui.state import slots as _slots_module
 from cascadeui.state.middleware.persistence import PersistenceMiddleware
 from cascadeui.state.singleton import get_store
-
-
-@pytest.fixture(autouse=True)
-def _reset_persistent_slots():
-    # _PERSISTENT_SLOTS is a sticky module-level set: once a slot name
-    # is marked persistent, future writes to the same name inherit the
-    # contract. A persistent SlotPolicy registers into it, so every test
-    # here that declares one would otherwise leak the name into the rest
-    # of the session. Snapshot-and-restore around each test.
-    snapshot = set(_slots_module._PERSISTENT_SLOTS)
-    yield
-    _slots_module._PERSISTENT_SLOTS.clear()
-    _slots_module._PERSISTENT_SLOTS.update(snapshot)
-
 
 # // ========================================( Fake / limited backends )======================================== // #
 
@@ -336,6 +323,34 @@ class TestManagerApplyMigrations:
         with pytest.raises(PersistenceSchemaError, match="newer than"):
             await mgr.apply_migrations()
 
+    async def test_a_slots_table_a_later_release_wrote_is_refused_by_name(self):
+        be = InMemoryBackend()
+        await be.set_schema_version(TABLE_APPLICATION_SLOTS, 3)
+        mgr = PersistenceManager(
+            store=get_store(),
+            application=ApplicationPersistence(backend=be),
+        )
+        await mgr.initialize_backends()
+        with pytest.raises(
+            PersistenceSchemaError,
+            match=r"^cascadeui_application_slots on-disk schema v3 is newer than library "
+            r"version v2; upgrade CascadeUI\.$",
+        ):
+            await mgr.apply_migrations()
+        assert await be.get_schema_version(TABLE_APPLICATION_SLOTS) == 3
+
+    @pytest.mark.parametrize("version", [1, 2])
+    async def test_a_slots_table_at_this_release_or_older_starts(self, version):
+        be = InMemoryBackend()
+        await be.set_schema_version(TABLE_APPLICATION_SLOTS, version)
+        mgr = PersistenceManager(
+            store=get_store(),
+            application=ApplicationPersistence(backend=be),
+        )
+        await mgr.initialize_backends()
+        await mgr.apply_migrations()
+        assert await be.get_schema_version(TABLE_APPLICATION_SLOTS) == 2
+
     async def test_missing_migrator_raises(self):
         be = InMemoryBackend()
         # Pre-set an older version with no migrator registered. Treat
@@ -563,7 +578,7 @@ class TestPruneRegistryKeys:
         mgr = PersistenceManager(store=get_store(), registry=RegistryPersistence(backend=be))
 
         for keys in ("tickets:panel", b"tickets:panel"):
-            with pytest.raises(TypeError, match=r"takes a list of keys.*Fix: pass \["):
+            with pytest.raises(TypeError, match=r"(?s)takes a list of keys.*Fix: pass \["):
                 await mgr.prune_registry(persistence_keys=keys)
 
         stored = await be.row_select(TABLE_PERSISTENT_VIEWS)
@@ -1672,12 +1687,13 @@ class TestManagerRehydrate:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "prefs",
+                "slot_key": "",
                 "payload": json.dumps({"theme": "dark"}),
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         store = get_store()
         mgr = PersistenceManager(
@@ -1732,23 +1748,25 @@ class TestManagerRehydrate:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": name,
+                "slot_key": "",
                 "payload": json.dumps({"v": 1}),
                 "schema_version": 1,
                 "updated_at": now - 1000,
                 "expires_at": now - 10,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         await backend.row_upsert(
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "keep",
+                "slot_key": "",
                 "payload": json.dumps({"v": 2}),
                 "schema_version": 1,
                 "updated_at": now,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         return backend
 
@@ -1780,7 +1798,7 @@ class TestManagerRehydrate:
         assert "orphan" not in store.state["application"]
         assert store.state["application"]["keep"] == {"v": 2}
         assert "orphan" not in {
-            r["slot_name"] for r in await be.row_select(TABLE_APPLICATION_SLOTS)
+            r["slot_name"] for r in whole_slot_rows(await be.row_select(TABLE_APPLICATION_SLOTS))
         }
 
     async def test_a_ttl_policy_registered_after_the_start_finds_no_expired_slot(self):
@@ -1941,17 +1959,20 @@ class TestManagerPruneApplication:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "live",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": int(time.time()) + 86400,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         mgr = PersistenceManager(store=get_store(), application=ApplicationPersistence(backend=be))
         with pytest.raises(error, match=f"prune_application older_than_days {says}"):
             await mgr.prune_application(older_than_days=bad)
-        assert [r["slot_name"] for r in await be.row_select(TABLE_APPLICATION_SLOTS)] == ["live"]
+        assert [
+            r["slot_name"] for r in whole_slot_rows(await be.row_select(TABLE_APPLICATION_SLOTS))
+        ] == ["live"]
 
     async def test_a_mistaken_call_raises_without_a_backend_too(self):
         mgr = PersistenceManager(store=get_store())
@@ -4823,7 +4844,7 @@ class TestReattachOnBind:
 
 
 class TestReattachBaselineDigest:
-    """``_reattach_one`` stamps ``_reattach_baseline_digest`` with the tree a
+    """``_reattach_one`` records in the screen record the tree a
     fresh ``__init__`` produced, so a teardown before ``on_restore`` ever
     renders can tell "untouched since reattach" apart from "a teardown
     override composed real content" -- the second case has to ship even
@@ -4989,12 +5010,10 @@ class TestReattachBaselineDigest:
         empty_view, _ = await self._reattach(_EmptyPanel, "baseline:empty")
         built_view, _ = await self._reattach(_BuiltPanel, "baseline:built")
 
-        assert built_view._reattach_baseline_digest is not None
-        assert built_view._reattach_baseline_digest == built_view._compute_tree_digest(
-            ignore_disabled=True
-        )
-        assert built_view._reattach_baseline_digest != empty_view._reattach_baseline_digest
-        assert built_view._has_rendered is False
+        assert built_view._screen.restored is not None
+        assert built_view._screen.restored == built_view._compute_tree_digest(ignore_disabled=True)
+        assert built_view._screen.restored != empty_view._screen.restored
+        assert built_view._screen.rendered is False
 
     @staticmethod
     def _panel_with_close_button():
@@ -5038,6 +5057,8 @@ class TestReattachBaselineDigest:
         assert shipped is not view
         # Stopped, so Message.edit does not register the copy with the view store.
         assert shipped.is_finished()
+        # The message shows the copy, not the view's own tree.
+        assert view._screen.confirmed is None
 
     @pytest.mark.parametrize("built", ["a placeholder row", "nothing"])
     async def test_a_restored_panel_sent_again_freezes_what_its_message_showed(self, built):
@@ -5251,8 +5272,7 @@ class TestReattachBaselineDigest:
         """A teardown override that composes new content before delegating
         to ``super()`` runs whether or not ``on_restore`` ever rendered --
         its farewell card is not the empty tree the skip exists for, and
-        has to reach the message even though ``_has_rendered`` is still
-        False."""
+        has to reach the message even though the view has not rendered."""
         from cascadeui.components.patterns.v2 import card
         from cascadeui.views.persistent import PersistentLayoutView
 
@@ -6388,6 +6408,11 @@ class TestMigratorsWiring:
     def test_none_is_noop(self):
         PersistenceMiddleware._register_migrators(None)  # no error, no registration
 
+    def test_a_backend_passed_first_is_refused_naming_the_keyword(self):
+        """The first positional is the manager, and a backend there failed at the start."""
+        with pytest.raises(TypeError, match=r"got InMemoryBackend\.\s+Fix: .*backend="):
+            PersistenceMiddleware(InMemoryBackend())
+
     def test_non_dict_raises_typeerror(self):
         with pytest.raises(TypeError, match="must be None or a dict"):
             PersistenceMiddleware(migrators=[1, 2, 3])
@@ -6860,7 +6885,9 @@ class TestSchemaStepsThatNeverRun:
             register_migrator(TABLE_PERSISTENT_VIEWS, version)(self.step)
         assert (TABLE_PERSISTENT_VIEWS, version) not in _MIGRATORS
 
-    def test_a_table_at_its_first_version_takes_no_step(self):
+    def test_a_table_at_its_first_version_takes_no_step(self, monkeypatch):
+        # Both migrated tables are past their first version in this release.
+        monkeypatch.setitem(CURRENT_SCHEMA_VERSIONS, TABLE_APPLICATION_SLOTS, 1)
         with pytest.raises(ValueError, match=r"at version 1 in this release, its first"):
             register_migrator(TABLE_APPLICATION_SLOTS, 1)(self.step)
 

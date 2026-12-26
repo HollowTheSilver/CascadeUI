@@ -15,7 +15,6 @@ class ProfileView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.name = "Unnamed"
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -40,22 +39,30 @@ class ProfileView(StatefulLayoutView):
 
 ## Opening a Modal { #opening-a-modal }
 
-Open a modal from a view's callback with [`open_modal()`](../views/responding.md#opening-a-modal-open_modal).
-A modal has to be the click's first answer, and `open_modal()` sends a short notice instead when something
-answered first. A slash command has no view, so it opens one with
-`await interaction.response.send_modal(modal)`, and the modal works the same way. A modal's submission
-can be answered with another modal: `open_modal()` from its callback opens the next dialog.
+Open a modal from a view's callback with [`open_modal()`](../views/responding.md#opening-a-modal-open_modal). A modal
+has to be the click's first answer, and `open_modal()` sends a short notice instead when something answered first. A
+slash command has no view, so it opens one with [`open_modal_safe(interaction,
+modal)`](../../api/views.md#open_modal_safe), which does the same. A modal's submission can be answered with another
+modal: `open_modal()` from its callback opens the next one.
 
-A modal takes one submission. Once someone submits it, discord.py stops listening for it, even when a
-validator refused the answer, so build a new [`Modal`](../../api/components.md#modal) each time you open one, as the example does. Opening a
-modal that already took a submission raises `RuntimeError`, since the dialog would show and the answer
-would go nowhere.
+A `discord.ui.Modal` class you already have opens the same way. Its submission gets the panel's access check, takes
+its turn with the panel's clicks, is acknowledged in time, and is answered when its code fails, as a `Modal`'s is. Two
+things differ in a class of your own:
 
-Discord tells the bot nothing when someone closes a modal without submitting it. When the same person
-next opens a modal through `open_modal()`, the library lets go of the one they closed, so a bot that
-opens many modals does not keep them all. A dialog the person left open on another device can then no
-longer be submitted: see
-[A Dialog Left Open on a Second Device](../known-limitations.md#a-dialog-left-open-on-a-second-device).
+- `interaction.response` is yours to use, so a redraw there is a second request, where one in a `Modal`'s callback
+  answers the submission.
+- An `on_error()` of your own answers the person, and one that sends nothing leaves Discord to say something went
+  wrong.
+
+A modal takes one submission. Once someone submits it, discord.py stops listening for it, even when a validator refused
+the answer, so build a new [`Modal`](../../api/components.md#modal) each time you open one, as the example does. Opening
+a modal that already took a submission raises `RuntimeError`, since the modal would show and the answer would go
+nowhere.
+
+Discord tells the bot nothing when someone closes a modal without submitting it. When the same person next opens a modal
+through `open_modal()`, the library lets go of the one they closed, so a bot that opens many modals does not keep them
+all. A modal the person left open on another device can then no longer be submitted: see [A Modal Left Open on a Second
+Device](../known-limitations.md#a-dialog-left-open-on-a-second-device).
 
 A modal holds up to five items, and its title is up to 45 characters.
 
@@ -69,7 +76,7 @@ A modal holds up to five items, and its title is up to 45 characters.
 | [`RadioGroup`](../../api/components.md#radiogroup) | one of 2 to 10 options | `.value`, a `str`, or `None` when nothing was picked |
 | [`FileUpload`](../../api/components.md#fileupload) | up to 10 files | `.values`, a `list[discord.Attachment]` |
 
-![One modal holding each of the five inputs, filled in: TextInput (Name) gives back .value, a str. Checkbox (I agree to the rules) gives .value, a bool. CheckboxGroup (Roles) gives .values, a list of str. RadioGroup (Region) gives .value, a str. FileUpload (Portrait) gives .values, a list of discord.Attachment](../../assets/guide/components/modals/inputs.svg)
+![One modal holding each of the five inputs: TextInput (Name) gives back .value, a str. Checkbox (I agree to the rules) gives .value, a bool. CheckboxGroup (Roles) gives .values, a list of str. RadioGroup (Region) gives .value, a str. FileUpload (Portrait) gives .values, a list of discord.Attachment](../../assets/guide/components/modals/inputs.svg)
 
 Each takes a `label` of up to 45 characters, shown above it, and an optional `description` of up to 100,
 shown in smaller text beneath. Labels can be in any language. Each also takes `validators=`, covered under
@@ -119,7 +126,34 @@ An option is a dict of `label`, `value`, and optionally `description` and `defau
 or a `discord.CheckboxGroupOption` (`discord.RadioGroupOption` for a radio group). Each text is up to 100
 characters, and a `value` left out takes the label. `min_values` and `max_values` bound how many boxes a
 checkbox group takes, and a `min_values` of 0 needs `required=False`. With neither set, at least one box
-has to be ticked before the dialog can be submitted.
+has to be ticked before the modal can be submitted.
+
+### A Dropdown { #dropdown }
+
+A modal takes discord.py's selects too, each inside a `discord.ui.Label`. Give the select a `custom_id`: its pick
+arrives with the other answers under that name, as a list. Without one, the answer is filed under a random id.
+
+```python
+period = discord.ui.Select(
+    custom_id="period",
+    options=[discord.SelectOption(label=f"{n} days", value=str(n)) for n in (1, 3, 7, 14, 30)],
+)
+
+
+async def save(interaction, values):
+    days = int(values["period"][0])
+
+
+modal = Modal(
+    title="Time Out",
+    inputs=[discord.ui.Label(text="How long?", component=period), TextInput("Reason")],
+    callback=save,
+)
+```
+
+A `discord.ui.UserSelect`, `RoleSelect`, or `ChannelSelect` goes in the same way and gives the members, roles, or
+channels picked. For a fixed list of choices, [`Modal.from_fields()`](#from-fields) builds the control for you and
+gives back the one value.
 
 ### FileUpload { #fileupload }
 
@@ -140,8 +174,17 @@ refused when the modal is built.
 
 Read each answer from its input, as the example does with `field.value`. The `values` argument holds the
 same answers keyed by each input's id (`"input_name"` for a label of "Name"), and `modal.values_by_input`
-holds them keyed by the input itself. The ids are worked out from the labels, so reading the inputs is the
-simpler way.
+holds them keyed by the input itself. The ids are worked out from the labels, so rewording a label changes
+its key. Give an input a `key=` to name it yourself:
+
+```python
+async def on_submit(interaction, values):
+    name = values["name"]
+
+modal = Modal(title="Profile", inputs=[TextInput("What should we call you?", key="name")], callback=on_submit)
+```
+
+The key is the input's id, so two inputs on one modal cannot share one.
 
 A modal with no callback still acknowledges every submission.
 
@@ -161,7 +204,7 @@ username = TextInput(
 
 When one fails, the person gets a private reply naming each field and what was wrong with it (**Username**:
 Must be at least 3 characters), the callback does not run, and every input keeps the value it had. Discord
-closes the dialog on submit, so they open it again to fix the answer. [Validation](../validation.md) lists
+closes the modal on submit, so they open it again to fix the answer. [Validation](../validation.md) lists
 the built-in validators and how to write your own.
 
 ![In the opening example, Kael types A and submits. min_length(2) refuses it, so save() never runs: the panel still reads Unnamed, and a private reply says Name: Must be at least 2 characters](../../assets/guide/components/modals/refused.svg)
@@ -212,6 +255,47 @@ class ProfileEditor(StatefulLayoutView):
 `examples/v2_wizard.py` runs this shape: its name step pairs a text input with an optional portrait upload,
 and its background step puts a text box, a radio group, a checkbox group, and a checkbox in one modal.
 
+## A Modal From a Field List { #from-fields }
+
+A modal that asks what a form asks can be built from the same field list with
+[`Modal.from_fields()`](../../api/components.md#from_fields). Each field gets the input a form's Edit modal gives
+it, and the callback receives the answers keyed by field id, already read by type:
+
+```python
+PROFILE = [
+    {"id": "name", "label": "Display name", "required": True, "max_length": 32},
+    {"id": "age", "label": "Age", "type": "integer", "min_value": 13},
+    {
+        "id": "region",
+        "label": "Region",
+        "type": "select",
+        "options": [{"label": r, "value": r} for r in REGIONS],
+    },
+]
+
+
+class ProfileEditor(StatefulLayoutView):
+    async def edit(self, interaction):
+        async def save(interaction, values):
+            self.name = values["name"]
+            self.age = values["age"]  # an int
+            self.region = values["region"]
+            await self.redraw()
+
+        current = {"name": self.name, "age": self.age, "region": self.region}
+        modal = Modal.from_fields("Edit Profile", PROFILE, values=current, callback=save)
+        await self.open_modal(interaction, modal)
+```
+
+A panel that then shows the name needs [mention rules](../views/building.md#mention-rules), since a person typed it.
+
+`values=` opens the modal on the current answers, and a field it leaves out opens on its `default`. An answer
+that does not read as its type, such as "abc" for the age, is refused in a private reply naming the field, as a
+failing validator is, and the callback does not run. A field's `validators` see the value as read, and a date
+arrives as `YYYY-MM-DD` text, as a form stores it.
+
+One modal holds up to five fields. `group` and `secret` belong to a form's panel, so a field setting either is refused.
+
 ## Replying From a Modal { #replying-from-a-modal }
 
 A submission is an interaction of its own, with its own 3 seconds to answer. A callback that redraws the
@@ -227,25 +311,33 @@ async def save(interaction, values):
 
 [Responding to Clicks](../views/responding.md) covers `respond()` and the 3-second rule. The library
 acknowledges the submission for you, so the callback needs no `defer()`. Defer only right before a
-`followup.send()` of your own, or in a raw `discord.ui.Modal` you write yourself.
+`followup.send()` of your own.
+
+A callback that waits a long time keeps later clicks on the panel waiting for it. A `Modal` subclass gives its turn
+up around the wait with [`self.release_turn()`](../../api/components.md#modal-release_turn), and other code with the
+view's own.
 
 ## When the View Closes First { #when-the-view-closes-first }
 
 A modal stays open after the view that opened it closes: a person can still be typing when the view times
-out. Their submission still runs the callback, and then they are told "This session has ended." unless the
-callback answered them.
+out. Their submission still runs the callback, and then they are told "This panel had already closed when you sent your answer."
+unless the callback answered them.
 
-![Kael has the Rename modal open when the view's timeout runs out, and on_timeout() closes the panel with Rename disabled. Kael submits anyway: save() still runs and its refresh() updates the closed message to Ada, Rename still disabled, and then a private notice says This session has ended.](../../assets/guide/components/modals/closed.svg)
+![Animation: Kael opens the Rename modal and types Ada. Behind the open modal the view's timeout runs out, and on_timeout() closes the panel with Rename disabled. Kael submits anyway: save() still runs and its redraw() updates the closed message to Ada, Rename still disabled, and then a private notice says "This panel had already closed when you sent your answer."](../../assets/guide/components/modals/closed.svg)
 
 - Reply with `self.respond()`, or defer first and then send a followup, and the notice is left out. A raw
   `interaction.followup.send()` sent without a defer first is followed by the notice too.
+- The notice does not say what became of the answer, which only the callback knows. To tell the person it was
+  saved, or was not, reply with `self.respond()`.
+- Set `session_ended_message` to words of your own, which are then sent instead.
 - Override [`on_session_ended(interaction)`](../../api/views.md#on_session_ended) on the view to answer these submissions your own way, or set
   `session_ended_message = None` to send nothing. An override that cannot take the interaction is refused
   when its class is defined.
 - A callback that calls `redraw()` updates the closed message, with its controls
   still disabled or removed, so the panel still reads as closed.
-- An answer a validator refuses gets the notice instead of the list of fields, since the form cannot be
-  opened again.
+- An answer a validator refuses is told "This session has ended." instead of the list of fields, since the form
+  cannot be opened again. So is an answer typed into a [form](../patterns/form.md)'s own Edit modal, which had only
+  the closed form to go to.
 
 ## Testing a Modal Offline { #testing-a-modal-offline }
 
@@ -258,12 +350,17 @@ from cascadeui.testing import stub_interaction
 accepted = await modal.submit(stub_interaction(), {"Name": "Ada"})
 ```
 
-It returns `True` when the callback ran and `False` when a validator refused the answer. Key the values by
-each input's label or its id. See
-[the reference](../../api/components.md#await-modalsubmitinteraction-values-bool).
+It returns `True` when the callback ran, and `False` when the submission was refused, as a real one would be: by a
+validator, by the access check of the view or button that opened the modal, by the modal's own `interaction_check()`, or
+because the person is not the one it was opened for. An input's own length limits and a required input left empty are
+Discord's modal to refuse, so `submit()` lets both through. Key the values by each input's label or its id. See [the
+reference](../../api/components.md#await-modalsubmitinteraction-values-bool).
 
-A field left out keeps the value it has, and a choice never given one holds the options marked as defaults, as
-the dialog opens. A choice takes its options' values (`"yes"`, not `True`): a list of them for a select or a
+An error in the callback runs `on_error()` and is then raised, so a broken callback fails the test. To test the
+reply the person gets, pass `raise_errors=False` and read `interaction.sends`.
+
+A field left out keeps the value it has. A choice that was never given a value holds the options marked as defaults,
+as the modal opens on them. A choice takes its options' values (`"yes"`, not `True`): a list of them for a select or a
 checkbox group, even one that takes a single pick, and one value for a radio group. Anything else raises at the
 call.
 
@@ -275,7 +372,7 @@ call.
     button, or a select outside a `Label`, raises `TypeError` when the modal is built, since Discord would
     refuse the modal. `open_modal()` checks these items against Discord's limits before the modal opens (a
     `Label`'s text up to 45 characters, a select with 1 to 25 options and not disabled, a `TextDisplay` with
-    text) and raises `ValueError` naming the one past them.
+    text, and 4000 characters of text in all) and raises `ValueError` naming what is past them.
 
     **A fixed `custom_id`.** discord.py files an open modal by its `custom_id` alone, so two people with a
     modal of the same `custom_id=` open share one. Leave it unset unless only one person at a time can have

@@ -38,10 +38,6 @@ class NotificationsPanel(StatefulLayoutView):
     enable_undo = True  # (1)!
     subscribed_actions = {"NOTIFY_TOGGLED"}
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
-
     def build_ui(self):
         saved = read_slot(self.state_store.state, "notify", str(self.user_id), default={})
         lines = [f"**{name}:** {'On' if saved.get(name, on) else 'Off'}" for name, on in DEFAULTS.items()]
@@ -70,7 +66,7 @@ class NotificationsPanel(StatefulLayoutView):
 1. The view records a step for each change its actions make. Install the middleware once, in the bot's
    `setup_hook`: [`await setup_middleware(UndoMiddleware())`](../../api/store.md#setup_middleware).
 2. [`undo_depth`](../../api/views.md#nav_depth) and [`redo_depth`](../../api/views.md#nav_depth) count the steps that can be taken back and put back, read as the panel draws.
-3. The panel hears its own undo and redraws, so the toggle shows its old value and the counts move.
+3. The panel gets its own undo and redraws, so the toggle shows its old value and the counts move.
 
 ![Animation: the page's notifications panel, with its undo and redo history beside it. Kael turns Direct messages on, and one step goes on the Undo side. Kael turns Mentions off, a second step. Undo puts Mentions back On and moves its step to the Redo side. Undo again puts Direct messages back Off. Redo turns Direct messages On again and moves its step back. Each click is answered by one edit of the panel.](../../assets/guide/state/undo/panel.svg)
 
@@ -104,13 +100,13 @@ back and leaves every other key as it stands now.
   else's.
 - An action that changes nothing records nothing, so it takes no place in the history and pushes no older step out.
 - The library's own actions (a send, a push, a close) are not steps.
-- A key the action wrote and another view wrote again since is put back to its value from before the action.
+- When another view has written the same key since, the undo still puts back the value from before the action.
 - One change is not recorded: replacing a value with an equal one of another type, such as `1` with `1.0` or
   `True`, when nothing else in the same dictionary changes. Undo compares each dictionary with `==` before walking
   it, since walking every unchanged value one by one makes each dispatch more than ten times slower once a slot holds
   a thousand users.
 
-A step that changes a [persistent slot](subscribers-slots.md#persistent-slots) is saved like any other change, so
+A step that changes a [saved slot](subscribers-slots.md#persistent-slots) is saved like any other change, so
 an undo and a redo reach the database too.
 
 ## Undo, Redo, and the Limit { #undo-redo-limit }
@@ -125,32 +121,34 @@ value that is not a positive whole number or `None` raises when the class is def
 
 ## Who Redraws After an Undo { #who-redraws }
 
-An undo or redo is heard by the view whose history it is, and by every view whose [`subscribed_actions`](../../api/views.md#shared-class-attributes) names an
-action the step takes back, as that action reached them. A view that never heard the action does not hear it
-undone, so an undo in one panel costs nothing in panels elsewhere.
+An undo or redo reaches the view whose history it is, and every view whose
+[`subscribed_actions`](../../api/views.md#shared-class-attributes) names an action the step takes back, as that action
+reached them. A view the action never reached is not told of it undone, so an undo in one panel costs nothing in panels
+elsewhere.
 
 | One undo of a `NOTIFY_TOGGLED` step | Hears it |
 |---|---|
 | The panel that made the change | Yes |
 | A view with `NOTIFY_TOGGLED` in `subscribed_actions` | Yes, then its [`state_selector()`](../../api/views.md#state_selector) decides as for any action |
-| A view that lists other actions | No |
+| A view subscribed to other actions | No |
 
-Inside a batch, these views hear the batch's [`BATCH_COMPLETE`](../../api/actions.md#batch_complete), as for any action in it.
+Inside a batch, these views get the batch's [`BATCH_COMPLETE`](../../api/actions.md#batch_complete), as for any action
+in it.
 
 ## Batches { #batches }
 
 A [batch](batching.md#action-batching) is one step when it ends, so one `undo()` takes back every change made
 inside it. A batch that ends with everything as it found it adds no step.
 
-- The step sits in the history where the batch's first change was made. A change another task makes from the same
-  view while the batch is open is undone first, and the batch's step puts each key back to its value from before
-  whichever of the two wrote it first.
+- The step sits in the history where the batch's first change was made. When another task changes something from the
+  same view while the batch is open, that change is the newer step, so it is undone first. If both wrote the same key,
+  undoing the batch puts back the value from before either write.
 - `undo()` or `redo()` called while another task's batch is still open, on the view or on a screen that has since
   pushed or popped to it, waits for that batch for up to 30 seconds, and then goes ahead with a warning. Called from
   inside the batch, or from a task it started, it runs at once.
-- The wait is made again when the undo reaches its reducer, so a batch that opened while a middleware held the undo
-  is waited for too. When that middleware passed on a state it built itself, the undo is skipped with a warning
-  instead, since reducing that state after the wait would erase the batch's writes. Undo again once the batch ends.
+- A batch that opens while a middleware holds the undo is waited for too. If that middleware passed on a state it
+  built itself, the undo is skipped with a warning, since applying it to that state would erase the batch's writes.
+  Undo again once the batch ends.
 
 ## The History Follows the Panel { #history-follows-the-panel }
 
@@ -187,6 +185,6 @@ panel with undo and redo next to its controls.
 ## Related
 
 - [Batching, Hooks, and Computed Values](batching.md): one undo step for many changes
-- [Session](session.md): data the screens of one panel share, undone key by key
-- [Subscribers and Slots](subscribers-slots.md): which views hear an action
+- [Session Data](session.md): data the screens of one panel share, undone key by key
+- [Subscribers and Slots](subscribers-slots.md): which views an action reaches
 - [Middleware](../middleware.md): code that runs around every reducer

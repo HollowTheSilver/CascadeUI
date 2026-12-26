@@ -653,16 +653,16 @@ class TestClassAttributeValidation:
         """It passed the check, then an ephemeral send raised TypeError
         subtracting it from the token's 900 seconds."""
         with pytest.raises(
-            TypeError, match=r"refresh_warning_seconds must be a positive int, got None"
+            TypeError, match=r"continue_warning_seconds must be a positive int, got None"
         ):
 
             class _Bad(StatefulView):
-                refresh_warning_seconds = None
+                continue_warning_seconds = None
 
     def test_refresh_warning_seconds_none_is_refused_per_instance(self):
         view = StatefulView(interaction=_make_interaction())
-        with pytest.raises(TypeError, match=r"refresh_warning_seconds must be a positive int"):
-            view.set_class_attribute("refresh_warning_seconds", None)
+        with pytest.raises(TypeError, match=r"continue_warning_seconds must be a positive int"):
+            view.set_class_attribute("continue_warning_seconds", None)
 
     def test_owner_only_non_bool_raises(self):
         with pytest.raises(TypeError, match="owner_only"):
@@ -1025,6 +1025,20 @@ class TestPlainMixinDeclarations:
             exec(f"class _Refused(base):\n    {body}\n", namespace)
 
         assert not any(path.endswith("._Refused") for path in _view_class_registry)
+
+    def test_a_class_its_rename_warning_refuses_is_left_in_no_registry(self):
+        """Under warnings as errors, overriding a renamed method raises from the class
+        definition, which ran after the registration and left the class registered."""
+        from cascadeui import PaginatedLayoutView
+        from cascadeui.utils.deprecation import CascadeUIDeprecationWarning
+
+        namespace = {"base": PaginatedLayoutView}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", CascadeUIDeprecationWarning)
+            with pytest.raises(CascadeUIDeprecationWarning, match=r"rename it show_page\(\)"):
+                exec("class _Renamed(base):\n    def set_page(self, page): pass\n", namespace)
+
+        assert not any(path.endswith("._Renamed") for path in _view_class_registry)
 
     def test_a_session_class_key_on_a_mixin_is_refused(self):
         """Read from the class body only, it pinned nothing; honored, it would
@@ -1880,6 +1894,146 @@ class TestSetClassAttribute:
         view = _Stats()
         with pytest.raises(ValueError, match="method, property, or other descriptor"):
             view.set_class_attribute("wins", 5)
+
+
+class TestARenamedClassAttribute:
+    """A class attribute's old name keeps working on every route a developer
+    sets or reads it by, warns at that developer's line, and always reaches
+    the new name, which is the one the library reads and validates."""
+
+    OLD, NEW = "refresh_warning_seconds", "continue_warning_seconds"
+
+    def _this_file(self, warning):
+        return warning.filename.replace("\\", "/").endswith("tests/test_view_init.py")
+
+    def test_a_class_body_under_the_old_name_sets_the_new_one(self):
+        with pytest.warns(DeprecationWarning, match="sets refresh_warning_seconds") as seen:
+
+            class Old(StatefulLayoutView):
+                refresh_warning_seconds = 60
+
+        assert Old.__dict__[self.NEW] == 60
+        assert Old().continue_warning_seconds == 60
+        assert self._this_file(seen[0])
+
+    def test_the_old_name_assigned_on_the_class_later_is_used(self):
+        """An app-wide default set at import replaced the alias, and was then ignored."""
+
+        class Later(StatefulLayoutView):
+            continue_warning_seconds = 45
+
+        class Below(Later):
+            pass
+
+        Later.refresh_warning_seconds = 60
+        with pytest.warns(DeprecationWarning, match="set continue_warning_seconds") as seen:
+            assert Below().continue_warning_seconds == 60
+            assert Later().continue_warning_seconds == 60
+        assert (
+            len([w for w in seen if "refresh_warning_seconds is deprecated" in str(w.message)]) == 1
+        )
+
+    def test_the_old_value_is_validated_as_the_new_attribute(self):
+        with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match=self.NEW):
+
+            class Bad(StatefulLayoutView):
+                refresh_warning_seconds = 0
+
+    def test_the_new_name_wins_when_a_class_sets_both(self):
+        with pytest.warns(DeprecationWarning) as seen:
+
+            class Both(StatefulLayoutView):
+                refresh_warning_seconds = 60
+                continue_warning_seconds = 45
+
+        assert Both().continue_warning_seconds == 45
+        assert len([w for w in seen if self.OLD in str(w.message)]) == 1
+
+    def test_a_subclass_of_a_class_that_used_the_old_name_is_not_warned_again(self):
+        with pytest.warns(DeprecationWarning):
+
+            class Parent(StatefulLayoutView):
+                refresh_warning_seconds = 60
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+
+            class Child(Parent):
+                pass
+
+        assert Child().continue_warning_seconds == 60
+
+    def test_the_old_name_on_a_mixin_listed_first_is_mapped(self):
+        class Timing:
+            refresh_warning_seconds = 30
+
+        with pytest.warns(DeprecationWarning, match="sets refresh_warning_seconds"):
+
+            class Mixed(Timing, StatefulLayoutView):
+                pass
+
+        assert Mixed().continue_warning_seconds == 30
+
+    def test_set_class_attribute_maps_the_old_name_before_anything_reads_it(self):
+        view = StatefulLayoutView()
+
+        with pytest.warns(DeprecationWarning, match="use continue_warning_seconds") as seen:
+            view.set_class_attribute(self.OLD, 75)
+
+        assert view.continue_warning_seconds == 75
+        assert view._class_overrides == {self.NEW: 75}
+        assert self._this_file(seen[0])
+
+    def test_reading_or_assigning_the_old_name_reaches_the_new_one(self):
+        view = StatefulLayoutView()
+
+        with pytest.warns(DeprecationWarning) as seen:
+            view.refresh_warning_seconds = 40
+            read = view.refresh_warning_seconds
+
+        assert read == 40 and view.continue_warning_seconds == 40
+        assert all(self._this_file(w) for w in seen)
+
+
+class TestEveryContinueSettingAnswersToItsOldName:
+    """Each Continue setting renamed in 4.3.0 is reached under its old name by a
+    class body and by ``set_class_attribute()``, with a value the default does
+    not hold, so the value can only have come through the mapping."""
+
+    VALUES = {
+        "auto_refresh_ephemeral": ("auto_continue_button", True),
+        "refresh_warning_seconds": ("continue_warning_seconds", 60),
+        "refresh_button_label": ("continue_button_label", "Keep going"),
+        "refresh_button_emoji": ("continue_button_emoji", "\N{BLACK RIGHT-POINTING TRIANGLE}"),
+        "refresh_button_style": ("continue_button_style", discord.ButtonStyle.secondary),
+        "reopen_failure_message": ("continue_failure_message", "Try the command again."),
+    }
+
+    def test_the_table_covers_every_renamed_attribute(self):
+        from cascadeui import StatefulView
+        from cascadeui.utils.deprecation import _RENAMED_ATTRIBUTES
+
+        views = {old for owner, old, *_ in _RENAMED_ATTRIBUTES if issubclass(StatefulView, owner)}
+        assert views == set(self.VALUES)
+
+    @pytest.mark.parametrize("old", sorted(VALUES))
+    def test_a_class_body_under_the_old_name(self, old):
+        new, value = self.VALUES[old]
+
+        with pytest.warns(DeprecationWarning, match=f"sets {old}"):
+            cls = type("Old", (StatefulLayoutView,), {old: value})
+
+        assert getattr(cls(), new) == value
+
+    @pytest.mark.parametrize("old", sorted(VALUES))
+    def test_set_class_attribute_under_the_old_name(self, old):
+        new, value = self.VALUES[old]
+        view = StatefulLayoutView()
+
+        with pytest.warns(DeprecationWarning, match=f"use {new}"):
+            view.set_class_attribute(old, value)
+
+        assert getattr(view, new) == value and view._class_overrides == {new: value}
 
 
 class TestSubscribedActionsOverride:

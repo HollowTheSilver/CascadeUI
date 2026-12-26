@@ -17,7 +17,6 @@ class Inventory(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.items = ["Sword", "Shield", "Potion"]
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -54,15 +53,24 @@ button's callback with the Yes click. No changes it to `cancelled_message` and c
 given, with the No click. The prompt takes one answer, and its buttons are disabled once `timeout` seconds
 (60 by default) pass unanswered.
 
-The prompt stays open while the panel goes on, so Yes takes its turn like a click on the panel: one sent while
-another click is still running waits for it. Yes on a panel that has closed in the meantime runs nothing, and the
-prompt shows the panel's [`session_ended_message`](../../api/views.md#shared-class-attributes). One that moved to
-another screen (a push) has not ended its session, so the prompt only loses its buttons. No changes the prompt at
-once, and its `on_cancel` waits its turn the same way; on a closed panel it still runs, since the cleanup it does may
-be owed.
+The panel can change while the prompt is open, and what Yes does depends on the panel then:
 
-The callback receives the Yes click, which has already been answered by the change to the prompt, so a
-[`self.respond()`](../../api/views.md#respond) in it replies as a follow-up, and a [`self.redraw()`](../../api/views.md#redraw) draws the panel again.
+| The panel | Yes |
+|---|---|
+| Is still running another click | Waits for it, as a click on the panel would |
+| Has closed | Runs nothing, and the prompt shows the panel's [`session_ended_message`](../../api/views.md#shared-class-attributes) |
+| Moved to another screen with `push()` | Runs nothing, and the prompt loses its buttons |
+| Turned to a page with the same button on it | Runs nothing, and the prompt shows `cancelled_message`. A callback that carries its entry still runs, on that entry |
+
+Outside a persistent panel, giving the button a `custom_id` says it does the same on every page, so Yes then runs for
+the page shown. Leave the `custom_id` out on a button such as Delete.
+
+No changes the prompt at once, and its `on_cancel` waits its turn. On a closed panel `on_cancel` still runs, since its
+cleanup may be owed.
+
+The callback receives the Yes click, which has already been answered by the change to the prompt, so a [`self.respond()`](../../api/views.md#respond) in it replies as a followup, and a [`self.redraw()`](../../api/views.md#redraw) redraws the panel. An
+error in it, or in `on_cancel`, goes to the panel's [`on_error()`](../../api/views.md#on_error), so the person is told
+after the prompt reads "Confirmed."
 
 `confirm_label`, `cancel_label`, `confirm_style`, `cancel_style`, and `color` change the prompt's look. A link
 or premium style is refused, since those buttons send the bot no click.
@@ -82,12 +90,14 @@ seconds."
 - `"user_guild"`: each person has one in each server
 - `"global"`: everyone shares one
 
-The cooldown is kept on the view, so a button rebuilt by the next redraw keeps it. A new copy of the view,
-including one [`pop()`](../../api/views.md#pop) rebuilds, starts without one. It is named after the button's `custom_id` when you
-gave one, else after your callback (other wrappers on the button do not change it), and buttons with the
-same name share it: give buttons a loop builds around one callback their own `custom_id=` or `key=`. When buttons with different callbacks share a
-name, the first click the cooldown turns away logs a warning naming the fix, and a test reads the name with
-[`cooldown_key()`](../../api/testing.md#cooldown_key).
+The cooldown is kept on the view, so a button rebuilt by the next redraw keeps it. A new copy of the view, including
+one [`pop()`](../../api/views.md#pop) rebuilds, starts without one. Its name is the `key=` you give, else the
+`custom_id` you gave the button, else your callback's name (other wrappers do not change it), and buttons with the
+same name share one cooldown.
+
+So when a loop builds several buttons around one callback, give each its own `custom_id=` or `key=`. If buttons with
+different callbacks share a name you did not set, the first click the cooldown turns away logs a warning naming the
+fix. A test reads the name with [`cooldown_key()`](../../api/testing.md#cooldown_key).
 
 [`refresh_cooldown_ms`](../../api/views.md#shared-class-attributes) looks like a cooldown and is not one: it paces a view's redraws and lets the edit a
 click asks for through. See
@@ -178,7 +188,7 @@ Three button groups and a progress bar for V1 views ([`StatefulView`](../../api/
 | V1 | What it is | On a V2 view |
 |---|---|---|
 | [`ConfirmationButtons(on_confirm, on_cancel)`](../../api/components.md#confirmationbuttons) | A Yes and a No button | [`confirm_section()`](layout-builders.md#asking-to-confirm) |
-| [`PaginationControls(page_count, on_page_change=...)`](../../api/components.md#paginationcontrols) | Previous, a page label, Next | [`PaginatedRegion`](composites.md#paging-one-section) |
+| [`PaginationControls(page_count, on_page_changed=...)`](../../api/components.md#paginationcontrols) | Previous, a page label, Next | [`PaginatedRegion`](composites.md#paging-one-section) |
 | [`ToggleGroup(options, on_select=...)`](../../api/components.md#togglegroup) | One highlighted option of several | [`choice_row()`](choice-controls.md#picking-one-option) |
 | [`ProgressBar(total=100, width=20)`](../../api/components.md#progressbar) | Text, not a component: `bar.render(40)` | [`progress_bar()`](layout-builders.md#progress-bars) |
 
@@ -205,10 +215,10 @@ class Delete(StatefulView):
 
 - **`ConfirmationButtons`** takes one answer: once one button's callback runs, a click on either sent
   before it finishes is dropped.
-- **`PaginationControls`** calls `on_page_change(interaction, page)`, page counting from 0, and the
+- **`PaginationControls`** calls `on_page_changed(interaction, page)`, page counting from 0, and the
   callback draws the page. When it raises, the controls go back to the page they left.
-- **`ToggleGroup`** highlights the option clicked, redraws the view, and then calls
-  `on_select(interaction, value)`.
+- **`ToggleGroup`** highlights the option clicked and calls `on_select(interaction, value)`. The click's one
+  answer shows the new highlight with whatever `on_select` draws.
 - **`ProgressBar.render(current)`** returns the bar and a percentage, such as `████░░░░░░ 40%`, for an embed
   field or a description, rounded as `progress_bar()` rounds it.
 

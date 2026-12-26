@@ -3,7 +3,7 @@
 A pattern is a whole panel built for one job: its controls and what they do come with it, and you give it the
 content. Override a hook where your bot does something of its own. CascadeUI has seven.
 
-![Each pattern's first screen, side by side: a settings menu with Appearance and Notifications buttons, a sign-up form, a wizard's welcome step, a profile with Overview, Stats, and Badges tabs, page 1 of an inventory, and a season leaderboard](../../assets/guide/patterns/gallery.svg)
+![Six of the seven patterns, each on its first screen, side by side: a settings menu with Appearance and Notifications buttons, a sign-up form, a wizard's welcome step, a profile with Overview, Stats, and Badges tabs, page 1 of an inventory, and a season leaderboard](../../assets/guide/patterns/gallery.svg)
 
 ## Pages
 
@@ -15,7 +15,7 @@ content. Override a hook where your bot does something of its own. CascadeUI has
 | [Tabs](tabs.md) | A few sections of one panel, a click apart | [`TabView`](../../api/patterns.md#tabview), [`TabLayoutView`](../../api/patterns.md#tablayoutview) |
 | [Paginated](paginated.md) | A list shown a page at a time | [`PaginatedView`](../../api/patterns.md#paginatedview), [`PaginatedLayoutView`](../../api/patterns.md#paginatedlayoutview) |
 | [Leaderboard](leaderboard.md) | A ranked list, a page at a time | [`LeaderboardLayoutView`](../../api/patterns.md#leaderboardlayoutview), [`PersistentLeaderboardLayoutView`](../../api/patterns.md#persistentleaderboardlayoutview) |
-| [Roles](roles.md) | Members giving themselves roles (deprecated, removed in 5.0.0) | [`RolesLayoutView`](../../api/patterns.md#roleslayoutview), [`PersistentRolesLayoutView`](../../api/patterns.md#persistentroleslayoutview) |
+| [Roles](roles.md) | Members giving themselves roles (deprecated since 4.0.0) | [`RolesLayoutView`](../../api/patterns.md#roleslayoutview), [`PersistentRolesLayoutView`](../../api/patterns.md#persistentroleslayoutview) |
 
 The first five come in two versions: a V1 class, built on [`StatefulView`](../../api/views.md#statefulview), whose message is an embed with
 buttons under it, and a V2 class, built on [`StatefulLayoutView`](../../api/views.md#statefullayoutview), whose message is its components. Leaderboard
@@ -51,7 +51,8 @@ The V2 menu has [`build_header()`](../../api/patterns.md#build_header) and [`bui
 
 Every pattern draws its own first screen, so [`await view.send()`](../../api/views.md#send) is the whole call. A V2 pattern's message is
 its components, so its `send()` takes no `content` or `embed`, and Python refuses either keyword. A V1
-pattern's message is an embed the pattern builds: `content=` adds a line of text above it, and `embed=` sends
+pattern's message is an embed the pattern builds: `content=` adds a line of text above it (or replaces the text of a
+[page that is text](paginated.md#v1-vs-v2_4)), and `embed=` sends
 your embed in its place.
 
 ```python

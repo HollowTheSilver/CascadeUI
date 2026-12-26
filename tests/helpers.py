@@ -262,9 +262,20 @@ def owe_redraw(view):
     asked for before it are older than the redraw and renders asked for since
     are newer.
     """
+    view._screen.stale("a navigation was rolled back")
     view._render_seq += 1
     view._nav_began_at = view._reclaim_began = view._render_seq
     view._reclaim_pending = True
+
+
+def forget_screen(view):
+    """Leave ``view`` not knowing what its message shows, so its next refresh sends."""
+    view._screen.stale("forgotten by a test")
+
+
+def confirm_screen(view):
+    """Record that ``view``'s message shows its tree as it stands now."""
+    view._screen.confirm(view._compute_tree_digest())
 
 
 def form_body_refusal():
@@ -292,7 +303,7 @@ async def arm(view):
     The arming edit lands on a stand-in, so the view's own edit mock records
     only what follows. As in a bot, the landed edit stamps the render
     baseline; a test that needs the armed tree to ship again clears it, as
-    an arming edit that did not land does. Setting ``_refresh_armed`` by
+    an arming edit that did not land does. Setting ``_continue_armed`` by
     hand instead leaves a view no arming produces: the flag without the
     button or the records that a later render and ``_disarm()`` read. That
     shortcut suits only a test where no render follows.
@@ -301,10 +312,10 @@ async def arm(view):
     edit = message.edit
     message.edit = AsyncMock(return_value=message)
     try:
-        await view._arm_refresh_button()
+        await view._arm_continue_button()
     finally:
         message.edit = edit
-    assert view._refresh_armed, "the arming declined; check the view's state"
+    assert view._continue_armed, "the arming declined; check the view's state"
 
 
 def snapshot_edits(view):
@@ -348,3 +359,44 @@ def reuse_file(file, how):
         file.fp.seek(0)
         file.fp.truncate()
         file.fp.write(b"another panel's image")
+
+
+def slot_rows(slot, value, *, updated_at=1_800_000_000, expires_at=None):
+    """The rows a process of this release stores for ``slot`` holding ``value``.
+
+    A dict is a base row (``{}``, or its ``""`` entry) carrying the expiry,
+    and a row per other key; any other value is the base row alone.
+    """
+    import json
+
+    texts = {"": json.dumps(value)}
+    if isinstance(value, dict):
+        texts = {"": json.dumps({"": value[""]} if "" in value else {})}
+        texts.update((key, json.dumps(entry)) for key, entry in value.items() if key != "")
+    return [
+        {
+            "slot_name": slot,
+            "slot_key": key,
+            "payload": text,
+            "schema_version": 1,
+            "updated_at": updated_at,
+            "expires_at": expires_at if key == "" else None,
+        }
+        for key, text in texts.items()
+    ]
+
+
+def whole_slot_rows(rows):
+    """Slot rows with each slot's key rows folded into its base row.
+
+    A dict slot is stored as a base row and one row per key. A test asserting
+    what a slot holds reads it here as one row per slot, built the way a start
+    builds it; key rows of no slot are left out.
+    """
+    import json
+
+    from cascadeui.persistence.manager import _parse_slot_rows
+
+    parsed, corrupt = _parse_slot_rows(rows)
+    assert not corrupt, corrupt
+    return [{**row, "payload": json.dumps(value)} for row, value, _ in parsed]

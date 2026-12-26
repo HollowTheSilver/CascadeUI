@@ -44,13 +44,13 @@ Passes an answer in `allowed`, or picks that are all in it (no picks pass). Mess
 ### `min_value(n, msg=None)` { #min_valuen-msgnone }
 
 Passes a value that `float()` reads as `n` or more. Messages: `Must be at least n`, or
-`Must be a number >= n` for a value that is no number. `NaN` refuses. `n` is a real number or a `Decimal`,
+`Must be a number, at least n` for a value that is no number. `NaN` refuses. `n` is a real number or a `Decimal`,
 not a bool, and finite: `TypeError` or `ValueError` when built.
 
 ### `max_value(n, msg=None)` { #max_valuen-msgnone }
 
 Passes a value that `float()` reads as `n` or less. Messages: `Must be at most n`, or
-`Must be a number <= n`. `n` is checked as for `min_value()`.
+`Must be a number, at most n`. `n` is checked as for `min_value()`.
 
 ### `emoji(msg=None)` { #emojimsgnone }
 
@@ -61,7 +61,7 @@ an empty answer. Message: `Enter a single emoji or a custom server emoji.` Backe
 
 ## Runner Functions { #runner-functions }
 
-### `await validate_field(value, field_def, all_values)` { #validate_fieldvalue-field_def-all_values }
+### `validate_field(value, field_def, all_values)` *(async)* { #validate_fieldvalue-field_def-all_values }
 
 Runs `field_def["validators"]` on `value` in order, each given `(value, field_def, all_values)`, and returns
 the `ValidationResult`s that refused, or `[]`. A blank `value` (`None`, text of only spaces, or no picks)
@@ -70,7 +70,7 @@ returns `[]` without running them unless `field_def["required"]` is true.
 Raises `TypeError` when `"validators"` is not a list of callables taking three arguments, and when a
 validator returns something other than a `ValidationResult` or an awaitable of one.
 
-### `await validate_fields(values, field_defs)` { #validate_fieldsvalues-field_defs }
+### `validate_fields(values, field_defs)` *(async)* { #validate_fieldsvalues-field_defs }
 
 Runs `validate_field(values.get(id), field_def, values)` for each field definition and returns a dict of
 `id` to refusals, holding only the fields that have any. Raises `ValueError` for a field definition with no

@@ -2,6 +2,7 @@
 
 
 import asyncio
+import collections
 import contextlib
 import datetime
 import functools
@@ -9,21 +10,26 @@ import logging
 import time
 import weakref
 from contextvars import ContextVar
-from typing import Any, Collection, List, Optional, Tuple
+from typing import Any, Callable, Collection, List, Optional, Tuple
 
 import aiohttp
 import discord
 
+from .errors import _explain
 from .guards import _check_modal_items
-from .tasks import _acquires_at_once, _destroyed, _reset_var
+from .tasks import _acquires_at_once, _bounded_wait, _destroyed, _reset_var
 
 logger = logging.getLogger(__name__)
 
-# A request Discord gave no answer to: the connection failed (``aiohttp.ClientError``,
-# not ``OSError``, since ``ServerDisconnectedError`` is not an ``OSError``), or aiohttp's
-# total timeout ran out, which raises a plain ``asyncio.TimeoutError`` that discord.py
+# The connection failed. aiohttp wraps most socket errors in ``ClientError``, and
+# discord.py raises one that reaches it bare (a reset, a broken pipe) as it came.
+# Not ``OSError``: ``ServerDisconnectedError`` is none, and a missing file is one.
+_CONNECTION_ERRORS = (aiohttp.ClientError, ConnectionError)
+
+# A request Discord gave no answer to: the connection failed, or aiohttp's total
+# timeout ran out, which raises a plain ``asyncio.TimeoutError`` that discord.py
 # passes on. aiohttp's connect and read timeouts are ``ClientError`` as well.
-_TRANSPORT_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError)
+_TRANSPORT_ERRORS = (*_CONNECTION_ERRORS, asyncio.TimeoutError)
 
 # Every way a Discord call reports that it did not land (see the API reference).
 # The library's own bounds raise ``asyncio.TimeoutError`` too, so a ``try`` that
@@ -76,20 +82,93 @@ _REPLIES_NEVER_BACK: dict = {}
 _INTERACTION_TOKEN_SECONDS = 900.0
 
 
+def _age(interaction) -> Optional[float]:
+    """Seconds since Discord created ``interaction``, or None when it carries no creation time.
+
+    ``created_at`` is decoded from the interaction's snowflake, so it is
+    Discord's clock: one here running behind it reads the interaction as
+    newer than it is, and one running ahead reads it as older.
+    """
+    created = getattr(interaction, "created_at", None)
+    if not isinstance(created, datetime.datetime):
+        return None
+    return (discord.utils.utcnow() - created).total_seconds()
+
+
+# How long a click's arrival age counts toward the host's clock offset.
+_CLOCK_WINDOW_SECONDS = 600.0
+
+# Click arrival ages as (monotonic time, age), each younger than the one after
+# it, so the front is the smallest age still inside the window.
+_recent_ages: collections.deque = collections.deque()
+
+# The host clock's distance from the monotonic one at the last click, and how far
+# it may drift between two before it counts as having been set.
+_clock_base: Optional[float] = None
+_CLOCK_STEP_SECONDS = 0.5
+
+
+def _note_click_age(raw: float) -> None:
+    """Remember the age a click arrived with, for :func:`_clock_offset`.
+
+    Ages read before the host's clock was set (a time sync, a resume from sleep)
+    say nothing of it now, and kept, they would make every click read that many
+    seconds older for the rest of the window, so they are dropped.
+    """
+    global _clock_base
+    base = time.time() - time.monotonic()
+    if _clock_base is not None and abs(base - _clock_base) > _CLOCK_STEP_SECONDS:
+        _recent_ages.clear()
+    _clock_base = base
+    while _recent_ages and _recent_ages[-1][1] >= raw:
+        _recent_ages.pop()
+    _recent_ages.append((time.monotonic(), raw))
+
+
+def _clock_offset() -> float:
+    """How far this host's clock reads ahead of Discord's, from the clicks of the last ten minutes.
+
+    The smallest age a click arrived with: a click handled at once is almost all
+    clock difference, plus the quickest delivery, so ages corrected by it count
+    a click's wait a little short and never long. ``0.0`` before any click.
+    """
+    cutoff = time.monotonic() - _CLOCK_WINDOW_SECONDS
+    while _recent_ages and _recent_ages[0][0] < cutoff:
+        _recent_ages.popleft()
+    return _recent_ages[0][1] if _recent_ages else 0.0
+
+
 def _token_expiry(interaction) -> float:
     """When ``interaction``'s token stops working, on the monotonic clock.
 
-    Discord stamps an interaction when it is created, so the token's life is
-    counted from ``created_at``. A clock running behind Discord's reads the
-    interaction as newer than it is, which the cap at a full token keeps
-    from reading past its end by more than the clocks differ.
+    The token's life is counted from the interaction's creation. The cap at
+    a full token keeps a clock running behind Discord's from reading past
+    the token's end by more than the clocks differ.
     """
     now = time.monotonic()
-    created = getattr(interaction, "created_at", None)
-    if not isinstance(created, datetime.datetime):
+    age = _age(interaction)
+    if age is None:
         return now + _INTERACTION_TOKEN_SECONDS
-    age = (discord.utils.utcnow() - created).total_seconds()
     return now + _INTERACTION_TOKEN_SECONDS - min(max(age, 0.0), _INTERACTION_TOKEN_SECONDS)
+
+
+def _delay_left(interaction, delay: float, since: Optional[float] = None) -> float:
+    """What is left of ``delay``, counted from when the person acted.
+
+    That is the interaction's creation, or ``since`` (a loop time) when it is
+    earlier or the interaction carries no creation time. Discord's 3 seconds
+    start at the click, so time the interaction spent reaching the bot, or
+    waiting on a busy event loop, comes out of the delay. The click's age
+    teaches the clock offset (:func:`_clock_offset`) before it is read, so
+    the first click a host sees counts from ``since``.
+    """
+    age = _age(interaction)
+    if age is not None:
+        _note_click_age(age)
+    spent = 0.0 if age is None else age - _clock_offset()
+    if since is not None:
+        spent = max(spent, asyncio.get_running_loop().time() - since)
+    return max(0.0, delay - max(spent, 0.0))
 
 
 # Interaction ids whose public loading message ("... is thinking") an ack
@@ -99,9 +178,9 @@ def _token_expiry(interaction) -> float:
 _LOADING_SHOWN: dict = {}
 
 # The newest modal open_modal_safe() opened for each person, a weak reference
-# keyed by user id. Discord shows one dialog at a time on a device and sends
+# keyed by user id. Discord shows one modal at a time on a device and sends
 # nothing when one closes unsubmitted, so the next one this person opens
-# replaces the one before. An earlier dialog still open on a second device
+# replaces the one before. An earlier modal still open on a second device
 # can no longer be submitted.
 _NEWEST_MODAL: dict = {}
 
@@ -114,7 +193,7 @@ def validate_ack_delay(owner: str, name: str, value) -> None:
     Every ``auto_defer_delay``-style attribute feeds :func:`ack_backstop`,
     which sleeps for the delay and then defers. A value at or past
     :data:`ACK_DEADLINE_SECONDS` sleeps past the moment Discord invalidates
-    the interaction, so the backstop can never land and every handler
+    the interaction, so the backstop can never land and every callback
     slower than the deadline fails with nothing raised. Raising the delay
     is only useful below the deadline.
     """
@@ -157,6 +236,16 @@ def _note_dropped() -> None:
     dropped = _DROPPED.get()
     if dropped is not None:
         dropped[0] = True
+
+
+# Answers after which a component click's original response is the clicked
+# message.
+_MESSAGE_UPDATES = frozenset(
+    {
+        discord.InteractionResponseType.deferred_message_update,
+        discord.InteractionResponseType.message_update,
+    }
+)
 
 
 # Answers to a component click that change what its user sees. A deferral does
@@ -359,17 +448,20 @@ async def _take_down_loading(interaction: discord.Interaction) -> None:
     """
     if _LOADING_SHOWN.pop(_interaction_id(interaction), 0.0) <= time.monotonic():
         return
+    await _delete_loading(interaction)
+
+
+async def _delete_loading(interaction: discord.Interaction, *, private: bool = False) -> None:
+    """Delete a command's loading message, only while it is one (a private one with ``private``)."""
     try:
         shown = await interaction.original_response()
         flags = getattr(shown, "flags", None)
-        if not isinstance(flags, discord.MessageFlags) or not flags.loading or flags.ephemeral:
+        if not isinstance(flags, discord.MessageFlags) or not flags.loading:
             return
-        await interaction.delete_original_response()
+        if private or not flags.ephemeral:
+            await interaction.delete_original_response()
     except (*DISCORD_CALL_ERRORS, discord.ClientException) as e:
-        logger.debug(
-            f"Could not take down the loading message before a private reply: "
-            f"{describe_discord_error(e)}"
-        )
+        logger.debug(f"Could not take down the loading message: {describe_discord_error(e)}")
 
 
 def _reply_on_its_way(interaction) -> bool:
@@ -381,6 +473,18 @@ def _reply_on_its_way(interaction) -> bool:
     if _REPLIES_ON_THEIR_WAY.get(id(interaction)) is interaction:
         return True
     return _REPLIES_NEVER_BACK.get(_interaction_id(interaction), 0.0) > time.monotonic()
+
+
+def _original_is_clicked(interaction) -> bool:
+    """Whether an acknowledged click's original response is the message it was made on.
+
+    A reply is the original response once sent, so an edit of it would
+    overwrite the reply. An answer is recorded only when its request returns:
+    with none recorded, another acknowledgement is on its way, which is the
+    library's update unless a reply is.
+    """
+    answered = interaction.response.type
+    return answered in _MESSAGE_UPDATES or (answered is None and not _reply_on_its_way(interaction))
 
 
 async def _answer_owed_pick(interaction) -> Optional[dict]:
@@ -433,11 +537,12 @@ async def answer_with_skipped_render(
     with the next click's edit and a late answer would put an older render
     back.
 
-    A modal submission runs outside the view's interaction lock, so its
-    caller passes ``take_lock``: the answer is sent holding the lock, and
-    skipped while a click holds it or gave it up to wait on a modal, since
-    that click may be rebuilding the tree the answer would carry, or waits
-    for it, since the answer would then wait for that click's whole callback.
+    A modal submission passes ``take_lock``: one that runs beside the click
+    that opened it, or on a view it took no turn on, sends the answer holding
+    the lock. It skips the answer while a click holds the lock or gave it up
+    to wait on a modal, since that click may be rebuilding the tree the answer
+    would carry, and while a click waits for the lock, since the answer would
+    then wait for that click's whole callback.
 
     Never raises, so a failed answer leaves the trailing acknowledgement to
     answer instead.
@@ -446,11 +551,25 @@ async def answer_with_skipped_render(
     for view, seq in list(skipped.values()):
         if not take_lock:
             await _answer_with_render(view, seq, interaction)
-        elif _acquires_at_once(view._interaction_lock) and not view._turn_paused_besides(None):
-            # Taken at once, with no click in line, so no click starts
-            # between the check and the answer.
-            async with view._interaction_turn(interaction):
+            continue
+        turn = _turn_to_answer(view, interaction)
+        if turn is not None and not view._turn_paused_besides(None):
+            async with turn:
                 await _answer_with_render(view, seq, interaction)
+
+
+def _turn_to_answer(view, interaction: discord.Interaction):
+    """The turn an answer to a modal is sent in, or None while another click holds or waits for it.
+
+    A submission runs in a turn of its own, so its answer goes in that one. An
+    answer made outside any turn takes it only at once, with no click in line,
+    so no click starts between the check and the answer.
+    """
+    if view._lock_held_for is interaction:
+        return contextlib.nullcontext()
+    if _acquires_at_once(view._interaction_lock):
+        return view._interaction_turn(interaction)
+    return None
 
 
 async def _answer_pick(
@@ -484,15 +603,16 @@ async def _answer_pick(
     if interaction.response.is_done() or not view.serialize_interactions:
         return
     shown = view._superseded_at["tree"]
-    if view._interaction_lock.locked():
-        if picked_by is not None and view._lock_held_for is picked_by:
-            await _answer_with_tree(view, seq, interaction, baseline)
-    elif _acquires_at_once(view._interaction_lock) and not view._turn_paused_besides(picked_by):
-        async with view._interaction_turn(interaction):
-            if settled and not view._turn_paused_for(picked_by):
-                await _answer_with_render(view, seq, interaction)
-            else:
-                await _answer_with_tree(view, seq, interaction, baseline)
+    if picked_by is not None and view._lock_held_for is picked_by:
+        await _answer_with_tree(view, seq, interaction, baseline)
+    else:
+        turn = _turn_to_answer(view, interaction)
+        if turn is not None and not view._turn_paused_besides(picked_by):
+            async with turn:
+                if settled and not view._turn_paused_for(picked_by):
+                    await _answer_with_render(view, seq, interaction)
+                else:
+                    await _answer_with_tree(view, seq, interaction, baseline)
     if view._superseded_at["tree"] > shown:
         view._pick_answered_by = interaction
 
@@ -534,6 +654,71 @@ async def _answer_with_tree(view, seq: int, interaction: discord.Interaction, ba
         )
 
 
+def _error_embed(text: Optional[str]) -> discord.Embed:
+    """The reply a person gets when the code their click or submission ran raised."""
+    return discord.Embed(title="Something went wrong", description=text, color=discord.Color.red())
+
+
+async def _reply_privately(
+    interaction: discord.Interaction,
+    text: Optional[str],
+    *,
+    what: str,
+    owner: str,
+    send: Optional[Callable] = None,
+    log: Optional[logging.Logger] = None,
+    as_error: bool = False,
+) -> None:
+    """Send a ``*_message`` to the person privately; ``None`` sends nothing.
+
+    ``send`` is ``respond_safe`` unless a view passes its own ``respond``, and a
+    failed send is logged at DEBUG on ``log`` (the caller's logger) naming
+    ``what`` and ``owner``. ``as_error`` puts the text in the error embed.
+    """
+    if text is None:
+        return
+    # The text goes positionally, as every library call to respond() passes it: an override
+    # naming that parameter its own way still receives it.
+    shown = {"embed": _error_embed(text)} if as_error else {}
+    try:
+        await (send or respond_safe)(
+            interaction, None if as_error else text, ephemeral=True, **shown
+        )
+    except DISCORD_CALL_ERRORS as e:
+        (log or logger).debug(f"Could not send the {what} in {owner}: {describe_discord_error(e)}")
+
+
+async def _send_error_reply(
+    interaction: discord.Interaction, text: Optional[str], *, owner: str, send=None, log=None
+) -> None:
+    """Tell the person their click or submission failed, privately; ``None`` sends nothing."""
+    await _reply_privately(
+        interaction, text, what="error reply", owner=owner, send=send, log=log, as_error=True
+    )
+
+
+_LATE_ANSWER_EXPLAINED: set = set()
+
+
+def _explain_late_answer(
+    error: BaseException, interaction: discord.Interaction, *, owner: str, delay: float, fix: str
+) -> None:
+    """Say on ``error`` that the library had acknowledged the interaction, when that is why it raised.
+
+    Such code works in development and fails under load, and its traceback
+    ends inside discord.py.
+    """
+    if _answered_too_late(error, interaction):
+        _explain(
+            error,
+            f"The library had already acknowledged this, as it does once it has had no answer for "
+            f"auto_defer_delay ({delay}s). Fix: {fix}.",
+            warned=_LATE_ANSWER_EXPLAINED,
+            key=owner,
+            log=logger,
+        )
+
+
 def describe_discord_error(exc: BaseException) -> str:
     """Name the cause of a failed Discord call in one clause.
 
@@ -548,7 +733,7 @@ def describe_discord_error(exc: BaseException) -> str:
         return f"rate limited, retry_after={exc.retry_after:.1f}s"
     if isinstance(exc, discord.InteractionResponded):
         return "interaction already acknowledged"
-    if isinstance(exc, aiohttp.ClientError):
+    if isinstance(exc, _CONNECTION_ERRORS):
         return f"transport failure before Discord answered ({type(exc).__name__}: {exc})"
     if isinstance(exc, asyncio.TimeoutError):
         return "timed out before Discord answered (TimeoutError)"
@@ -614,11 +799,16 @@ async def ack_backstop(
     ephemeral: bool = False,
     warn_on_expiry: bool = False,
     woke: Optional[List[bool]] = None,
+    since: Optional[float] = None,
 ) -> bool:
     """Sleep, then acknowledge the interaction if nothing else has.
 
+    The delay counts from when the person acted (the interaction's creation,
+    or ``since``), not from when this starts, so a click that waited on a busy
+    event loop is still acknowledged inside Discord's 3 seconds.
+
     Returns whether this acknowledged it, which tells a caller that finds
-    the interaction deferred whether its own handler made the defer.
+    the interaction deferred whether its own code made the defer.
 
     Discord drops an interaction that goes unacknowledged for 3 seconds.
     Every surface that runs user code on that clock arms one of these
@@ -630,14 +820,14 @@ async def ack_backstop(
     Three outcomes, each recorded to match what it costs. Cancelled is
     the healthy path and stays silent. Expired means Discord already
     dropped the interaction, and warns or debug-logs per
-    ``warn_on_expiry``. Fired means the handler used its whole budget and
+    ``warn_on_expiry``. Fired means the code used its whole budget and
     the ack landed anyway, which logs at INFO: nothing broke, so it is
     not a warning, but it is the leading indicator for the surface that
     eventually expires and it is invisible from outside the library.
 
     Args:
         interaction: The interaction to acknowledge.
-        delay: Seconds to wait before acking.
+        delay: Seconds after the person acted to ack at.
         owner: What log lines name, so a missed ack names the surface it
             came from: a class name, and for a click on a view the control
             clicked as well.
@@ -658,10 +848,13 @@ async def ack_backstop(
             any defer, so a caller standing the backstop down can tell one
             still asleep, which is safe to cancel, from one whose defer may
             be on the wire.
+        since: A loop time the delay also counts from, when that is earlier
+            than the interaction's creation or it carries none: the send
+            pipeline passes when ``send()`` was called.
     """
     log = log or logger
     try:
-        await asyncio.sleep(delay)
+        await asyncio.sleep(_delay_left(interaction, delay, since))
         if woke is not None:
             woke[0] = True
         if not interaction.response.is_done():
@@ -676,7 +869,7 @@ async def ack_backstop(
             # The fired case from the docstring, priced inside the guard so
             # the cancelled path never takes a measurement.
             log.info(
-                f"Auto-defer backstop acked for {owner} after the handler used its "
+                f"Auto-defer backstop acked for {owner} after its code used the "
                 f"full {delay:.2f}s budget: {elapsed_since(interaction)}"
             )
             return True
@@ -824,10 +1017,12 @@ def _release_modal(modal: discord.ui.Modal) -> None:
     person's modal of the same ``custom_id``, displaced from the store when
     this one opened and still open, takes the slot back, so their submission
     reaches it. A click whose code waits on the modal (``Modal.wait()``) no
-    longer counts as running for the view's answers, since its dialog closed.
+    longer counts as running for the view's answers, since its modal closed.
     """
-    turn = getattr(modal, "_paused_turn", None)
-    opener = getattr(modal, "_opened_by", None)
+    from ..components.inputs import _steps_of
+
+    steps = _steps_of(modal)
+    turn, opener = steps._paused_turn, steps._opened_by
     if turn is not None and opener is not None:
         opener._paused_turns.discard(turn)
     store = _store_of(modal)
@@ -862,7 +1057,7 @@ def _give_slot_back(store: Any, modal: discord.ui.Modal) -> None:
 
 
 def _note_modal_shown(modal: discord.ui.Modal, user_id: int) -> None:
-    """Record ``modal`` as the dialog ``user_id`` has open now.
+    """Record ``modal`` as the one ``user_id`` has open now.
 
     The modal this person had open before has closed, and it leaves
     discord.py's store once nobody else has it open (a modal opened with one
@@ -901,10 +1096,12 @@ async def open_modal_safe(
     own report of the same race (HTTP 40060) route to the fallback rather
     than out of the caller's callback.
 
-    Shared by ``_StatefulMixin.open_modal`` and
-    ``DynamicPersistentButton.open_modal`` for the same reason
-    :func:`respond_safe` is shared: ``components -> views`` is the import
-    direction the package does not take.
+    A slash or right-click command, which has no view, opens its modal with
+    this. A view and a ``DynamicPersistentButton`` have an ``open_modal()``
+    of their own, which also checks the submission against their access
+    rules. A submission from someone the modal was not opened for is
+    refused, and an error in the modal's code is answered, in a plain
+    ``discord.ui.Modal`` as in a ``Modal``.
 
     Args:
         interaction: The interaction to open the modal on.
@@ -915,6 +1112,7 @@ async def open_modal_safe(
         ``True`` when the modal opened, ``False`` when the fallback fired.
 
     Raises:
+        TypeError: ``modal`` is a class, or no modal at all.
         ValueError: The modal has no components, or an item Discord
             would refuse when the modal opens (a text past its cap, a
             select with no options or more than 25, a select disabled in a
@@ -922,8 +1120,11 @@ async def open_modal_safe(
             with HTTP 400 in front of the person who clicked.
         RuntimeError: The modal has finished: it took a submission or timed
             out. discord.py does not take a finished modal back, so the
-            dialog would open and its submission would be dropped.
+            modal would open and its submission would be dropped.
     """
+    from .guards import _refuse_no_modal
+
+    _refuse_no_modal(modal)
     if not modal.children:
         raise ValueError(
             f"Modal {modal.title!r} has no components. A modal needs at "
@@ -935,21 +1136,23 @@ async def open_modal_safe(
         raise RuntimeError(
             f"Modal {modal.title!r} has already taken a submission or timed out, "
             f"and discord.py routes a submission only to a modal that has not "
-            f"finished: the dialog would open and what the person sends would be "
+            f"finished: the modal would open and what the person sends would be "
             f"dropped.\n"
             f"  Fix: build a new Modal for each open, for example from a method "
             f"that returns one."
         )
     _check_modal_items(modal)
+    # Every modal the library opens passes here, so a plain one gets Modal's steps.
+    from ..components.inputs import _steps_of
+
+    steps = _steps_of(modal)
     if not interaction.response.is_done():
         try:
             # Before discord.py files the modal, so its removal is the
             # library's: one a newer modal displaced leaves that one alone.
             _wrap_store_of(interaction)
             await interaction.response.send_modal(modal)
-            opened_for = getattr(modal, "_opened_for", None)
-            if isinstance(opened_for, set):
-                opened_for.add(interaction.user.id)
+            steps._opened_for.add(interaction.user.id)
             _note_modal_shown(modal, interaction.user.id)
             return True
         except discord.InteractionResponded:
@@ -959,13 +1162,13 @@ async def open_modal_safe(
             # meet the same failure. Logged, not raised: the click only needs
             # repeating.
             logger.warning(
-                f"Modal {modal.title!r} got no answer from Discord: " f"{describe_discord_error(e)}"
+                f"Modal {modal.title!r} got no answer from Discord: {describe_discord_error(e)}"
             )
             return False
         except discord.HTTPException as e:
             if getattr(e, "code", None) != 40060:
                 raise
-    msg = fallback_message or "Could not open the dialog. Please try again."
+    msg = fallback_message or "Could not open the form. Please try again."
     await _take_down_loading(interaction)
     try:
         await interaction.followup.send(msg, ephemeral=True)
@@ -1079,18 +1282,23 @@ async def _send_reply(
         # answered is logged, not raised into the caller's callback.
         logger.warning(f"Followup reply got no answer from Discord: {describe_discord_error(e)}")
         return None
-    if delete_after is None:
-        return message
+    if delete_after is not None:
+        _delete_after(message, delete_after)
+    return message
+
+
+def _delete_after(message: discord.Message, delay: float) -> None:
+    """Delete ``message`` after ``delay`` seconds, for an endpoint that takes no ``delete_after``."""
 
     async def _delete_later() -> None:
         # RateLimited and aiohttp's transport errors are siblings of
         # HTTPException, not subclasses, so they need naming; NotFound is a
         # subclass and does not.
         try:
-            await asyncio.sleep(delete_after)
+            await asyncio.sleep(delay)
             await message.delete()
         except DISCORD_CALL_ERRORS as e:
-            logger.debug(f"delete_after cleanup failed for a followup: {e!r}")
+            logger.debug(f"delete_after cleanup failed: {e!r}")
 
     def _report(task) -> None:
         # Retrieving the exception keeps asyncio's "never retrieved" warning
@@ -1100,9 +1308,59 @@ async def _send_reply(
             return
         exc = task.exception()
         if exc is not None:
-            logger.debug(f"delete_after task failed for a followup: {exc!r}")
+            logger.debug(f"delete_after task failed: {exc!r}")
 
     # Owned by no view: a view's exit() would cancel the deletion and leave the
     # notice up. discord.py's own delete_after is unowned the same way.
     asyncio.create_task(_delete_later()).add_done_callback(_report)
+
+
+async def _edit_clicked(
+    interaction: discord.Interaction, kwargs: dict, *, owner: str, bound: float
+) -> Optional[discord.Message]:
+    """Edit the message ``interaction``'s click was made on, however the click was answered.
+
+    An unanswered click is answered with the edit, in one request. That
+    request is given ``bound`` seconds, since it carries the
+    acknowledgement; one that stalls or loses its connection is sent again
+    once the click is acknowledged, which an edit can be without doing
+    anything twice. A failure of the later edit is raised, as discord.py's
+    own edits raise.
+    """
+    _rewind_files(kwargs)
+    if not interaction.response.is_done():
+        try:
+            answer = await _bounded_wait(interaction.response.edit_message(**kwargs), bound)
+            edited = getattr(answer, "resource", None)
+            return edited if isinstance(edited, discord.Message) else None
+        except discord.InteractionResponded:
+            # The ack backstop took the slot between is_done() and the edit.
+            pass
+        except _TRANSPORT_ERRORS as e:
+            logger.debug(
+                f"The edit answering a click in {owner} got no answer from Discord "
+                f"({describe_discord_error(e)}); sending it again once the click is acknowledged."
+            )
+            await trailing_ack(interaction, owner=owner)
+        except discord.HTTPException as e:
+            if getattr(e, "code", None) != 40060:
+                raise
+            # The same race, reported by Discord.
+        _rewind_files(kwargs)
+
+    clicked = interaction.message
+    if _original_is_clicked(interaction):
+        edit = interaction.edit_original_response
+    elif clicked.flags.ephemeral:
+        # Only a token reaches a private message, and this one's original
+        # response is the reply, so the message is named.
+        edit = functools.partial(interaction.followup.edit_message, clicked.id)
+    else:
+        edit = clicked.edit
+    delay = kwargs.pop("delete_after", None)
+    message = await edit(**kwargs)
+    # The response type stays at the acknowledgement, so the edit is recorded.
+    _note_reply(interaction)
+    if delay is not None:
+        _delete_after(message, delay)
     return message

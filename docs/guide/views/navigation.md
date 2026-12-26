@@ -45,20 +45,20 @@ class SettingsView(StatefulLayoutView):
 2. [`make_nav_row()`](../../api/views.md#make_nav_row) comes with every V2 view: a Back button and an Exit button.
    Back calls `pop()`.
 
-![Clicking Open beside Settings calls push(): the hub's class and keywords go on the navigation stack and the same message is edited to show Settings. Clicking Back calls pop(): a new HubView is built from that entry and the message is edited back](../../assets/guide/views/navigation/push-pop.svg)
+![Animation: the page's hub on one message. Kael clicks Open and push(SettingsView) edits the message to the Settings screen, while the hub's card moves to the navigation stack and becomes an entry: HubView, its class and keywords; nav_depth reads 1. Kael clicks Back and pop() builds a new HubView from that entry: its card returns to the message, and the stack is empty again.](../../assets/guide/views/navigation/push-pop.svg)
 
 - **[`push(view_class, interaction, **kwargs)`](../../api/views.md#pushview_or_class-interaction-rebuildnone-kwargs)**
   builds the new screen with the keywords you pass, puts the current screen on the stack, and edits the
   message to show the new one.
-- **[`pop(interaction)`](../../api/views.md#popinteraction-rebuildnone)** builds the screen below again and
-  edits the message back to it. It returns `None` when nothing is below. `result=` hands the screen below a
+- **[`pop(interaction)`](../../api/views.md#popinteraction-rebuildnone)** rebuilds the previous screen and edits the
+  message back to it. It returns `None` when nothing is below. `result=` hands the screen below a
   value ([Handing a Result Back](#handing-a-result-back)).
 - **[`replace()`](#push-vs-replace)** swaps the panel for a new message, with no way back.
 
-`push()` and `pop()` build the screen with your keywords and the library's own (`interaction`, `user_id`,
-`guild_id`, `session_id`, `state_store`), so a screen's `__init__` takes `**kwargs` and passes them to `super().__init__()`, as both classes
-above do. One that names only its own keywords is refused before anything changes, with
-`TypeError: <Class>.__init__ cannot take the keywords push() builds it with` (see
+`push()` and `pop()` build the screen with your keywords and the library's own (`interaction`, `user_id`, `guild_id`,
+`session_id`, `state_store`), so a screen's `__init__` takes `**kwargs` and passes them to `super().__init__()`, as both
+classes above do. An `__init__` without `**kwargs` is refused before anything changes, with `TypeError: <Class>.__init__
+cannot take the keywords push() builds it with` (see
 [Troubleshooting](../troubleshooting.md#init-cannot-take-the-keywords)).
 
 The screens of one stack share a session, so [session data](../state/session.md) reaches all of them, and the
@@ -76,7 +76,8 @@ message belongs to it.
 
 - The old view's `message` reads `None`, and its tasks are cancelled. A task of its own that made the call
   carries on as the new view's.
-- `push()`, `pop()`, or `replace()` on the old view raises `RuntimeError`, and its [`exit()`](../../api/views.md#exit) does nothing.
+- `push()`, `pop()`, or `replace()` on the old view raises `RuntimeError`, and its [`exit()`](../../api/views.md#exit) does
+  nothing but log a warning naming `current_view`.
 - Code that kept a reference to the panel reaches the screen now on it through
   [`current_view`](../../api/views.md#current_view).
 - An owner, guild, or participant set on the old view while the new screen loads goes to the new screen,
@@ -112,11 +113,11 @@ class SettingsView(StatefulView):
 
 A `StatefulView` with no `nav_rebuild` sends the dict its [`build_ui()`](../../api/views.md#build_ui) returns, as its first [`send()`](../../api/views.md#send) does.
 
-Each screen shows only its own content. A field that content leaves out (the text above an embed, or the
-embed under a text page) shows what that view's `send()` was given, or nothing, so the screen navigated from
-does not show through. A header passed as `send(content=...)` comes back when Back returns to the view. The
-exception is a `StatefulView` that names no content at all (no `build_ui()` dict and no `nav_rebuild`): it
-leaves the message's text and embed as they were, as a discord.py edit of the view alone does.
+Each screen shows only its own content, never the previous screen's. When a screen's content leaves out a field (the
+text above an embed, or the embed under a text page), that field shows what the view's `send()` was given, or nothing. A
+header passed as `send(content=...)` comes back when Back returns to the view. The exception is a `StatefulView` that
+names no content at all (no `build_ui()` dict and no `nav_rebuild`): it leaves the message's text and embed as they
+were, as a discord.py edit of the view alone does.
 
 [`on_return()`](../../api/views.md#on_return), `on_load()`, and the rebuild hooks run inside the navigation, so they cannot start another one: `push()`,
 `pop()`, `replace()`, `exit()`, [`reload()`](../../api/views.md#reload), and [`load()`](../../api/views.md#load) called from there raise `RuntimeError`. Decide where to
@@ -137,7 +138,7 @@ class PolicyView(StatefulLayoutView):
 
 1. Not a keyword. Someone picks "low", opens another screen, and clicks Back: the rebuilt view shows "high".
 
-An error raised while `pop()` builds the view again carries a note saying so, which names `on_load()` and
+An error raised while `pop()` rebuilds the view carries a note saying so, which names `on_load()` and
 `get_nav_state()`. From Python 3.11 it prints with the traceback; on 3.10 it is logged once per class.
 
 Name what should come back in [`get_nav_state()`](../../api/views.md#get_nav_state). The library hands it to [`restore_nav_state()`](../../api/views.md#restore_nav_state) on the rebuilt
@@ -183,7 +184,7 @@ A screen where someone chooses something passes the choice back with `pop(result
 in [`on_return()`](../../api/views.md#on_return), after `restore_nav_state()` and before its `on_load()`, so the
 load can draw with it:
 
-![Clicking Change Tier calls push(): the profile's keywords and its tier go on the navigation stack and the same message shows the picker. Clicking Pro calls pop(result="pro"): a new ProfileView is built from that entry, on_return("pro") sets its tier, then on_load() draws it, and the message shows Tier: Pro](../../assets/guide/views/navigation/handing-back.svg)
+![Clicking Change Tier calls push(): the profile's keywords and its tier go on the navigation stack and the same message shows the picker. Clicking Pro calls pop(result="pro"): a new ProfileView is built from that entry, on_return("pro") sets its tier, then build_ui() draws it, and the message shows Tier: Pro](../../assets/guide/views/navigation/handing-back.svg)
 
 ```python
 from cascadeui import StatefulLayoutView, action_section, card, choice_row, divider, key_value
@@ -223,7 +224,7 @@ class ProfileView(StatefulLayoutView):
     def restore_nav_state(self, state):
         self.tier = state.get("tier", self.tier)
 
-    async def on_load(self):
+    def build_ui(self):
         self.clear_items()
         self.add_item(
             card(
@@ -240,7 +241,7 @@ class ProfileView(StatefulLayoutView):
 
 1. `choice_row()` passes the picked option's value to its callback as a second argument, and `selected=` marks
    the current tier as picked. A button's callback takes the interaction alone.
-2. `pop()` builds this view again on every return, so a value `on_return()` sets lasts only until the next return.
+2. `pop()` rebuilds this view on every return, so a value `on_return()` sets lasts only until the next return.
    Naming it here keeps it.
 3. A keyword of your own reaches the new screen's `__init__`, beside the ones the library passes.
 
@@ -249,7 +250,7 @@ class ProfileView(StatefulLayoutView):
 chosen".
 
 The library holds the result for that one pop only. A value meant for a single draw, such as a "Deleted" notice,
-is cleared where `on_load()` reads it, because `on_load()` also runs on every `reload()`.
+is cleared where `build_ui()` reads it, because `build_ui()` also runs on every redraw.
 [v2_db_navigation.py](../../examples.md#v2_db_navigationpy) does this.
 
 ## Back Buttons { #auto-back-button }
@@ -328,13 +329,16 @@ need. `replace()` sends a new message, so it can move between the two.
 
 Only the navigation edits the message while it runs.
 
-![While the edit is on the way, HubView keeps the message and SettingsView renders nothing. If the edit lands, SettingsView owns the message and HubView's tasks are cancelled. If it fails, HubView keeps the message, and the SettingsView that push() returned refuses push() and send()](../../assets/guide/views/navigation/while-running.svg)
+![Diagram: push(SettingsView) while its edit is on the way. Until it lands, HubView keeps the message and its tasks and holds any render asked of it, and SettingsView renders nothing. If the edit lands, SettingsView owns the message and HubView's tasks are cancelled. If it fails, or Discord refuses the new screen, HubView stays and shows what it held.](../../assets/guide/views/navigation/while-running.svg)
 
 - The current view stays live until the edit lands. If the edit fails, it stays on the message with its tasks
   running and shows anything it was asked to render meanwhile. `push()` still returns the new view, and pushing
   from it or sending it raises `RuntimeError`. When Discord refused the new view's contents (an embed
   description past 4096 characters, for one), `push()` raises Discord's error instead, once the current view has the message back, so a
   click gets the [`on_error()`](../../api/views.md#on_error) reply.
+- A screen only this person could use, whose `required_permissions` they lack, is not opened
+  ([Requiring Permissions](access.md#requiring-permissions)). `push()` returns it as it returns one whose edit
+  failed, and `self.current_view is self` says the panel stayed.
 - The new view renders nothing until its edit lands.
 - A click that reaches a view after it moved on or closed, such as a second click on Back, is acknowledged and
   dropped. `exit()`, a timeout, or a parent closing its children waits for the navigation to finish.
@@ -366,7 +370,6 @@ class TaskListView(StatefulLayoutView):
 
     async def on_load(self):
         self.rows = await self.db.list_tasks(self.user_id)
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -375,7 +378,7 @@ class TaskListView(StatefulLayoutView):
         self.add_item(self.make_nav_row())
 ```
 
-1. A keyword of your own: `pop()` builds the view again from its keywords, so the handle comes back with it.
+1. A keyword of your own: `pop()` rebuilds the view from its keywords, so the handle comes back with it.
 
 The parent passes the handle on:
 

@@ -113,8 +113,8 @@ def cascade_reducer(action_type: str):
                 # would fail somewhere else.
                 raise TypeError(
                     f"Reducer {func.__name__!r} for {action_type!r} returned "
-                    f"{type(result).__name__}, not a state dict. "
-                    f"Fix: end {func.__name__!r} with `return state`."
+                    f"{type(result).__name__}, not a state dict."
+                    f"\n  Fix: end {func.__name__!r} with `return state`."
                 )
             return result
 

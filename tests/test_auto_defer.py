@@ -10,6 +10,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import discord
 import pytest
+from helpers import (
+    confirm_screen,
+    forget_screen,
+)
 from helpers import make_interaction as _make_interaction
 from helpers import (
     refused_by_closed_session,
@@ -199,6 +203,192 @@ class TestAckBackstopRecordsWhatItCosts:
             await view._scheduled_task(_make_item(prompt_callback, view), interaction)
 
         assert "Auto-defer backstop acked" not in caplog.text
+
+
+class TestTheBackstopCountsFromTheClick:
+    """Discord's 3 seconds start when the person clicks, not when the library
+    starts handling the click. The backstop counted ``auto_defer_delay`` from
+    its own start, so a click that waited (a busy event loop, a slow gateway)
+    was acknowledged past the deadline."""
+
+    @staticmethod
+    async def _slept(interaction, delay, **kwargs):
+        """The sleep ``ack_backstop`` asked for, without sleeping it."""
+        from cascadeui.utils import responses
+
+        slept = []
+
+        async def record(seconds, *args, **kw):
+            slept.append(seconds)
+
+        with patch.object(responses.asyncio, "sleep", record):
+            await responses.ack_backstop(interaction, delay, owner="Panel", **kwargs)
+        return slept[0]
+
+    @pytest.fixture
+    def held(self, monkeypatch):
+        """The wall clock a click's age is read from, stopped, so a stall between a click and its reading costs nothing."""
+        now = discord.utils.utcnow()
+        monkeypatch.setattr(discord.utils, "utcnow", lambda: now)
+
+    @staticmethod
+    def _clock_agrees():
+        """A host whose clock reads as Discord's, learned from earlier clicks: offset exactly 0."""
+        from cascadeui.utils import responses
+
+        responses._note_click_age(0.0)
+
+    @classmethod
+    async def _clicks_seen(cls, ahead=0.0, count=3):
+        """Clicks a running host has handled, ``ahead`` seconds being its clock's lead on Discord's."""
+        import datetime
+
+        for _ in range(count):
+            quiet = _make_interaction(is_done=False)
+            quiet.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=ahead)
+            await cls._slept(quiet, 2.5)
+
+    async def test_a_host_clock_far_ahead_still_waits_the_whole_delay(self, held):
+        """Every click read as older than the deadline on a host 2.6 s ahead, so each
+        was acknowledged at once and a modal opened from it was refused."""
+        import datetime
+
+        await self._clicks_seen(ahead=2.6)
+        interaction = _make_interaction(is_done=False)
+        interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=2.6)
+
+        assert await self._slept(interaction, 2.5) == pytest.approx(2.5, abs=0.05)
+
+    async def test_a_host_clock_stepped_ahead_is_learned_again(self, held):
+        """Ages seen before the clock moved stop counting once the window passes them."""
+        import datetime
+
+        from cascadeui.utils import responses
+
+        now = [time.monotonic()]
+        wall = time.time() - now[0]
+        # The clock drifts ahead, as a slow time sync moves it, with no jump to notice.
+        with (
+            patch.object(responses.time, "monotonic", lambda: now[0]),
+            patch.object(responses.time, "time", lambda: now[0] + wall),
+        ):
+            await self._clicks_seen(ahead=0.0)
+            now[0] += responses._CLOCK_WINDOW_SECONDS + 1
+            await self._clicks_seen(ahead=2.6)
+            interaction = _make_interaction(is_done=False)
+            interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=2.6)
+
+            assert await self._slept(interaction, 2.5) == pytest.approx(2.5, abs=0.05)
+
+    async def test_a_host_clock_set_ahead_is_noticed_at_the_next_click(self, held):
+        """A time sync moved the clock 5 s, every click then read 5 s old for ten
+        minutes, and each was acknowledged at once, so no modal could open."""
+        import datetime
+
+        from cascadeui.utils import responses
+
+        await self._clicks_seen(ahead=0.0)
+        real = time.time
+        with patch.object(responses.time, "time", lambda: real() + 5.0):
+            interaction = _make_interaction(is_done=False)
+            interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=5.0)
+
+            assert await self._slept(interaction, 2.5) == pytest.approx(2.5, abs=0.05)
+
+    async def test_a_click_that_waited_on_a_host_ahead_counts_only_the_wait(self, held):
+        import datetime
+
+        await self._clicks_seen(ahead=1.0)
+        interaction = _make_interaction(is_done=False)
+        interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=2.5)
+
+        assert await self._slept(interaction, 2.5) == pytest.approx(1.0, abs=0.05)
+
+    async def test_an_old_click_is_acknowledged_sooner(self):
+        import datetime
+
+        self._clock_agrees()
+        interaction = _make_interaction(is_done=False)
+        # Bracketed by the wall clock the age is read from, exact at any resolution.
+        before = discord.utils.utcnow()
+        interaction.created_at = before - datetime.timedelta(seconds=2.0)
+        waited = await self._slept(interaction, 2.5)
+        after = discord.utils.utcnow()
+
+        assert 0.5 - (after - before).total_seconds() <= waited <= 0.5
+
+    async def test_a_click_older_than_the_delay_is_acknowledged_at_once(self):
+        import datetime
+
+        self._clock_agrees()
+        interaction = _make_interaction(is_done=False)
+        interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=4)
+
+        assert await self._slept(interaction, 2.5) == 0
+
+    async def test_an_interaction_with_no_creation_time_waits_the_whole_delay(self):
+        interaction = _make_interaction(is_done=False)
+
+        assert await self._slept(interaction, 2.5) == 2.5
+
+    async def test_a_creation_time_ahead_of_this_clock_waits_the_whole_delay(self):
+        """This machine's clock behind Discord's makes a click look newer than
+        it is; it is never read as more time than the delay."""
+        import datetime
+
+        interaction = _make_interaction(is_done=False)
+        interaction.created_at = discord.utils.utcnow() + datetime.timedelta(seconds=5)
+
+        assert await self._slept(interaction, 2.5) == 2.5
+
+    async def test_a_send_counts_from_the_earlier_of_the_click_and_its_start(self):
+        """The send pipeline gave the backstop what was left since ``send()``
+        began; the command's interaction is older than that."""
+        import datetime
+
+        self._clock_agrees()
+        loop = asyncio.get_running_loop()
+        # Each case is bracketed by the clock the code reads (the click's age
+        # by the wall clock, the send's start by the loop's), so the bounds
+        # hold at any clock resolution. ``ulp`` absorbs float rounding only: the
+        # code and the bracket subtract the same instants in different orders.
+        ulp = 1e-9
+        interaction = _make_interaction(is_done=False)
+        before = discord.utils.utcnow()
+        interaction.created_at = before - datetime.timedelta(seconds=2.0)
+        began = loop.time() - 1.0
+        waited = await self._slept(interaction, 2.5, since=began)
+        after = discord.utils.utcnow()
+        assert 0.5 - (after - before).total_seconds() - ulp <= waited <= 0.5 + ulp
+
+        no_stamp = _make_interaction(is_done=False)
+        before = loop.time()
+        began = before - 1.0
+        waited = await self._slept(no_stamp, 2.5, since=began)
+        after = loop.time()
+        assert 1.5 - (after - before) - ulp <= waited <= 1.5 + ulp
+
+    async def test_a_click_on_a_view_is_timed_from_the_click(self):
+        """The view's own timer goes through the same rule."""
+        import datetime
+
+        from cascadeui.utils import responses
+
+        self._clock_agrees()
+        view = StatefulView(interaction=_make_interaction())
+        view.auto_defer_delay = 2.5
+        interaction = _make_interaction(is_done=False)
+        interaction.created_at = discord.utils.utcnow() - datetime.timedelta(seconds=4)
+        slept = []
+
+        async def record(seconds, *args, **kw):
+            slept.append(seconds)
+
+        with patch.object(responses.asyncio, "sleep", record):
+            await view._auto_defer_timer(interaction)
+
+        assert slept == [0]
+        interaction.response.defer.assert_called_once_with()
 
 
 class TestAutoDeferFires:
@@ -416,7 +606,7 @@ class TestLibraryControlsAreAnswered:
         message = MagicMock(id=5)
         message.edit = AsyncMock(return_value=message)
         view._message = message
-        view._last_tree_digest = view._compute_tree_digest()
+        confirm_screen(view)
         tab = next(c for c in view.walk_children() if getattr(c, "label", None) == "A")
         interaction = _make_interaction(message=MagicMock(id=5))
         interaction.data = {"custom_id": tab.custom_id}
@@ -2333,10 +2523,10 @@ class TestADoubleClickIsDropped:
         assert steps["region_r_prev"] and steps["region_r_next"]
         assert not steps["region_r_first"]
 
-        async def on_page_change(interaction, page):
+        async def on_page_changed(interaction, page):
             pass
 
-        controls = PaginationControls(page_count=4, on_page_change=on_page_change)
+        controls = PaginationControls(page_count=4, on_page_changed=on_page_changed)
         assert controls.prev_button.allow_double_click and controls.next_button.allow_double_click
 
 
@@ -5781,7 +5971,7 @@ class TestClicksFromAnEarlierRenderAreAnswered:
             await view.refresh(embed=discord.Embed(title="current"))
             shipped.clear()
             # The message shows an older render, as a stale click's redraw finds it.
-            view._last_tree_digest = None
+            forget_screen(view)
 
             await view._send_current_render()
             assert await view.reload() is RenderOutcome.POSTPONED
@@ -5921,6 +6111,7 @@ class TestPostCallbackDefer:
         view = StatefulView(interaction=_make_interaction())
         view.auto_defer_delay = 10
         view.owner_only = False
+        await view.send(content="Panel")
 
         interaction = _make_interaction(is_done=False)
         interaction.response.defer = AsyncMock(side_effect=_http_error(400, 40060))
@@ -6287,6 +6478,7 @@ class TestAutoDeferErrorHandling:
         view = StatefulView(interaction=_make_interaction())
         view.owner_only = False
         view.auto_defer_delay = 0.05
+        await view.send(content="Panel")
         interaction = self._refusing(_make_interaction())
 
         async def on_error(interaction, error, item):
@@ -6307,6 +6499,21 @@ class TestAutoDeferErrorHandling:
         assert len(warnings) == 1
         assert "respond()" in warnings[0].getMessage()
         assert warnings[0].exc_info[0] is ValueError
+
+    async def test_error_message_none_sends_nothing(self):
+        """As None does for every other message attribute; it sent a red card with a
+        title and no text."""
+        from helpers import RenderableLayoutView, make_interaction
+
+        class _Quiet(RenderableLayoutView):
+            error_message = None
+
+        view = _Quiet(interaction=make_interaction())
+        interaction = make_interaction()
+
+        await view.on_error(interaction, RuntimeError("boom"), MagicMock())
+
+        interaction.response.send_message.assert_not_awaited()
 
     async def test_an_answer_refused_with_40060_gets_the_default_reply(self, caplog):
         """Discord refuses with 40060 when the click's acknowledgement was
@@ -6509,7 +6716,7 @@ class TestOpenModal:
         assert result is False
         interaction.response.send_modal.assert_not_called()
         interaction.followup.send.assert_called_once_with(
-            "Could not open the dialog. Please try again.", ephemeral=True
+            "Could not open the form. Please try again.", ephemeral=True
         )
 
     async def test_custom_fallback_message(self):
@@ -6546,6 +6753,53 @@ def _command_interaction(*, loading=True):
         side_effect=lambda *a, **k: done.append(("followup", k.get("ephemeral")))
     )
     return interaction, done
+
+
+class TestASendThatPostsNothingLeavesNoLoadingMessage:
+    """A view that closed itself in a slow ``on_load()`` posted nothing, and the
+    loading message the library's own defer put up stayed for fifteen minutes."""
+
+    @staticmethod
+    def _view(interaction, close=True):
+        from discord.ui import TextDisplay
+
+        from cascadeui import StatefulLayoutView
+
+        class _Slow(StatefulLayoutView):
+            auto_defer_delay = 0.02
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("game"))
+
+            async def on_load(self):
+                await until(lambda: self.interaction.response.is_done())
+                if close:
+                    await self.exit()
+
+        return _Slow(interaction=interaction)
+
+    @pytest.mark.parametrize("ephemeral", [False, True])
+    async def test_it_is_taken_down(self, ephemeral):
+        interaction, done = _command_interaction()
+        shown = discord.MessageFlags(loading=True, ephemeral=ephemeral)
+        interaction.original_response.return_value.flags = shown
+
+        assert await self._view(interaction).send(ephemeral=ephemeral) is None
+        assert done == ["delete"]
+
+    async def test_a_reply_posted_in_its_place_stays(self):
+        interaction, done = _command_interaction(loading=False)
+
+        assert await self._view(interaction).send() is None
+        assert done == []
+
+    async def test_a_send_that_posts_deletes_nothing(self):
+        interaction, done = _command_interaction()
+        interaction.followup.send = AsyncMock(return_value=MagicMock(id=7100))
+
+        assert await self._view(interaction, close=False).send() is not None
+        assert "delete" not in done
 
 
 class TestAPrivateReplyAfterTheLibrarysPublicDefer:
@@ -6858,8 +7112,12 @@ class TestSafeDeferOldNameRemoved:
 # which raises a plain TimeoutError that is not an aiohttp.ClientError.
 _UNANSWERED = pytest.mark.parametrize(
     "error",
-    [aiohttp.ClientOSError(104, "reset"), asyncio.TimeoutError()],
-    ids=["reset", "total-timeout"],
+    [
+        aiohttp.ClientOSError(104, "reset"),
+        ConnectionResetError(104, "reset"),
+        asyncio.TimeoutError(),
+    ],
+    ids=["reset", "bare-reset", "total-timeout"],
 )
 
 
@@ -6919,3 +7177,125 @@ class TestRespondersDegradeOnTransportFailure:
 
         assert opened is False
         assert "got no answer from Discord" in caplog.text
+
+
+class TestAClickQueuedBehindAFastOneIsAnsweredOnce:
+    """A click that waits for an earlier click is acknowledged only when the wait
+    nears the deadline. Acknowledging it the moment it starts waiting would cost
+    a click queued behind a fast one its one-request answer, and a modal it
+    opens, since Discord takes a modal only as the first answer."""
+
+    async def test_the_queued_click_is_answered_by_the_edit(self):
+        from discord.ui import ActionRow
+
+        from cascadeui import StatefulButton, StatefulLayoutView, card
+        from cascadeui.testing import click, stub_interaction
+
+        class Panel(StatefulLayoutView):
+            owner_only = False
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.count = 0
+                self.build_ui()
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card(f"count {self.count}"))
+                self.add_item(ActionRow(StatefulButton(label="Add", callback=self.add)))
+
+            async def add(self, interaction):
+                if self.count == 0:
+                    await asyncio.sleep(0.1)
+                self.count += 1
+                await self.redraw()
+
+        view = Panel(interaction=stub_interaction(type=discord.InteractionType.application_command))
+        await view.send()
+        first = asyncio.create_task(click(view, "Add", user_id=11))
+        await until(view._interaction_lock.locked, timeout=2)
+
+        queued = await click(view, "Add", user_id=22)
+        await first
+
+        assert view.count == 2
+        assert (len(queued.edits), queued.deferred) == (1, False)
+
+
+class TestAClickThatWaitedKeepsItsBackstop:
+    """With auto_defer off, the user's own button answers its own click, and the
+    backstop stood down when its callback started. A click that first waited for
+    an earlier click or a push had spent part of Discord's three seconds in line,
+    so a slow callback after a short wait left the click unanswered. A click that
+    waited keeps its backstop; one that did not still owns its answer."""
+
+    @staticmethod
+    def _view(callback):
+        from helpers import RenderableLayoutView
+
+        from cascadeui import StatefulButton
+
+        view = RenderableLayoutView(interaction=_make_interaction())
+        view.owner_only = False
+        view.auto_defer = False
+        view.auto_defer_delay = 0.5
+        hold = asyncio.Event()
+
+        async def holding(interaction):
+            await hold.wait()
+
+        holder = StatefulButton(label="Hold", callback=holding)
+        own = StatefulButton(label="Mine", callback=callback)
+        view.add_item(discord.ui.ActionRow(holder, own))
+        return view, holder, own, hold
+
+    @staticmethod
+    async def _slow(interaction):
+        await asyncio.sleep(1.0)
+
+    async def test_a_click_that_waited_for_the_lock(self):
+        view, holder, own, hold = self._view(self._slow)
+        await view.send()
+        first = asyncio.create_task(view._scheduled_task(holder, _make_interaction()))
+        await until(view._interaction_lock.locked, timeout=2)
+        queued = _make_interaction(is_done=False)
+        waiting = asyncio.create_task(view._scheduled_task(own, queued))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        hold.set()
+        await asyncio.gather(first, waiting)
+
+        assert queued.response.is_done()
+
+    async def test_a_click_that_waited_for_a_push(self):
+        from helpers import RenderableLayoutView
+
+        loading = asyncio.Event()
+
+        class Refused(RenderableLayoutView):
+            async def on_load(self):
+                await loading.wait()
+                raise RuntimeError("not today")
+
+        view, holder, own, hold = self._view(self._slow)
+        await view.send()
+        pushing = asyncio.create_task(view.push(Refused, interaction=_make_interaction()))
+        await until(lambda: view._navigation_in_flight() is not None, timeout=2)
+        queued = _make_interaction(is_done=False)
+        waiting = asyncio.create_task(view._scheduled_task(own, queued))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        loading.set()
+        results = await asyncio.gather(pushing, waiting, return_exceptions=True)
+
+        assert isinstance(results[0], RuntimeError)
+        assert queued.response.is_done()
+
+    async def test_a_click_that_did_not_wait_still_owns_its_answer(self):
+        view, holder, own, hold = self._view(self._slow)
+        await view.send()
+        clicked = _make_interaction(is_done=False)
+
+        await view._scheduled_task(own, clicked)
+
+        assert not clicked.response.is_done()

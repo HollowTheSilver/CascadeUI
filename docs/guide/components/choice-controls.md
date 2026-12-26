@@ -19,7 +19,6 @@ class MatchSettings(StatefulLayoutView):
         super().__init__(**kwargs)
         self.difficulty = "Normal"
         self.ranked = False
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -46,7 +45,7 @@ class MatchSettings(StatefulLayoutView):
 ```
 
 1. Receives the value of the option picked. The row shows what `selected` says, so the view stores the pick
-   and draws again.
+   and redraws.
 2. The toggle changes its own label and color. The view stores the state so the next redraw keeps it.
 
 ## A Row of Buttons { #a-row-of-buttons }
@@ -169,10 +168,10 @@ choice_row(
 
 ![Animation: with Rounds 1 and 2 picked, Kael turns Round 2 off, and on_select is handed [1] while Round 1 greys out as the last one picked. Kael turns Round 3 on, and on_select is handed [1, 3] while Round 1 can be clicked again](../../assets/guide/components/choice-controls/rounds.svg)
 
-Toggles clicked in quick succession all count: a toggle that waited behind another reads the other options
-from the newest drawing of the row. A view that draws through state can have that drawing held back while
-another task runs [`reload()`](../../api/views.md#reload), so it passes `selected` as a function, as above, and each toggle reads the
-selection the view holds when it lands.
+Toggles clicked in quick succession all count: a toggle that waited behind another reads the other options from the
+newest render of the row. When the view redraws from the store, that render can be held back while another task runs
+[`reload()`](../../api/views.md#reload). Pass `selected` as a function there, as above, and each toggle reads the
+selection the view holds when it runs.
 
 ## An On/Off Button { #an-onoff-button }
 
@@ -189,12 +188,12 @@ self.add_item(ActionRow(toggle_button(active=self.notify, on_toggle=self._set_no
 
 ![Two toggle buttons: a green Enabled, and a red Disabled under it](../../assets/guide/components/choice-controls/toggle_button.svg)
 
-[`on_toggle`](../../api/components.md#on_toggle) takes `(interaction, active)` and receives the new state, and one that takes only the interaction
-raises `TypeError` when the button is built. Each click flips the button's label and color, and a click the
-callback leaves unanswered is answered with the panel (one the library acknowledged first is redrawn with an
-edit), so the change shows without a [`refresh()`](../../api/views.md#refresh). Store the
-state and pass it as `active` when the view draws again, or the redraw puts the old state back.
-`labels=("On", "Off")` changes the two words, and `emoji=` adds an emoji.
+[`on_toggle`](../../api/components.md#on_toggle) takes `(interaction, active)` and receives the new state, and one that
+takes only the interaction raises `TypeError` when the button is built. Each click flips the button's label and color,
+and a click the callback leaves unanswered is answered with the panel (one the library acknowledged first is redrawn
+with an edit), so the change shows without a [`refresh()`](../../api/views.md#refresh). Store the state and pass it as
+`active` when the view redraws, or the redraw puts the old state back. `labels=("On", "Off")` changes the two words, and
+`emoji=` adds an emoji.
 
 For a line of text with the switch beside it, use
 [`toggle_section()`](layout-builders.md#an-onoff-switch). For a button that holds its own state and turns
@@ -217,7 +216,6 @@ class ReportView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.range = "Daily"
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -289,15 +287,16 @@ self.add_item(tab_nav(
 
 ## Ids in a Persistent Panel { #ids-in-a-persistent-panel }
 
-In an ordinary view each button's id comes from what it does, so none of these builders needs one. A
+In an ordinary view each button's id comes from what it does, so none of these builders needs one unless the control
+does the same thing on every page (see [When the Page Turns](layout-rules.md#when-the-page-turns)). A
 [persistent panel](../persistence/panels.md) keeps its ids across restarts, so give each control in it a
 `custom_id`. The view refuses a button without one when it is sent. `choice_row` has `"choice"` as its own,
 so a persistent view with two needs a different one for each.
 
 For a row, the `custom_id` is a base: each button's id is `{custom_id}_{key}`, or `{custom_id}_{position}`
 for one without a key. A position names whichever button sits there now. Remove the first button and the
-second takes its id, so a click on a copy of the message drawn before the change reaches the wrong button.
-Give each a key and its id stays with it.
+second takes its id, so a click on a copy of the message drawn before the change is dropped, and the person clicks
+again. Give each a key and its id stays with it, so that click still counts.
 
 ![The RowButton row's ids before and after Wins is removed. Without keys, Near Miss on the old copy sends feed_1, now Full Record's id. With keys, feed_near_miss still names Near Miss](../../assets/guide/components/choice-controls/ids.svg)
 
@@ -323,7 +322,8 @@ position), or a key too long for `{custom_id}_{key}` to fit Discord's 100 charac
     and `inactive_style=` the colors of the buttons.
 
     **Greyed out.** `choice_row(disabled=True)` greys out the whole control while still showing the
-    selection, for a locked or closed setting. A `RowButton(disabled=True)` greys out one button or tab.
+    selection, for a locked or closed setting. A `RowButton(disabled=True)` greys out one button or tab, and
+    `toggle_button(disabled=True)` or `toggle_section(disabled=True)` an on/off button.
 
     **Double clicks.** When someone clicks a button again while their first click on it is still running,
     the second is dropped, as for every button (see [Double Clicks](../views/responding.md#double-clicks)).
