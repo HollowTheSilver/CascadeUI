@@ -227,6 +227,9 @@ def _warn_turn_waited(view, dialog=None) -> Optional[float]:
     it has left are returned. ``dialog`` is a modal that waited instead, and stops.
     """
     turn = view._active_turn
+    if turn is None:
+        # Let go in this very step; the first click in line takes it next.
+        return None
     holder = _turn_holder(turn)
     if dialog is not None:
         waited, ends = f"The modal {dialog.title!r}", (

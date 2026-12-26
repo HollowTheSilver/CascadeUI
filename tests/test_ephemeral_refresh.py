@@ -4197,6 +4197,24 @@ class TestASendPastTheCommandsToken:
             view.task_manager.cancel_tasks(view.id)
 
 
+class TestAnExpiredTokenNeverReadsAsWorking:
+    @pytest.mark.parametrize("uptime", [65_000.123, 131_000.123, 262_000.123])
+    async def test_its_expiry_is_not_past_the_clock(self, monkeypatch, uptime):
+        """Fifteen minutes added to the clock and taken off again can round to just past
+        it, as a host's uptime nears a power of two seconds. Windows before Python 3.13
+        reads the same clock value twice, so an expired command's token was used."""
+        from cascadeui.utils import responses
+
+        command = _make_interaction(user_id=1)
+        command.created_at = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        for step in range(50):
+            now = uptime + step * 0.0157
+            monkeypatch.setattr(responses.time, "monotonic", lambda: now)
+            expires = responses._token_expiry(command)
+            monkeypatch.undo()
+            assert expires <= now
+
+
 class TestASendWithNoTokenLeft:
     """Past the command's fifteen minutes with no click reaching the panel.
 
@@ -4652,8 +4670,9 @@ class TestAContinuePressedAfterItsViewIsGone:
             click.response.edit_message = AsyncMock(side_effect=refused_by_closed_session)
         with caplog.at_level(logging.DEBUG, logger="cascadeui"):
             store.dispatch_view(discord.ComponentType.button.value, custom_id, click)
-            await asyncio.sleep(0.2)
-            await asyncio.sleep(0)
+            await until(lambda: click.response.edit_message.await_count)
+            for _ in range(3):
+                await asyncio.sleep(0)
         assert click.response.edit_message.await_count == 1
         loud = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert not [r for r in loud if r.name.startswith("cascadeui")]

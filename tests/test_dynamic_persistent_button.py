@@ -809,7 +809,7 @@ class TestDynamicButtonAckBackstop:
                 self.role_id = role_id
 
             async def on_click(self, interaction):
-                await asyncio.sleep(0.15)
+                await until(lambda: interaction.response.defer.called)
                 deferred_during["value"] = interaction.response.defer.called
 
         button = _SlowButton(role_id=1)
@@ -904,7 +904,8 @@ class TestRespond:
                 self.role_id = role_id
 
             async def on_click(self, interaction):
-                await asyncio.sleep(0.15)  # outlast the auto-defer timer
+                # Outlast the auto-defer timer.
+                await until(lambda: interaction.response.defer.await_count)
                 await self.respond(interaction, "done", ephemeral=True)
 
         button = _SlowButton(role_id=1)
@@ -1301,7 +1302,7 @@ class TestEditMessage:
         edited = []
 
         async def click(button, interaction):
-            await asyncio.sleep(0.15)
+            await until(lambda: interaction.response.is_done())
             edited.append(await button.edit_message(interaction, content="Done", view=None))
 
         server = _Discord(ephemeral=ephemeral)
@@ -1318,7 +1319,7 @@ class TestEditMessage:
         """The control: the same click and server, with the edit discord.py teaches."""
 
         async def click(button, interaction):
-            await asyncio.sleep(0.15)
+            await until(lambda: interaction.response.is_done())
             await interaction.response.edit_message(content="Done")
 
         server = _Discord()
@@ -1900,15 +1901,12 @@ class TestARefusedClickIsAnswered:
             allow = False
             reply_itself = False
             broken = False
-            slow = 0.0
 
             def __init__(self, *, channel_id: int):
                 super().__init__(discord.ui.Button(label="s", custom_id=f"staff:{channel_id}"))
 
             async def interaction_check(self, interaction):
                 cls = type(self)
-                if cls.slow:
-                    await asyncio.sleep(cls.slow)
                 if cls.broken:
                     raise RuntimeError("check broke")
                 if cls.reply_itself:
@@ -2067,12 +2065,13 @@ class TestARefusedClickIsAnswered:
     async def test_the_timer_counts_from_the_check(self, clean_registry):
         # The 3 seconds count from the click; a timer armed only once the
         # callback starts lands late behind a slow check.
-        cls, ran = self._staff(allow=True, slow=0.15)
+        cls, ran = self._staff(allow=True)
         seen = []
         original = cls.interaction_check
 
         async def watching(self, interaction):
             allowed = await original(self, interaction)
+            await until(lambda: interaction.response.defer.await_count)
             seen.append(interaction.response.defer.await_count)
             return allowed
 
@@ -2363,9 +2362,8 @@ class TestALateRawReplyInOnUnauthorized:
         cls, ran = TestARefusedClickIsAnswered._staff()
 
         async def on_unauthorized(self, interaction):
-            await asyncio.sleep(0.2)
-            if interaction.response.is_done():
-                raise discord.InteractionResponded(interaction)
+            await until(lambda: interaction.response.is_done())
+            raise discord.InteractionResponded(interaction)
 
         cls.on_unauthorized = on_unauthorized
         bot = await _offline_bot()
@@ -2385,7 +2383,7 @@ class TestALateRawReplyInOnUnauthorized:
         cls, ran = TestARefusedClickIsAnswered._staff()
 
         async def on_unauthorized(self, interaction):
-            await asyncio.sleep(0.2)
+            await until(lambda: interaction.response.is_done())
             await self.respond(interaction, "Ask a moderator.", ephemeral=True)
             raise discord.InteractionResponded(interaction)
 

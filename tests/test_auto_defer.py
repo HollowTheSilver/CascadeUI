@@ -81,7 +81,7 @@ class TestAckBackstopRecordsWhatItCosts:
         interaction = _make_interaction(is_done=False)
 
         async def slow_callback(inter):
-            await asyncio.sleep(0.15)
+            await until(lambda: inter.response.defer.await_count)
 
         with caplog.at_level(logging.INFO, logger="cascadeui.views._interaction"):
             await view._scheduled_task(_make_item(slow_callback, view), interaction)
@@ -128,7 +128,7 @@ class TestAckBackstopRecordsWhatItCosts:
                 self.add_item(StatefulButton(label="Members", callback=self.members))
 
             async def repost(self, interaction):
-                await asyncio.sleep(0.15)
+                await until(lambda: interaction.response.defer.await_count)
 
             async def members(self, interaction):
                 pass
@@ -402,10 +402,9 @@ class TestAutoDeferFires:
 
         interaction = _make_interaction(is_done=False)
 
-        # Callback that sleeps longer than the defer delay
+        # A callback still running when the timer acknowledges the click
         async def slow_callback(inter):
-            await asyncio.sleep(0.15)
-            # By this point, auto-defer should have fired
+            await until(lambda: inter.response.defer.await_count)
 
         item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
@@ -421,7 +420,7 @@ class TestAutoDeferFires:
         interaction = _make_interaction(is_done=False)
 
         async def slow_callback(inter):
-            await asyncio.sleep(0.15)
+            await until(lambda: inter.response.defer.await_count)
 
         item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
@@ -447,7 +446,7 @@ class TestAutoDeferFires:
         interaction.response.defer = tracking_defer
 
         async def slow_callback(inter):
-            await asyncio.sleep(0.1)
+            await until(lambda: fired, timeout=2)
 
         item = _make_item(slow_callback, view)
         await view._scheduled_task(item, interaction)
@@ -469,20 +468,19 @@ class TestAutoDeferArmsBeforeChecks:
         check is still running, proving the timer is armed before the check.
 
         Under the old ordering (timer armed after the checks) no timer exists
-        while the check runs, so ``defer`` has not been called when the check
-        completes.
+        while the check runs, so the check's wait for ``defer`` times out.
         """
 
         class SlowCheckView(StatefulView):
             async def interaction_check(self, interaction):
                 # Simulate an uncached member/role lookup on the 3s clock.
-                await asyncio.sleep(0.15)
+                await until(lambda: interaction.response.defer.await_count)
                 # Record whether the timer already acked mid-check.
                 self._deferred_during_check = interaction.response.defer.called
                 return True
 
         view = SlowCheckView(interaction=_make_interaction())
-        view.auto_defer_delay = 0.05  # fires well before the 0.15s check ends
+        view.auto_defer_delay = 0.05  # the check waits for it
         view.owner_only = False
         view._deferred_during_check = None
 
@@ -6818,7 +6816,7 @@ class TestAPrivateReplyAfterTheLibrarysPublicDefer:
             auto_defer_delay = 0.05
 
             async def on_load(self):
-                await asyncio.sleep(0.15)
+                await until(lambda: self.interaction.response.defer.await_count)
 
         await _View(interaction=_make_interaction()).send()
         interaction, done = _command_interaction()
@@ -6839,7 +6837,7 @@ class TestAPrivateReplyAfterTheLibrarysPublicDefer:
             auto_defer_delay = 0.05
 
             async def on_load(self):
-                await asyncio.sleep(0.15)
+                await until(lambda: self.interaction.response.defer.await_count)
 
             async def on_instance_limit(self, error):
                 pass

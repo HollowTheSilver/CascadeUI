@@ -265,6 +265,8 @@ defines what is public and how a public name is retired.
   screen from before the click.
 - **A view that closes itself while loading leaves no "thinking" message** when the load outlasted `auto_defer_delay`;
   it stayed on screen until the command expired.
+- **A private panel sent again more than 15 minutes after its command no longer tries that command's expired token**, which
+  could happen on Windows before Python 3.13 and failed the send.
 - **A send a busy participant refuses writes nothing**: `seed_initial_state()` now runs once the participants are claimed,
   so a match that never started is not left in the store.
 - **An `instance_limit` counted per person logs a warning on a view with no owner**, such as one sent to a channel,
