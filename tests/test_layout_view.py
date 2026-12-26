@@ -3140,7 +3140,7 @@ class TestRenderSeamsHoldTheReloadTurn:
             async def on_load(self):
                 type(self).calls += 1
                 if type(self).calls == 1:  # the load() already holding the turn
-                    await asyncio.sleep(0.4)
+                    await until(lambda: self.interaction.response.defer.await_count)
 
         interaction = _make_interaction()
         interaction.type = discord.InteractionType.application_command
@@ -3918,6 +3918,8 @@ class TestRenderSeamsHoldTheReloadTurn:
             waiting.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await waiting
+            # A pause before the cancel leaves time for a warning that was true.
+            caplog.clear()
             release.set()
             await asyncio.wait_for(view.spawned[0], 2)
             await asyncio.sleep(0.2)
@@ -9291,7 +9293,7 @@ class TestAControlThatChangesItselfIsRedrawn:
 
     async def test_a_click_whose_callback_outlasts_the_defer_shows_the_new_label(self):
         async def slow(interaction, value):
-            await asyncio.sleep(0.2)
+            await until(lambda: interaction.response.defer.await_count)
 
         view, control = await self._board("ToggleButton", slow, auto_defer_delay=0.05)
         click = self._click(view, control)
@@ -15135,11 +15137,11 @@ class TestSendPipelineAckBackstop:
 
         class _SlowLoad(RenderableLayoutView):
             async def on_load(self):
-                await asyncio.sleep(0.15)
+                await until(lambda: self.interaction.response.defer.await_count)
 
         interaction = _make_interaction(is_done=False)
         view = _SlowLoad(interaction=interaction)
-        view.auto_defer_delay = 0.05  # fires during the 0.15s on_load
+        view.auto_defer_delay = 0.05  # on_load() waits for it
 
         await view.send()
 
@@ -15275,7 +15277,7 @@ class TestSendPipelineAckBackstop:
 
             async def _preload_send_content(self, send_kwargs):
                 if work == "preload":
-                    await asyncio.sleep(0.15)
+                    await until(lambda: self.interaction.response.defer.await_count)
 
         if work == "replace":
             old = _Panel(interaction=_make_interaction())
@@ -15283,7 +15285,7 @@ class TestSendPipelineAckBackstop:
             leave = old.exit
 
             async def slow_exit(*args, **kwargs):
-                await asyncio.sleep(0.15)
+                await until(lambda: interaction.response.defer.await_count)
                 return await leave(*args, **kwargs)
 
             old.exit = slow_exit
@@ -15355,7 +15357,8 @@ class TestSendPipelineAckBackstop:
         Discord's 3 seconds with nothing acknowledged."""
 
         class _Panel(RenderableLayoutView):
-            auto_defer_delay = 0.3
+            # Far past the short send, so a machine that pauses does not reach it.
+            auto_defer_delay = 2.9 if before == "neither" else 0.3
 
             async def on_pre_send(self, interaction):
                 if before == "on_pre_send":
@@ -15402,7 +15405,7 @@ class TestSendPipelineAckBackstop:
             async def on_load(self):
                 self.loads += 1
                 if self.loads == (1 if held == "before on_load" else 2):
-                    await asyncio.sleep(0.25)
+                    await until(lambda: interaction.response.defer.await_count)
 
             async def seed_initial_state(self, state):
                 if held == "before the post":

@@ -149,7 +149,9 @@ def _token_expiry(interaction) -> float:
     age = _age(interaction)
     if age is None:
         return now + _INTERACTION_TOKEN_SECONDS
-    return now + _INTERACTION_TOKEN_SECONDS - min(max(age, 0.0), _INTERACTION_TOKEN_SECONDS)
+    # The time left first: added to the clock and then taken off, a full token
+    # can round to just past ``now``, and an expired one reads as working.
+    return now + (_INTERACTION_TOKEN_SECONDS - min(max(age, 0.0), _INTERACTION_TOKEN_SECONDS))
 
 
 def _delay_left(interaction, delay: float, since: Optional[float] = None) -> float:

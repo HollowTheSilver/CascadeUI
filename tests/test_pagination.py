@@ -658,7 +658,7 @@ class TestGotoModal:
         view._message.edit.assert_awaited()
 
     @staticmethod
-    async def _submit_from_the_message(view, typed):
+    async def _submit_from_the_message(view, typed, submit=None):
         """Submit the go-to modal as Discord delivers it: from the view's message."""
         opener = _make_interaction()
         goto = next(
@@ -667,7 +667,7 @@ class TestGotoModal:
         await goto.callback(opener)
         modal = opener.response.send_modal.call_args.args[0]
         modal.page_input._value = typed
-        submit = _make_interaction(message=view._message)
+        submit = submit or _make_interaction(message=view._message)
         submit.type = discord.InteractionType.modal_submit
         await modal.on_submit(submit)
         return submit
@@ -767,7 +767,8 @@ class TestGotoModal:
             auto_defer_delay = 0.05
 
         async def fetch(offset, limit):
-            await asyncio.sleep(0.3)
+            if offset == 3:
+                await until(lambda: submit.response.defer.await_count)
             return [f"row {offset}"]
 
         view = _Slow.from_cursor(
@@ -781,7 +782,8 @@ class TestGotoModal:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
 
-        submit = await self._submit_from_the_message(view, "4")
+        submit = _make_interaction(message=view._message)
+        await self._submit_from_the_message(view, "4", submit)
 
         submit.response.defer.assert_awaited_once()
         submit.response.edit_message.assert_not_awaited()

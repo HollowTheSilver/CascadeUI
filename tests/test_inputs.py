@@ -354,13 +354,13 @@ class TestModalAckBackstop:
 
         async def slow_reject(value, field, all_values):
             # Simulate a DB-backed validator on the 3s clock.
-            await asyncio.sleep(0.15)
+            await until(lambda: interaction.response.defer.await_count)
             deferred_during["value"] = interaction.response.defer.called
             return ValidationResult(False, "no")
 
         field = TextInput(label="Email", required=True, validators=[slow_reject])
         modal = Modal(title="T", inputs=[field])
-        modal.auto_defer_delay = 0.05  # fires before the 0.15s validator ends
+        modal.auto_defer_delay = 0.05  # the validator waits for it
         for wrapped, discord_input in modal._wrapped_pairs:
             discord_input._value = "x"
 
@@ -399,7 +399,7 @@ class TestModalAckBackstop:
             auto_defer_delay = 0.05
 
             async def interaction_check(self, interaction):
-                await asyncio.sleep(0.15)
+                await until(lambda: interaction.response.defer.await_count)
                 acked_during_check["value"] = interaction.response.defer.await_count >= 1
                 return True
 
@@ -5146,7 +5146,7 @@ class TestSubmissionToAClosedView:
         """The backstop's defer answers Discord, not the user."""
 
         async def slow(interaction, values):
-            await asyncio.sleep(0.05)
+            await until(lambda: interaction.response.defer.await_count)
 
         view, modal = await self._opened(slow)
         modal.auto_defer_delay = 0.01
@@ -5362,7 +5362,7 @@ class TestSubmissionToAClosedView:
         holder = {}
 
         async def slow_save(interaction, values):
-            await asyncio.sleep(0.05)
+            await until(lambda: interaction.response.defer.await_count)
             await holder["view"].respond(interaction, "Saved.")
 
         view, modal = await self._opened(slow_save)
@@ -5382,7 +5382,7 @@ class TestSubmissionToAClosedView:
         from cascadeui.testing import stub_interaction
 
         async def slow(interaction, values):
-            await asyncio.sleep(0.05)
+            await until(lambda: interaction.deferred)
 
         view, modal = await self._opened(slow)
         modal.auto_defer_delay = 0.01
@@ -6553,6 +6553,18 @@ class TestModalWaitGivesUpTheClickTurn:
         [record] = [r for r in caplog.records if "waited" in r.getMessage()]
         assert "'Edit'" in record.getMessage() and "release_turn()" in record.getMessage()
 
+    async def test_a_turn_let_go_as_the_warning_is_due_logs_nothing(self, caplog):
+        """The turn passes to the click in line a step after it is let go, and a
+        warning due in that step said "another click still holds it"."""
+        from cascadeui.views import _interaction
+
+        view = await self._sent(None)
+        assert view._active_turn is None
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            _interaction._warn_turn_waited(view)
+
+        assert "still holds it" not in caplog.text
+
     async def test_a_click_that_gets_its_turn_in_time_logs_nothing(self, monkeypatch):
         """The warning for a click kept waiting is a timer armed while it waits;
         one left armed after the click got its turn would warn later about a
@@ -7089,9 +7101,11 @@ class TestAnyDialogOpenModalOpensTakesTheSameSteps:
         assert refused.replies == [] and refused.answered
 
     async def test_a_slow_check_is_acknowledged_in_time_and_its_refusal_still_arrives(self):
+        checked = asyncio.Event()
+
         async def interaction_check(view, interaction):
             if interaction.type is discord.InteractionType.modal_submit:
-                await asyncio.sleep(0.15)
+                await checked.wait()
                 await view.respond(interaction, "Not you.", ephemeral=True)
                 return False
             return True
@@ -7101,6 +7115,7 @@ class TestAnyDialogOpenModalOpensTakesTheSameSteps:
         refused, task = self._submission(panel)
         await until(lambda: refused.response.is_done())
         assert refused.replies == []
+        checked.set()
         await task
 
         assert refused.replies == ["Not you."]
