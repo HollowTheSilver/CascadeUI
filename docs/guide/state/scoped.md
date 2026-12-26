@@ -16,7 +16,7 @@ Scoped state does the same with the one the library has:
 ```python
 import discord
 
-from cascadeui import StatefulButton, StatefulLayoutView, StateStore, card
+from cascadeui import StatefulButton, StatefulLayoutView, card
 
 
 class CounterView(StatefulLayoutView):
@@ -24,11 +24,7 @@ class CounterView(StatefulLayoutView):
     subscribed_actions = {"SCOPED_UPDATE"}  # (2)!
 
     def state_selector(self, state):
-        return StateStore.get_scoped_from(state, "guild", guild_id=self.guild_id).get("count", 0)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
+        return self.scoped_state_from(state).get("count", 0)
 
     def build_ui(self):
         count = self.scoped_state.get("count", 0)  # (3)!
@@ -105,6 +101,7 @@ never raises for a missing entry.
     A read returns the entry the store holds, not a copy. `self.scoped_state["count"] = 99` changes the store
     with no action: no other panel redraws, undo cannot put it back, and a saved slot keeps the old value until
     the next write. The same assignment to an entry that does not exist yet goes nowhere.
+    [`DirectWriteCheck`](../middleware.md#direct-write-check) reports the first kind while you develop.
 
 ## Writing { #writing }
 
@@ -155,18 +152,21 @@ One panel alone never loses a click this way, since a view's clicks run one at a
 
 <a id="cross-view-reactivity-from-scoped-writes"></a>
 
-A scoped write redraws only the panels that hear it. Like every action, it reaches a view only when the view
-lists its type in [`subscribed_actions`](../../api/views.md#shared-class-attributes) (see [What a View Hears](subscribers-slots.md#subscribers)).
+A scoped write redraws only the panels subscribed to it. Like every action, it reaches a view only when its type is in
+the view's
+[`subscribed_actions`](../../api/views.md#shared-class-attributes)(../../api/views.md#shared-class-attributes) (see
+[What a View Hears](subscribers-slots.md#subscribers)).
 
-![Animation: Kael and Mira each have the server 22 counter open, and both list SCOPED_UPDATE, while Ren's counter in the same server lists nothing. Every counter shows 0. Kael clicks +1, and dispatch_scoped() writes guild:22, count 1. Kael's and Mira's selectors return 1, was 0, so both panels redraw to show 1. Ren's panel is not told and still shows 0.](../../assets/guide/state/scoped/who-sees.svg)
+![Animation: Kael's and Mira's counters in server 22 both subscribe to SCOPED_UPDATE, and Ren's counter in the same server subscribes to nothing. Every counter shows 0. Kael clicks +1, and dispatch_scoped() writes guild:22, count 1. Kael's and Mira's selectors return 1, was 0, so both panels redraw to show 1. Ren's panel is not told and still shows 0.](../../assets/guide/state/scoped/who-sees.svg)
 
-There are two ways to listen:
+There are two ways to subscribe:
 
-- **List `SCOPED_UPDATE`**, as the counter above does, with a [`state_selector()`](../../api/views.md#state_selector) that returns the view's own
-  entry. Every scoped write in the bot then runs the selector of every such panel, 4 to 6 microseconds a panel:
-  4 to 6 milliseconds a write with 1,000 panels open.
-- **Name the action** with [`dispatch_scoped_as()`](../../api/views.md#dispatch_scoped_as), and write a reducer for it. Only the panels that list that name
-  hear it:
+- **Subscribe to `SCOPED_UPDATE`**, as the counter above does, with a
+  [`state_selector()`](../../api/views.md#state_selector) that returns the view's own entry. Every scoped write in the
+  bot then runs the selector of every such panel, 4 to 6 microseconds a panel: 4 to 6 milliseconds a write with 1,000
+  panels open.
+- **Name the action** with [`dispatch_scoped_as()`](../../api/views.md#dispatch_scoped_as), and write a reducer for it.
+  Only the panels subscribed to that name get it:
 
 ```python
 from cascadeui import StatefulLayoutView, StateStore, cascade_reducer
@@ -185,7 +185,7 @@ class SettingsView(StatefulLayoutView):
     subscribed_actions = {"SETTINGS_UPDATED"}
 
     def state_selector(self, state):
-        return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("settings")
+        return self.scoped_state_from(state).get("settings")
 
     async def set_theme(self, interaction, values):
         await self.dispatch_scoped_as("SETTINGS_UPDATED", {"theme": values[0]})
@@ -203,6 +203,7 @@ A reducer and a selector are both handed the state, and read it from there rathe
 
 | Helper | Where | What it does |
 |---|---|---|
+| [`self.scoped_state_from(state)`](../../api/views.md#scoped_state_from) | Selectors | Reads the view's own entry, whatever its `state_scope`, `{}` when missing |
 | [`StateStore.get_scoped_from(state, scope, **ids)`](../../api/store.md#get_scoped_from) | Selectors, reducers | Reads an entry from the state it is handed, `{}` when missing |
 | [`StateStore.merge_scoped(state, scope, data, **ids)`](../../api/store.md#merge_scoped) | Reducers | Merges `data`, or a function's result, into an entry and returns `state` |
 | [`StateStore.iter_scoped(state, scope, **filters)`](../../api/store.md#iter_scoped) | Selectors, reducers | Yields `(ids, entry)` for every entry of a scope |
@@ -258,13 +259,13 @@ or [`SlotPolicy(persistent=True)`](../../api/persistence.md#slotpolicy) for the 
 since they share the slot. Entry keys are text already, so they come back as they went.
 
 ??? note "Writing without an action: [`set_scoped()`](../../api/store.md#set_scoped)"
-    `store.set_scoped(scope, data, **ids)` replaces an entry outright, outside any action, for seeding data at
-    startup. It takes a dict and keeps a copy of it. No panel hears the write and undo does not record it, but a
-    saved slot is saved as it is after any other write.
+    `store.set_scoped(scope, data, **ids)` replaces an entry outright, outside any action, for seeding data at startup.
+    It takes a dict and keeps a copy of it. No panel is notified and undo does not record it. A slot marked as saved
+    still goes to disk, as after any other write.
 
 ## Related
 
-- [Subscribers and Slots](subscribers-slots.md): what a view hears, selectors, and slots
+- [Subscribers and Slots](subscribers-slots.md): what a view subscribes to, selectors, and slots
 - [Store, Actions, and Reducers](store.md): actions and writing reducers
 - [Saving Data](../persistence/saving-data.md): what persistence saves and for how long
 - [API: State Store](../../api/store.md#scoped-state): every scoped helper's parameters

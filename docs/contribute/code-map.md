@@ -42,6 +42,7 @@ Each module and what it owns. A name that starts with an underscore is private a
 | `_common.py` | names two or more mixin modules share, such as `RenderOutcome` |
 | `_placement.py` | `validate_placement()`, the checks a tree passes before it is sent |
 | `_custom_ids.py` | the ids the library gives a control, which name what it does rather than where it sits |
+| `_screen.py` | the view's record of what its message shows, which decides when a redraw can skip its edit |
 
 ### `views/patterns/` { #views-patterns }
 
@@ -64,6 +65,7 @@ Each module and what it owns. A name that starts with an underscore is private a
 | `buttons.py` | the styled buttons and `ToggleButton` |
 | `selects.py` | `Dropdown` and the role, channel, user, and mentionable selects |
 | `inputs.py` | `Modal` and its five inputs |
+| `_fields.py` | how a form field becomes a modal input and how its answer is read and parsed, shared by the form's Edit modal and `Modal.from_fields()` |
 | `wrappers.py` | `with_loading_state`, `with_confirmation`, and `with_cooldown` |
 | `types.py` | `EmojiInput`, `MediaInput`, and Discord's limits as constants |
 | `v1_composition.py` | `CompositeComponent` |
@@ -80,17 +82,20 @@ Each module and what it owns. A name that starts with an underscore is private a
 | `computed.py` | `@computed` |
 | `slots.py` | `access_slot()`, `read_slot()`, and `slot_property` |
 | `_batching.py` | which batch a dispatch joins, task by task |
+| `_scheduler.py` | when the background redraws of the other views a change reaches start: a few at a time, per channel |
 | `singleton.py` | `get_store()` |
 | `types.py` | the type aliases the state code uses |
 | `middleware/logging.py` | `LoggingMiddleware` |
 | `middleware/undo.py` | `UndoMiddleware` |
 | `middleware/persistence.py` | `PersistenceMiddleware` |
+| `middleware/direct_writes.py` | `DirectWriteCheck` |
 
 ### `persistence/` { #persistence }
 
 | Module | Owns |
 |---|---|
 | `manager.py` | `PersistenceManager`: loading at start, saving, restoring panels, and pruning |
+| `_slot_rows.py` | how a saved slot maps to its rows (a row per entry of a dict), and the record of what each row holds |
 | `protocols.py` | `PersistenceBackend` and `Capability` |
 | `config.py` | `SlotPolicy`, `RegistryPersistence`, and `ApplicationPersistence` |
 | `migrations.py` | `register_migrator()`, `register_kwargs_migrator()`, and the code that runs them |
@@ -142,12 +147,13 @@ Each module and what it owns. A name that starts with an underscore is private a
 | 6 | `_LoadingMixin` | `_loading.py` | `on_load()`, `load()`, `reload()`, and renders a state change starts |
 | 7 | `_RenderOrderMixin` | `_render_order.py` | when a render may run, and renders held for later |
 | 8 | `_RefreshMixin` | `_refresh.py` | `refresh()`: the cooldown, rate limits, and bounded edits |
-| 9 | `_TreeMixin` | `_tree.py` | the component tree: ids, the digest, freezing, and the placement checks |
-| 10 | `_ClosingMixin` | `_closing.py` | `exit()`, timeouts, and teardown |
-| 11 | `_RegistrationMixin` | `_registration.py` | the persistent registrations a view carries |
-| 12 | `_HandoffMixin` | `_handoff.py` | the ephemeral Continue button |
-| 13 | `_InteractionMixin` | `_interaction.py` | clicks, and `respond()`, `open_modal()`, and `safe_defer()` |
-| 14 | `_NavigationMixin` | `_navigation.py` | `push()`, `pop()`, and `replace()` |
+| 9 | `_MovesMixin` | `_moves.py` | page turns, tab switches, steps, and toggles: announced, drawn, and undone |
+| 10 | `_TreeMixin` | `_tree.py` | the component tree: ids, the digest, freezing, and the placement checks |
+| 11 | `_ClosingMixin` | `_closing.py` | `exit()`, timeouts, and teardown |
+| 12 | `_RegistrationMixin` | `_registration.py` | the persistent registrations a view carries |
+| 13 | `_HandoffMixin` | `_handoff.py` | the ephemeral Continue button |
+| 14 | `_InteractionMixin` | `_interaction.py` | clicks, and `respond()`, `open_modal()`, and `safe_defer()` |
+| 15 | `_NavigationMixin` | `_navigation.py` | `push()`, `pop()`, and `replace()` |
 
 Pillars 1 and 2 of [The Five Pillars](../guide/five-pillars.md) live in `_access.py`, pillar 4 in `_session.py`,
 and pillar 5 in `_navigation.py`. Pillar 3, a view's life, is split by phase across the rest.
@@ -162,7 +168,7 @@ Two things to know before you change one of them:
 
 ## Where a Click Goes { #where-a-click-goes }
 
-![Animation: Kael clicks +1 on the counter, which shows 2. discord.py's ViewStore.dispatch_view finds the view holding the button. In views/_interaction.py, _scheduled_task starts the 2.5-second backstop. views/_access.py's interaction_check checks who may click. _run_click_callback runs the click inside the view's lock, and components/base.py's stateful_callback binds the click and calls the button's callback. Your increment() calls dispatch_scoped(), which hands a SCOPED_UPDATE action to the store. state/store.py runs the middleware and then the reducer, and _notify_subscribers renders the clicked view at once. views/_loading.py's on_state_changed calls redraw(), which runs your build_ui() and then refresh(), and views/_refresh.py sends the edit as the click's answer, in one request. The counter shows 3.](../assets/contribute/codemap.svg)
+![Animation: one click through the modules. discord.py finds the view. views/_interaction.py starts the 2.5-second timer, views/_access.py checks who may click, and components/base.py calls increment(). Its dispatch reaches state/store.py, which runs the middleware and the reducer, then renders the clicked view. views/_loading.py calls redraw(), and views/_refresh.py sends the edit as the click's answer. The counter goes from 2 to 3.](../assets/contribute/codemap.svg)
 
 The click is Kael's +1 on the counter from [Adding Shared State](../learn/shared-state.md), recorded as it ran.
 
@@ -170,18 +176,20 @@ The click is Kael's +1 on the counter from [Adding Shared State](../learn/shared
    the click to the view's `_scheduled_task` (`views/_interaction.py`).
 2. `_scheduled_task` starts the backstop that acknowledges a click still running after 2.5 seconds, then asks
    `interaction_check` (`views/_access.py`) whether this person may click.
-3. `_run_click_callback` runs the click inside the view's lock, so clicks on one view run one at a time.
+3. `_run_click_callback` runs the click inside the view's lock, so clicks on one view run one at a time. A
+   modal's submission takes the same lock.
 4. The button's `stateful_callback` (`components/base.py`) binds the click, so a render it causes can answer it,
    and calls your callback.
 5. Your callback dispatches. `dispatch()` (`views/base.py`) hands the action to `StateStore.dispatch`
    (`state/store.py`), which runs the middleware and then the reducer.
-6. `_notify_subscribers` renders the clicked view at once and gives every other listening view a task of its own.
+6. `_notify_subscribers` renders the clicked view at once and hands every other subscribed view to the
+   scheduler (`state/_scheduler.py`), which starts their redraws a few at a time.
 7. The view's `on_state_changed()` (`views/_loading.py`) calls `redraw()`, which runs `build_ui()` and then
    `refresh()` (`views/_refresh.py`), which sends the edit with `interaction.response.edit_message`: the edit is
    the click's answer, in one request.
 
 To watch the same path on a running bot, turn on `setup_logging(level="DEBUG")`: the log shows each dispatch
-and each dropped click, and `/cascadeui trace on` adds each click discord.py routes
+and each dropped click, and `/cascadeui trace on` adds each click discord.py finds no control for
 ([DevTools](../guide/devtools.md)).
 
 ## The Tests { #the-tests }
@@ -201,11 +209,11 @@ checks that every name a subpackage makes public also imports from `cascadeui`.
 
 | Area | Test files |
 |---|---|
-| Views | `test_view_init.py`, `test_layout_view.py`, `test_auto_defer.py`, `test_owner_only.py`, `test_instance_limit.py`, `test_five_pillars.py`, `test_pillar_isolation.py`, `test_update_coalescing.py`, `test_render_interleavings.py`, `test_message_cleanup.py`, `test_ephemeral_refresh.py` |
-| Navigation | `test_navigation.py`, `test_navigation_matrix.py`, `test_navigation_interleavings.py`, `test_navigation_artifact_restore.py`, `test_nav_version.py`, `test_rebuild_callback.py` |
+| Views | `test_view_init.py`, `test_layout_view.py`, `test_auto_defer.py`, `test_owner_only.py`, `test_instance_limit.py`, `test_five_pillars.py`, `test_pillar_isolation.py`, `test_on_closed.py`, `test_update_coalescing.py`, `test_render_interleavings.py`, `test_screen.py`, `test_message_cleanup.py`, `test_ephemeral_refresh.py` |
+| Navigation | `test_navigation.py`, `test_navigation_matrix.py`, `test_navigation_interleavings.py`, `test_move_interleavings.py`, `test_navigation_artifact_restore.py`, `test_nav_version.py`, `test_rebuild_callback.py` |
 | Components | `test_components.py`, `test_selects.py`, `test_inputs.py`, `test_wrappers.py`, `test_v2_helpers.py`, `test_button_grid.py`, `test_emoji_grid.py`, `test_placement.py`, `test_dynamic_persistent_button.py` |
 | Patterns | `test_menu_patterns.py`, `test_form_patterns.py`, `test_wizard_patterns.py`, `test_tab_patterns.py`, `test_paginated_patterns.py`, `test_pagination.py`, `test_layout_pagination.py`, `test_layout_patterns.py`, `test_leaderboard_patterns.py`, `test_roles_patterns.py` |
-| State | `test_state_store.py`, `test_reducers.py`, `test_batching.py`, `test_computed.py`, `test_undo.py`, `test_middleware.py`, `test_logging_middleware.py`, `test_scoping.py`, `test_state_slots.py`, `test_hooks.py` |
+| State | `test_state_store.py`, `test_reducers.py`, `test_batching.py`, `test_computed.py`, `test_undo.py`, `test_middleware.py`, `test_logging_middleware.py`, `test_direct_writes.py`, `test_scoping.py`, `test_state_slots.py`, `test_hooks.py` |
 | Persistence | `test_persistence.py`, `test_persistence_middleware.py`, `test_persistent_views.py`, `test_layout_persistent.py`, `test_backends.py`, `test_backends_raw_sql.py`, `test_backends_postgres.py` |
 | Everything else | `test_devtools.py`, `test_theming.py`, `test_validation.py`, `test_input_coercion.py`, `test_task_manager.py`, `test_fetch.py`, `test_examples.py`, `test_invariants.py`, `test_public_api.py` |
 

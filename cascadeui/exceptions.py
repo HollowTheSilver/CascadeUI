@@ -105,7 +105,7 @@ class PrivateNameWarning(UserWarning):
 
 
 class CascadeUIDeprecationWarning(DeprecationWarning):
-    """Issued when code uses a CascadeUI name that a later major release removes.
+    """Issued when code uses a CascadeUI name that a later release removes.
 
     A ``DeprecationWarning``, so every filter on that category still reaches
     it, and a category of its own, so a test suite can fail on the library's

@@ -126,6 +126,27 @@ never reaches Discord is undone, so the wizard stays on the step the person can 
 A double-click on Next moves one step and runs the validator once: the second click was made on the step the
 first one left, so it is dropped. A double-click on Finish runs [`on_finish()`](../../api/patterns.md#on_finish) once.
 
+### Jumping to a Step { #show_step }
+
+[`show_step(step)`](../../api/patterns.md#show_step) moves to a step from code and draws it, for a jump the
+buttons cannot make, such as an Edit button on a review step that goes back to one earlier step. `step` is the
+step's index or its name. Called before [`send()`](../../api/views.md#send), the wizard opens on that step:
+
+```python
+view = SignupWizard(interaction=interaction)
+await view.show_step("Role", notify=False)
+await view.send()
+```
+
+![Animation: a sign-up wizard with four steps, Welcome, Role, Team, and Review, where Team shows only to coaches. With Player picked, Kael clicks Next on Role and lands on Review, Step 3/3. Edit calls show_step("Role") and the wizard is back on Role. Kael picks Coach: Team is in the line, and the counter reads Step 2/4. Next now stops at Team.](../../assets/guide/patterns/wizard/jump.svg)
+
+The step named is the step shown. No validator runs, so a check that must pass before Finish belongs in
+`on_finish()`. `notify=False` leaves out the step hooks, for a jump the person did not ask for. An index past the
+steps, a name no step has, or a name two steps share raises `ValueError`.
+
+[`v2_wizard.py`](../../examples.md#v2_wizardpy) has Edit buttons on its review step. Continue then returns to the
+review, or to the first step whose validator no longer passes, such as Class once another race rules it out.
+
 ## Holding a Step Until It Is Done { #holding-a-step }
 
 A validator runs when the person clicks Next, or Finish on the last step. It takes no arguments, may be
@@ -135,6 +156,8 @@ A validator runs when the person clicks Next, or Finish on the last step. It tak
 - `(False, "message")`: the person stays on the step, and a reply only they see shows the message.
 - `True` or `False` alone: the same, with `validation_failed_message` as the reply. Its default is "Finish this
   step first." Set it to `None` to send nothing.
+- A [`ValidationResult`](../../api/validation.md#validationresult), what a field validator returns: its `message` is the reply,
+  and an empty one sends `validation_failed_message`.
 
 Any other return raises `TypeError` naming the step. A validator that raises keeps the person on the step too,
 and they get the view's error reply (see [When a Callback Raises](../views/lifecycle.md#when-a-callback-raises)).
@@ -155,38 +178,41 @@ steps = [
 ]
 ```
 
-Conditions are read each time a step is drawn and on every Back and Next. The counter and the progress bar count
+Conditions are read once each time a step is drawn and on every Back and Next. The counter and the progress bar count
 only the steps that will show, and Next becomes Finish when none is left after the current one. A control that
 changes what a condition reads should redraw the step with [`redraw()`](../../api/views.md#redraw), so the new count shows at once.
 
 The wizard opens on the first step whose condition passes. A condition must answer at once, so an `async` one is
 refused when the step is declared, and one that raises is logged and its step shown.
 
+[`show_step()`](#show_step) shows a step its condition hides when it names one. Back and Next move on from there
+to the nearest steps that show.
+
 ## Keeping Answers { #keeping-answers }
 
 `answers` is a dict for what the steps collect. It starts empty, or keeps a dict you set before calling
 `super().__init__()`.
 
-A wizard that pushes to another screen is built again from its class when the person comes back with Back (see
-[Navigation](../views/navigation.md)). `answers` and the current step come back with it, and any other attribute you
-set starts over. An ephemeral wizard's
-[Continue button](../views/ephemeral.md#auto-refresh-for-long-lived-ephemerals) brings back the wizard itself, so
-there everything stays.
+A wizard that pushes to another screen is rebuilt from its class when the person comes back with Back (see
+[Navigation](../views/navigation.md)). `answers` and the current step come back with it, and any other attribute you set
+starts over. An ephemeral wizard's [Continue button](../views/ephemeral.md#auto-refresh-for-long-lived-ephemerals)
+brings back the wizard itself, so there everything stays.
 
 ## Redrawing a Step { #properties }
 
 Call `redraw()` after a callback changes what the current step's builder reads, as `pick_role()` does
-above. It draws the step again in place. Its old name, `refresh_content()`, is deprecated.
+above. It redraws the step in place.
 
-[`reload()`](../../api/views.md#reload) runs [`on_load()`](../../api/views.md#on_load) first, for data loaded there. A redraw made while a `reload()` runs waits for it and
-draws from the reloaded data. A state change the view receives (see [Redrawing When State
-Changes](../views/building.md#redrawing-when-state-changes)) draws the step again too.
+[`reload()`](../../api/views.md#reload) runs [`on_load()`](../../api/views.md#on_load) first, for data loaded there. A
+redraw made while a `reload()` runs waits for it and draws from the reloaded data. A state change the view receives (see
+[Redrawing When State Changes](../views/building.md#redrawing-when-state-changes)) redraws the step too.
 
 | Name | What it is |
 |---|---|
 | [`current_step`](../../api/patterns.md#wizardlayoutview) | The index of the step on screen, counting steps a condition hides. Read-only. |
 | [`step_count`](../../api/patterns.md#wizardlayoutview) | How many steps the wizard has, hidden ones included. |
 | `redraw()` | Draws the current step again in place. Its old name, `refresh_content()`, is deprecated. |
+| [`show_step(step, *, notify=True)`](#show_step) | Moves to a step, by index or name, and draws it. |
 
 ## When Finish Is Clicked { #on_finishinteraction }
 
@@ -204,13 +230,18 @@ An override may leave the wizard open, to refuse or to show a result in place. A
 
 | Hook | Runs |
 |---|---|
-| [`on_step_exited(step_index)`](../../api/patterns.md#on_step_exited) | On Back or Next, before the wizard leaves the step. |
+| [`on_step_exited(step_index)`](../../api/patterns.md#on_step_exited) | On Back, Next, or `show_step()`, before the wizard leaves the step. |
 | [`on_step_entered(step_index)`](../../api/patterns.md#on_step_entered) | Right after the move, before the new step is drawn. |
 | `on_validation_failed(step_index, error, interaction)` | When a validator refuses. The default sends the reply. |
 
-A move runs them in that order, and the click waits for each. `on_step_exited()` and `on_step_entered()` run
-only on a move: not when the wizard first opens, on a redraw, when it comes back after a push, on Finish, or
-again for a move that is undone. An exception in any of the three is logged, and the wizard goes on. An
+A move runs them in that order, and the click waits for each. `on_step_exited()` and `on_step_entered()` run only on a
+move: not when the wizard first opens, on a redraw, when it comes back after a push, or on Finish. A move that fails
+puts the wizard back:
+
+- **A hook raises:** the wizard stays on the step it showed, and the person gets
+  [`on_error()`](../../api/views.md#on_error)'s reply. Answers `on_step_exited()` failed to save are not left behind.
+- **`on_step_entered()` or the new step's builder raises, or the new step's draw never lands:** `on_step_entered()` also
+  runs again, for the step still on screen. An
 override that cannot take the arguments above is refused when its class is defined.
 
 Overriding `on_validation_failed()` replaces the reply. Call `super()` or reply yourself, or a refused step says
@@ -247,7 +278,8 @@ class SignupWizard(WizardLayoutView):
 ```
 
 [`build_extra_items()`](../../api/patterns.md#build_extra_items) adds controls of your own. The wizard calls it when built and keeps what it adds on
-every step.
+every step. Give one that does the same everywhere a `custom_id` of its own
+([When the Page Turns](../components/layout-rules.md#when-the-page-turns)).
 
 ### Progress Header { #progress-header-v2 }
 
@@ -257,8 +289,8 @@ turns it off.
 
 The step joins the header's card when its builder returns one card, which keeps its own color, or components
 with no card among them. A step that returns a card beside other items, two cards, or a `Container` subclass
-keeps its own layout under the header's card. A row of buttons joins when it sits inside the step's card, as the
-Role step's `choice_row()` does above.
+keeps its own layout under the header's card. A row of buttons returned beside a card is one of those other items, so
+put it inside the card, as the Role step above does with its `choice_row()`.
 
 Override [`build_progress_header(visible_indices)`](../../api/patterns.md#build_progress_header) to draw your own. It returns a component, a list of them, text,
 or `None` for no header on that render. A header of one card joins the step the same way; anything else keeps its
@@ -278,9 +310,12 @@ class SignupWizard(WizardLayoutView):
         )
 ```
 
-A joined card takes the step card's look, so above a step card only a `card()` in the theme's color joins. A
-header built with `discord.ui.Container`, or given a color, a spoiler, or an `id`, stays a card of its own, as
-plain discord.py draws it, and so does any header above a step card marked as a spoiler, which would hide it. A step that
+When the step is a card, the header joins it only if the header is a `card()` in the theme's color, since the joined
+card keeps the step card's look. These headers stay a card of their own:
+
+- one built with `discord.ui.Container`
+- one given a color, a spoiler, or an `id`
+- any header above a step card marked as a spoiler, which would hide it A step that
 fits Discord's [40 components](../components/layout-rules.md#counting-what-a-panel-holds) only as separate cards
 is drawn as separate cards.
 

@@ -3,17 +3,19 @@
 
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import time
 from contextvars import ContextVar
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 import discord
 from discord import Interaction
 from discord.ui import Item
 from discord.ui.select import BaseSelect
 
+from ..components.inputs import _steps_of
 from ..state.store import _CURRENT_INTERACTION
 from ..utils.errors import _note_click_error
 from ..utils.hooks import await_maybe
@@ -32,6 +34,7 @@ from ..utils.responses import (
     _owing_pick,
     _passed_over,
     _rebase_owed_pick,
+    _send_error_reply,
     _token_expiry,
     ack_backstop,
     answer_with_skipped_render,
@@ -42,7 +45,9 @@ from ..utils.responses import (
     trailing_ack,
 )
 from ..utils.tasks import _acquires_at_once, _bounded_wait, _destroyed, _reset_var
-from ._custom_ids import item_signature
+from ._common import _ANSWER_HANDLED
+from ._custom_ids import _face_of, item_signature
+from ._screen import _ScreenStatus
 
 logger = logging.getLogger(__name__)
 
@@ -129,25 +134,47 @@ def _redraw_owed_on(item, interaction: Interaction) -> Optional[int]:
     return getattr(interaction.message, "id", None)
 
 
-def _shows_control(message, custom_id: str) -> bool:
-    """Whether Discord's copy of ``message`` carries a control with ``custom_id``.
+def _offers(options) -> set:
+    """What tells the options of one select from another's: their values, or labels where values are places.
 
-    An interaction carries its message as Discord held it when the click was
-    made: the render its user saw, unless a newer edit was still on its way.
+    A list numbered ``"0"``, ``"1"`` offers the same values on every page. Any
+    other value names one thing, whose label may change with every render.
     """
+    if all(option.value.isdigit() and len(option.value) <= 3 for option in options):
+        return {(option.label.strip(), option.value) for option in options}
+    return {option.value for option in options}
+
+
+def _leaves_page(item) -> bool:
+    """Whether a click on ``item`` reads nothing of the page: it goes to another, or closes the panel."""
+    return (
+        getattr(item, "_cascadeui_way_out", False) is True
+        or getattr(item, "_cascadeui_leaves_page", False) is True
+    )
+
+
+def _controls_shown(message):
+    """Every button and select on Discord's copy of ``message``."""
     pending = list(getattr(message, "components", None) or ())
     while pending:
         component = pending.pop()
         if isinstance(component, (discord.components.Button, discord.components.SelectMenu)):
-            if component.custom_id == custom_id:
-                return True
+            yield component
         elif isinstance(component, discord.components.SectionComponent):
             pending.extend(component.children)
             if component.accessory is not None:
                 pending.append(component.accessory)
         elif isinstance(component, (discord.components.ActionRow, discord.components.Container)):
             pending.extend(component.children)
-    return False
+
+
+def _control_shown(message, custom_id: str):
+    """The control with ``custom_id`` on Discord's copy of ``message``, or ``None``.
+
+    An interaction carries its message as Discord held it when the click was
+    made: the render its user saw, unless a newer edit was still on its way.
+    """
+    return next((c for c in _controls_shown(message) if c.custom_id == custom_id), None)
 
 
 # A defer acknowledges an interaction without answering the user.
@@ -167,58 +194,96 @@ _STALE_CLICK_TASK_OWNER = "view_stale_click"
 _TURN_LINEAGE: ContextVar[Optional["_InteractionTurn"]] = ContextVar(
     "cascadeui_turn_lineage", default=None
 )
-# How long a click waits for its turn before a warning names the click holding it.
+# How long a view goes without a landed render before the redraw that corrects
+# two edits answered out of order.
+_SWAP_SETTLE_SECONDS = 1.0
+# How long a click waits for its turn before a warning names the click or modal
+# holding it.
 _TURN_WAIT_WARN_SECONDS = 30.0
 _TURN_WAIT_WARNED: set = set()
 _TURN_KEPT_WARNED: set = set()
 
 
-def _warn_turn_waited(view) -> None:
-    """Name the click holding ``view``'s turn, once per class and control, past the wait bound."""
-    turn = view._active_turn
+def _turn_holder(turn) -> str:
+    """What a warning calls the code holding ``turn``."""
     item = getattr(turn, "_control", None)
+    if isinstance(item, discord.ui.Modal):
+        return f"the modal {item.title!r}"
     if item is not None:
         label = getattr(item, "label", None)
         control = repr(label) if label else repr(getattr(item, "custom_id", None))
     else:
         data = getattr(getattr(turn, "_holder", None), "data", None)
         control = repr(data.get("custom_id")) if isinstance(data, dict) else None
-    holder = "another click" if control is None else f"the click on {control}"
-    marker = (type(view).__qualname__, control)
+    return "another click" if control is None else f"the click on {control}"
+
+
+def _warn_turn_waited(view, dialog=None) -> Optional[float]:
+    """Name what holds ``view``'s turn, once per class and holder, past the wait bound.
+
+    A modal that has held the turn that long gives it up, since its callback
+    may be waiting for the very click in line: a late click is better than a
+    panel that never answers. One that took it later keeps it, and the seconds
+    it has left are returned. ``dialog`` is a modal that waited instead, and stops.
+    """
+    turn = view._active_turn
+    holder = _turn_holder(turn)
+    if dialog is not None:
+        waited, ends = f"The modal {dialog.title!r}", (
+            "still holds it, so the waiting modal now runs beside it"
+        )
+    else:
+        waited, ends = "A click", "still holds it"
+        if isinstance(getattr(turn, "_control", None), discord.ui.Modal):
+            remaining = turn._since + _TURN_WAIT_WARN_SECONDS - time.monotonic()
+            if remaining > 0:
+                return remaining
+            turn._let_go()
+            ends = "held it, and has now given it up"
+    marker = (type(view).__qualname__, holder, waited)
     if marker in _TURN_WAIT_WARNED:
-        return
+        return None
     _TURN_WAIT_WARNED.add(marker)
     logger.warning(
-        f"A click on {type(view).__name__} has waited {_TURN_WAIT_WARN_SECONDS:g}s for its "
-        f"turn: {holder} still holds it, and clicks on a view run one at a time."
+        f"{waited} on {type(view).__name__} has waited {_TURN_WAIT_WARN_SECONDS:g}s for its "
+        f"turn: {holder} {ends}. Clicks and modals on a view run one at a time."
         f"\n  Fix: wrap that callback's long wait in `async with self.release_turn():`, "
         f"or give the wait a timeout."
     )
+    return None
 
 
 class _TurnReleased:
     """The click turn given up for the block of ``release_turn()``, and taken back at its end.
 
-    Given up only by the click's own task while it holds the turn. The turn is
-    taken back on any exit but a destroyed coroutine's, a cancel included, as
-    ``asyncio.Condition.wait()`` takes its lock back; a second cancel during
-    that wait ends it and leaves the turn with whichever click holds it.
+    Given up only by the click's own task while it holds the turn, or by a modal
+    running beside the click that opened it, which then inherits nothing until
+    the block ends. The turn is taken back on any exit but a destroyed
+    coroutine's, a cancel included, as ``asyncio.Condition.wait()`` takes its
+    lock back; a second cancel during that wait ends it and leaves the turn
+    with whichever click holds it.
 
     A class, not an async generator, for the reason ``_InteractionTurn`` gives.
     """
 
-    __slots__ = ("_view", "_method", "_turn", "_expired")
+    __slots__ = ("_view", "_method", "_turn", "_beside", "_expired")
 
     def __init__(self, view, method: str) -> None:
         self._view = view
         self._method = method
         self._turn = None
+        self._beside = None
         self._expired = None
 
     async def __aenter__(self) -> None:
         view = self._view
         turn = view._active_turn
-        if turn is None or turn._task is not asyncio.current_task():
+        mine = _TURN_LINEAGE.get()
+        if turn is not None and mine in turn._guests and mine._task is asyncio.current_task():
+            turn._guests.remove(mine)
+            mine._host = None
+            self._beside, turn = turn, mine
+        elif turn is None or turn._task is not asyncio.current_task():
             # A task the click started may run beside the click's own code, which
             # the turn keeps ordered, so it keeps the turn.
             if turn is not None and turn._held and _TURN_LINEAGE.get() is turn:
@@ -237,7 +302,8 @@ class _TurnReleased:
         # waits on is known closed (see _release_modal), or until the click's
         # token runs out, past which it can answer nothing. A loop timer of its
         # own: the view's timers are cancelled whenever a click re-times its Continue.
-        turn._let_go()
+        if self._beside is None:
+            turn._let_go()
         view._paused_turns.add(turn)
         self._expired = asyncio.get_running_loop().call_later(
             max(0.0, _token_expiry(turn._holder) - time.monotonic()),
@@ -252,7 +318,11 @@ class _TurnReleased:
             return False
         try:
             if exc_type is not GeneratorExit:
-                await turn._take_back()
+                active = self._view._active_turn
+                if self._beside is not None and active is self._beside:
+                    # The click it ran beside still runs, and may be waiting for it.
+                    turn._host = active
+                await turn._enter()
         finally:
             if _destroyed():
                 raise
@@ -275,13 +345,29 @@ class _InteractionTurn:
     lock now: a take-back cut off by a second cancel leaves it False, and the
     exit then releases nothing, since the lock may be another click's by then.
     A click that waits past ``_TURN_WAIT_WARN_SECONDS`` for the lock logs a
-    warning naming the click holding it.
+    warning naming the click or modal holding it, and a modal that held it
+    that long gives it up.
+
+    A modal submitted while the click that opened it still holds the turn runs
+    beside that click (``_host``), which may be waiting for it, and inherits the
+    turn when the click ends (``_guests``). So does one that waited the bound for
+    any other click.
 
     A class, not an async generator: closing a coroutine queued on the lock
     runs an async generator's cleanup on Python 3.14 and skips it on 3.10-3.12.
     """
 
-    __slots__ = ("_view", "_holder", "_control", "_task", "_held", "_lineage")
+    __slots__ = (
+        "_view",
+        "_holder",
+        "_control",
+        "_task",
+        "_held",
+        "_since",
+        "_lineage",
+        "_host",
+        "_guests",
+    )
 
     def __init__(self, view, holder, control=None):
         self._view = view
@@ -289,22 +375,14 @@ class _InteractionTurn:
         self._control = control
         self._task = None
         self._held = False
+        self._since = 0.0
         self._lineage = None
+        # The turn this one runs beside, and those running beside this one.
+        self._host = None
+        self._guests = []
 
     async def __aenter__(self) -> None:
-        view = self._view
-        watchdog = None
-        if not _acquires_at_once(view._interaction_lock):
-            watchdog = asyncio.get_running_loop().call_later(
-                _TURN_WAIT_WARN_SECONDS, _warn_turn_waited, view
-            )
-        try:
-            await self._take_back()
-        finally:
-            if _destroyed():
-                raise
-            if watchdog is not None:
-                watchdog.cancel()
+        await self._enter()
         self._task = asyncio.current_task()
         self._lineage = _TURN_LINEAGE.set(self)
 
@@ -314,19 +392,75 @@ class _InteractionTurn:
             self._lineage = None
         if self._held:
             self._let_go()
+        elif self._host is not None:
+            self._host._guests.remove(self)
+            self._host = None
 
     def _let_go(self) -> None:
         view = self._view
         self._held = False
+        if self._guests:
+            # A modal still running beside this click inherits the turn, so
+            # no later click runs beside it.
+            heir, *others = self._guests
+            self._guests = []
+            heir._host, heir._held, heir._guests = None, True, others
+            heir._since = time.monotonic()
+            for guest in others:
+                guest._host = heir
+            view._active_turn, view._lock_held_for = heir, heir._holder
+            return
         if view._active_turn is self:
             view._active_turn = None
         view._lock_held_for = None
         view._interaction_lock.release()
 
-    async def _take_back(self) -> None:
+    async def _enter(self) -> None:
+        """Take the turn, or run beside the one holding it.
+
+        A modal waits no longer than the bound: the click holding the turn may
+        be waiting for what its callback does, whether or not it opened it.
+        """
         view = self._view
-        await view._interaction_lock.acquire()
+        if self._host is None:
+            # Before Python 3.12 a bounded wait starts a step late, which would let a
+            # click arriving now take a free turn first.
+            at_once = _acquires_at_once(view._interaction_lock)
+            if at_once or not isinstance(self._control, discord.ui.Modal):
+                return await self._take_back()
+            try:
+                return await _bounded_wait(self._take_back(watched=False), _TURN_WAIT_WARN_SECONDS)
+            except asyncio.TimeoutError:
+                self._host = view._active_turn
+            if self._host is None:
+                return await self._take_back()
+            _warn_turn_waited(view, self._control)
+        self._host._guests.append(self)
+
+    async def _take_back(self, *, watched: bool = True) -> None:
+        view = self._view
+        watchdog = None
+
+        def watch(seconds: float) -> None:
+            nonlocal watchdog
+            watchdog = asyncio.get_running_loop().call_later(seconds, waited)
+
+        def waited() -> None:
+            # Armed again whatever held it: a modal may take the turn next.
+            left = _warn_turn_waited(view)
+            watch(_TURN_WAIT_WARN_SECONDS if left is None else left)
+
+        if watched and not _acquires_at_once(view._interaction_lock):
+            watch(_TURN_WAIT_WARN_SECONDS)
+        try:
+            await view._interaction_lock.acquire()
+        finally:
+            if _destroyed():
+                raise
+            if watchdog is not None:
+                watchdog.cancel()
         self._held = True
+        self._since = time.monotonic()
         view._lock_held_for = self._holder
         view._active_turn = self
 
@@ -339,8 +473,12 @@ def _library_control(item) -> bool:
     otherwise. Read from the module the callback was defined in, the one
     signal a component carries of whose code it runs.
     """
-    callback = _unwrapped(getattr(item, "_cascadeui_user_callback", None))
-    module = getattr(callback, "__module__", None)
+    return _from_library(getattr(item, "_cascadeui_user_callback", None))
+
+
+def _from_library(callback) -> bool:
+    """Whether ``callback`` was defined in this package."""
+    module = getattr(_unwrapped(callback), "__module__", None)
     return isinstance(module, str) and module.startswith("cascadeui.")
 
 
@@ -351,10 +489,10 @@ def _unwrapped(callback):
 
 
 def _control_name(item) -> str:
-    """What a log line calls ``item``: the handler its click runs, else its label or id.
+    """What a log line calls ``item``: the callback its click runs, else its label or id.
 
     A view with several controls is one class, so the class alone cannot say
-    which handler a line is about. The ``custom_id`` comes last: an explicit
+    which callback a line is about. The ``custom_id`` comes last: an explicit
     one says nothing of the code, and one generated for a plain discord.py
     component may name no callback.
     """
@@ -362,7 +500,7 @@ def _control_name(item) -> str:
         getattr(item, "_cascadeui_user_callback", None) or getattr(item, "callback", None)
     )
     name = getattr(callback, "__qualname__", None)
-    # discord.py's own no-op callback names no handler of the view's.
+    # discord.py's own no-op callback names no callback of the view's.
     if isinstance(name, str) and callback is not Item.callback:
         return name
     text = getattr(item, "label", None) or getattr(item, "placeholder", None)
@@ -537,8 +675,8 @@ class _InteractionMixin:
                     # A refusal here answers with its words alone, as discord.py's
                     # check does: an edit would restart the view's timeout and run
                     # its state render for a user the view does not admit.
-                    allow = await item._run_checks(interaction) and await self.interaction_check(
-                        interaction
+                    allow = await item._run_checks(interaction) and await await_maybe(
+                        self.interaction_check(interaction)
                     )
                     if not allow:
                         self._log_dropped_click(
@@ -551,40 +689,53 @@ class _InteractionMixin:
                         return
 
                     # A click on a view that navigated away or closed would act on
-                    # a message another view owns (a second Back press would rebuild
+                    # a message another view owns (a second Back click would rebuild
                     # the parent twice), so it is dropped and answered by the
                     # trailing ack, once a navigation in flight has decided.
+                    # A click that waits for a navigation or an earlier click
+                    # spends Discord's three seconds in line, so it keeps its
+                    # backstop through a callback that answers it itself.
+                    waited = self._navigation_in_flight() is not None
                     await self._wait_out_navigation("A click")
                     if self._closed():
                         self._log_dropped_click(item, "the view has closed", interaction)
                         dropped = True
                         return
 
-                    if self.timeout and self._click_refusal(item, disabled, repeated) is None:
+                    if (
+                        self.timeout
+                        and self._click_refusal(item, disabled, repeated, interaction=interaction)
+                        is None
+                    ):
                         self._BaseView__timeout_expiry = time.monotonic() + self.timeout  # type: ignore
 
                     if self.serialize_interactions:
+                        waited = waited or not _acquires_at_once(self._interaction_lock)
                         async with self._interaction_turn(interaction, control=item):
                             # A send in flight is not waited out, so a button that
                             # opens a modal still opens it while the panel is re-sent.
                             await self._wait_out_navigation("A click")
-                            refusal = self._click_refusal(item, disabled, repeated, in_turn=True)
+                            refusal = self._click_refusal(
+                                item, disabled, repeated, in_turn=True, interaction=interaction
+                            )
                             if refusal is not None:
                                 dropped = await self._drop_click(
                                     item, interaction, refusal, defer_task
                                 )
                                 return
                             item = self._control_to_run(item, interaction)
-                            await self._hand_over_click(defer_task, woke)
+                            await self._hand_over_click(defer_task, woke, waited)
                             with self._running_click(item, interaction):
                                 await self._run_click_callback(item, interaction, reported=reported)
                     else:
-                        refusal = self._click_refusal(item, disabled, repeated)
+                        refusal = self._click_refusal(
+                            item, disabled, repeated, interaction=interaction
+                        )
                         if refusal is not None:
                             dropped = await self._drop_click(item, interaction, refusal, defer_task)
                             return
                         item = self._control_to_run(item, interaction)
-                        await self._hand_over_click(defer_task, woke)
+                        await self._hand_over_click(defer_task, woke, waited)
                         with self._running_click(item, interaction):
                             await self._run_click_callback(item, interaction, reported=reported)
                 except Exception as e:
@@ -632,7 +783,7 @@ class _InteractionMixin:
         since the last render has no settled id yet; it is the successor when
         the id it will get is ``item``'s, which is when its label and
         :func:`item_signature` match. Of two such twins, which do the same
-        thing, the one a person can press is the successor: matching a
+        thing, the one a person can click is the successor: matching a
         disabled twin first would drop a click on its enabled one.
         """
         successor = None
@@ -683,6 +834,8 @@ class _InteractionMixin:
         arrived_disabled: bool,
         repeated: Optional[tuple] = None,
         in_turn: bool = False,
+        *,
+        interaction: Interaction,
     ) -> Optional[str]:
         """Why a click on ``item`` is dropped rather than run, or ``None`` to run it.
 
@@ -693,14 +846,19 @@ class _InteractionMixin:
         click) is dropped, and so is one on a control the newest tree the
         view sent left out, once the click holds the view's turn
         (``in_turn``), since it would act on the screen that replaced the
-        one clicked. A control a build has only taken off the tree is still
-        on that screen, so ``item`` itself is judged. ``repeated`` is the
+        one clicked. So is one made on a page the view has turned since, or
+        is turning from (:meth:`_from_another_page`). A
+        control a build has only taken off the tree is still on that screen,
+        so ``item`` itself is judged. ``repeated`` is the
         key from ``_note_press`` for a click that repeats its user's last
         one; it is dropped when that user's previous click on the button
-        had not finished as it arrived.
+        had not finished as it arrived. A pick is dropped when nobody could
+        make it on that select (:meth:`_pick_refusal`).
         """
         if self._closed():
             return "the view has closed"
+        if self._from_another_page(item, interaction):
+            return "the click was made on a page the view has turned since"
         current = self._control_now(item)
         if current is None:
             if getattr(item, "view", False) is None:
@@ -714,6 +872,61 @@ class _InteractionMixin:
             (self._double_click_marks or {}).get(repeated, 0)
         ):
             return "the second click of a double-click"
+        return self._pick_refusal(current, interaction) or self._place_refusal(current, interaction)
+
+    def _place_refusal(self, button: Item, interaction: Interaction) -> Optional[str]:
+        """Why a click on a button known by its place was made on another one, or ``None``.
+
+        A persistent view keeps the ids ``choice_row()`` and ``button_row()``
+        compose from an entry's place, and the entry in that place can change
+        with the page. The message the click carries shows which it was. A
+        button that only changed its label, such as a count of votes, is the
+        one clicked (:meth:`_note_placed`).
+        """
+        if (
+            getattr(button, "_cascadeui_known_by_place", False) is not True
+            or self._derives_custom_id(button)
+            or self._restored_unrendered()
+        ):
+            return None
+        shown = _control_shown(interaction.message, button.custom_id)
+        if shown is None:
+            return None
+        was, now = _face_of(shown), _face_of(button)
+        if was == now or self._same_under(button, was):
+            return None
+        return f"the click was made on {was!r}, and {now!r} is in its place now"
+
+    def _pick_refusal(self, select: Item, interaction: Interaction) -> Optional[str]:
+        """Why a pick could not have been made on ``select`` as it is now, or ``None``.
+
+        A select with a ``custom_id`` of its own keeps it while its options
+        change, so a pick made on the page before reaches the next page's
+        select, whose callback would apply it there. One naming an option
+        this select lacks is dropped, and so is one whose own message shows a
+        select sharing no option with it (:func:`_offers`): an empty pick
+        names no option, and values can be the same on every page.
+        A panel restored from before a restart still shows that run's
+        options until its first render, so its picks are left alone.
+        """
+        data = getattr(interaction, "data", None)
+        picked = data.get("values") if isinstance(data, dict) else None
+        if (
+            not isinstance(select, discord.ui.Select)
+            or not isinstance(picked, list)
+            or self._restored_unrendered()
+        ):
+            return None
+        offered = {option.value for option in select.options}
+        unknown = [value for value in picked if value not in offered]
+        if unknown:
+            return (
+                f"the pick names options the control no longer has ({', '.join(map(str, unknown))})"
+            )
+        shown = _control_shown(interaction.message, select.custom_id)
+        there = getattr(shown, "options", None)
+        if there and _offers(there).isdisjoint(_offers(select.options)):
+            return "the pick was made on a control with other options"
         return None
 
     def _note_press(self, item: Item, interaction: Interaction) -> Optional[tuple]:
@@ -748,7 +961,7 @@ class _InteractionMixin:
     def _double_click_key(item: Item, interaction: Interaction) -> Optional[tuple]:
         """The key a click on ``item`` is judged by as a double-click, or ``None`` if it is not.
 
-        A button's click carries nothing but the press, so a user's second
+        A button's click carries no value, so a user's second
         click on one button, sent while their first is still running and has
         had no reply, edit, modal, or activity, asks for what the first is
         already doing. Keyed by user as well, so one user's click never
@@ -829,8 +1042,13 @@ class _InteractionMixin:
             try:
                 if backstop is not None and backstop.done():
                     # The baseline matches the tree; the message does not.
-                    self._last_tree_digest = None
+                    self._screen.stale("a click came from an older screen")
                     await self._send_current_render()
+                elif self._owes_data():
+                    # The tree is one the view holds no data for, so it is loaded first.
+                    await self._run_click_callback(
+                        item, interaction, run=self._draw_owed, reported=[]
+                    )
                 else:
                     await self._run_click_callback(item, interaction, run=self._redraw_for_click)
             except Exception:
@@ -839,6 +1057,36 @@ class _InteractionMixin:
                     exc_info=True,
                 )
         return True
+
+    async def _load_then_run(self, item: Item, interaction: Interaction) -> None:
+        """Load what the view owes, and run the click when the screen it was made on still holds.
+
+        The view held another page's data than the one clicked. When the load
+        changes what is shown, the click runs nothing and the person clicks
+        again on what is drawn, and so on a V1 view, whose embed no digest
+        covers. One that fails again is the click's error.
+        """
+        shown = self._digest_or_none() if self._is_layout() else None
+        await self._draw_owed(interaction)
+        if shown is None or self._digest_or_none() != shown:
+            self._log_dropped_click(item, "the page's data loaded again and changed", interaction)
+            return
+        refusal = self._click_refusal(item, False, in_turn=True, interaction=interaction)
+        if refusal is not None:
+            self._log_dropped_click(item, refusal, interaction)
+            return
+        await self._control_to_run(item, interaction).callback(interaction)
+
+    async def _draw_owed(self, interaction: Interaction) -> None:
+        """Load what the view owes and draw it, as the answer to ``interaction``."""
+        token = _CURRENT_INTERACTION.set(interaction)
+        try:
+            await self._hear_owed()
+            await await_maybe(self.redraw())
+        finally:
+            if _destroyed():
+                raise
+            _CURRENT_INTERACTION.reset(token)
 
     async def _redraw_for_click(self, interaction: Interaction) -> None:
         """Send the view's current render as the answer to ``interaction``."""
@@ -905,7 +1153,7 @@ class _InteractionMixin:
         runs at the window's end.
         """
         if self._another_task_renders():
-            self._last_tree_digest = None
+            self._screen.stale("a redraw is owed whole")
             self._leave_to_build_elsewhere(origin=number)
             return True
         answering = self._acts_on_message(_CURRENT_INTERACTION.get())
@@ -957,7 +1205,7 @@ class _InteractionMixin:
         on a disabled control is redrawn by.
         """
         self._log_dropped_click(custom_id, "the control is not on the message any more")
-        behind = _shows_control(interaction.message, custom_id)
+        behind = _control_shown(interaction.message, custom_id) is not None
         arrived = self._superseded_at["tree"]
 
         async def answer_if_unanswered():
@@ -997,7 +1245,7 @@ class _InteractionMixin:
                 or self._superseded_at["tree"] > arrived
             ):
                 return
-            self._last_tree_digest = None
+            self._screen.stale("a click came from an older screen")
             try:
                 await self._send_current_render()
             except Exception:
@@ -1007,12 +1255,68 @@ class _InteractionMixin:
                     exc_info=True,
                 )
 
+    async def _redraw_after_swap(self) -> None:
+        """Send the view's current render after two of its edits were answered out of order.
+
+        Two edits in flight can reach Discord in either order, so the older
+        one, answered last, may be what the message shows. The redraw goes out
+        once no render has landed for ``_SWAP_SETTLE_SECONDS``, so a burst of
+        clicks is followed by one redraw rather than one each, and in a turn of
+        its own, since a click still running may have the tree half built.
+        Nothing is sent when a render landed after the swap, which carried the
+        current tree.
+        Its own edit can be overtaken too, and is then followed by another.
+        """
+        try:
+            while self._swapped:
+                self._swapped = False
+                seen = None
+                while seen != self._superseded_at["tree"]:
+                    seen = self._superseded_at["tree"]
+                    await asyncio.sleep(_SWAP_SETTLE_SECONDS)
+                turn = contextlib.nullcontext()
+                if self.serialize_interactions:
+                    turn = self._interaction_turn()
+                async with turn:
+                    if self._screen.status is _ScreenStatus.STALE:
+                        await self._send_current_render()
+        except Exception:
+            logger.warning(
+                f"Could not send the current render of {type(self).__name__} after "
+                f"its edits were answered out of order",
+                exc_info=True,
+            )
+        finally:
+            if _destroyed():
+                raise
+            self._swap_redraw = False
+
     def _interaction_turn(self, holder=None, *, control=None) -> "_InteractionTurn":
         """Hold the interaction lock, recording ``holder`` as the interaction it was taken for.
 
         ``control`` is the item a click runs on, which the long-wait warning names.
         """
         return _InteractionTurn(self, holder, control)
+
+    def _dialog_turn(self, interaction, *, opened_in=None, control=None):
+        """The turn a modal's submission takes on the view that opened it, as a click takes one.
+
+        The click that opened the modal may be waiting for this submission
+        while it holds the turn (``Modal.wait()`` in a task of its own, an event
+        the modal's callback sets), and the two would wait on each other, so
+        the submission runs beside it and inherits the turn when that click
+        ends. Code already running in a turn of this view is part of that turn.
+        """
+        if self.serialize_interactions is not True:
+            return contextlib.nullcontext()
+        turn = self._interaction_turn(interaction, control=control)
+        running, mine = self._active_turn, _TURN_LINEAGE.get()
+        if running is not None:
+            if mine is running or mine in running._guests:
+                return contextlib.nullcontext()
+            if opened_in is running or opened_in in running._guests:
+                turn._host = running
+        return turn
 
     async def _run_click_callback(
         self, item: Item, interaction: Interaction, run=None, *, reported: Optional[list] = None
@@ -1045,6 +1349,8 @@ class _InteractionMixin:
                 self._pick_digest = self._digest_or_none()
             answering = self.auto_defer or _library_control(item)
             raised = False
+            if run is None and self._owes_data() and not _leaves_page(item):
+                run = functools.partial(self._load_then_run, item)
             try:
                 try:
                     # A reply through respond() answers with the render first.
@@ -1111,7 +1417,7 @@ class _InteractionMixin:
                 await answer_with_skipped_render(skipped, interaction)
                 return
             for view, seq in list(skipped.values()):
-                await _answer_with_tree(view, seq, interaction, view._last_tree_digest)
+                await _answer_with_tree(view, seq, interaction, view._screen.confirmed)
         elif picked is not None:
             # An answer made during the callback (a reply through respond()
             # sends the render first) is judged here too, on the tree as the
@@ -1132,7 +1438,7 @@ class _InteractionMixin:
 
         The library's answer carried the view's current render. A select
         there that still offers a picked value and marks none of the picked
-        values shows its placeholder, which reads as the pick undone unless
+        values shows its old choice or its placeholder, which reads as the pick undone unless
         the select is meant to clear after each pick (an action menu). A pick that cleared
         the select, a select no longer in the tree, one that shows any of the
         values, and one rebuilt without the values picked (a drill-down to
@@ -1180,9 +1486,9 @@ class _InteractionMixin:
                     )
                 logger.warning(
                     f"{type(self).__name__} answered a pick on {control} with its current "
-                    f"render, where the select still offers the value picked and marks none, "
-                    f"so it shows its placeholder after the pick.\n  Fix: if the pick should "
-                    f"stay shown, {fix}."
+                    f"render, where the select still offers the value picked and does not mark "
+                    f"it, so the pick does not stay on screen.\n  Fix: if the pick should "
+                    f"stay shown, {fix}. A pick refused on purpose needs no change."
                 )
             return
 
@@ -1212,7 +1518,7 @@ class _InteractionMixin:
         ):
             return
         current = self._digest_or_none()
-        if current is not None and current == self._last_tree_digest:
+        if self._screen.shows(current):
             return
         try:
             if raised:
@@ -1252,20 +1558,21 @@ class _InteractionMixin:
         self._pick_digest = self._digest_or_none()
         _rebase_owed_pick(interaction, self._pick_digest)
 
-    def _pick_baseline(self) -> Optional[int]:
+    def _pick_baseline(self, interaction=None) -> Optional[int]:
         """The tree's digest as it stood while no click on this view was changing it.
 
         While the click that made the owed pick still runs (its callback waits
         on a modal it opened, with the turn held or given up), that is the tree
         the pick came to. With no click running or waiting, it is the tree now.
-        While another click holds the lock or waits for it, there is none.
+        While another click holds the lock or waits for it, there is none. A
+        modal's submission, passed as ``interaction``, does not count as
+        another click while it holds the lock.
         """
-        if self._interaction_lock.locked():
+        if interaction is None or self._lock_held_for is not interaction:
             if self._picked_by is not None and self._lock_held_for is self._picked_by:
                 return self._pick_digest
-            return None
-        if not _acquires_at_once(self._interaction_lock):
-            return None
+            if not _acquires_at_once(self._interaction_lock):
+                return None
         if self._turn_paused_for(self._picked_by):
             return self._pick_digest
         return self._digest_or_none()
@@ -1420,15 +1727,20 @@ class _InteractionMixin:
         return f"{type(self).__name__} ({_control_name(item)})"
 
     @staticmethod
-    async def _hand_over_click(timer: Optional[asyncio.Task], woke: Optional[List[bool]]) -> None:
+    async def _hand_over_click(
+        timer: Optional[asyncio.Task], woke: Optional[List[bool]], waited: bool = False
+    ) -> None:
         """Stand a click's backstop down before a callback that answers the click itself.
 
         ``woke`` is passed only for such a click, the user's own control under
         ``auto_defer = False``, and the backstop marks it once its sleep
-        ends. One still asleep is cancelled. One awake is let finish: its
-        defer may be on the wire, and a cancel there leaves ``is_done()``
-        False on an interaction Discord may already have acknowledged, so
-        the callback's own reply would fail. ``woke`` tells the two apart,
+        ends. One still asleep is cancelled, unless the click ``waited`` for a
+        navigation or an earlier click: part of Discord's three seconds went on
+        the wait, so its backstop still fires ``auto_defer_delay`` after the
+        click unless the callback has answered by then. One awake is let
+        finish, waited or not: its defer may be on the wire, and a cancel
+        there leaves ``is_done()`` False on an interaction Discord may already
+        have acknowledged, so the callback's own reply would fail. ``woke`` tells the two apart,
         not the loop's clock: asyncio wakes a sleep up to one clock
         resolution before it is due (15.6 ms on Windows before Python
         3.13), so a backstop whose due time is still ahead may already
@@ -1437,7 +1749,8 @@ class _InteractionMixin:
         if woke is None or timer is None or timer.done():
             return
         if not woke[0]:
-            timer.cancel()
+            if not waited:
+                timer.cancel()
             return
         await asyncio.wait({timer}, timeout=ACK_DEADLINE_SECONDS)
         if not timer.done():
@@ -1478,7 +1791,9 @@ class _InteractionMixin:
 
             try:
                 async with self.release_turn():
-                    reply = await self.bot.wait_for("message", check=mine, timeout=120)
+                    reply = await interaction.client.wait_for(
+                        "message", check=mine, timeout=120
+                    )
             except asyncio.TimeoutError:
                 await self.respond(interaction, "No reply came in time.", ephemeral=True)
                 return
@@ -1496,10 +1811,12 @@ class _InteractionMixin:
         belongs inside the block or on the awaited call. An exception or a
         cancel inside the block leaves it holding the turn again.
 
-        Does nothing where the caller holds no turn: outside a click, inside
-        another ``release_turn()`` block, and with ``serialize_interactions``
-        off. Called in a task the click started, it keeps the turn and logs a
-        warning, since the click's own code may still be running.
+        A modal's callback holds a turn as a click's does, so it gives it up
+        the same way. Does nothing where the caller holds no turn: outside
+        both, inside another ``release_turn()`` block, and with
+        ``serialize_interactions`` off. Called in a task the click started, it
+        keeps the turn and logs a warning, since the click's own code may
+        still be running.
         """
         return _TurnReleased(self, "release_turn()")
 
@@ -1567,7 +1884,7 @@ class _InteractionMixin:
         *,
         fallback_message: Optional[str] = None,
     ) -> bool:
-        """Open a modal dialog, with a fallback if the response slot is consumed.
+        """Open a modal, with a fallback if the response slot is consumed.
 
         ``send_modal()`` must be the first response to an interaction -- it
         cannot follow a ``defer()``. Under ``serialize_interactions``, queued
@@ -1579,12 +1896,20 @@ class _InteractionMixin:
         fired. Callers that need to branch on this can check the return
         value; most can ignore it.
 
-        Discord sends nothing when a dialog closes unsubmitted, and shows
-        one dialog at a time on a device, so a modal opened here for someone
+        The submission passes the view's access check again (the screen now
+        on the panel), with the refusal a click gets, so a modal left open
+        does not outlive the panel's ``allowed_users``, ``owner_only``,
+        ``required_permissions``, or ``interaction_check``. It takes its turn
+        with the view's clicks, and an error in its code is answered with the
+        view's ``error_message``. All of it holds for a plain
+        ``discord.ui.Modal`` as for a :class:`~cascadeui.Modal`.
+
+        Discord sends nothing when a modal closes unsubmitted, and shows
+        one modal at a time on a device, so a modal opened here for someone
         who has one open from an earlier call replaces that one: it leaves
         discord.py's store, where it would otherwise stay until it timed
         out, once nobody else has it open. It is not stopped, so it can be
-        opened again. An earlier dialog still open on a second device can
+        opened again. An earlier modal still open on a second device can
         no longer be submitted.
 
         Parameters
@@ -1595,7 +1920,7 @@ class _InteractionMixin:
             The modal to open.
         fallback_message:
             Ephemeral text sent when the response slot is already consumed.
-            Defaults to ``"Could not open the dialog. Please try again."``.
+            Defaults to ``"Could not open the form. Please try again."``.
 
         Raises
         ------
@@ -1607,15 +1932,20 @@ class _InteractionMixin:
             path and the tree is only complete at open time.
         RuntimeError:
             The modal already took a submission or timed out. discord.py
-            never takes a finished modal back, so the dialog would open and
+            never takes a finished modal back, so the modal would open and
             its submission would be dropped; build a new one for each open.
         """
-        # A Modal reads this on submission, to tell the user when this view
-        # closed while they were typing.
-        modal._opened_by = self
+        # Read on submission, to check it as a click and to tell the user when
+        # this view closed while they were typing.
+        steps = _steps_of(modal)
+        steps._opened_by = self
+        # And the click opening it, which may be waiting for that submission.
+        steps._opened_in = _TURN_LINEAGE.get()
         return await open_modal_safe(interaction, modal, fallback_message=fallback_message)
 
-    async def _answer_if_closed(self, interaction: Interaction) -> bool:
+    async def _answer_if_closed(
+        self, interaction: Interaction, item: Optional[Item], *, handled: bool = False
+    ) -> bool:
         """Tell the user a modal submission reached this view after it closed.
 
         A modal outlives the view that opened it: the view can time out or
@@ -1627,7 +1957,10 @@ class _InteractionMixin:
         reply, or the view handed its panel on and the view that took its
         place is still open, since the session goes on there. Whatever it
         leaves unsaid, it still acknowledges the submission, because Discord
-        shows an error on a modal it never hears back about.
+        shows an error on a modal it never hears back about. ``item`` is an
+        input of the modal, for an ``on_error()`` the hook's failure reaches.
+        ``handled`` says the bot's own code has taken the answer, which the
+        default notice then tells the user.
         """
         if not self._closed():
             return False
@@ -1636,11 +1969,17 @@ class _InteractionMixin:
             return True
         successor = self._last_successor()
         if successor is self or successor._closed():
-            await self._call_hook_safe(self.on_session_ended, interaction)
+            token = _ANSWER_HANDLED.set(handled)
+            try:
+                await self._answer_with_hook(self.on_session_ended, interaction, item=item)
+            finally:
+                if _destroyed():
+                    raise
+                _reset_var(_ANSWER_HANDLED, token)
         await self.safe_defer(interaction)
         return True
 
-    async def _render_as_answer(self, interaction: Interaction, render) -> None:
+    async def _render_as_answer(self, interaction: Interaction, render, item: Item) -> None:
         """Await ``render()`` as the answer to a library modal's submission.
 
         A plain ``discord.ui.Modal`` reaches ``on_submit`` with no ack timer
@@ -1653,16 +1992,26 @@ class _InteractionMixin:
         render returns, on a view that serializes its clicks and that no
         click holds at that moment; the trailing ack answers one that shipped
         nothing, and an edit abandoned to keep the ack in time is sent again
-        once it is in.
+        once it is in. A render that raises goes to ``on_error()``, with
+        ``item`` the input submitted, as a click's does.
         """
         backstop = asyncio.create_task(self._auto_defer_timer(interaction))
         token = _CURRENT_INTERACTION.set(interaction)
         stalled: dict = {}
         self._note_click_arrived(interaction)
         try:
-            with _collect_stalled_renders() as stalled, _collect_skipped_answers() as skipped:
-                await render()
-                await answer_with_skipped_render(skipped, interaction, take_lock=True)
+            async with self._dialog_turn(interaction, control=item.view):
+                # A click ahead of it in line may have closed the view.
+                if await self._answer_if_closed(interaction, item):
+                    return
+                with (
+                    _collect_stalled_renders() as stalled,
+                    _collect_skipped_answers() as skipped,
+                ):
+                    await render()
+                    await answer_with_skipped_render(skipped, interaction, take_lock=True)
+        except Exception as error:
+            await self._report_error(interaction, error, item)
         finally:
             if _destroyed():
                 raise
@@ -1746,7 +2095,7 @@ class _InteractionMixin:
                 logger.debug(f"Ack defer raced an existing ack in {type(self).__name__}.")
             except DISCORD_CALL_ERRORS as e:
                 logger.debug(
-                    f"Ack defer failed in {type(self).__name__}: " f"{describe_discord_error(e)}"
+                    f"Ack defer failed in {type(self).__name__}: {describe_discord_error(e)}"
                 )
 
     # // ==================( Error Handling )================== // #
@@ -1769,7 +2118,7 @@ class _InteractionMixin:
         owner, a database write) belongs in a task.
 
         Sends an ephemeral error embed using ``error_message`` as the
-        description.  Override for fully custom UX (different embed
+        description, or nothing when it is ``None``.  Override for fully custom UX (different embed
         layout, DM the bot owner, conditional logging, etc.).
         """
         # A reply through interaction.response after the library's acknowledgement
@@ -1788,18 +2137,32 @@ class _InteractionMixin:
         await self._send_error_reply(interaction)
 
     async def _send_error_reply(self, interaction: Interaction) -> None:
-        embed = discord.Embed(
-            title="Something went wrong",
-            description=self.error_message,
-            color=discord.Color.red(),
+        await _send_error_reply(
+            interaction,
+            self.error_message,
+            owner=type(self).__name__,
+            send=self.respond,
+            log=logger,
         )
 
+    async def _answer_with_hook(
+        self, hook: Callable, interaction: Interaction, *args, item: Optional[Item]
+    ) -> None:
+        """Run a hook whose job is to tell the person something, or tell them it failed.
+
+        A raise went to the log alone, and the click or modal ended with no
+        word. ``item`` is the control used, for :meth:`on_error`. An
+        ``on_error()`` that raises too is logged and answered with the default
+        reply, since what called this has only an acknowledgement to send.
+        """
         try:
-            await self.respond(interaction, embed=embed, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send error response in {self.__class__.__name__}: {describe_discord_error(e)}"
-            )
+            await await_maybe(hook(interaction, *args))
+        except Exception as error:
+            try:
+                await self._report_error(interaction, error, item)
+            except Exception:
+                logger.exception(f"on_error() of {type(self).__name__} raised")
+                await self._send_error_reply(interaction)
 
     async def _report_error(self, interaction: Interaction, error: Exception, item: Item) -> None:
         """Call ``on_error()``, and answer for it when its own answer came too late.

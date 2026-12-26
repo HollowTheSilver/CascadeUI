@@ -32,12 +32,18 @@ _SEND_GIVEN_RULES: ContextVar[bool] = ContextVar("_SEND_GIVEN_RULES", default=Fa
 
 
 class StatefulView(_StatefulMixin, View):
-    """Base class for all stateful V1 UI views."""
+    """Base class for all stateful V1 UI views.
+
+    Ready-made views build on this one, each with its own controls:
+    ``PaginatedView`` (a list in pages), ``MenuView``, ``TabView``,
+    ``FormView``, and ``WizardView``. ``PersistentView`` keeps a panel
+    working after the bot restarts.
+    """
 
     def add_item(self, item: Item):
         """Add a child, naming the view and its rows when none has room.
 
-        discord.py lays a V1 view out in five rows of five slots and raises a
+        discord.py lays a V1 view out in five rows of width 5 and raises a
         terse ``ValueError`` from ``add_item`` when an item does not fit. This
         override re-raises it naming the view, the item, and what each row
         holds, so a full row from a pattern's own controls is visible.
@@ -50,7 +56,7 @@ class StatefulView(_StatefulMixin, View):
             raise _no_room(self._no_room_message(item), item) from exc
 
     def _no_room_message(self, item: Item) -> str:
-        """Explain a full-row rejection in terms of the slots each row uses."""
+        """Explain a full-row rejection by the width each row uses."""
         return (
             f"Invalid V1 layout: {type(self).__name__} has no room for {self._no_room_detail(item)}"
             f"\n  Fix: give it a row with room (row=...), use fewer components, or use a "
@@ -70,8 +76,8 @@ class StatefulView(_StatefulMixin, View):
         described = f"{type(item).__name__} {name!r}" if name else type(item).__name__
         where = f"row {item.row}" if item.row is not None else "any row"
         return (
-            f"{described} ({item.width} slot(s)) on {where}. A V1 message holds five rows "
-            f"of five slots ({rows})."
+            f"{described} (width {item.width}) on {where}. A V1 message holds five rows, "
+            f"each of width 5 ({rows})."
         )
 
     def _extras_no_room_message(
@@ -124,8 +130,9 @@ class StatefulView(_StatefulMixin, View):
             policy gate blocked the send and the library handled the
             user response internally.
 
-        With none of ``content``, ``embed``, and ``embeds`` given, the dict
-        ``build_ui()`` returns supplies them, as it does for every redraw.
+        The dict ``build_ui()`` returns supplies the content and embeds the
+        call leaves out, as it does for every redraw: ``send(content="Hi")``
+        posts the text above the view's own embed.
 
         A cancel landing once Discord has accepted the message cuts the step
         it lands in; the steps after it, such as registering the view, still

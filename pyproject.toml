@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pycascadeui"
-version = "4.2.1"
+version = "4.3.0"
 description = "Redux-inspired UI framework for discord.py"
 readme = "README.md"
 license = "MIT"
@@ -80,7 +80,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["tests"]
 filterwarnings = [
-    # The roles pattern is deprecated until 5.0.0, and its tests define panels throughout.
+    # The roles pattern is deprecated, and its tests define panels throughout.
     "ignore:.*subclasses (Persistent)?RolesLayoutView, which is deprecated:DeprecationWarning",
     # Test doubles replace private methods on purpose; PrivateNameWarning is a UserWarning.
     "ignore:.*, which (CascadeUI|discord\\.py) uses privately:UserWarning",

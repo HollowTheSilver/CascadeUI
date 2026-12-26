@@ -1,7 +1,7 @@
 # State
 
 The store keeps the data your panels show, in one place. Code changes it by dispatching an action, a reducer
-turns the action into the new state, and the views that listen redraw. These pages cover each step, and the four
+turns the action into the new state, and the subscribed views redraw. These pages cover each step, and the four
 places a value can be kept. [How CascadeUI Thinks](../../learn/how-it-thinks.md#data-flow) follows one click
 through the whole path.
 
@@ -18,7 +18,7 @@ A value a panel shows can be kept in four places. They differ in who can read th
 | [Scoped state](scoped.md) | [`dispatch_scoped()`](../../api/views.md#dispatch_scoped) | one person, one server, or the whole bot, in every panel | kept | kept | kept when saved | yes |
 | An [application slot](subscribers-slots.md#application-slots) | [`dispatch()`](../../api/views.md#dispatch) and your reducer | every view | kept | kept | kept when saved | yes |
 
-An attribute is gone after a push and pop because [`pop()`](../../api/views.md#pop) builds the screen again from the arguments it was
+An attribute is gone after a push and pop because [`pop()`](../../api/views.md#pop) rebuilds the screen from the arguments it was
 first built with. A panel opened again starts a new session. Saving needs
 [persistence set up](../persistence/setup.md) and the place marked: see
 [Saving Across a Restart](scoped.md#persistence) for scoped state and
@@ -37,7 +37,7 @@ hands to the screens after it is session data, and a value only one screen uses 
 | [Subscribers and Slots](subscribers-slots.md) | Which views redraw after an action, and where reducers keep their data |
 | [Scoped State](scoped.md) | Data kept for each person or server, with no reducer of your own |
 | [Session Data](session.md) | Data the screens of one panel share |
-| [Batching, Hooks, and Computed Values](batching.md) | Several actions heard as one, code run after an action, and values derived from the state |
+| [Batching, Hooks, and Computed Values](batching.md) | Several actions delivered as one, code run after an action, and values derived from the state |
 | [Undo and Redo](undo.md) | Taking a view's changes back one step at a time |
 | [Middleware](../middleware.md) | Code the store runs around every reducer |
 

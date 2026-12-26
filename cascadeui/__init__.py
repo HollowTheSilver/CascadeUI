@@ -1,6 +1,8 @@
 """
 CascadeUI - Stateful UI components for discord.py.
 
+Documentation: https://hollowthesilver.github.io/CascadeUI/
+
 Copyright (c) 2024-2026 HollowTheSilver - https://github.com/HollowTheSilver
 """
 
@@ -109,7 +111,12 @@ from .persistence import (
 from .setup import setup_middleware
 from .state.actions import ActionCreators
 from .state.computed import ComputedValue, computed
-from .state.middleware import LoggingMiddleware, PersistenceMiddleware, UndoMiddleware
+from .state.middleware import (
+    DirectWriteCheck,
+    LoggingMiddleware,
+    PersistenceMiddleware,
+    UndoMiddleware,
+)
 
 # Import singleton early to ensure it's available
 from .state.singleton import get_store
@@ -128,8 +135,14 @@ from .utils.coercion import (
 from .utils.decorators import cascade_component, cascade_reducer
 from .utils.errors import RetryConfig, safe_execute, with_error_boundary, with_retry
 from .utils.fetch import fetch_as_file
-from .utils.logging import ColorScheme, FormatTemplate, JSONFormatter, setup_logging
-from .utils.responses import DISCORD_CALL_ERRORS
+from .utils.logging import (
+    ColorScheme,
+    FormatTemplate,
+    JSONFormatter,
+    _log_unheard_errors,
+    setup_logging,
+)
+from .utils.responses import DISCORD_CALL_ERRORS, open_modal_safe
 from .utils.strings import is_emoji, slugify
 from .utils.tasks import get_task_manager
 from .validation import (
@@ -144,6 +157,7 @@ from .validation import (
     validate_field,
     validate_fields,
 )
+from .views._placement import validate_view
 from .views.base import RenderOutcome
 from .views.layout import (
     DisplayLayoutView,
@@ -189,7 +203,7 @@ if "PostgresBackend" in _persistence_all:
 # // ========================================( Script )======================================== // #
 
 
-__version__ = "4.2.1"
+__version__ = "4.3.0"
 
 # Export public API
 __all__ = [
@@ -230,6 +244,7 @@ __all__ = [
     "DisplayLayoutView",
     "count_characters",
     "count_components",
+    "validate_view",
     "PersistentLayoutView",
     "FormLayoutView",
     "LeaderboardLayoutView",
@@ -239,6 +254,7 @@ __all__ = [
     "PersistentRolesLayoutView",
     "RolesLayoutView",
     "respond_safe",
+    "open_modal_safe",
     "TabLayoutView",
     "WizardLayoutView",
     # Components
@@ -331,6 +347,7 @@ __all__ = [
     "read_slot",
     "slot_property",
     # Middleware
+    "DirectWriteCheck",
     "LoggingMiddleware",
     "PersistenceMiddleware",
     "UndoMiddleware",
@@ -397,3 +414,12 @@ if "SQLiteBackend" in _persistence_all:
 
 if "PostgresBackend" in _persistence_all:
     __all__.append("PostgresBackend")
+
+
+def __getattr__(name: str):
+    from .persistence.backends import _missing_backend
+
+    return _missing_backend(name, __name__)
+
+
+_log_unheard_errors()

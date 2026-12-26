@@ -4,7 +4,7 @@ Session data is a dict that the screens of one panel share: the panel as it was 
 and the panel [`pop()`](../../api/views.md#pop) brings back. [`self.shared_data`](../../api/views.md#session-data) reads it and [`update_session()`](../../api/views.md#session-data) writes it. It is kept in
 memory while any screen of the panel is open, and it ends with the panel.
 
-![Animation: Kael's /settings hub shows English picked, and its session's data is empty. Kael picks French: update_session() writes lang fr into the session's data, and the hub hears SESSION_UPDATED and redraws with French picked. Kael opens Profile: push() builds it in the same session, and it reads the language and says Bonjour. Kael clicks Back: pop() builds a new hub, which reads French from the session.](../../assets/guide/state/session/chain.svg)
+![Animation: Kael's /settings hub shows English picked, and its session's data is empty. Kael picks French: update_session() writes lang fr into the session's data, and the hub, subscribed to SESSION_UPDATED, redraws with French picked. Kael opens Profile: push() builds it in the same session, and it reads the language and says Bonjour. Kael clicks Back: pop() builds a new hub, which reads French from the session.](../../assets/guide/state/session/chain.svg)
 
 <a id="session-data"></a>
 
@@ -26,10 +26,6 @@ class SettingsHub(StatefulLayoutView):
     def state_selector(self, state):
         session = state["sessions"].get(self.session_id, {})
         return session.get("shared_data", {}).get("lang")
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
 
     def build_ui(self):
         lang = self.shared_data.get("lang", "en")  # (2)!
@@ -59,11 +55,11 @@ class ProfileScreen(StatefulLayoutView):
 1. `update_session()` dispatches [`SESSION_UPDATED`](../../api/actions.md#session_updated). The selector keeps the hub to its own session's language,
    so another person's pick does not redraw it.
 2. The session's data: `{}` until the first write.
-3. Merges `lang` into the session's data. The hub hears it and redraws.
+3. Merges `lang` into the session's data. The hub subscribes to `SESSION_UPDATED`, so it redraws.
 4. A pushed screen joins the session of the screen that pushed it, so it reads what the hub wrote.
 
 Kael picks French. The hub redraws with French picked, Profile greets them with "Bonjour!", and Back brings
-the hub back with French still picked, since `pop()` builds it again from the session as it is then. A second
+the hub back with French still picked, since `pop()` rebuilds it from the session as it is then. A second
 `/settings`, Kael's or anyone's, opens a session of its own and starts in English.
 
 ## Reading and Writing { #reading-and-writing }
@@ -71,7 +67,7 @@ the hub back with French still picked, since `pop()` builds it again from the se
 <a id="reading_1"></a><a id="writing_1"></a>
 
 `self.shared_data` is the session's dict as the store holds it, not a copy. Read from it anywhere, and change
-it through `update_session()`: a key set on the dict directly reaches no listener, and undo cannot put it back.
+it through `update_session()`: a key set on the dict directly notifies no view, and undo cannot put it back.
 
 `update_session(**data)` merges `data` into the session's data one level deep. A key given replaces the key
 stored, and keys left out stay. A dict given again replaces the old one whole, and `None` is stored as a value,
@@ -83,20 +79,19 @@ await self.update_session(prefs={"theme": "light"})
 # shared_data is now {"lang": "fr", "prefs": {"theme": "light"}}
 ```
 
-A write redraws only the screens that list `SESSION_UPDATED`, the one that made it included (see
+A write redraws only the screens subscribed to `SESSION_UPDATED`, the one that made it included (see
 [Redrawing on a Write](#cross-view-reactivity-from-session-writes)).
 
 ### Before the Send { #before-the-send }
 
 The session opens when the panel is sent. A write made earlier, in [`on_load()`](../../api/views.md#on_load) or between building the view
 and calling [`send()`](../../api/views.md#send), waits on the view: `shared_data` reads it back, and the session opens with it. A hub that
-loads a saved language does it in `on_load()`, which runs at the send, and draws after it:
+loads a saved language does it in `on_load()`, which runs at the send before `build_ui()` draws:
 
 ```python
 async def on_load(self):
     if "lang" not in self.shared_data:  # (1)!
         await self.update_session(lang=await load_language(self.user_id))
-    self.build_ui()
 ```
 
 1. `on_load()` runs again on every push and pop, so the language is loaded once per session.
@@ -117,9 +112,9 @@ Every view has a session from the moment it is built, including a panel posted t
 | A second open of the same command | its own |
 | A view sent with `parent=` | its own |
 
-The id is `self.session_id`: `<module>.<Class>:user_<owner id>:<8 hex digits>` for a view with an owner, and
-`<module>.<Class>:<8 hex digits>` for one without. The hex part is new for each open. A screen a panel with no
-owner pushes has no owner either, and shares the panel's session as any screen does (see
+The id is `self.session_id`: `<module>.<Class>:user_<owner id>:<8 hex digits>` for a view with an owner,
+and `<module>.<Class>:<8 hex digits>` for one without. The hex part is new for each open. A screen pushed
+from a panel with no owner has no owner either, and shares the panel's session as any screen does (see
 [Opening a Screen and Going Back](../views/navigation.md#navigation-stack)).
 
 ## One Session Across Opens { #session-continuity }
@@ -147,7 +142,7 @@ class: [`set_class_attribute()`](../../api/views.md#set_class_attribute) refuses
 
 ## Redrawing on a Write { #cross-view-reactivity-from-session-writes }
 
-A view hears `update_session()` when it lists `SESSION_UPDATED`, as with any action (see
+A view gets `update_session()`'s writes when it subscribes to `SESSION_UPDATED`, as with any action (see
 [What a View Hears](subscribers-slots.md#subscribers)). The selector keeps it to its own session:
 
 ```python
@@ -158,9 +153,10 @@ def state_selector(self, state):
 
 Without it, every session write in the bot, from any person's panel, redraws the view.
 
-One screen of a panel is on the message at a time, and `pop()` builds the screens below it again from the
-data as it is then, so they need no listener. The views that list it are a screen that shows what it writes,
-as the hub does, and panels that share a session through [`session_continuity`](../../api/views.md#shared-class-attributes), which redraw together.
+Only one screen of a panel is on the message at a time, and `pop()` rebuilds an earlier one from the data
+as it is then, so most screens need no subscription. Two kinds of view do: a screen that shows what it
+writes, as the hub does, and panels that share a session through
+[`session_continuity`](../../api/views.md#shared-class-attributes), which redraw together.
 
 ## Undo { #undo }
 

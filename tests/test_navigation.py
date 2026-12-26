@@ -11,7 +11,7 @@ import aiohttp
 import discord
 import pytest
 from discord.ui import ActionRow
-from helpers import RenderableLayoutView, arm, form_body_refusal, lazy_tasks
+from helpers import RenderableLayoutView, arm, forget_screen, form_body_refusal, lazy_tasks
 from helpers import make_interaction as _make_interaction
 from helpers import owe_redraw, refused_by_closed_session, still_clock, until
 
@@ -1255,7 +1255,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
         frozen = self._frozen_shipped(child._message)
 
         await parent.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert parent.state_store._queued_notification_tasks(child.id)
+        assert parent.state_store._renders.waits(child.id)
         await parent.exit_children(delete_message=False)
 
         assert child.is_finished()
@@ -1268,7 +1268,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
         frozen = self._frozen_shipped(board._message)
 
         await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert board.state_store._queued_notification_tasks(board.id)
+        assert board.state_store._renders.waits(board.id)
         await board.exit()
 
         assert frozen == ["winner=Kael"]
@@ -1280,7 +1280,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
         frozen = self._frozen_shipped(board._message)
 
         await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert board.state_store._queued_notification_tasks(board.id)
+        assert board.state_store._renders.waits(board.id)
         await board.on_timeout()
 
         assert frozen == ["winner=Kael"]
@@ -1292,7 +1292,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
         frozen = self._frozen_shipped(board._message)
 
         await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert board.state_store._queued_notification_tasks(board.id)
+        assert board.state_store._renders.waits(board.id)
         await board.replace(RenderableLayoutView)
 
         assert frozen == ["winner=Kael"]
@@ -1436,20 +1436,6 @@ class TestACloseDeliversWhatWasDispatchedBefore:
 
         assert board._torn_down()
 
-    async def test_a_notification_cancelled_before_it_ran_leaves_no_ticket(self):
-        Board = self._board()
-        dispatcher = await self._sent(RenderableLayoutView, 2017)
-        board = await self._sent(Board, 2018)
-        store = board.state_store
-
-        await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert store._queued_notification_tasks(board.id)
-        store.task_manager.cancel_tasks("state_store_notify")
-        for _ in range(3):
-            await asyncio.sleep(0)
-
-        assert board.id not in store._queued_notifications
-
     @staticmethod
     def _shipped(message):
         """Each edit as (frozen or live, its text), read when it was sent."""
@@ -1498,7 +1484,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
 
         game.result = "Kael wins"
         await game.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert game.state_store._queued_notification_tasks(panel.id)
+        assert game.state_store._renders.waits(panel.id)
         with caplog.at_level(logging.ERROR, logger="cascadeui"):
             if close == "exit_children":
                 await game.exit_children(delete_message=False)
@@ -1547,7 +1533,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
         drawn.clear()
 
         await dispatcher.dispatch("CLOSE_TEST_WINNER", {"winner": "Kael"})
-        assert board.state_store._queued_notification_tasks(board.id)
+        assert board.state_store._renders.waits(board.id)
         await board.on_message_delete()
         await board.state_store._flush_notifications()
 
@@ -1763,7 +1749,7 @@ class TestACloseDeliversWhatWasDispatchedBefore:
             loop.close()
         board = held["board"]
         if left == "queued":
-            assert board.state_store._queued_notifications.get(board.id)
+            assert board.state_store._renders.waits(board.id)
 
         async def second():
             # A reload anywhere wakes the closes still listed as waiting,
@@ -1900,6 +1886,43 @@ class TestNavigationState:
 
         assert restored is not root  # pop reconstructs, it does not restore
         assert restored.severity == "low"
+
+    async def test_async_hooks_are_awaited(self):
+        """An async pair lost the selection: neither coroutine ever ran."""
+
+        class _Root(StatefulView):
+            severity = "high"
+
+            async def get_nav_state(self):
+                await asyncio.sleep(0)
+                return {"severity": self.severity}
+
+            async def restore_nav_state(self, state):
+                await asyncio.sleep(0)
+                self.severity = state["severity"]
+
+        root = _Root(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        root.severity = "low"
+
+        child = await root.push(StatefulView)
+        restored = await child.pop()
+
+        assert restored.severity == "low"
+
+    @pytest.mark.parametrize("method", ["push", "replace"])
+    async def test_a_destination_that_is_no_view_is_refused(self, method):
+        """It raised AttributeError naming a private method, once the navigation had begun."""
+        root = StatefulView(interaction=_make_interaction(user_id=1, guild_id=100))
+        await root.send()
+        for bad, named in ((3, "int"), (discord.ui.View, "View"), (dict, "dict")):
+            with pytest.raises(
+                TypeError, match=rf"{method}\(\) takes a CascadeUI view .* got {named}\."
+            ):
+                await getattr(root, method)(bad)
+        with pytest.raises(TypeError, match=r"attach_child\(\) takes a CascadeUI view, got int"):
+            root.attach_child(3)
+        assert not root._closed()
 
     async def test_restore_runs_before_on_load(self):
         """The ordering is the whole point: a preload that reads the
@@ -3080,10 +3103,10 @@ class TestNavigationFastPath:
         source, which was torn down, so every control on it was dead."""
 
         class Dest(RenderableLayoutView):
-            auto_refresh_ephemeral = False
+            auto_continue_button = False
 
         class Hub(RenderableLayoutView):
-            auto_refresh_ephemeral = False
+            auto_continue_button = False
 
         hub = Hub(interaction=_make_interaction())
         await hub.send(ephemeral=True)
@@ -3123,7 +3146,7 @@ class TestNavigationFastPath:
         nav.response.defer.assert_not_called()
         # The fast-path landing is a real render: a teardown right after
         # must not read it as "never rendered" (see _teardown_edit_target).
-        assert dest._has_rendered is True
+        assert dest._screen.rendered is True
 
     async def test_push_falls_back_to_deferred_edit_when_acked(self):
         class _Root(StatefulView):
@@ -3145,7 +3168,7 @@ class TestNavigationFastPath:
 
         nav.response.edit_message.assert_not_called()
         nav.edit_original_response.assert_awaited_once()
-        assert dest._has_rendered is True
+        assert dest._screen.rendered is True
 
     async def test_push_non_component_interaction_skips_fast_path(self):
         """A non-component interaction (e.g. a slash command) is ineligible for
@@ -4270,7 +4293,7 @@ class TestNavigationInstanceForm:
 
         child = _Sub(interaction=_make_interaction(user_id=1, guild_id=100))
 
-        with pytest.raises(TypeError, match="pre-constructed view instance"):
+        with pytest.raises(TypeError, match=r"push\(\) was given a _Sub instance"):
             await root.push(child, user_id=999)
 
     async def test_replace_accepts_pre_constructed_instance(self):
@@ -4585,16 +4608,39 @@ class TestPatternNavigationState:
         steps = [
             {"name": "s0", "builder": builder},
             {"name": "s1", "builder": builder},
-            {"name": "s2", "builder": builder, "condition": lambda v: False},
+            {"name": "s2", "builder": builder, "condition": lambda v: shown["s2"]},
         ]
+        shown = {"s2": True}
         view = WizardView(steps=steps, interaction=_make_interaction(user_id=1, guild_id=100))
         await view.send()
-        view._current_step = 2  # hidden by the time it is restored
+        await view.show_step("s2")
 
         child = await view.push(sub)
+        shown["s2"] = False
         back = await child.pop()
 
         assert back._current_step == 1  # nearest visible
+
+    async def test_a_hidden_step_shown_on_purpose_comes_back(self):
+        """show_step() shows a hidden step as asked; Back from a pushed screen landed elsewhere."""
+        from cascadeui import WizardView
+
+        sub = await self._child()
+
+        async def builder():
+            return None
+
+        steps = [
+            {"name": "s0", "builder": builder},
+            {"name": "s1", "builder": builder, "condition": lambda v: False},
+        ]
+        view = WizardView(steps=steps, interaction=_make_interaction(user_id=1, guild_id=100))
+        await view.send()
+        await view.show_step("s1")
+        child = await view.push(sub)
+        back = await child.pop()
+
+        assert back._current_step == 1
 
     async def test_form_keeps_entered_values(self):
         from cascadeui import FormView
@@ -8771,7 +8817,7 @@ class TestNavigationTransaction:
     async def test_an_armed_source_reclaims_with_its_refresh_button(self):
         """The reclaim runs nav_rebuild for its content, and that hook
         rebuilt the tree: the redraw shipped a live-looking panel over the
-        refresh button, which the token's end then left with no way on."""
+        Continue button, which the token's end then left with no way on."""
         from discord.ui import Container, TextDisplay
 
         class _Source(StatefulLayoutView):
@@ -9679,7 +9725,7 @@ class TestEditsAroundNavigation:
     async def test_an_armed_source_ships_its_held_edit_after_a_failed_push(self):
         """The edit it could not make while away (the arming edit's retry) was
         replayed as a state render, which an armed view declines, so the
-        refresh button never reached the message."""
+        Continue button never reached the message."""
         from discord.ui import TextDisplay
 
         class _Dst(RenderableLayoutView):
@@ -9697,7 +9743,7 @@ class TestEditsAroundNavigation:
 
         source._message.edit = AsyncMock(side_effect=channel_edit)
         await arm(source)
-        source._last_tree_digest = None  # as an arming edit that did not land leaves it
+        forget_screen(source)  # as an arming edit that did not land leaves it
         gate = asyncio.Event()
         nav = _make_interaction(user_id=1, guild_id=100, is_done=True)
 
@@ -10713,7 +10759,7 @@ class TestNavigationAtItsEdges:
 
     async def test_an_armed_menu_redrawn_after_an_unknown_push_keeps_its_refresh_button(self):
         """The redraw ran the menu's nav_rebuild, which rebuilt the tree over
-        the refresh button, and an armed view takes no render to put it back."""
+        the Continue button, and an armed view takes no render to put it back."""
         from discord.ui import Button
 
         from cascadeui import MenuLayoutView
@@ -10733,7 +10779,7 @@ class TestNavigationAtItsEdges:
         )
         await menu.send(ephemeral=True)
         message = menu._message
-        await menu._arm_refresh_button()
+        await menu._arm_continue_button()
         armed = labels(menu)
         shipped = []
 
@@ -11647,3 +11693,201 @@ class TestIdentitySetDuringAHandOver:
             store._remove_middleware(promote)
 
         assert new_view.user_id == 300
+
+
+class TestAPushNobodyCouldUse:
+    """push() never read the new screen's required_permissions, so a person who
+    lacked them landed where every press was refused, Back and Exit included."""
+
+    STAFF = discord.Permissions(moderate_members=True)
+
+    def _screens(self, **attributes):
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import StatefulButton, StatefulLayoutView
+
+        class _Staff(StatefulLayoutView):
+            required_permissions = self.STAFF
+            auto_back_button = True
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("Notes"))
+                self.add_item(ActionRow(StatefulButton(label="Save", callback=self.save)))
+                self.add_exit_button()
+
+            async def save(self, interaction):
+                self.saved = True
+
+        for name, value in attributes.items():
+            setattr(_Staff, name, value)
+
+        class _List(StatefulLayoutView):
+            pass_interaction = True
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(ActionRow(StatefulButton(label="Edit", callback=self.edit)))
+
+            async def edit(self, interaction):
+                self.went = await self.push(_Staff, interaction if self.pass_interaction else None)
+
+        return _List, _Staff
+
+    async def _pushed(self, permissions=None, source=None, **attributes):
+        from cascadeui.testing import click, stub_interaction
+
+        source_class, staff = self._screens(**attributes)
+        view = source_class(interaction=stub_interaction())
+        for name, value in (source or {}).items():
+            setattr(view, name, value)
+        await view.send()
+        return view, staff, await click(view, "Edit", permissions=permissions)
+
+    async def test_the_push_is_refused_and_the_panel_stays_usable(self):
+        from cascadeui.testing import click
+
+        view, staff, answer = await self._pushed()
+
+        assert answer.replies == ["You need the **Timeout Members** permission to use this."]
+        assert view.current_view is view and not view.is_finished()
+        assert view.went.is_finished() and not view._message.edits
+        assert [type(v) for v in view.state_store.get_active_views().values()] == [type(view)]
+        # Pressed again with the permission, the same button opens the screen.
+        await click(view, "Edit", permissions=self.STAFF)
+        assert type(view.current_view) is staff
+
+    @pytest.mark.parametrize("shared", ["owner_only", "allowed_users"])
+    async def test_a_screen_others_may_use_opens(self, shared):
+        """A member submits, and the same message becomes a card for staff."""
+        from cascadeui.testing import click
+
+        attributes = {"owner_only": False} if shared == "owner_only" else {"allowed_users": {1, 9}}
+        view, staff, _ = await self._pushed(**attributes)
+        card = view.current_view
+
+        assert type(card) is staff
+        # Closing a screen others use is for those who hold the permission.
+        assert (await click(card, "Exit")).replies and not card.is_finished()
+        await click(
+            card, "Save", user_id=1 if shared == "allowed_users" else 9, permissions=self.STAFF
+        )
+        assert card.saved
+
+    async def test_a_private_screen_is_only_for_the_person_who_sees_it(self):
+        """Anyone may use it by its rules, and nobody else can see it."""
+        from cascadeui.testing import click, stub_interaction
+
+        source_class, _ = self._screens(owner_only=False)
+        view = source_class(interaction=stub_interaction())
+        await view.send(ephemeral=True)
+        answer = await click(view, "Edit")
+
+        assert answer.replies == ["You need the **Timeout Members** permission to use this."]
+        assert view.current_view is view
+
+    async def test_back_to_a_screen_whose_permission_was_lost_goes_back(self):
+        """Refused, it would keep the person on the screen above with no way down."""
+        from cascadeui.testing import click, stub_interaction
+
+        above, staff = self._screens()
+        above.auto_back_button = True
+        screen = staff(interaction=stub_interaction(permissions=self.STAFF))
+        await screen.send()
+        top = await screen.push(above, stub_interaction(message=screen._message))
+        answer = await click(top, "Back")
+
+        assert type(top.current_view) is staff and answer.replies == []
+
+    async def test_a_class_with_a_check_of_its_own_decides_on_the_click(self):
+        async def interaction_check(self, interaction):
+            return True
+
+        view, staff, _ = await self._pushed(interaction_check=interaction_check)
+
+        assert type(view.current_view) is staff
+
+    async def test_who_a_screen_is_for_is_read_after_its_load(self):
+        async def on_load(self):
+            self.allowed_users = {1, 9}
+
+        view, staff, _ = await self._pushed(on_load=on_load)
+
+        assert type(view.current_view) is staff
+
+    @pytest.mark.parametrize("away", ["exit", "pop"])
+    async def test_a_refusal_hook_that_sends_the_person_back_leaves_them_there(self, away):
+        async def on_missing_permissions(self, interaction, missing):
+            await self.respond(interaction, "Staff only.", ephemeral=True)
+            await (self.exit() if away == "exit" else self.pop(interaction))
+
+        view, _, answer = await self._pushed(on_missing_permissions=on_missing_permissions)
+
+        assert answer.replies == ["Staff only."]
+        assert view.current_view is view and not view.is_finished()
+
+    async def test_back_and_exit_work_on_a_screen_only_its_person_can_use(self):
+        """Reached some other way (a push given no interaction here), the screen
+        still refuses its own controls, and lets its person out."""
+        from cascadeui.testing import click
+
+        for leave in ("Back", "Exit"):
+            view, staff, _ = await self._pushed(source={"pass_interaction": False})
+            screen = view.current_view
+            assert type(screen) is staff
+            assert (await click(screen, "Save")).replies
+            assert (await click(screen, leave)).replies == []
+            assert screen.is_finished()
+            assert (type(screen.current_view) is type(view)) is (leave == "Back")
+
+    async def test_another_persons_exit_is_still_refused(self):
+        from cascadeui.testing import click
+
+        view, _, _ = await self._pushed(source={"pass_interaction": False})
+        screen = view.current_view
+
+        assert (await click(screen, "Exit", user_id=9)).replies == [
+            "You cannot interact with this."
+        ]
+        assert not screen.is_finished()
+
+    async def test_a_screen_someone_else_owns_opens(self):
+        """A card opened for another person is theirs to act on, whoever clicked."""
+        from cascadeui.testing import click, stub_interaction
+
+        source, staff = self._screens()
+
+        async def edit(self, interaction):
+            await self.push(staff, interaction, user_id=9)
+
+        source.edit = edit
+        view = source(interaction=stub_interaction())
+        await view.send()
+
+        answer = await click(view, "Edit")
+
+        assert type(view.current_view) is staff and answer.replies == []
+
+
+async def test_pushed_with_a_view_that_takes_permissions():
+    """``permissions=`` reached the view before the helper took it, so a view's own is asked for by name."""
+    from discord.ui import Container, TextDisplay
+
+    from cascadeui import DisplayLayoutView
+    from cascadeui.testing import pushed, stub_interaction
+
+    class Editor(StatefulLayoutView):
+        def __init__(self, *, permissions=None, **kwargs):
+            super().__init__(**kwargs)
+            self.editing = permissions
+            self.add_item(TextDisplay("Editor"))
+
+    parent = DisplayLayoutView(
+        container=Container(TextDisplay("Hub")), interaction=stub_interaction()
+    )
+    await parent.send()
+
+    with pytest.raises(TypeError, match=r"Editor\(permissions=\.\.\.\)"):
+        await pushed(parent, Editor, permissions=discord.Permissions(8))
+    view = await pushed(parent, Editor(permissions=discord.Permissions(8)))
+    assert view.editing == discord.Permissions(8)

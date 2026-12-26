@@ -50,6 +50,8 @@ from ...utils.overrides import check_private_names
 from ...utils.tasks import _bounded_wait, _destroyed, _reset_var
 from ..protocols import Capability
 from ..schema import (
+    SLOT_KEY_COLUMNS,
+    TABLE_APPLICATION_SLOTS,
     TABLE_KV,
     TABLE_SCHEMA_META,
     apply_table_prefix,
@@ -156,6 +158,14 @@ def _escape_like(prefix: str) -> str:
     for ch in ("\\", "%", "_"):
         out = out.replace(ch, "\\" + ch)
     return out
+
+
+def _entry_of(namespace: str, values: dict[str, Any]) -> Optional[str]:
+    """The ``slot_key`` a slots-table write or delete names, so a listener reads that row alone."""
+    if namespace != TABLE_APPLICATION_SLOTS:
+        return None
+    entry = values.get(SLOT_KEY_COLUMNS[1])
+    return None if entry is None else str(entry)
 
 
 def _coerce_jsonb_for_write(table: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -703,7 +713,10 @@ class PostgresBackend:
                 # column value. Consumer-side filtering decides whether
                 # the row is interesting.
                 await self._notify_invalidation(
-                    conn, namespace, str(coerced.get(key_columns[0], ""))
+                    conn,
+                    namespace,
+                    str(coerced.get(key_columns[0], "")),
+                    _entry_of(namespace, coerced),
                 )
 
     async def row_upsert_many(
@@ -742,7 +755,10 @@ class PostgresBackend:
                     await conn.executemany(sql, [tuple(r[c] for c in cols) for r in group])
                 for coerced in coerced_rows:
                     await self._notify_invalidation(
-                        conn, namespace, str(coerced.get(key_columns[0], ""))
+                        conn,
+                        namespace,
+                        str(coerced.get(key_columns[0], "")),
+                        _entry_of(namespace, coerced),
                     )
 
     async def row_select(
@@ -791,7 +807,9 @@ class PostgresBackend:
                 # listeners observe the deletion and invalidate caches.
                 if count > 0:
                     key_repr = str(where[cols[0]]) if cols else ""
-                    await self._notify_invalidation(conn, namespace, key_repr)
+                    await self._notify_invalidation(
+                        conn, namespace, key_repr, _entry_of(namespace, where)
+                    )
         return count
 
     async def row_delete_where_lt(
@@ -1033,17 +1051,28 @@ class PostgresBackend:
             self._checks.pop(token, None)
 
     async def _notify_invalidation(
-        self, conn: asyncpg.Connection, namespace: str, key: str
+        self, conn: asyncpg.Connection, namespace: str, key: str, entry: Optional[str] = None
     ) -> None:
         """Emit a NOTIFY for the (namespace, key) pair. Called inside the
         same transaction as the write so consumers observe the post-write
         state when the notification arrives.
 
+        ``entry`` names the one slot row written, by its ``slot_key``, for the
+        persistence manager to read that row alone; the invalidation callback
+        receives ``(namespace, key)`` without it.
+
         Per ``postgresql.org/docs/current/sql-notify.html``: "if a NOTIFY
         is executed inside a transaction, the notify events are not
         delivered until and unless the transaction is committed."
         """
-        payload = json.dumps({"namespace": namespace, "key": key, "origin": self._origin})
+        data = {"namespace": namespace, "key": key, "origin": self._origin}
+        if entry is not None:
+            data["entry"] = entry
+        payload = json.dumps(data)
+        if entry is not None and len(payload.encode("utf-8")) > _NOTIFY_PAYLOAD_LIMIT_BYTES:
+            # Too long to name the row: the listener reads the whole slot.
+            del data["entry"]
+            payload = json.dumps(data)
         if len(payload.encode("utf-8")) > _NOTIFY_PAYLOAD_LIMIT_BYTES:
             # Fallback to namespace-only payload; consumers treat empty
             # key as "invalidate everything in this namespace."
@@ -1051,20 +1080,22 @@ class PostgresBackend:
         await conn.execute("SELECT pg_notify($1, $2)", self._channel, payload)
 
     def _set_library_listener(
-        self, listener: Optional[Callable[[Optional[str], str, bool], None]]
+        self, listener: Optional[Callable[[Optional[str], str, bool, Optional[str]], None]]
     ) -> None:
         """Set the persistence manager's listener, which runs before the invalidation callback."""
         self._library_listener = listener
         if listener is not None and self._pool is not None:
             self._start_notification_check()
 
-    def _tell_library(self, namespace: Optional[str], key: str, own: bool) -> None:
+    def _tell_library(
+        self, namespace: Optional[str], key: str, own: bool, entry: Optional[str] = None
+    ) -> None:
         """Pass a notification to the library listener, logging an error it raises."""
         listener = self._library_listener
         if listener is None:
             return
         try:
-            listener(namespace, key, own)
+            listener(namespace, key, own, entry)
         except Exception:
             logger.error(
                 f"PostgresBackend could not pass the notification ({namespace!r}, {key!r}) "
@@ -1093,6 +1124,7 @@ class PostgresBackend:
             namespace = data.get("namespace", "")
             key = data.get("key", "")
             origin = data.get("origin")
+            entry = data.get("entry")
         except (json.JSONDecodeError, AttributeError, TypeError) as exc:
             logger.warning(f"PostgresBackend dropped malformed invalidation payload: {exc}")
             return
@@ -1101,7 +1133,9 @@ class PostgresBackend:
             if heard is not None and not heard.done():
                 heard.set_result(True)
             return
-        self._tell_library(namespace, key, origin == self._origin)
+        self._tell_library(
+            namespace, key, origin == self._origin, entry if isinstance(entry, str) else None
+        )
         callback = self._invalidation_callback
         if callback is None:
             return

@@ -3,14 +3,14 @@
 How a page on this site is put together, so a change to the docs reads like the pages around it. Every rule
 here is one the site already keeps, and [Grids](../guide/components/grids.md) is the example throughout.
 
-![Diagram: the parts of a guide page, as the Grids page has them. 1, the title, Grids, names the topic in a few words. 2, the summary says what the page lets you do, in one or two sentences. 3, the minimal example, the Board view, is complete and runnable, with a numbered note on a line that needs one. 4, the drawing shows that example running: Kael clicks the middle cell and it turns blue with a cross. 5, the sections, A Board of Buttons, A Board Drawn in Text, and Size Limits, go from the common case to the rare, and the rarest sit in a collapsed note, Less common cases. 6, Related links to the homes of topics the page mentions.](../assets/contribute/writing.svg)
+![Diagram: the Grids page with its six parts numbered: 1, the title; 2, the summary; 3, the minimal example, the Board view; 4, the drawing of that example running; 5, the sections, from the common case to a collapsed note of rare ones; 6, the Related links.](../assets/contribute/writing.svg)
 
 ## The Shape of a Page { #the-shape-of-a-page }
 
 A guide page has six parts, in this order:
 
 1. **A title** naming the topic in a few words: "Grids", "Who Can Click".
-2. **A summary** of a few sentences saying what the page lets the reader do.
+2. **A summary** of one or two sentences saying what the page lets the reader do.
 3. **The minimal example**: complete, runnable as shown, and in its V2 form.
 4. **A drawing** of the page's main idea. When it shows the example running, the example comes first, as on
    Grids. Some pages open their first section with both instead.
@@ -55,6 +55,11 @@ comma, parentheses, or a new sentence does that job. Plain words beat grand ones
 | message | Discord's message object, where the difference matters | |
 | screen | one view in a navigation stack: "the settings screen" | page, which is a paginator's |
 | click | what a person does to a button | press, tap |
+| modal | Discord's pop-up form, the name its API uses | dialog, except in a string the library sends or logs |
+| callback | the function a control runs | handler, except a `logging` or signal handler |
+| subscribe to | a view naming an action type in `subscribed_actions` | list, hear, listen to |
+| slot | a named place under `state["application"]` | a place in an instance limit, a row, or a queue |
+| V1, V2 | a `StatefulView` (embeds) and a `StatefulLayoutView` (Components V2) | |
 | pick | choosing an option in a select | select, as a verb |
 | submit | sending a modal | |
 | interaction | Discord's event object, or the platform rule | a click |

@@ -187,7 +187,9 @@ it was before the pick: the old choice, or the placeholder.
 ![Kael picks Large on two panels. On the one whose callback marks the pick and calls refresh(), the answer draws Large. On the one whose callback only stores it, the answer shows Medium, the select as it was, while the view holds Large](../../assets/guide/components/buttons-selects/keep.svg)
 
 Refusing a pick therefore takes no code: a callback that returns without drawing the pick puts the select back.
-A refusal sent through `self.respond()` gets the same answer, and its words follow as a separate message.
+A refusal sent through `self.respond()` gets the same answer, and its words follow as a separate message. The log
+gets one `WARNING` for each view class, since a pick that vanishes is more often a forgotten redraw. A refusal you
+meant needs no change.
 
 ### Role, Channel, User, and Mentionable Selects { #role-channel-user-and-mentionable-selects }
 
@@ -220,8 +222,8 @@ control has one and the callback declares a second parameter.**
 | `toggle_button()`, [`cycle_button()`](../../api/components.md#cycle_button), [`choice_row()`](../../api/components.md#choice_row) | the state or value, always: the callback must take it |
 | `StatefulButton`, [`action_section()`](../../api/components.md#action_section), [`button_row()`](../../api/components.md#button_row), [`confirm_section()`](../../api/components.md#confirm_section), [`tab_nav()`](../../api/components.md#tab_nav) | none |
 
-A second parameter with a default counts as declared. `*args` does not, so a `*args` callback is called
-with the interaction alone. A callback that cannot be called the way its control calls it raises
+A second parameter with a default counts as declared. `*args` does not, so a control that passes its value only when
+it is declared calls a `*args` callback with the interaction alone. A callback that cannot be called the way its control calls it raises
 `TypeError` on the line that builds the control, naming the signature, instead of failing on the first
 click.
 

@@ -1,65 +1,28 @@
 """
-V2 Persistence -- Both Persistence Pillars
-================================================================
+V2 Persistence -- What Survives a Restart
+=========================================
 
-CascadeUI has two orthogonal persistence pillars. This file demonstrates
-both so the distinction is visible side-by-side.
+Two things can outlast the bot stopping, and they are separate:
 
-    1. View persistence  -- the view object re-attaches to its message
-       on bot restart, so users can keep clicking a panel that was
-       posted days earlier. Demonstrated by a help desk panel on
-       ``PersistentLayoutView`` whose topic buttons are dynamic: each
-       carries its topic in its custom_id, so one button class answers
-       every topic, with no panel instance needed for the click.
-       Showcased by: /v2desk (help desk panel).
+    - A panel. ``/v2desk`` posts a help desk whose buttons still work after a
+      restart. Its topic buttons carry their topic in their own id, so one
+      class answers every topic, with no panel object needed for the click.
+    - Data. ``/v2visits`` keeps a count for each person in a slot named in
+      ``persistent_slots``. Its panel is a private one that closes; the count
+      stays.
 
-    2. Data persistence  -- state-store writes survive restart via
-       ``PersistenceMiddleware``. Persistence is opt-in per slot:
-       list the slot name in the view's ``persistent_slots`` class
-       attribute (or call ``access_slot(..., persistent=True)`` once
-       from a reducer) and every future write to that slot is flushed
-       to disk. Showcased by: /v2visits (personal visit counter).
-
-Features demonstrated:
-
-    - PersistentLayoutView      (a panel the library puts back on its
-                                 message when the bot starts again)
-    - DynamicPersistentButton   (topic buttons that carry their topic in
-                                 their custom_id; a click builds the
-                                 button from the id and needs no view)
-    - required_permissions      (a staff button that pauses and reopens
-                                 the desk, for members with Manage
-                                 Messages; anyone else is refused)
-    - retire_previous_on_send   (a move that deletes the old panel itself
-                                 once the new one has posted, found with
-                                 get_store().get_active_view)
-    - on_bind                   (inject non-serializable runtime deps,
-                                 such as a database pool or a service
-                                 client, into a restored persistent view;
-                                 the library sets self.bot before it runs)
-    - on_restore                (redraw a restored panel once the bot's
-                                 cache is ready)
-    - PersistenceMiddleware     (installed via setup_middleware in
-                                 setup_hook)
-    - persistent_slots          (declarative slot opt-in, on both view
-                                 classes)
-    - @cascade_reducer           (user actions mutate the slot)
-    - slot_property             (declarative attribute reads from
-                                 the slot)
+The desk uses both: staff can pause it, and the pause is saved data.
 
 Commands:
     /v2desk              Post the help desk panel (requires Manage Server)
     /v2desk_move #chan   Move the panel to another channel (requires Manage Server)
-    /v2visits            Open a personal visit counter (per-user, persisted)
+    /v2visits            Open your visit counter
 
 Usage:
     Load this cog in your bot. Requires: pip install "pycascadeui[sqlite]" discord.py
-    (the extra installs the SQLite backend the setup snippet below uses)
-
-    The answers live in TOPICS below; edit them to fit your server.
-
-    Both demos require PersistenceMiddleware to be installed from the bot's
-    setup_hook -- see the cog docstring below for the exact snippet.
+    Both need PersistenceMiddleware installed after this cog is loaded; the cog's
+    docstring below has the lines to copy. The answers are in TOPICS: edit them
+    to fit your server.
 """
 
 # // ========================================( Modules )======================================== // #
@@ -103,8 +66,9 @@ class Topic(NamedTuple):
     answer: str
 
 
-# One button per topic. Each key rides in its button's custom_id, so a
-# key renamed here leaves the buttons already posted under the old one
+# One button per topic. Each key rides in its button's custom_id, so it
+# holds letters, digits, _ and - (TopicButton's template), and a key
+# renamed here leaves the buttons already posted under the old one
 # (TopicButton answers those with a short notice). Edit the answers to
 # fit your server; an ActionRow holds up to five buttons.
 TOPICS = {
@@ -135,7 +99,7 @@ def desk_paused(guild_id, state=None) -> bool:
 # // ========================================( Topic Button )======================================== // #
 
 
-class TopicButton(DynamicPersistentButton, template=r"desk:topic:(?P<topic>[a-z]+)"):
+class TopicButton(DynamicPersistentButton, template=r"desk:topic:(?P<topic>[\w-]+)"):
     """A help desk button that carries its topic in its custom_id.
 
     A click needs only this class: discord.py matches the clicked id
@@ -173,39 +137,46 @@ class TopicButton(DynamicPersistentButton, template=r"desk:topic:(?P<topic>[a-z]
 
 
 @cascade_reducer("DESK_PAUSED")
-async def reduce_desk_paused(action, state):
+def reduce_desk_paused(action, state):
     payload = action["payload"]
     access_slot(state, "desk", str(payload["guild_id"]))["paused"] = payload["paused"]
     return state
 
 
-class PauseButton(DynamicPersistentButton, template=r"desk:pause:(?P<guild_id>[0-9]+)"):
+class PauseButton(
+    DynamicPersistentButton, template=r"desk:(?P<action>pause|open):(?P<guild_id>[0-9]+)"
+):
     """A staff switch on the desk: pauses the topic answers, or reopens them.
 
     It sits on a public panel and runs with no view, so the panel's own
     access rules do not reach it: the rule sits on the button. A click
     without Manage Messages is refused with ``missing_permissions_message``,
     checked again on every click.
+
+    Its custom_id says what it does, pause or open. Two moderators who both
+    click Pause Desk both pause it, where a button that flips the switch would
+    have the second one open it again.
     """
 
     # Moderators pause the desk; posting or moving it (/v2desk) needs Manage Server.
     required_permissions = discord.Permissions(manage_messages=True)
     missing_permissions_message = "Only staff can pause the help desk."
 
-    def __init__(self, *, guild_id: int):
-        paused = desk_paused(guild_id)
+    def __init__(self, *, action: str, guild_id: int):
+        pauses = action == "pause"
         super().__init__(
             discord.ui.Button(
-                label="Reopen desk" if paused else "Pause desk",
-                style=discord.ButtonStyle.success if paused else discord.ButtonStyle.danger,
-                custom_id=f"desk:pause:{guild_id}",
+                label="Pause Desk" if pauses else "Reopen Desk",
+                style=discord.ButtonStyle.danger if pauses else discord.ButtonStyle.success,
+                custom_id=f"desk:{action}:{guild_id}",
             )
         )
+        self.action = action
         self.guild_id = guild_id
 
     async def on_click(self, interaction: discord.Interaction):
-        paused = not desk_paused(self.guild_id)
-        # The panel lists this action in subscribed_actions, so it redraws itself.
+        paused = self.action == "pause"
+        # The panel subscribes to this action, so it redraws itself.
         await get_store().dispatch("DESK_PAUSED", {"guild_id": self.guild_id, "paused": paused})
         await self.respond(
             interaction,
@@ -251,9 +222,9 @@ class HelpDeskPanel(PersistentLayoutView):
 
     def build_ui(self) -> None:
         self.clear_items()
-        # A send binds the bot before this first runs. A restore draws the
-        # panel before on_bind, with no bot yet, so its count waits for
-        # the redraw in on_restore.
+        # The library sets self.bot before a send's first draw. A restore draws
+        # the panel before the bot is ready, so its count waits for the redraw
+        # in on_restore().
         guild = self.bot.get_guild(self.guild_id) if self.bot and self.guild_id else None
         if guild and guild.member_count:
             footer = f"-# {guild.member_count:,} members can ask here."
@@ -270,28 +241,12 @@ class HelpDeskPanel(PersistentLayoutView):
                 ),
                 ActionRow(*(TopicButton(topic=key) for key in TOPICS)),
                 footer,
-                ActionRow(PauseButton(guild_id=self.guild_id)),
+                ActionRow(
+                    PauseButton(action="open" if paused else "pause", guild_id=self.guild_id)
+                ),
                 color=discord.Color.greyple() if paused else discord.Color.blurple(),
             )
         )
-
-    async def on_bind(self, bot):
-        """Inject runtime dependencies that cannot ride the persistence round-trip.
-
-        The library calls ``on_bind`` at the start of every ``send()``, with
-        the bot the interaction, command, or channel belongs to, and again on
-        every restart before ``on_restore``. A panel posted days ago has no
-        live ``bot``, database pool, or service client as a constructor
-        kwarg after a restart: those objects do not serialize.
-        ``on_bind`` hands them back. The library sets ``self.bot`` before
-        calling it. Store what the panel takes from the bot on ``self``
-        here, and ``on_load``, ``on_restore``, and later renders can reach
-        it. A restore's first ``build_ui`` runs before this hook, and topic
-        clicks run with no panel at all, so neither can.
-        """
-        await super().on_bind(bot)
-        # A real panel stashes its handles here, such as a database pool
-        # the bot carries: self.db = bot.db
 
     async def on_restore(self, bot):
         """Called after the panel is re-attached on bot restart.
@@ -322,19 +277,19 @@ class HelpDeskPanel(PersistentLayoutView):
 # ``str(user_id)``: JSON stores every dict key as a string, so an int
 # key would read back as a different key after a restart.
 @cascade_reducer("VISIT_RECORDED")
-async def reduce_visit_recorded(action, state):
+def reduce_visit_recorded(action, state):
     payload = action["payload"]
     user_data = access_slot(state, "visits", str(payload["user_id"]))
     user_data["count"] = user_data.get("count", 0) + 1
-    user_data["last_visit"] = payload["now"]
+    user_data["last_visit_at"] = payload["now"]
     return state
 
 
 @cascade_reducer("VISIT_RESET")
-async def reduce_visit_reset(action, state):
+def reduce_visit_reset(action, state):
     user_data = access_slot(state, "visits", str(action["payload"]["user_id"]))
     user_data["count"] = 0
-    user_data["last_visit"] = None
+    user_data["last_visit_at"] = None
     return state
 
 
@@ -373,6 +328,7 @@ class PersonalVisitsView(StatefulLayoutView):
     instance_policy = "replace"
     replace_policy = "delete"
     exit_policy = "delete"
+    timeout = 300.0
     auto_defer = True
     # Declarative opt-in to slot persistence. The middleware flushes
     # every ``access_slot`` write to a name listed here, regardless of
@@ -385,27 +341,24 @@ class PersonalVisitsView(StatefulLayoutView):
     subscribed_actions = {"VISIT_RECORDED", "VISIT_RESET"}
 
     # Declarative reads from the "visits" slot. ``self.count`` and
-    # ``self.last_visit`` resolve at attribute access against the live
+    # ``self.last_visit_at`` resolve at attribute access against the live
     # store state, falling back to the declared defaults when the slot
     # has no entry for this user yet.
     count = slot_property("count", slot="visits", key=lambda self: str(self.user_id), default=0)
-    last_visit = slot_property(
-        "last_visit", slot="visits", key=lambda self: str(self.user_id), default=None
+    last_visit_at = slot_property(
+        "last_visit_at", slot="visits", key=lambda self: str(self.user_id), default=None
     )
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()
 
     def build_ui(self) -> None:
         self.clear_items()
 
-        last_display = self.last_visit if self.last_visit else "never"
+        # Stored in UTC seconds; Discord shows each reader their own time.
+        last_display = f"<t:{self.last_visit_at}:f>" if self.last_visit_at else "never"
 
         self.add_item(
             card(
                 "## Personal Visit Counter",
-                "-# Keyed by your user ID. Survives bot restarts.",
+                "-# Your count is kept when the bot restarts.",
                 divider(),
                 key_value(
                     {
@@ -436,7 +389,7 @@ class PersonalVisitsView(StatefulLayoutView):
         )
 
     async def _record(self, interaction: discord.Interaction):
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        now = int(datetime.now(timezone.utc).timestamp())
         await self.dispatch("VISIT_RECORDED", {"user_id": self.user_id, "now": now})
 
     async def _reset(self, interaction: discord.Interaction):
@@ -476,6 +429,9 @@ class V2PersistenceExample(commands.Cog, name="v2_persistence_example"):
         name="v2desk",
         description="Post a V2 help desk panel (admin only).",
     )
+    # Discord lists the slash command to these members alone, and
+    # has_permissions refuses everyone else who reaches it.
+    @app_commands.default_permissions(manage_guild=True)
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def v2desk(self, context: Context) -> None:
@@ -495,6 +451,7 @@ class V2PersistenceExample(commands.Cog, name="v2_persistence_example"):
         description="Move the help desk panel to another channel (admin only).",
     )
     @app_commands.describe(channel="The channel the panel should live in")
+    @app_commands.default_permissions(manage_guild=True)
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def v2desk_move(self, context: Context, channel: discord.TextChannel) -> None:
@@ -505,6 +462,8 @@ class V2PersistenceExample(commands.Cog, name="v2_persistence_example"):
         command turns off retire-on-send for its one panel and retires the
         old panel itself once the new one has posted.
         """
+        # A post and a delete come before the reply, past 3 seconds on a slow day.
+        await context.defer(ephemeral=True)
         key = f"desk:panel:{context.guild.id}"
         # Read before the send: once the new panel registers under the key,
         # the lookup returns the new one.
@@ -513,8 +472,6 @@ class V2PersistenceExample(commands.Cog, name="v2_persistence_example"):
         new_panel = HelpDeskPanel(context=channel, persistence_key=key)
         # Left on, the send would freeze the old panel before the delete below.
         new_panel.set_class_attribute("retire_previous_on_send", False)
-        # The send binds the bot the channel belongs to, so on_bind runs as
-        # it does for a panel sent from a command.
         try:
             posted = await new_panel.send()
         except DISCORD_CALL_ERRORS:

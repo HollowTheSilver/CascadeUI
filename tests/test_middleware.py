@@ -7,6 +7,7 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
+from helpers import whole_slot_rows
 
 from cascadeui import get_store
 from cascadeui.persistence import InMemoryBackend
@@ -779,7 +780,9 @@ class TestMiddlewareThatRaisesAfterNextFn:
             assert store.state["application"]["orders"] == {"o1": 5}
             assert told == ["PURCHASE"]
             assert hooked == ["PURCHASE"]
-            rows = await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "orders"})
+            rows = whole_slot_rows(
+                await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "orders"})
+            )
             assert json.loads(rows[0]["payload"]) == {"o1": 5}
         finally:
             _slots_module._PERSISTENT_SLOTS.discard("orders")

@@ -3,7 +3,7 @@ Advanced Settings Menu -- CascadeUI Feature Showcase
 ====================================================
 
 A mock settings menu that demonstrates most of CascadeUI's core
-features in a single, cohesive example:
+features in one example:
 
     - ``MenuView``        (category-based hub with auto-wired push callbacks)
     - Instance limit      (one settings panel per user per server, or per DM)
@@ -23,6 +23,9 @@ Usage:
     Load this cog in your bot, then run ``/settings`` in a server or a DM.
     Invoking ``/settings`` a second time while the first panel is still
     open will automatically close the old one (instance_limit=1).
+
+    Undo and Redo need UndoMiddleware, and settings outlast a restart with
+    PersistenceMiddleware: setup() at the end of this file shows both.
 
     Requires: pip install pycascadeui discord.py
 """
@@ -52,7 +55,7 @@ from cascadeui import (
 # copy-pasteable on its own.  Both registrations target the same action
 # type; the second load overwrites the first with identical logic.
 @cascade_reducer("SETTINGS_UPDATED")
-async def settings_reducer(action, state):
+def settings_reducer(action, state):
     """Merge settings changes into the user's scoped state.
 
     Decodes the canonical ``{"scope", "identifiers", "data"}`` payload
@@ -124,7 +127,6 @@ class SettingsHubView(MenuView):
         - ``build_extra_items()`` override (``with_confirmation`` on Reset All)
         - instance_limit=1 with user_guild scope
         - State selector (only rebuilds when this user's settings change)
-        - Batched dispatch (multiple state updates in one notification)
     """
 
     owner_only = True
@@ -136,13 +138,16 @@ class SettingsHubView(MenuView):
     auto_defer = True
     timeout = 600.0
     state_scope = "user"
+    # Saves every view's scoped data once PersistenceMiddleware is installed
+    # (see setup() below). Without it, settings last until the bot stops.
+    persistent_slots = ("scoped",)
     subscribed_actions = {"SETTINGS_UPDATED"}
     # Exit button is placed manually in build_extra_items alongside Reset All.
     auto_exit_button = False
 
     def __init__(self, *args, **kwargs):
-        # Each category dict wires a push callback automatically. Every page
-        # names its own nav_rebuild, which the push renders it with.
+        # Each category dict wires a push callback automatically, and the page
+        # it opens is drawn from its own build_ui().
         categories = [
             {
                 "label": "Appearance",
@@ -245,10 +250,10 @@ class SettingsHubView(MenuView):
     def state_selector(self, state):
         """Only rebuild when this user's scoped settings change.
 
-        Reads the ``state`` argument rather than ``self.scoped_state``, so
-        the selector stays a function of the state the store compares.
+        ``scoped_state_from()`` reads this view's own entry from the state
+        the store hands in.
         """
-        return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("settings")
+        return self.scoped_state_from(state).get("settings")
 
     async def reset_all(self, interaction):
         # ``with_confirmation`` already consumed ``interaction.response`` to
@@ -256,13 +261,8 @@ class SettingsHubView(MenuView):
         # only needs to dispatch the state changes; the subscription pipeline
         # rebuilds the hub card via ``on_state_changed``.
         #
-        # ``self.batch()`` groups multiple dispatches into a single subscriber
-        # notification -- reducers still run for each action, but subscribers
-        # are only notified once at the end. One dispatch per setting, one
-        # rebuild.
-        async with self.batch():
-            for key, value in DEFAULT_SETTINGS.items():
-                await self.dispatch_scoped_as("SETTINGS_UPDATED", {key: value}, scope="user")
+        # The reducer merges what it is given, so one dispatch sets them all.
+        await self.dispatch_scoped_as("SETTINGS_UPDATED", DEFAULT_SETTINGS, scope="user")
 
 
 # // ========================================( Appearance )======================================== // #
@@ -287,11 +287,6 @@ class AppearanceView(StatefulView):
     # The hub gives the panel 10 minutes; a page opened from it gets the same.
     timeout = 600.0
     subscribed_actions = {"SETTINGS_UPDATED"}
-    # The menu pushes here without its own rebuild=, so this names the edit.
-    # Routing it through build_ui is what marks the saved theme on the select
-    # for the first render; an embed-only rebuild shows every option unmarked
-    # until the user changes something.
-    nav_rebuild = staticmethod(lambda v: v.build_ui())
 
     _THEME_OPTIONS = [
         ("Default", "default", "\N{LARGE BLUE CIRCLE}"),
@@ -311,7 +306,6 @@ class AppearanceView(StatefulView):
             callback=self.on_theme_select,
         )
         self.add_item(self._theme_select)
-        # Back pops to the hub, which names its own nav_rebuild.
         self.add_item(self.make_back_button(row=1))
 
     def get_theme(self):
@@ -334,11 +328,7 @@ class AppearanceView(StatefulView):
         return embed
 
     def state_selector(self, state):
-        return (
-            StateStore.get_scoped_from(state, "user", user_id=self.user_id)
-            .get("settings", {})
-            .get("theme")
-        )
+        return self.scoped_state_from(state).get("settings", {}).get("theme")
 
     def build_ui(self):
         current_theme = _read_user_settings(self.scoped_state)["theme"]
@@ -369,12 +359,9 @@ class NotificationsView(StatefulView):
     enable_undo = True
     undo_limit = 10
     # An undo reaches this view, whose history it is, and every view that
-    # lists SETTINGS_UPDATED, the action it takes back, so UNDO and REDO
+    # subscribes to SETTINGS_UPDATED, the action it takes back, so UNDO and REDO
     # need no entry here.
     subscribed_actions = {"SETTINGS_UPDATED"}
-    # A push or pop into this page renders it through build_ui, like its
-    # siblings, so the toggle labels redraw from state with the embed.
-    nav_rebuild = staticmethod(lambda v: v.build_ui())
 
     # Declarative toggle list: each entry is a (setting_key, button_label) pair.
     _TOGGLES = [
@@ -420,13 +407,14 @@ class NotificationsView(StatefulView):
                 )
             )
 
-        # Undo / Redo controls
+        # On the last row, so a longer toggle list fills the four above it.
         self.add_item(
             StatefulButton(
                 label="Undo",
                 style=discord.ButtonStyle.secondary,
                 emoji="\N{LEFTWARDS ARROW WITH HOOK}",
-                row=1,
+                row=4,
+                disabled=not self.undo_depth,
                 callback=self.do_undo,
             )
         )
@@ -435,11 +423,12 @@ class NotificationsView(StatefulView):
                 label="Redo",
                 style=discord.ButtonStyle.secondary,
                 emoji="\N{RIGHTWARDS ARROW WITH HOOK}",
-                row=1,
+                row=4,
+                disabled=not self.redo_depth,
                 callback=self.do_redo,
             )
         )
-        self.add_item(self.make_back_button(row=1))
+        self.add_item(self.make_back_button(row=4))
 
     def get_theme(self):
         """Per-user theme from scoped state, same idiom as the hub."""
@@ -448,9 +437,6 @@ class NotificationsView(StatefulView):
     def build_embed(self):
         s = _read_user_settings(self.scoped_state)
         theme = self.get_theme()
-
-        undo_depth = self.undo_depth
-        redo_depth = self.redo_depth
 
         embed = discord.Embed(
             title="\N{BELL} Notification Preferences",
@@ -463,8 +449,6 @@ class NotificationsView(StatefulView):
             ),
         )
         theme.apply_to_embed(embed)
-        embed.set_footer(text=f"Undo: {undo_depth} | Redo: {redo_depth}")
-
         return embed
 
     async def do_undo(self, interaction):
@@ -476,9 +460,7 @@ class NotificationsView(StatefulView):
         await self.redo()
 
     def state_selector(self, state):
-        settings = StateStore.get_scoped_from(state, "user", user_id=self.user_id).get(
-            "settings", {}
-        )
+        settings = self.scoped_state_from(state).get("settings", {})
         return (
             settings.get("notifications_dm"),
             settings.get("notifications_mentions"),
@@ -508,10 +490,6 @@ class LocaleView(StatefulView):
     exit_policy = "disable"
     timeout = 600.0
     subscribed_actions = {"SETTINGS_UPDATED"}
-    # Same reason as AppearanceView: build_ui marks the saved language and
-    # timezone on their selects, and an embed-only rebuild would leave both
-    # showing placeholder text over stored values.
-    nav_rebuild = staticmethod(lambda v: v.build_ui())
 
     _LANGUAGES = ["English", "Spanish", "French", "German", "Japanese"]
     _TIMEZONES = [
@@ -564,9 +542,7 @@ class LocaleView(StatefulView):
         return embed
 
     def state_selector(self, state):
-        settings = StateStore.get_scoped_from(state, "user", user_id=self.user_id).get(
-            "settings", {}
-        )
+        settings = self.scoped_state_from(state).get("settings", {})
         return (settings.get("language"), settings.get("timezone"))
 
     def build_ui(self):
@@ -607,11 +583,17 @@ class SettingsMenuExample(commands.Cog, name="settings_menu_example"):
 
 
 async def setup(bot) -> None:
-    # UndoMiddleware is required for this cog's undo/redo buttons.
-    # Install it from your bot's setup_hook::
+    # UndoMiddleware is required for this cog's undo/redo buttons, and
+    # PersistenceMiddleware keeps everyone's settings across a restart.
+    # Install both from your bot's setup_hook::
     #
-    #     from cascadeui import UndoMiddleware, setup_middleware
-    #     await setup_middleware(UndoMiddleware())
+    #     from cascadeui import (
+    #         PersistenceMiddleware, SQLiteBackend, UndoMiddleware, setup_middleware
+    #     )
+    #     await setup_middleware(
+    #         UndoMiddleware(),
+    #         PersistenceMiddleware(backend=SQLiteBackend("cascadeui.db"), bot=self),
+    #     )
     #
     # Cogs should not install middleware themselves -- that's the bot
     # author's decision, not the cog's.

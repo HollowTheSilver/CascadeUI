@@ -66,7 +66,8 @@ click it, and it freezes after three minutes without a click.
             await old.message.delete()
         view = CounterView(interaction.user.id, key)
         await interaction.response.send_message(view=view)
-        view.message = await interaction.original_response()
+        sent = await interaction.original_response()
+        view.message = await sent.fetch()  # one the bot can still edit after 15 minutes
         open_counters[key] = view
     ```
 
@@ -93,7 +94,6 @@ click it, and it freezes after three minutes without a click.
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.count = 0
-            self.build_ui()
 
         def build_ui(self):
             self.clear_items()
@@ -126,7 +126,7 @@ click it, and it freezes after three minutes without a click.
 
     The owner check and the freeze at the timeout take no code: they are the defaults.
 
-![Diagram: one click on the counter, in each library. In discord.py the code you write checks who clicked and replies to a refusal, changes the count and rebuilds the panel, and answers with edit_message() within 3 seconds. A callback slower than that fails the click, and two clicks run at the same time. In CascadeUI the library acknowledges a click still running after 2.5 seconds, checks who clicked and replies to a refusal, and runs clicks one at a time, and the code you write changes the count and calls redraw(), and the library runs build_ui() and sends the edit as the click's answer, in one request.](../assets/learn/from-discord-py/one-click.svg)
+![Diagram: one click on the counter, in each library. With discord.py, your code checks who clicked, changes the count, rebuilds the panel, and answers within 3 seconds. With CascadeUI, your code changes the count and calls redraw(). The library checks who clicked, acknowledges a click still running after 2.5 seconds, runs clicks one at a time, and sends the edit as the answer.](../assets/learn/from-discord-py/one-click.svg)
 
 ## What Replaces What { #what-replaces-what }
 
@@ -136,9 +136,9 @@ click it, and it freezes after three minutes without a click.
 | `interaction_check()` reading the clicker's permissions, or `app_commands.checks.has_permissions()` on the command | [`required_permissions`](../api/views.md#shared-class-attributes), checked on every click | [Requiring Permissions](../guide/views/access.md#requiring-permissions) |
 | A dict of open panels, closing the old one yourself | `instance_limit = 1` | [How Many Can Exist](../guide/views/instances.md#limiting-open-panels) |
 | [`on_timeout()`](../api/views.md#on_timeout) disabling every button and editing the message | Nothing: the default `on_timeout()` does it | [When the Timeout Ends](../guide/views/lifecycle.md#when-the-timeout-ends) |
-| `interaction.response.edit_message(view=self)` | [`redraw()`](../api/views.md#redraw), which draws the panel again and edits the message as the click's answer ([`refresh()`](../api/views.md#refresh) edits it as it stands) | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |
+| `interaction.response.edit_message(view=self)` | [`redraw()`](../api/views.md#redraw), which redraws the panel and edits the message as the click's answer ([`refresh()`](../api/views.md#refresh) edits it as it stands) | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |
 | `interaction.response.defer()` before slow work | Nothing: a click still running after 2.5 seconds is acknowledged for it | [The Usual Callback](../guide/views/responding.md#the-usual-callback) |
-| `interaction.original_response()`, kept for later edits | [`send()`](../api/views.md#send) keeps the message. A public panel's is read back through the channel, so its edits outlast the interaction's 15 minutes once that read lands | [Two Ways to Edit a Message](../guide/views/interactions.md#two-ways-to-edit-a-message) |
+| `interaction.original_response()`, kept for later edits | [`send()`](../api/views.md#send) keeps the message. For a public panel it then fetches the message through the channel, and once that fetch lands, edits work past the interaction's 15 minutes | [Two Ways to Edit a Message](../guide/views/interactions.md#two-ways-to-edit-a-message) |
 | [`stop()`](../api/views.md#stop), then editing or deleting the message | [`exit()`](../api/views.md#exit), which freezes or deletes it by [`exit_policy`](../api/views.md#shared-class-attributes) | [Closing a View](../guide/views/lifecycle.md#closing-a-view) |
 | A lock, so two clicks do not edit the message at once | `serialize_interactions = True`, the default | [Changing the Defaults](../guide/views/responding.md#changing-the-defaults) |
 | Nothing: a double click runs the callback twice | Dropped by default, and `allow_double_click=True` counts every click | [Double Clicks](../guide/views/responding.md#double-clicks) |
@@ -155,8 +155,10 @@ click it, and it freezes after three minutes without a click.
   callback can still answer with `interaction.response.send_message()`, and
   [`respond()`](../guide/views/responding.md#replying-respond) does the same and falls back to a followup when
   the click has already been acknowledged.
-- **The view.** [`add_item()`](../api/views.md#add_item), [`clear_items()`](../api/views.md#add_item), `walk_children()`, `wait()`, and `is_finished()` work as in
-  discord.py. [`timeout`](../api/views.md#timeout) counts from the last click or edit, not the last click alone
+- **The view.** [`add_item()`](../api/views.md#add_item), [`clear_items()`](../api/views.md#add_item),
+  `walk_children()`, `wait()`, and `is_finished()` work as in discord.py. `push()` and `pop()` hand the
+  message to another view, so `wait()` on the first one returns `False` while the panel is still open.
+  [`timeout`](../api/views.md#timeout) counts from the last click or edit, not the last click alone
   ([Timeout](../guide/views/lifecycle.md#timeout)).
 - **Bots and commands.** The bot, its intents, its commands, and its cogs are unchanged. Build the view with the
   command's `interaction` (or `context`) and call `send()` in place of `interaction.response.send_message(view=...)`.

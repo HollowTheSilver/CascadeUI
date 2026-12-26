@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 from discord.ui import TextDisplay
+from helpers import confirm_screen
 from helpers import make_interaction as _make_interaction
 from helpers import until
 
@@ -323,6 +324,10 @@ class TestBasicPages:
 
         assert kwargs["content"] == "score 10"
 
+    @pytest.mark.parametrize("cls", [PaginatedView, PaginatedLayoutView])
+    def test_page_count_is_the_number_of_pages(self, cls):
+        assert cls(pages=["a", "b", "c"], interaction=_make_interaction()).page_count == 3
+
 
 # // ========================================( Button Visibility )======================================== // #
 
@@ -409,7 +414,7 @@ class TestButtonVisibility:
         assert "paginated_goto" in _get_custom_ids(view)
 
         view.set_class_attribute("jump_threshold", None)
-        await view.set_page(1)
+        await view.show_page(1)
 
         assert not _get_custom_ids(view) & {"paginated_first", "paginated_last", "paginated_goto"}
 
@@ -710,7 +715,7 @@ class TestGotoModal:
         )
         view._message = MagicMock()
         view._message.edit = AsyncMock()
-        view._last_tree_digest = view._compute_tree_digest()
+        confirm_screen(view)
 
         submit = await self._submit_from_the_message(view, "1")
 
@@ -786,10 +791,13 @@ class TestGotoModal:
     async def test_goto_submit_that_is_not_a_number_answers_and_stays(self):
         view = self._sent_view()
 
-        submit = await self._submit(view, "abc")
+        submit = await self._submit(view, "a_b")
 
         assert view.current_page == 0
         submit.response.send_message.assert_awaited()
+        sent = submit.response.send_message.call_args
+        # What was typed shows as typed, not as Markdown.
+        assert "'a\\_b' is not a valid page number." in (*sent.args, *sent.kwargs.values())
         view._message.edit.assert_not_awaited()
 
     async def test_goto_submit_after_the_view_closed_says_so_and_stays(self):
@@ -1088,7 +1096,7 @@ class TestPageFieldsOfTheLastPage:
         )
         await view.send(content="Header")
         message = view._message
-        await view.set_page(1)
+        await view.show_page(1)
 
         failing = _make_interaction()
         failing.response.send_message.side_effect = discord.HTTPException(
@@ -1099,13 +1107,13 @@ class TestPageFieldsOfTheLastPage:
             await view.send(content="Other")
         assert view._message is message
 
-        await view.set_page(0)
+        await view.show_page(0)
         assert message.edit.call_args.kwargs["content"] == "Header"
 
     async def test_a_text_page_after_an_embed_page_clears_the_embed(self):
         view = await self._sent([discord.Embed(title="One"), "Two"])
 
-        await view.set_page(1)
+        await view.show_page(1)
 
         sent = view._message.edit.call_args.kwargs
         assert sent["content"] == "Two"
@@ -1115,7 +1123,7 @@ class TestPageFieldsOfTheLastPage:
         embed = discord.Embed(title="Two")
         view = await self._sent(["One", embed])
 
-        await view.set_page(1)
+        await view.show_page(1)
 
         sent = view._message.edit.call_args.kwargs
         assert sent["embed"] is embed
@@ -1125,7 +1133,7 @@ class TestPageFieldsOfTheLastPage:
         pages = _make_embeds(3)
         view = await self._sent(pages)
 
-        await view.set_page(1)
+        await view.show_page(1)
 
         sent = view._message.edit.call_args.kwargs
         assert sent["embed"] is pages[1]
@@ -1136,7 +1144,7 @@ class TestPageFieldsOfTheLastPage:
         with the panel is the caller's own."""
         view = await self._sent(_make_embeds(3), {"content": "Header"})
 
-        await view.set_page(1)
+        await view.show_page(1)
 
         assert "content" not in view._message.edit.call_args.kwargs
 
@@ -1160,10 +1168,10 @@ class TestPageFieldsOfTheLastPage:
     async def test_content_passed_to_send_comes_back_after_a_text_page(self):
         embed = discord.Embed(title="Three")
         view = await self._sent([discord.Embed(title="One"), "Two", embed], {"content": "Header"})
-        await view.set_page(1)
+        await view.show_page(1)
         shown_between = view._message.edit.call_args.kwargs["content"]
 
-        await view.set_page(2)
+        await view.show_page(2)
 
         sent = view._message.edit.call_args.kwargs
         assert shown_between == "Two"
@@ -1175,9 +1183,9 @@ class TestPageFieldsOfTheLastPage:
         view = await self._sent(
             [discord.Embed(title="One"), discord.Embed(title="Two"), "Three"], sent_with
         )
-        await view.set_page(1)
+        await view.show_page(1)
 
-        await view.set_page(2)
+        await view.show_page(2)
 
         sent = view._message.edit.call_args.kwargs
         assert sent_with == {"embed": mine}
@@ -1552,11 +1560,11 @@ class TestFromCursor:
         assert sent["embed"].title == view.pages[0].title
 
     async def test_a_page_turn_leaves_an_armed_view_on_its_refresh_button(self):
-        """A programmatic page turn rebuilt the tree over the refresh button,
+        """A programmatic page turn rebuilt the tree over the Continue button,
         and an armed view drops every notification that could put it back."""
 
         class Pages(PaginatedLayoutView):
-            auto_refresh_ephemeral = True
+            auto_continue_button = True
 
         view = await Pages.from_data(
             list(range(30)),
@@ -1565,10 +1573,10 @@ class TestFromCursor:
             interaction=_make_interaction(),
         )
         await view.send(ephemeral=True)
-        await view._arm_refresh_button()
+        await view._arm_continue_button()
         armed_tree = [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
 
-        await view.set_page(2)
+        await view.show_page(2)
 
         assert [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)] == (
             armed_tree
@@ -1941,9 +1949,9 @@ class TestFromCursor:
         )
         await view.send()
         message = view._message
-        in_flight = asyncio.create_task(view.set_page(1))
+        in_flight = asyncio.create_task(view.show_page(1))
         await asyncio.sleep(0)
-        queued = asyncio.create_task(view.set_page(2))
+        queued = asyncio.create_task(view.show_page(2))
         await asyncio.sleep(0)
         await view.exit()
         shipped = []
@@ -2008,9 +2016,9 @@ class TestFromCursor:
             return message
 
         message.edit.side_effect = edit
-        first = asyncio.create_task(view.set_page(1))
+        first = asyncio.create_task(view.show_page(1))
         await asyncio.sleep(0)
-        second = asyncio.create_task(view.set_page(2))
+        second = asyncio.create_task(view.show_page(2))
         await asyncio.sleep(0)
         gate.set()
         await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
@@ -2133,7 +2141,7 @@ class TestAPaginatorReloadFetchesAgain:
             fetch, total=2, per_page=1, formatter=show, interaction=stub_interaction()
         )
         await view.send()
-        await view.set_page(1)
+        await view.show_page(1)
         rows[1] = "b, edited"
 
         outcome = await view.reload()
@@ -2173,3 +2181,21 @@ class TestAPaginatorReloadFetchesAgain:
         await asyncio.wait_for(asyncio.gather(first, second), 5)
 
         assert calls == [0, 0, 0]
+
+
+class TestARefreshOnAViewBuiltFromPages:
+    """refresh_pages() named refresh_data(), which refuses such a view too."""
+
+    @pytest.mark.parametrize("cls", [PaginatedView, PaginatedLayoutView])
+    async def test_both_refusals_name_what_works(self, cls):
+        view = cls(pages=["a", "b"], interaction=_make_interaction())
+        await view.send()
+        said = r"built with pages= -- set its pages and call redraw\(\) instead"
+        with pytest.raises(RuntimeError, match=said):
+            await view.refresh_pages()
+        with pytest.raises(RuntimeError, match=said):
+            await view.refresh_data(["c"])
+
+        view.pages = ["c"]
+        await view.redraw()
+        assert view.page_count == 1

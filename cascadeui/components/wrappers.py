@@ -143,11 +143,15 @@ def _panel_turn(panel: Any, interaction: Interaction):
     return None
 
 
-def _panel_closed(panel: Any) -> bool:
-    """Whether the panel a prompt was opened from has closed or handed its message on."""
+def _is_stateful(panel: Any) -> bool:
     from ..views.base import _StatefulMixin
 
-    if isinstance(panel, _StatefulMixin):
+    return isinstance(panel, _StatefulMixin)
+
+
+def _panel_closed(panel: Any) -> bool:
+    """Whether the panel a prompt was opened from has closed or handed its message on."""
+    if _is_stateful(panel):
         return panel._closed() is True
     return panel is not None and panel.is_finished() is True
 
@@ -189,6 +193,23 @@ def _ended_hook(panel: Any) -> Optional[Callable]:
     return hook
 
 
+async def _report_to_panel(
+    panel: Any, interaction: Interaction, error: Exception, component: Any
+) -> None:
+    """Hand an error a prompt's answer raised to the view of the control it confirms.
+
+    Unwrapped, that control's callback reports there. The prompt's own view
+    would only log it, leaving the person with "Confirmed." for work that failed.
+    """
+    report = getattr(type(panel), "_report_error", None)
+    if report is not None:
+        await report(panel, interaction, error, component)
+    elif panel is not None:
+        await panel.on_error(interaction, error, component)
+    else:
+        raise error
+
+
 class _ConfirmationView(discord.ui.View):
     """Inner view for ``with_confirmation``.
 
@@ -210,7 +231,7 @@ class _ConfirmationView(discord.ui.View):
                 await self.message.edit(view=self)
             except DISCORD_CALL_ERRORS as e:
                 logger.debug(
-                    f"with_confirmation prompt timeout edit failed: " f"{describe_discord_error(e)}"
+                    f"with_confirmation prompt timeout edit failed: {describe_discord_error(e)}"
                 )
 
 
@@ -367,7 +388,9 @@ def with_confirmation(
     nothing, and the prompt shows the view's ``session_ended_message`` (when
     that is None, the prompt keeps its question and loses its buttons). A Yes
     on a view that moved to another screen runs nothing, and the prompt only
-    loses its buttons. A view whose class overrides
+    loses its buttons. When the page, tab, or step has turned meanwhile to one
+    showing the same control, a Yes would act on that one, so it runs nothing
+    and the prompt shows ``cancelled_message``. A view whose class overrides
     ``on_session_ended()`` answers with its override instead, and the prompt
     loses its buttons. On a plain discord.py view, a Yes after ``stop()``
     runs nothing and the prompt shows "This session has ended."
@@ -409,7 +432,7 @@ def with_confirmation(
         refuse_wrong_arity(
             on_cancel,
             1,
-            f"with_confirmation: on_cancel {_describe_callback(on_cancel)} cannot be called "
+            lambda: f"with_confirmation: on_cancel {_describe_callback(on_cancel)} cannot be called "
             f"with (interaction).\n  Fix: accept the interaction the No click passes.",
             where="with_confirmation: on_cancel",
         )
@@ -432,6 +455,7 @@ def with_confirmation(
         # The panel the click came through, read now: removing the control from
         # the panel (remove_item(), clear_row()) clears component.view.
         opener = component.view
+        page = opener._acts_on_page(component) if _is_stateful(opener) else None
         # The prompt takes one answer. Its view has no click lock and stops
         # only after the answer runs, so a click sent before the first
         # answer landed (a double-click, or Cancel right after Confirm)
@@ -461,10 +485,14 @@ def with_confirmation(
                         await confirm_interaction.response.defer()
                     except (*DISCORD_CALL_ERRORS, discord.InteractionResponded):
                         pass
+                hook = None
                 async with turn if turn is not None else contextlib.nullcontext():
-                    hook = await _answer_confirm(confirm_interaction, panel)
+                    try:
+                        hook = await _answer_confirm(confirm_interaction, panel)
+                    except Exception as error:
+                        await _report_to_panel(panel, confirm_interaction, error, component)
                 if hook is not None:
-                    await panel._call_hook_safe(hook, confirm_interaction)
+                    await panel._answer_with_hook(hook, confirm_interaction, item=component)
             finally:
                 if _destroyed():
                     raise
@@ -483,7 +511,14 @@ def with_confirmation(
             # Checked and started with nothing awaited between, so a Yes on
             # another prompt open for the same cooldown cannot slip in while
             # this one's edit is on the wire.
-            notice = None if closed else _first_refusal(gates, confirm_interaction)
+            turned = not closed and page is not None and panel._page_replaced(component, page)
+            if page is not None and not closed and not turned:
+                await panel._hear_owed()
+            notice = (
+                cancelled_message
+                if turned
+                else None if closed else _first_refusal(gates, confirm_interaction)
+            )
             if not closed and notice is None:
                 for gate in gates:
                     gate.start(confirm_interaction)
@@ -534,7 +569,10 @@ def with_confirmation(
                     panel = opener
                     turn = None if _panel_closed(panel) else _panel_turn(panel, cancel_interaction)
                     async with turn if turn is not None else contextlib.nullcontext():
-                        await await_maybe(on_cancel(cancel_interaction))
+                        try:
+                            await await_maybe(on_cancel(cancel_interaction))
+                        except Exception as error:
+                            await _report_to_panel(panel, cancel_interaction, error, component)
             finally:
                 if _destroyed():
                     raise
@@ -722,7 +760,7 @@ def with_cooldown(
         cooldown_key = getattr(_keyed_on, "__qualname__", None) or repr(component)
 
     # Recorded so a rejected click can ask whether the control it just
-    # throttled is the one the clicker pressed. Only a defaulted key can be
+    # throttled is the one clicked. Only a defaulted key can be
     # wrong this way: an explicit key or custom_id names one control by
     # construction.
     component._cascadeui_cooldown_key = cooldown_key

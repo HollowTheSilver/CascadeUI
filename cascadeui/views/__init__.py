@@ -1,6 +1,7 @@
 # // ========================================( Modules )======================================== // #
 
 
+from ._placement import validate_view
 from .base import RenderOutcome
 from .layout import (
     DisplayLayoutView,
@@ -39,6 +40,7 @@ from .view import StatefulView
 __all__ = [
     "count_characters",
     "count_components",
+    "validate_view",
     "RenderOutcome",
     # V1
     "StatefulView",

@@ -151,7 +151,7 @@ class TicTacToeChallengeView(StatefulLayoutView):
     challenge per challenger per guild: a second ``/tictactoe`` invocation
     evicts the stale prompt via ``instance_policy = "replace"`` before
     the opponent responds. The game view is a separate class with its
-    own instance slot, so accepting a challenge does not collide.
+    own instance limit, so accepting a challenge does not collide.
     """
 
     unauthorized_message = "Only the challenged player can respond."
@@ -183,7 +183,6 @@ class TicTacToeChallengeView(StatefulLayoutView):
         # Stamped once, not per render: build_ui runs again on every rebuild,
         # and recomputing here would walk the deadline forward each time.
         self._expires_at = discord.utils.utcnow() + timedelta(seconds=self.timeout)
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -237,7 +236,7 @@ class TicTacToeChallengeView(StatefulLayoutView):
             win_length=self.win_length,
         )
 
-        # auto_register_participants = True on TicTacToeView claims a slot
+        # auto_register_participants = True on TicTacToeView claims a place
         # for both players from allowed_users during send(), all or nothing.
         # A None return means no game was posted, so the challenge stays up
         # and on_instance_limit has told the opponent who is busy.
@@ -295,6 +294,9 @@ class TicTacToeView(StatefulLayoutView):
     # prompt is shown; the send refuses a board that would give either
     # player a second one, and on_instance_limit says who is busy.
     instance_policy = "reject"
+    # Either player's click resets it. The default 180 seconds would close a
+    # board while someone was still thinking.
+    timeout = 600.0
     # The board is view-local: no part of a game in progress belongs to one
     # player's scope.
     state_scope = None
@@ -337,7 +339,14 @@ class TicTacToeView(StatefulLayoutView):
         self._winning_line = None
         self._forfeited_by: int | None = None
         self._rematch_votes: set[int] = set()
-        self.build_ui()
+        self._expired = False
+
+    async def on_timeout(self):
+        # A finished board already says who won, and freezes as it is.
+        if self.winner is None:
+            self._expired = True
+            self.build_ui()
+        await super().on_timeout()
 
     async def on_instance_limit(self, error: InstanceLimitError) -> None:
         # blocked_user_id identifies who actually collided -- either the
@@ -394,7 +403,12 @@ class TicTacToeView(StatefulLayoutView):
 
         self.add_item(card(*card_items, color=color))
 
-        # Game-over alert and action buttons
+        if self._expired:
+            self.add_item(alert("No result: nobody moved for 10 minutes.", level="warning"))
+            return
+
+        # Game-over alert and action buttons. A 5x5 board with these under it
+        # takes 39 of the 40 components a message holds.
         if self.winner:
             if self.winner == "draw":
                 self.add_item(alert("No moves left, it's a draw!", level="warning"))
@@ -747,7 +761,7 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         win_rate = (wins / games * 100) if games else 0.0
 
         body = stats_card(
-            f"TicTacToe -- {target.display_name}",
+            f"TicTacToe \N{MIDDLE DOT} {discord.utils.escape_markdown(target.display_name)}",
             {
                 "Games": str(games),
                 "Wins": str(wins),
@@ -777,6 +791,7 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
             return
 
         class _TicTacToeLeaderboard(LeaderboardLayoutView):
+            timeout = 300.0
             # Section mode renders each entry as a two-line card with an avatar
             # thumbnail: top 10 across two pages of 5.
             leaderboard_top_n = 10
@@ -814,7 +829,7 @@ class TicTacToeExample(commands.Cog, name="v2_tictactoe_example"):
         view = _TicTacToeLeaderboard(
             context=context,
             entries=entries,
-            title=f"TicTacToe Leaderboard -- {context.guild.name}",
+            title=f"TicTacToe Leaderboard \N{MIDDLE DOT} {discord.utils.escape_markdown(context.guild.name)}",
             # The base view stores bot= for the default get_avatar_url, which
             # resolves each entry's avatar from the user cache (no hook needed).
             bot=self.bot,

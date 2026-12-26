@@ -11,6 +11,7 @@ from helpers import make_interaction as _make_interaction
 from helpers import snapshot_edits as _snapshot_edits
 
 from cascadeui import RenderOutcome
+from cascadeui.testing import stub_interaction
 from cascadeui.views.patterns import PaginatedLayoutView, PaginatedView
 
 # // ========================================( Button style validation )======================================== // #
@@ -289,26 +290,24 @@ class TestOnPageChangedHook:
         assert calls == [1]
         assert view.current_page == 1
 
-    async def test_raising_hook_does_not_abort_page_turn(self):
-        """A raising on_page_changed override is swallowed so the page turn
-        and its refresh still complete -- cursor and display stay in sync."""
+    async def test_raising_hook_leaves_the_page_as_it_was(self):
+        """The page drawn over a failed load would show the last page's data."""
 
         class RaisingPaginated(PaginatedLayoutView):
             async def on_page_changed(self, page):
                 raise RuntimeError("boom")
 
         view = RaisingPaginated(
-            interaction=_make_interaction(),
+            interaction=stub_interaction(),
             pages=[[Container(TextDisplay("A"))], [Container(TextDisplay("B"))]],
         )
-        view._message = MagicMock()
-        view._message.edit = AsyncMock()
+        message = await view.send()
 
-        callback = view._make_step_callback(1)
-        await callback(_make_interaction())  # must not raise
+        with pytest.raises(RuntimeError, match="boom"):
+            await view.show_page(1)
 
-        assert view.current_page == 1
-        assert view._message.edit.called
+        assert view.current_page == 0
+        assert message.edits == []
 
     @pytest.mark.parametrize(
         "cls,formatter",
@@ -318,7 +317,7 @@ class TestOnPageChangedHook:
         ],
         ids=["v2", "v1"],
     )
-    async def test_set_page_without_notify_renders_without_the_hook(self, cls, formatter):
+    async def test_show_page_without_notify_renders_without_the_hook(self, cls, formatter):
         # A jump the view makes on its own, such as a return to the first
         # page after inactivity, whose hook would re-arm the timer running it.
         calls = []
@@ -332,12 +331,12 @@ class TestOnPageChangedHook:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
 
-        await view.set_page(3, notify=False)
+        await view.show_page(3, notify=False)
         assert calls == []
         assert view.current_page == 3
         view._message.edit.assert_awaited()
 
-        await view.set_page(1)
+        await view.show_page(1)
         assert calls == [1]
 
     @pytest.mark.parametrize(
@@ -361,13 +360,13 @@ class TestOnPageChangedHook:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
 
-        await view.set_page(0)
+        await view.show_page(0)
         assert calls == []
         view._message.edit.assert_awaited()
 
-        await view.set_page(5)
+        await view.show_page(5)
         assert calls == [5]
-        await view.set_page(99)  # clamped to the last page, already shown
+        await view.show_page(99)  # clamped to the last page, already shown
         assert calls == [5]
         assert view.current_page == 5
 
@@ -1068,11 +1067,123 @@ class TestPaginatedLayoutSendKwargsPropagation:
         assert mock_super_send.call_args.kwargs["file"] is photo
 
 
-# // ========================================( set_page (public cursor move) )======================================== // #
+# // ========================================( show_page (public cursor move) )======================================== // #
+
+
+class TestPagerButtonsKeepTheirIds:
+    """A posted persistent panel routes each click by its button's custom_id, so
+    the pager buttons of the V1 and V2 paginators and of a PaginatedRegion keep
+    their ids, order, labels, styles, and states. The expected values were read
+    from the builders before they shared one."""
+
+    @staticmethod
+    def _shape(buttons):
+        return [
+            (
+                b.custom_id,
+                b.label,
+                str(b.emoji) if b.emoji else None,
+                b.style.name,
+                b.disabled,
+                getattr(b, "row", None),
+            )
+            for b in buttons
+        ]
+
+    def test_the_v1_paginator(self):
+        few = PaginatedView(interaction=_make_interaction(), pages=["a", "b"])
+        many = PaginatedView(interaction=_make_interaction(), pages=list("abcdef"))
+
+        assert self._shape(few._nav_buttons) == [
+            ("paginated_prev", "\u25c0", None, "secondary", True, 0),
+            ("paginated_indicator", "Page 1/2", None, "secondary", True, 0),
+            ("paginated_next", "\u25b6", None, "secondary", False, 0),
+        ]
+        assert self._shape(many._nav_buttons) == [
+            ("paginated_first", "\u23ee", None, "secondary", True, 0),
+            ("paginated_prev", "\u25c0", None, "secondary", True, 0),
+            ("paginated_goto", "1/6", None, "primary", False, 0),
+            ("paginated_next", "\u25b6", None, "secondary", False, 0),
+            ("paginated_last", "\u23ed", None, "secondary", False, 0),
+        ]
+
+    def test_the_v2_paginator(self):
+        few = PaginatedLayoutView(interaction=_make_interaction(), pages=["a", "b"])
+        many = PaginatedLayoutView(interaction=_make_interaction(), pages=list("abcdef"))
+
+        assert self._shape(few._nav_row.children) == [
+            ("paginated_prev", "\u25c0", None, "secondary", True, None),
+            ("paginated_indicator", "Page 1/2", None, "secondary", True, None),
+            ("paginated_next", "\u25b6", None, "secondary", False, None),
+        ]
+        assert self._shape(many._nav_row.children) == [
+            ("paginated_first", "\u23ee", None, "secondary", True, None),
+            ("paginated_prev", "\u25c0", None, "secondary", True, None),
+            ("paginated_goto", "1/6", None, "primary", False, None),
+            ("paginated_next", "\u25b6", None, "secondary", False, None),
+            ("paginated_last", "\u23ed", None, "secondary", False, None),
+        ]
+
+    def test_a_region_full_compact_and_below_the_threshold(self):
+        from cascadeui.components.patterns import PaginatedRegion
+
+        region = PaginatedRegion(items=list(range(30)), per_page=5, key="list")
+        small = PaginatedRegion(items=list(range(10)), per_page=5, key="s")
+
+        assert self._shape(region.control_buttons(view=None)) == [
+            ("region_list_first", "\u23ee", None, "secondary", True, None),
+            ("region_list_prev", "\u25c0", None, "secondary", True, None),
+            ("region_list_goto", "1/6", None, "primary", False, None),
+            ("region_list_next", "\u25b6", None, "secondary", False, None),
+            ("region_list_last", "\u23ed", None, "secondary", False, None),
+        ]
+        assert self._shape(region.control_buttons(view=None, compact=True)) == [
+            ("region_list_prev", "\u25c0", None, "secondary", True, None),
+            ("region_list_goto", "1/6", None, "primary", False, None),
+            ("region_list_next", "\u25b6", None, "secondary", False, None),
+        ]
+        assert self._shape(small.control_buttons(view=None)) == [
+            ("region_s_prev", "\u25c0", None, "secondary", True, None),
+            ("region_s_indicator", "Page 1/2", None, "secondary", True, None),
+            ("region_s_next", "\u25b6", None, "secondary", False, None),
+        ]
+
+
+class TestSetPageIsNowShowPage:
+    """The view's ``set_page()`` is ``show_page()``, the name the region uses
+    for the same call; the old name warns, names the new one, and still draws."""
+
+    def _view(self):
+        pages = [[Container(TextDisplay(chr(65 + i)))] for i in range(3)]
+        view = PaginatedLayoutView(interaction=_make_interaction(), pages=pages)
+        view._message = MagicMock()
+        view._message.edit = AsyncMock()
+        return view
+
+    async def test_the_old_name_warns_and_still_draws(self):
+        view = self._view()
+
+        with pytest.warns(
+            DeprecationWarning, match=r"set_page\(\) is deprecated since 4\.3\.0"
+        ) as seen:
+            await view.set_page(2)
+
+        assert "call show_page() instead" in str(seen[0].message)
+        assert view.current_page == 2
+        view._message.edit.assert_awaited()
+
+    def test_an_override_of_the_old_name_is_called_through_the_new_one(self):
+        with pytest.warns(DeprecationWarning, match=r"overrides set_page\(\)"):
+
+            class Jumper(PaginatedLayoutView):
+                async def set_page(self, page, *, notify=True):
+                    return "mine"
+
+        assert Jumper.show_page is Jumper.__dict__["set_page"]
 
 
 class TestSetPage:
-    """set_page() clamps, fires on_page_changed, and re-renders the target page."""
+    """show_page() clamps, fires on_page_changed, and re-renders the target page."""
 
     def _view(self, pages_count=3):
         pages = [[Container(TextDisplay(chr(65 + i)))] for i in range(pages_count)]
@@ -1083,7 +1194,7 @@ class TestSetPage:
 
     async def test_renders_the_target_not_a_stale_page(self):
         view = self._view(pages_count=3)  # pages A, B, C
-        await view.set_page(2)
+        await view.show_page(2)
         assert view.current_page == 2
         text = " ".join(
             getattr(t, "content", "") for t in view.walk_children() if isinstance(t, TextDisplay)
@@ -1093,9 +1204,9 @@ class TestSetPage:
 
     async def test_clamps_out_of_range(self):
         view = self._view(pages_count=3)
-        await view.set_page(99)
+        await view.show_page(99)
         assert view.current_page == 2
-        await view.set_page(-5)
+        await view.show_page(-5)
         assert view.current_page == 0
 
     async def test_fires_on_page_changed(self):
@@ -1111,7 +1222,7 @@ class TestSetPage:
         )
         view._message = MagicMock()
         view._message.edit = AsyncMock()
-        await view.set_page(1)
+        await view.show_page(1)
         assert calls == [1]
         assert view.current_page == 1
 
@@ -1132,8 +1243,8 @@ class TestSetPage:
         view._message = MagicMock()
         view._message.edit = AsyncMock()
 
-        with pytest.raises(TypeError, match="set_page: page must be an int"):
-            await view.set_page(page)
+        with pytest.raises(TypeError, match="show_page: page must be an int"):
+            await view.show_page(page)
 
         assert calls == []
         assert view.current_page == 0
@@ -1188,7 +1299,7 @@ class TestPageCursorRewindsWhenTheEditNeverLanded:
         message.id = 999
         message.edit = AsyncMock()
         view._message = message
-        await view.set_page(1)
+        await view.show_page(1)
         return view, message
 
     @pytest.mark.parametrize(
@@ -1286,7 +1397,7 @@ class TestPageCursorRewindsWhenTheEditNeverLanded:
         message.id = 999
         message.edit = AsyncMock()
         view._message = message
-        await view.set_page(1)
+        await view.show_page(1)
         message.edit.reset_mock()
 
         with pytest.raises(RuntimeError, match="database unavailable"):
@@ -1345,7 +1456,7 @@ class TestAPageRenderThatOutlastsAClose:
                 interaction=_make_interaction(),
             )
         await view.send()
-        turn = asyncio.create_task(view.set_page(1))
+        turn = asyncio.create_task(view.show_page(1))
         await asyncio.wait_for(fetching.wait(), 2)
         await view.exit(delete_message=False)
         shipped = _snapshot_edits(view)
@@ -1391,7 +1502,7 @@ class TestAPageRenderThatOutlastsAClose:
                 interaction=_make_interaction(),
             )
         await view.send()
-        turn = asyncio.create_task(view.set_page(1))
+        turn = asyncio.create_task(view.show_page(1))
         await asyncio.wait_for(fetching.wait(), 2)
         queued = asyncio.create_task(view.refresh_pages())
         await asyncio.sleep(0)
@@ -1424,7 +1535,7 @@ class TestAPageRenderThatOutlastsAClose:
             interaction=_make_interaction(),
         )
         await view.send()
-        turn = asyncio.create_task(view.set_page(1))
+        turn = asyncio.create_task(view.show_page(1))
         await asyncio.wait_for(fetching.wait(), 2)
         view.add_item(discord.ui.Button(label="Note", disabled=True, row=4))
         assert await view.refresh() is RenderOutcome.RENDERED

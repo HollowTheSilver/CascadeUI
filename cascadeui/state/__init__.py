@@ -3,7 +3,12 @@
 
 from .actions import ActionCreators
 from .computed import ComputedValue, computed
-from .middleware import LoggingMiddleware, PersistenceMiddleware, UndoMiddleware
+from .middleware import (
+    DirectWriteCheck,
+    LoggingMiddleware,
+    PersistenceMiddleware,
+    UndoMiddleware,
+)
 from .singleton import get_store
 from .slots import access_slot, read_slot, slot_property
 from .store import StateStore
@@ -18,6 +23,7 @@ __all__ = [
     "ActionCreators",
     "StateData",
     "Action",
+    "DirectWriteCheck",
     "LoggingMiddleware",
     "PersistenceMiddleware",
     "UndoMiddleware",

@@ -40,7 +40,7 @@ async for key, value in backend.kv_scan("ticket_threads", prefix="guild:42:"):
 
 Values are bytes, and the first argument is a namespace name of your choosing: the library never reads or writes
 this table. All three built-in backends have it, so the same code runs on each. A write goes straight to the
-database, outside the store: it is not batched, not undone, and no subscriber hears it.
+database, outside the store: it is not batched, not undone, and no subscriber is notified.
 
 ### Pattern C: Raw SQL { #pattern-c-raw-sql-escape-for-sql-rich-data-co-located-with-cascadeui }
 
@@ -105,7 +105,7 @@ rolled back, and the outer block carries on.
 
 What joins a transaction depends on the engine, because SQLite has one connection and PostgreSQL a pool:
 
-![Diagram: one transaction that raises, on each engine, and what became of each write. SQLite has one connection, and everything goes through it: the block's own SQL and a task the block starts are rolled back, a row_select made in the block sees the block's rows, another task's SQL waits for the block and is then kept, and a kv_write or row_upsert made in the block raises RuntimeError. PostgreSQL has a pool: the block holds one connection, where its own SQL and the task it starts are rolled back. Another task's SQL runs at once on a second connection and is kept. A kv_write or row_upsert made in the block commits on a third and is kept, and a row_select there does not see the block's rows. On both, another backend's SQL is its own and is kept.](../../assets/guide/persistence/custom-backends/transaction.svg)
+![Diagram: one transaction that raises, on each engine. SQLite has one connection: the block, the tasks it starts, and its reads share it, and other tasks wait for it. PostgreSQL has a pool: the block and its tasks share one connection, and everything else runs on others. What shared the block's connection is rolled back, and the rest is kept.](../../assets/guide/persistence/custom-backends/transaction.svg)
 
 | In or beside a `transaction()` block | SQLite | PostgreSQL |
 |---|---|---|
@@ -158,6 +158,7 @@ That is every method the library calls for these three flags, and the backend is
 [`PersistenceMiddleware(backend=MyBackend())`](../../api/persistence.md#persistencemiddleware). A `namespace` names one of the library's tables, and a row is a dict
 of column names to values. `row_upsert()` replaces the row whose `key_columns` match, and `row_select()` and
 `row_delete()` take the rows whose columns equal every value in `where` (`row_select()` with no `where` takes all).
+`get_schema_version()` returns `0` for a table with no version recorded.
 
 These methods come from the [`PersistenceBackend`](../../api/persistence.md#persistencebackend-protocol) Protocol, imported from `cascadeui`. It is runtime-checkable, but
 `isinstance()` answers `True` only for a class with every member, the raw-SQL ones included, and the library never
@@ -181,8 +182,19 @@ its `backend` fixture, and a branch there for your class runs them on yours.
 
 Persistence reads back a saved slot another process changed only on [`PostgresBackend`](../../api/persistence.md#postgresbackend) and its subclasses, which hear
 PostgreSQL's notifications. A custom backend, including one that wraps a `PostgresBackend`, serves the copy each
-process read at its start, as SQLite does: with several processes on one database, a later save of a slot writes over
-another process's change ([Several Processes](backends.md#cross-process-invalidation)).
+process read at its start, as SQLite does. Each save still writes only the entries it changed, so with several
+processes on one database another process's changes to other entries stay in the database
+([Several Processes](backends.md#cross-process-invalidation)).
+
+The slots table is keyed by `(slot_name, slot_key)`: a slot holding a dict is a row with `slot_key` empty and a row
+per entry. File a row under every column `row_upsert()` gets in `key_columns`, not the first alone. A backend that
+stores the table in fixed columns needs a text column `slot_key` that is never NULL and defaults to `''`, and
+`(slot_name, slot_key)` as its primary key.
+
+A `RAW_SQL` backend on SQLite or PostgreSQL gets that at its first
+start, as the library's own do. On any other, the first start on this layout checks: it writes two small rows of one
+slot, reads them back, and deletes them, and a backend that did not keep both raises
+[`PersistenceSchemaError`](../../api/errors.md#persistenceschemaerror) saying what to add, before any slot is touched.
 
 ## Capability Flags { #capability-flags }
 
@@ -204,13 +216,15 @@ for `PersistenceMiddleware(backend=...)`, when [`setup_middleware()`](../../api/
 
 ### Upgrades { #upgrades }
 
-A release now and then adds a column to a table the library owns: the panels table's version 2 added
-`first_unreachable_at`. At a start, an empty table is recorded at the current version and needs nothing. A table an
+A release now and then changes a table the library owns: the panels table's version 2 added a
+`first_unreachable_at` column, and the slots table's version 2 keys it by slot and entry. At a start, an empty table
+is recorded at the current version and needs nothing, except that the slots table's key is checked first. A table an
 older release filled is brought up to date, and the backend says how.
 
 `OPEN_ROWS` promises that `row_upsert()` keeps columns it has not seen before and `row_select()` returns them, with
 `None` for one a row lacks, so the new column needs no statement. `RAW_SQL` lets the library add it with `ALTER
-TABLE`. A backend declaring neither stops the start with `PersistenceConfigError` naming both.
+TABLE`. A backend declaring neither stops the start with `PersistenceConfigError` naming both, except at the slots
+table's version 2, where the key you added is all it needs.
 
 A backend that creates fixed columns creates the current set, which the SQLite statements in
 `cascadeui.persistence.schema` list (`DDL_PERSISTENT_VIEWS`, `DDL_APPLICATION_SLOTS`).

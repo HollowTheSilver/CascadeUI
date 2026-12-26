@@ -10,12 +10,24 @@ import discord
 from discord import Interaction
 from discord.ui import ActionRow
 
+from ...components._fields import (
+    _DIALOG_MAX_INPUTS,
+    _MODAL_TYPES,
+    _answer_still_accepted,
+    _as_typed,
+    _check_fields_in_dialog,
+    _checked_default,
+    _cut_answer,
+    _dialog_answer,
+    _dialog_input,
+    _fit_label,
+    _fitting_text,
+    _option_value,
+    _parse_field_value,
+    _validate_modal_field_labels,
+)
 from ...components.base import StatefulButton, StatefulSelect, run_unless_repeat
-from ...components.inputs import CheckboxGroup as CascadeCheckboxGroup
 from ...components.inputs import Modal as CascadeModal
-from ...components.inputs import RadioGroup as CascadeRadioGroup
-from ...components.inputs import TextInput as CascadeTextInput
-from ...components.inputs import _validate_optional_text, _validate_text
 from ...components.patterns.v2 import (
     _ALERT_STYLES,
     Choice,
@@ -25,7 +37,7 @@ from ...components.patterns.v2 import (
     divider,
     toggle_section,
 )
-from ...components.types import MAX_MESSAGE_COMPONENTS, MAX_SELECT_OPTIONS, EmojiInput
+from ...components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
 from ...utils.guards import (
     _ACTION_ROW_MAX_ITEMS,
     _BUTTON_LABEL_MAX_CHARS,
@@ -33,19 +45,18 @@ from ...utils.guards import (
     _MESSAGE_CONTENT_MAX_CHARS,
     _MESSAGE_MAX_ROWS,
     _MODAL_TEXT_MAX_CHARS,
-    _TEXT_INPUT_MAX_CHARS,
-    _check_default_length,
     _is_blank,
     _refuse_misspelled_keys,
 )
 from ...utils.hooks import await_maybe
-from ...utils.identity import _added, _same_items
+from ...utils.identity import _same_items
 from ...utils.tasks import _destroyed
+from .._moves import _UNKNOWN, _Move
 from .._sending import _preload_nav_embed
 from ..base import RenderOutcome, _library_load, _StatefulMixin
 from ..layout import StatefulLayoutView, _fits_first, _room_beside, count_components
 from ..view import StatefulView
-from .types import _FIELD_KEYS, FormSchema, _normalize_fields
+from .types import _FIELD_KEYS, FormSchema, _normalize_fields, _refuse_unread
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +64,7 @@ logger = logging.getLogger(__name__)
 # many modal-rendered fields (``"text"``, ``"integer"``, ``"float"``,
 # ``"date"``) raise ``ValueError`` at construction so the failure surfaces
 # at definition time rather than on first click.
-MAX_TEXT_FIELDS = 5
+MAX_TEXT_FIELDS = _DIALOG_MAX_INPUTS
 
 
 # Escaped asterisk for required-field markers in TextDisplay and embed
@@ -61,21 +72,7 @@ MAX_TEXT_FIELDS = 5
 # multiple markers appear on adjacent lines.
 _REQUIRED_MARKER = " \\*"
 
-# Field types that render through the shared form modal rather than as
-# inline components. Integer / float / date ride the same TextInput tray
-# as "text"; the submit callback parses each value per type before
-# writing to ``form.values``.
-_MODAL_TYPES = frozenset({"text", "integer", "float", "date"})
-
-# Discord's radio group holds 2 to 10 options and its checkbox group 1 to 10. A
-# select outside that range goes into the dialog as a dropdown.
-_RADIO_OPTIONS = range(2, 11)
-_CHECKBOX_OPTIONS = range(1, 11)
-
-# An answer longer than this shows cut, with an ellipsis, wherever the form
-# shows it. A text input takes 4000 characters, which is a V2 text display's
-# whole cap and four times a V1 embed field's.
-_ANSWER_SHOWN_MAX_CHARS = 100
+# Discord's cap on one embed field's value.
 _EMBED_FIELD_MAX_CHARS = 1024
 
 # The ids of controls that published forms did not have join their parts with
@@ -168,36 +165,20 @@ def _collect_modal_fields(fields: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _validate_modal_field_count(
     cls_name: str, fields: List[Dict[str, Any]], group: Optional[str] = None
 ) -> None:
-    """Raise ``ValueError`` if one Edit dialog's ``fields`` pass ``MAX_TEXT_FIELDS``.
+    """Raise ``ValueError`` if one Edit modal's ``fields`` pass ``MAX_TEXT_FIELDS``.
 
     ``group`` names the group whose Edit button opens them, when a form
-    opens one dialog per group.
+    opens one modal per group.
     """
     count = len(fields)
     if count > MAX_TEXT_FIELDS:
         where = "" if group is None else f" in group {group!r}"
         raise ValueError(
-            f"{cls_name} defines {count} modal fields (text/integer/float/date){where}, "
-            f"but Discord modals allow at most {MAX_TEXT_FIELDS} text inputs per modal."
+            f"{cls_name} has {count} typed fields (text, integer, float, date){where}, and "
+            f"the modal they open in takes at most {MAX_TEXT_FIELDS} inputs.\n"
+            f"  Fix: give the fields to more groups of a FormLayoutView (one modal per group), "
+            f"or split the form."
         )
-
-
-def _validate_modal_field_labels(cls_name: str, fields: List[Dict[str, Any]]) -> None:
-    """Raise ``ValueError`` if two fields of one Edit dialog share a label.
-
-    The edit modal refuses two inputs with one label, since nothing would
-    tell their values apart. Catching it at construction names both fields,
-    rather than raising on the Edit button's first click.
-    """
-    seen: Dict[str, Any] = {}
-    for field in fields:
-        label = str(field.get("label", field.get("id")))
-        if label in seen:
-            raise ValueError(
-                f"{cls_name} has two modal fields with the label {label!r}: "
-                f"{seen[label]!r} and {field.get('id')!r}. Give each its own label."
-            )
-        seen[label] = field.get("id")
 
 
 def _resolve_modal_edit_label(override: Optional[str], modal_fields: List[Dict[str, Any]]) -> str:
@@ -225,11 +206,6 @@ def _resolve_modal_edit_label(override: Optional[str], modal_fields: List[Dict[s
     return "Edit Fields"
 
 
-def _option_value(option: Dict[str, Any]):
-    """A select option's value: its ``value``, else its label, as ``Dropdown`` reads it."""
-    return option.get("value", option.get("label"))
-
-
 def _id_part(text: str) -> str:
     """``text`` as one ``:``-joined part of a control id, or ``#`` and a code of it."""
     if text and len(text) <= _ID_PART_MAX_CHARS and ":" not in text and text[0] != "#":
@@ -240,18 +216,6 @@ def _id_part(text: str) -> str:
 def _toggle_id(field_id: str) -> str:
     """The id of a V2 form's yes/no toggle for ``field_id``, in either card."""
     return f"form:toggle:{_id_part(field_id)}"
-
-
-def _fit_label(text: str, room: int) -> str:
-    """``text`` in at most ``room`` characters, cut with an ellipsis."""
-    if len(text) <= room:
-        return text
-    return text[: room - 1].rstrip() + "\N{HORIZONTAL ELLIPSIS}"
-
-
-def _cut_answer(text: str) -> str:
-    """``text`` as an answer shows: at most ``_ANSWER_SHOWN_MAX_CHARS``, cut with an ellipsis."""
-    return _fit_label(text, _ANSWER_SHOWN_MAX_CHARS)
 
 
 def _shows_as_buttons(field: Dict[str, Any]) -> bool:
@@ -292,37 +256,21 @@ def _embed_field_values(lines: List[str]) -> List[str]:
 
 
 def _title_fits(text) -> bool:
-    """Whether ``text`` can stand as a dialog's title."""
+    """Whether ``text`` can stand as a modal's title."""
     return isinstance(text, str) and not _is_blank(text) and len(text) <= _MODAL_TEXT_MAX_CHARS
 
 
 def _check_fields_in_modal(cls_name: str, fields: List[Dict[str, Any]]) -> None:
-    """Refuse a form whose fields cannot all be answered in one dialog."""
-    if len(fields) > MAX_TEXT_FIELDS:
-        raise ValueError(
-            f"{cls_name}.fields_in_modal puts every field in the Edit dialog, which "
+    """Refuse a form whose fields cannot all be answered in one modal."""
+    _check_fields_in_dialog(
+        cls_name,
+        fields,
+        too_many=(
+            f"{cls_name}.fields_in_modal puts every field in the Edit modal, which "
             f"Discord caps at {MAX_TEXT_FIELDS} inputs, and the form has {len(fields)}.\n"
             f"  Fix: leave fields_in_modal off, or split the form."
-        )
-    for field in fields:
-        owner = f"{cls_name} field {field.get('id')!r}"
-        # Every field becomes a labelled input, and Discord caps the label.
-        _validate_text(owner, "label", field.get("label", field.get("id")))
-        if field.get("type") not in ("select", "multi_select"):
-            continue
-        count = len(field.get("options") or ())
-        if not count:
-            raise ValueError(
-                f"{owner} has no options, so its input in the Edit dialog would "
-                f"offer nothing to pick.\n  Fix: give it options."
-            )
-        if count > MAX_SELECT_OPTIONS:
-            raise ValueError(
-                f"{owner} has {count} options, and its dropdown in the Edit dialog holds "
-                f"{MAX_SELECT_OPTIONS}.\n  Fix: trim the options, or split them across two "
-                f"fields."
-            )
-    _validate_modal_field_labels(cls_name, fields)
+        ),
+    )
 
 
 def _changed(old, new) -> bool:
@@ -332,288 +280,27 @@ def _changed(old, new) -> bool:
     return old != new
 
 
-def _dialog_option(option: Dict[str, Any], default: bool) -> Dict[str, Any]:
-    return {
-        "label": option.get("label"),
-        "value": _option_value(option),
-        "description": option.get("description"),
-        "default": default,
-    }
+class _EditDialog(CascadeModal):
+    """The form's own modal, whose errors are the form's: it answers for a field as a pick does."""
 
-
-def _dialog_input(form, field: Dict[str, Any]):
-    """The input a field is answered in inside the Edit dialog.
-
-    A typed field takes a text box. With ``fields_in_modal`` the rest come
-    too: a boolean takes a Yes/No radio group, which an optional field may
-    leave blank (a checkbox has no blank, so it would answer No for a
-    question left alone), a select a radio group, a multi-select a checkbox
-    group, and a select whose options those cannot hold a dropdown inside a
-    label.
-    """
-    ftype = field.get("type", "text")
-    label = field.get("label", field.get("id"))
-    if ftype in _MODAL_TYPES:
-        placeholder = field.get("placeholder")
-        if placeholder is None:
-            if ftype == "date":
-                placeholder = "YYYY-MM-DD"
-            elif ftype in ("integer", "float"):
-                placeholder = "0"
-        return CascadeTextInput(
-            label=label,
-            placeholder=placeholder,
-            default=_prefill_text(form, field),
-            required=field.get("required", False),
-            min_length=field.get("min_length"),
-            max_length=field.get("max_length"),
-            style=field.get("style", discord.TextStyle.short),
-        )
-    current = form.values.get(field.get("id"))
-    required = field.get("required", False)
-    if ftype == "boolean":
-        return CascadeRadioGroup(
-            label,
-            [
-                {"label": "Yes", "value": "yes", "default": current is True},
-                {"label": "No", "value": "no", "default": current is False},
-            ],
-            required=required,
-        )
-    options = field.get("options") or []
-    if ftype == "select":
-        picked = {current}
-        if len(options) in _RADIO_OPTIONS:
-            return CascadeRadioGroup(
-                label,
-                [_dialog_option(o, _option_value(o) in picked) for o in options],
-                required=required,
-            )
-        most = 1
-    else:
-        picked = set(current or [])
-        most = field.get("max_values")
-        most = len(options) if most is None else min(most, len(options))
-        if len(options) in _CHECKBOX_OPTIONS:
-            return CascadeCheckboxGroup(
-                label,
-                [_dialog_option(o, _option_value(o) in picked) for o in options],
-                required=required,
-                min_values=None if required else 0,
-                max_values=most,
-            )
-    select = discord.ui.Select(
-        options=[
-            discord.SelectOption(
-                label=o.get("label"),
-                value=_option_value(o),
-                description=o.get("description"),
-                default=_option_value(o) in picked,
-            )
-            for o in options
-        ],
-        min_values=1 if required else 0,
-        max_values=most,
-        required=required,
-    )
-    return discord.ui.Label(text=label, component=select)
-
-
-def _dialog_answer(field: Dict[str, Any], item):
-    """What the dialog input for a select, multi-select, or boolean field submitted."""
-    ftype = field.get("type")
-    if ftype == "boolean":
-        return {"yes": True, "no": False}.get(item.value)
-    if isinstance(item, discord.ui.Label):
-        picked = list(item.component.values or [])
-    elif ftype == "multi_select":
-        picked = list(item.values or [])
-    else:
-        picked = [] if item.value is None else [item.value]
-    if ftype == "multi_select":
-        return picked
-    return picked[0] if picked else None
-
-
-def _answer_still_accepted(field: Dict[str, Any], value):
-    """Return what of a held answer ``field`` still accepts as it stands now, else ``None``.
-
-    ``update_field()`` keeps an answer only where the changed settings would
-    have taken it: picks the options still offer (at most ``max_values``), a
-    number or date the field still parses, and text within its length bounds.
-    """
-    ftype = field.get("type", "text")
-    if ftype in ("select", "multi_select"):
-        offered = {_option_value(option) for option in field.get("options") or ()}
-        if isinstance(value, list):
-            if not value:
-                # An empty pick is an answer of its own: an optional select cleared.
-                return value
-            kept = [picked for picked in value if picked in offered]
-            most = field.get("max_values")
-            if most is not None:
-                kept = kept[:most]
-            return kept or None
-        return value if value in offered else None
-    if ftype in ("integer", "float", "date"):
-        _, error = _parse_field_value(field, str(value))
-        return None if error else value
-    if ftype == "text" and isinstance(value, str):
-        low, high = field.get("min_length"), field.get("max_length")
-        if (low is not None and len(value) < low) or (high is not None and len(value) > high):
-            return None
-    return value
-
-
-def _parse_field_value(field: Dict[str, Any], raw: Optional[str]):
-    """Parse a modal input string per field type.
-
-    Returns ``(parsed_value, error_message_or_None)``. Empty / missing
-    inputs yield ``(None, None)`` -- required enforcement lives in
-    ``_validate_form`` so the two concerns stay separated.
-
-    For ``type="text"`` the raw string passes through unchanged. Integer
-    and float parse via ``int()`` / ``float()``; a parsed number outside
-    the ``min_value`` and ``max_value`` field keys is refused with the
-    message the field shows. ``date`` uses
-    :meth:`datetime.date.fromisoformat` (YYYY-MM-DD) and stores the
-    canonical ISO string back so values round-trip through persistence
-    without a datetime serializer.
-    """
-    ftype = field.get("type", "text")
-    if raw is None:
-        return None, None
-    raw = raw.strip()
-    if raw == "":
-        return None, None
-
-    if ftype == "text":
-        return raw, None
-
-    if ftype == "integer":
-        try:
-            parsed = int(raw)
-        except ValueError:
-            return None, f"Must be a whole number, got {_cut_answer(raw)!r}."
-        min_v = field.get("min_value")
-        max_v = field.get("max_value")
-        if min_v is not None and parsed < min_v:
-            return None, f"Must be at least {min_v}."
-        if max_v is not None and parsed > max_v:
-            return None, f"Must be at most {max_v}."
-        return parsed, None
-
-    if ftype == "float":
-        try:
-            parsed = float(raw)
-        except ValueError:
-            return None, f"Must be a number, got {_cut_answer(raw)!r}."
-        # float() accepts "nan"/"inf", which slip past min/max (nan compares
-        # False to everything) and serialize to invalid JSON.
-        if not math.isfinite(parsed):
-            return None, f"Must be a finite number, got {_cut_answer(raw)!r}."
-        min_v = field.get("min_value")
-        max_v = field.get("max_value")
-        if min_v is not None and parsed < min_v:
-            return None, f"Must be at least {min_v}."
-        if max_v is not None and parsed > max_v:
-            return None, f"Must be at most {max_v}."
-        return parsed, None
-
-    if ftype == "date":
-        from datetime import date as _date
-
-        try:
-            parsed = _date.fromisoformat(raw)
-        except ValueError:
-            return None, f"Must be YYYY-MM-DD, got {_cut_answer(raw)!r}."
-        return parsed.isoformat(), None
-
-    # Any other modal-registered type passes through as a raw string.
-    return raw, None
-
-
-def _checked_default(cls_name: str, field: Dict[str, Any]):
-    """The value a field's ``default`` puts in ``values``, refused when the
-    person could never have entered it.
-
-    A default reaches ``values`` without passing a control or the modal's
-    parser, so one the field cannot hold would show as set, satisfy
-    ``required``, and reach ``on_submit``: a select default naming no
-    option, a boolean default of ``"yes"`` (shown as "Not set"), an integer
-    default of ``"abc"``. A typed default is parsed as typed input would be,
-    so ``"7"`` on an integer field becomes ``7``; a multi-select default of
-    one value becomes a one-item list, the shape a pick gives.
-    """
-    default = field.get("default")
-    ftype = field.get("type")
-    where = f"{cls_name} field {field.get('id')!r}"
-    if ftype == "boolean":
-        if not isinstance(default, bool):
-            raise TypeError(
-                f"{where} is a boolean field, so its default must be True or False, "
-                f"got {type(default).__name__}: {default!r}"
-            )
-        return default
-    if ftype in ("select", "multi_select"):
-        allowed = [_option_value(option) for option in field.get("options") or []]
-        if ftype == "select":
-            picked, unknown = default, [] if default in allowed else [default]
-        else:
-            many = isinstance(default, (list, tuple, set, frozenset))
-            items = list(default) if many else [default]
-            unknown = [value for value in items if value not in allowed]
-            # A set has no order; the options' order is the one the control shows.
-            picked = (
-                [v for v in allowed if v in items]
-                if isinstance(default, (set, frozenset))
-                else items
-            )
-        if unknown:
-            raise ValueError(
-                f"{where} has default {default!r}, but {unknown[0]!r} is not the value "
-                f"of any of its options: {allowed!r}\n"
-                f"  Fix: use an option's value (its label when it has no 'value')."
-            )
-        # Discord refuses a select with more options marked default than it takes;
-        # a value given twice marks its option once.
-        most = field.get("max_values")
-        marked = sum(1 for value in allowed if value in picked)
-        if ftype == "multi_select" and isinstance(most, int) and marked > most:
-            raise ValueError(
-                f"{where} has {marked} default values and max_values={most}, and "
-                f"Discord refuses a select with more defaults than its max_values.\n"
-                f"  Fix: pass at most {most} default value(s), or raise max_values."
-            )
-        return picked
-    if ftype in _MODAL_TYPES:
-        parsed, error = _parse_field_value(field, str(default))
-        if error is not None:
-            raise ValueError(
-                f"{where} has default {default!r}, which the field refuses as typed input: {error}"
-            )
-        # The edit dialog shows the parsed value as text, inside these bounds.
-        shown = str(parsed)
-        named = where if shown == str(default) else f"{where} (its default shows as {shown!r})"
-        # The edit dialog would refuse it on the click; the prefill opens empty instead.
-        _validate_optional_text(named, "default", shown, _TEXT_INPUT_MAX_CHARS)
-        _check_default_length(named, shown, field.get("min_length"), field.get("max_length"))
-        return parsed
-    return default
+    async def on_error(self, interaction: Interaction, error: Exception) -> None:
+        await self._form._report_error(interaction, error, self._first_input())
 
 
 def _prefill_text(form, field: Dict[str, Any]) -> Optional[str]:
-    """The text a modal field's edit dialog opens on, or None for an empty box.
+    """The text a modal field's edit modal opens on, or None for an empty box.
 
-    A draft that did not parse comes first, then the text the field was last
+    What was typed when the answer could not be saved comes first, then a
+    draft that did not parse, then the text the field was last
     answered with while it still parses to the stored value ("0042" for 42),
-    then the stored value as text. Discord refuses a dialog whose prefilled
+    then the stored value as text. Discord refuses a modal whose prefilled
     text falls outside the input's length bounds, so a value whose text does
     not fit (one set from code, say) opens the box empty.
     """
     fid = field.get("id")
-    if fid in form._raw_drafts:
-        return form._raw_drafts[fid]
+    for kept in (form._unsaved, form._raw_drafts):
+        if fid in kept:
+            return kept[fid]
     value = form.values.get(fid, field.get("default"))
     if value is None:
         return None
@@ -622,22 +309,13 @@ def _prefill_text(form, field: Dict[str, Any]) -> Optional[str]:
         parsed, error = _parse_field_value(field, typed)
         if error is None and type(parsed) is type(value) and parsed == value:
             return typed
-    text = str(value)
-    # A field with no maximum of its own still has Discord's.
-    high = field.get("max_length")
-    try:
-        _check_default_length(
-            "", text, field.get("min_length"), _TEXT_INPUT_MAX_CHARS if high is None else high
-        )
-    except ValueError:
-        return None
-    return text
+    return _fitting_text(field, value)
 
 
 def _build_form_modal(
     form, title: str, fields: Optional[List[Dict[str, Any]]] = None
 ) -> CascadeModal:
-    """Build the edit dialog: one input per field in ``fields``.
+    """Build the edit modal: one input per field in ``fields``.
 
     ``fields`` defaults to every typed field (text, integer, float, date),
     each answered in a ``TextInput``; ``fields_in_modal`` passes them all,
@@ -663,13 +341,18 @@ def _build_form_modal(
     dialog_fields = _collect_modal_fields(form.fields) if fields is None else list(fields)
     field_by_id: Dict[Any, Dict[str, Any]] = {f.get("id"): f for f in dialog_fields}
     inputs: List[Any] = []
-    # (input, field id), in the dialog's order.
+    # (input, field id), in the modal's order.
     answered_by: List[tuple] = []
     field_validators: Dict[Any, List] = {}
 
     for field in dialog_fields:
         field_id = field.get("id")
-        item = _dialog_input(form, field)
+        typed = field.get("type", "text") in _MODAL_TYPES
+        item = _dialog_input(
+            field,
+            None if typed else form.values.get(field_id),
+            _prefill_text(form, field) if typed else None,
+        )
         answered_by.append((item, field_id))
         inputs.append(item)
         validators = field.get("validators")
@@ -677,11 +360,13 @@ def _build_form_modal(
             field_validators[field_id] = validators
 
     async def on_modal_submit(interaction: Interaction, values: Dict[str, Any]) -> None:
+        # (the record of the answer, field id, the answer before).
         changes: List[tuple] = []
         parse_errors: Dict[Any, List[str]] = {}
+        sent: Dict[Any, str] = {}
 
         # The fields as they stand now: update_field() can change one while the
-        # dialog is open, and an answer the change refuses is not stored.
+        # modal is open, and an answer the change refuses is not stored.
         current = {f.get("id"): f for f in form.fields}
         for item, field_id in answered_by:
             field = current.get(field_id, field_by_id[field_id])
@@ -692,11 +377,12 @@ def _build_form_modal(
                     picked = _answer_still_accepted(field, picked)
                     if picked is None:
                         continue
-                form.values[field_id] = picked
                 if _changed(old_value, picked):
-                    changes.append((field_id, old_value, picked))
+                    changes.append((form._begin_answer(field_id), field_id, old_value))
+                form.values[field_id] = picked
                 continue
-            raw = item.value
+            raw = sent[field_id] = item.value
+            form._unsaved.pop(field_id, None)
             parsed, parse_error = _parse_field_value(field, raw)
             if parse_error is not None:
                 # Hold the raw text in _raw_drafts, not values: the next modal
@@ -705,21 +391,26 @@ def _build_form_modal(
                 form._raw_drafts[field_id] = raw
                 parse_errors[field_id] = [parse_error]
                 continue
+            if old_value != parsed:
+                changes.append((form._begin_answer(field_id), field_id, old_value))
             form._raw_drafts.pop(field_id, None)
             form._typed[field_id] = raw
             form.values[field_id] = parsed
-            if old_value != parsed:
-                changes.append((field_id, old_value, parsed))
 
-        # The errors of the fields this dialog holds are recomputed below, so
+        # The errors of the fields this modal holds are recomputed below, so
         # theirs and the form-level summary clear; any other field's error
-        # stays, since the dialog did not touch that field.
+        # stays, since the modal did not touch that field.
         for fid in field_by_id:
             form._field_errors.pop(fid, None)
         form._form_error = None
 
-        for field_id, old_value, new_value in changes:
-            await form._call_hook_safe(form.on_field_changed, field_id, old_value, new_value)
+        failed: Dict[Any, Exception] = {}
+        for move, field_id, old_value in changes:
+            error = await form._announce_answer(move, field_id, old_value)
+            if error is not None:
+                failed[field_id] = error
+                if field_id in sent:
+                    form._unsaved[field_id] = sent[field_id]
 
         # Parse and validator errors surface together, so one submit shows every
         # mistake. A field that failed to parse keeps its last valid value, not
@@ -730,7 +421,7 @@ def _build_form_modal(
         to_validate = {
             fid: validators
             for fid, validators in field_validators.items()
-            if fid not in parse_errors
+            if fid not in parse_errors and fid not in failed
         }
         if to_validate:
             from ...validation import validate_fields
@@ -749,19 +440,21 @@ def _build_form_modal(
 
         if field_errors:
             # Merge, not replace: an error cleared above stays gone, and one
-            # left standing for a field outside the dialog is kept.
+            # left standing for a field outside the modal is kept.
             form._field_errors.update(field_errors)
-            await form._update_form_display()
-            return
+        await form._draw_form("a form render")
+        for error in list(failed.values())[1:]:
+            logger.error(f"on_field_changed raised in {type(form).__name__}", exc_info=error)
+        for error in failed.values():
+            raise error
 
-        await form._update_form_display()
-
-    modal = CascadeModal(
+    modal = _EditDialog(
         title=title,
         inputs=inputs,
         callback=on_modal_submit,
         view_id=form.id,
     )
+    modal._form = form
     # Carry the form's configured backstop onto the modal instance; the value is
     # validated on the form subclass via _ACK_DELAY_ATTRS before it lands here.
     modal.auto_defer_delay = form.text_edit_modal_auto_defer_delay
@@ -810,15 +503,18 @@ class _BaseFormMixin:
     )
     # Adds the library's Exit button, kept through every re-render.
     auto_exit_button: ClassVar[bool] = False
-    # Answers every field in the Edit dialog: the panel lists the answers with
-    # one Edit and one Submit button. Discord's dialog holds five inputs.
+    # Answers every field in the Edit modal: the panel lists the answers with
+    # one Edit and one Submit button. Discord's modal holds five inputs.
     fields_in_modal: ClassVar[bool] = False
     _BOOL_ATTRS: ClassVar[tuple] = (
         *_StatefulMixin._BOOL_ATTRS,
         "auto_exit_button",
         "fields_in_modal",
     )
-    _HOOK_CALLS: ClassVar[dict] = {"on_field_changed": "field_name, old, new"}
+    _HOOK_CALLS: ClassVar[dict] = {
+        "on_field_changed": "field_id, old, new",
+        "on_submit": "interaction, values",
+    }
     _ACK_DELAY_ATTRS: ClassVar[tuple] = (
         *_StatefulMixin._ACK_DELAY_ATTRS,
         "text_edit_modal_auto_defer_delay",
@@ -832,6 +528,9 @@ class _BaseFormMixin:
         schema: Optional[FormSchema] = None,
         **kwargs,
     ):
+        if fields is None and schema is None:
+            for name in ("fields", "schema"):
+                _refuse_unread(type(self), name, "form", "fields")
         super().__init__(*args, **kwargs)
 
         self.title = title
@@ -852,10 +551,13 @@ class _BaseFormMixin:
         # prefills from here; ``values`` keeps the field's last valid value.
         self._raw_drafts: Dict[str, str] = {}
         # The text each modal field was last answered with, which the edit
-        # dialog reopens on while it still parses to the stored value: a
+        # modal reopens on while it still parses to the stored value: a
         # parse can change the text ("0042" stores 42), and the stored
         # value's own text may no longer fit the field's length bounds.
         self._typed: Dict[str, str] = {}
+        # What was typed for an answer whose on_field_changed() raised: the modal
+        # opens on it, and the form goes on showing the answer it holds.
+        self._unsaved: Dict[str, str] = {}
         # What update_field() changed, by field id, carried across a pop so
         # the rebuilt form offers what this one did.
         self._field_changes: Dict[str, Dict[str, Any]] = {}
@@ -878,12 +580,10 @@ class _BaseFormMixin:
             self._build_form()
             # Anything build_extra_items() adds is put back after every rebuild of
             # the controls.
-            pre_extra = list(self.children)
-            self._run_extras_hook("the form's own controls", _FORM_SPLIT)
-            self._extra_items = _added(self.children, pre_extra)
+            built = self._snapshot_extras("the form's own controls", _FORM_SPLIT)
         finally:
             self._extras_unknown = False
-        self._draw_with_extras(pre_extra)
+        self._draw_with_extras(built)
         # Stamped here as well as by the control builder, which an override may skip.
         self._controls_built_for = self._control_inputs()
 
@@ -903,16 +603,17 @@ class _BaseFormMixin:
             if len(value) > _MODAL_TEXT_MAX_CHARS:
                 raise ValueError(
                     f"{cls.__name__}.text_edit_button_label is {len(value)} characters; it is "
-                    f"also the edit modal's title, which Discord caps at {_MODAL_TEXT_MAX_CHARS}."
+                    f"also the edit modal's title, which Discord caps at {_MODAL_TEXT_MAX_CHARS}.\n"
+                    f"  Fix: shorten it to {_MODAL_TEXT_MAX_CHARS} characters or fewer."
                 )
         super()._validate_str_or_none(name, value)
 
     def _check_edit_dialog(self, *, every_field: bool) -> None:
-        """Build the Edit dialog once, so a field it cannot hold raises where it is declared.
+        """Build the Edit modal once, so a field it cannot hold raises where it is declared.
 
-        The dialog is built when its button is clicked, so a field its inputs
+        The modal is built when its button is clicked, so a field its inputs
         refuse (a placeholder past Discord's cap, min_length above max_length,
-        more fields than the dialog holds) would otherwise raise in front of
+        more fields than the modal holds) would otherwise raise in front of
         the person who clicked.
         """
         if every_field:
@@ -991,10 +692,10 @@ class _BaseFormMixin:
             owners[custom_id] = owner
 
     def _edit_dialogs(self) -> List[tuple]:
-        """Each dialog an Edit button opens for typed fields, as ``(title, group, fields)``.
+        """Each modal an Edit button opens for typed fields, as ``(title, group, fields)``.
 
-        ``FormView`` opens one dialog holding every typed field, as does a
-        form with ``fields_in_modal``, whose dialog the typed fields share
+        ``FormView`` opens one modal holding every typed field, as does a
+        form with ``fields_in_modal``, whose modal the typed fields share
         with every other field.
         """
         modal_fields = _collect_modal_fields(self.fields)
@@ -1004,7 +705,7 @@ class _BaseFormMixin:
         return [(title, None, modal_fields)]
 
     def _dialog_title(self) -> str:
-        """The ``fields_in_modal`` dialog's title: the button's label when set, else the form's."""
+        """The ``fields_in_modal`` modal's title: the button's label when set, else the form's."""
         if self.text_edit_button_label is not None:
             return self.text_edit_button_label
         return self.title if _title_fits(self.title) else "Edit Fields"
@@ -1038,7 +739,7 @@ class _BaseFormMixin:
 
         ``values`` is assigned in ``__init__`` and is not a constructor
         kwarg, so a reconstruction hands back an empty form: fill three
-        fields, open a picker or a help screen, press Back, and the typing
+        fields, open a picker or a help screen, click Back, and the typing
         is gone with nothing to say it ever happened.
 
         The values, any pending raw drafts (input the user typed that
@@ -1157,9 +858,15 @@ class _BaseFormMixin:
         """Render a single field's value as display text.
 
         An answer past ``_ANSWER_SHOWN_MAX_CHARS`` shows cut, ending in an
-        ellipsis; ``values`` and the Edit dialog keep it whole.
+        ellipsis; ``values`` and the Edit modal keep it whole. A typed one
+        shows as typed, never as formatting; an option's label is the form's
+        own text and may hold some.
         """
-        return _cut_answer(self._answer_text(field, value))
+        text = self._answer_text(field, value)
+        picked = field.get("type") in ("boolean", "select", "multi_select")
+        if value is None or picked or field.get("secret"):
+            return _cut_answer(text)
+        return _as_typed(text)
 
     def _answer_text(self, field: Dict[str, Any], value: Any) -> str:
         # A secret field masks its value in the display (password, token).
@@ -1231,7 +938,7 @@ class _BaseFormMixin:
         self._field_errors.pop(fid, None)
         self._form_error = None
 
-    async def set_form_error(self, message: Optional[str]) -> None:
+    async def set_form_error(self, message: Optional[str]) -> Optional[RenderOutcome]:
         """Set a form-level (cross-field) error and re-render so it shows.
 
         Use inside an ``on_submit`` override for a check that spans fields
@@ -1240,13 +947,15 @@ class _BaseFormMixin:
         ``None`` to clear. Re-rendering runs through ``_update_form_display``,
         the only path the error state reaches the display through. Any value
         but ``None`` is an error, shown as text (an exception shows its
-        message) and keeping the form open.
+        message) and keeping the form open. Returns the render's
+        :class:`RenderOutcome`, as :meth:`redraw` does.
         """
         self._form_error = message
-        await self._update_form_display()
+        return await self._draw_form("set_form_error()")
 
-    async def set_field_error(self, field_id: str, *messages: str) -> None:
-        """Set inline error(s) under one field and re-render the form.
+    async def set_field_error(self, field_id: str, *messages: str) -> Optional[RenderOutcome]:
+        """Set inline error(s) under one field and re-render the form, returning
+        the render's :class:`RenderOutcome`.
 
         Call with no ``messages`` to clear that field's errors. Raises
         ``ValueError`` for an id the form does not declare, since such an
@@ -1270,7 +979,7 @@ class _BaseFormMixin:
             self._field_errors[field_id] = list(messages)
         else:
             self._field_errors.pop(field_id, None)
-        await self._update_form_display()
+        return await self._draw_form("set_field_error()")
 
     def update_field(self, field_id: str, **changes) -> None:
         """Change one field's settings (label, placeholder, options), without redrawing.
@@ -1368,7 +1077,7 @@ class _BaseFormMixin:
         Each select, multi-select, or boolean field's controls come from
         :meth:`_field_controls`, followed by the Edit, Submit, and Exit
         buttons. With ``fields_in_modal`` every field is answered in the
-        Edit dialog, so only the buttons are built. ``compact`` asks for the
+        Edit modal, so only the buttons are built. ``compact`` asks for the
         controls that take the fewest components.
         """
         field_rows: List[tuple] = []
@@ -1393,7 +1102,7 @@ class _BaseFormMixin:
     def _field_controls(self, field: Dict[str, Any], compact: bool) -> list:
         """The controls a select, multi-select, or boolean field is answered with.
 
-        A typed field has none: it is answered in the Edit dialog.
+        A typed field has none: it is answered in the Edit modal.
         """
         ftype = field.get("type")
         if ftype == "select":
@@ -1417,14 +1126,94 @@ class _BaseFormMixin:
             if new_value is None:
                 # Nothing picked is still offered: the answer stays, and the
                 # render shows the field as it stands.
-                await self._update_form_display()
+                await self._draw_form("a form render")
                 return
-        old_value = self.values.get(field_id)
-        self.values[field_id] = new_value
+        old_value, error = self.values.get(field_id), None
         if _changed(old_value, new_value):
+            move = self._begin_answer(field_id)
+            self.values[field_id] = new_value
             self._clear_field_error(field_id)
-            await self._call_hook_safe(self.on_field_changed, field_id, old_value, new_value)
-        await self._update_form_display()
+            error = await self._announce_answer(move, field_id, old_value)
+        else:
+            self.values[field_id] = new_value
+        await self._draw_form("a form render")
+        if error is not None:
+            raise error
+
+    def _begin_answer(self, field_id) -> _Move:
+        """Note that ``field_id`` is being answered, before the new answer is stored.
+
+        What it puts back when the hook fails: the answer, the text behind
+        it, and the errors it had cleared. Two answers to one field can
+        overlap, as two page turns can, so the record is the same one.
+        """
+        held = (
+            field_id in self.values,
+            self.values.get(field_id),
+            self._typed.get(field_id),
+            self._raw_drafts.get(field_id),
+            self._field_errors.get(field_id),
+            self._form_error,
+        )
+
+        def back(held) -> None:
+            had, answer, typed, draft, errors, form_error = held
+            if draft is not None:
+                self._raw_drafts[field_id] = draft
+            if errors:
+                self._field_errors[field_id] = errors
+            self._form_error = self._form_error or form_error
+            if had:
+                self.values[field_id] = answer
+            else:
+                self.values.pop(field_id, None)
+            if typed is None:
+                self._typed.pop(field_id, None)
+            else:
+                self._typed[field_id] = typed
+
+        return _Move(self, self._cursor_of(("field", field_id), held[1]), held, back)
+
+    async def _announce_answer(self, move: _Move, field_id, old: Any) -> Optional[Exception]:
+        """Run ``on_field_changed`` for an answer; when it raises, put the answer back and return the error.
+
+        The hook may load what other fields offer or save the answer, so an
+        answer it failed on is not kept: the form would show one country's
+        cities under another, or an answer nothing saved. It then hears the
+        change back, as a page turn that is undone does. The caller draws the
+        form and raises the error.
+        """
+        if move.cursor.newest is not move:
+            # Answered again since, and that answer is announced by its own change.
+            return None
+
+        def now() -> Any:
+            return self.values.get(field_id)
+
+        def tell(answer) -> Any:
+            heard = move.cursor.heard
+            return self.on_field_changed(field_id, new if heard is _UNKNOWN else heard, answer)
+
+        tell.__name__ = "on_field_changed"
+        new, failed = now(), None
+        try:
+            await self._announce_move(
+                move, lambda answer: self.on_field_changed(field_id, old, answer), now
+            )
+        except Exception as error:
+            failed = error
+        try:
+            await self._settle_move_data(move.cursor, now, tell)
+        except Exception as error:
+            if failed is not None:
+                logger.exception(
+                    f"on_field_changed() of {type(self).__name__} raised for {field_id!r} again as "
+                    f"the answer went back; the next click calls it once more"
+                )
+            failed = failed or error
+        if not move.undone:
+            move.before = None
+        return failed
 
     def _select_control(self, field: Dict[str, Any]) -> StatefulSelect:
         """A dropdown for a select field, its picked option marked so a rebuild keeps it shown."""
@@ -1514,7 +1303,7 @@ class _BaseFormMixin:
         ]
 
     def _edit_button(self) -> Optional[StatefulButton]:
-        """The button that opens the Edit dialog, or None when no field is answered there."""
+        """The button that opens the Edit modal, or None when no field is answered there."""
         if self.fields_in_modal:
             if not self.fields:
                 return None
@@ -1571,7 +1360,7 @@ class _BaseFormMixin:
                     refused = True
                     self._field_errors = field_errors
                     self._form_error = form_error
-                    await self._update_form_display()
+                    await self._draw_form("a form render")
             finally:
                 if _destroyed():
                     raise
@@ -1641,18 +1430,21 @@ class _BaseFormMixin:
                 lines.append(f"{field.get('label', fid)}: {answer}")
         return lines
 
-    async def on_field_changed(self, field_name: str, old: Any, new: Any) -> None:
+    async def on_field_changed(self, field_id: str, old: Any, new: Any) -> None:
         """Called when a field's value changes in response to user input.
 
-        Fires after ``self.values[field_name]`` is updated by a select,
+        ``field_id`` is the field's ``id``, the key ``self.values`` uses.
+        Fires after ``self.values[field_id]`` is updated by a select,
         boolean, or text-modal callback. ``old`` is the previous value
         (or ``None`` if unset); ``new`` is the value just written.
         Only fires when ``old != new`` so repeated identical submissions
         do not trigger redundant work.
 
         Runs before the form re-renders, so a change it makes to
-        ``self.values`` shows in that render. An exception it raises is
-        logged and swallowed, and the form re-renders anyway.
+        ``self.values`` shows in that render. When it raises, the old answer
+        goes back, the form shows it, and the error is raised as a button
+        callback's is, so the person gets :meth:`on_error`'s reply. It then
+        runs once more with ``old`` and ``new`` the other way round.
 
         Default is a no-op. Override to persist live deltas, dispatch
         an analytics action, trigger inter-field recomputation, or
@@ -1660,7 +1452,7 @@ class _BaseFormMixin:
         """
 
     async def _open_text_modal(self, interaction: Interaction) -> None:
-        """Open the Edit dialog: every field with ``fields_in_modal``, else every typed field."""
+        """Open the Edit modal: every field with ``fields_in_modal``, else every typed field."""
         if self.fields_in_modal:
             modal = _build_form_modal(self, self._dialog_title(), self.fields)
         else:
@@ -1759,15 +1551,21 @@ class _BaseFormMixin:
         It waits for a ``reload()`` already running, and draws nothing on a
         closed view.
         """
-        async with self._within_reload_turn("redraw()", lineage=True):
+        return await self._draw_form("redraw()")
+
+    async def _draw_form(self, method: str) -> Optional[RenderOutcome]:
+        """Draw the form in the view's reload turn, or nothing once it has closed.
+
+        Every render a caller or a click starts goes through here, so a
+        ``reload()`` inside ``on_load()`` finishes before the form draws. The
+        render a reload makes calls ``_update_form_display`` itself, since it
+        already holds the turn. ``method`` names the call in the turn's errors.
+        """
+        async with self._within_reload_turn(method, lineage=True):
             declined = self._declined_render()
             if declined is not None:
                 return declined
             return await self._update_form_display()
-
-    async def on_state_changed(self, state):
-        """Update form display when state changes: runs :meth:`redraw`."""
-        await await_maybe(self.redraw())
 
 
 # // ========================================( V1: FormView )======================================== // #
@@ -1927,12 +1725,17 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
     its card.
 
     With ``fields_in_modal`` the card lists every answer, with one Edit and
-    one Submit button, and the Edit dialog holds every field.
+    one Submit button, and the Edit modal holds every field.
 
     Supports field types: ``"text"``, ``"integer"``, ``"float"``,
     ``"date"``, ``"boolean"``, ``"select"``, and ``"multi_select"``. Each
-    group's dialog holds five inputs, checked at construction time.
+    group's modal holds five inputs, checked at construction time.
     """
+
+    # The card shows what people typed, so a typed @everyone or role mention
+    # would notify through the bot's own rules on the next redraw. Override
+    # to let the form notify.
+    allowed_mentions = discord.AllowedMentions.none()
 
     def _build_form(self):
         self._rebuild_display()
@@ -1949,9 +1752,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
         ``build_extra_items()`` drew rebuilds it too, which runs that hook
         again.
         """
-        if self._control_inputs() != self._controls_built_for or self.__dict__.get(
-            "_cascadeui_redraw_extras"
-        ):
+        if self._control_inputs() != self._controls_built_for or self._extras_changed():
             self._rebuild_display()
         else:
             await self._redraw_if_changed(self._rebuild_display)
@@ -2031,12 +1832,12 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
             self._field_heading(field, unset=value is None),
             active=value is True,
             labels=("On", "Off"),
-            callback=on_toggle,
+            on_toggle=on_toggle,
             custom_id=_toggle_id(field_id),
         )
 
     def _edit_dialogs(self) -> List[tuple]:
-        # Each group's typed answers open a dialog of their own, so the
+        # Each group's typed answers open a modal of their own, so the
         # five-input cap and the one-label rule hold per group.
         if self.fields_in_modal:
             return super()._edit_dialogs()
@@ -2048,7 +1849,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
         return dialogs
 
     def _typed_title(self, group_name, fields: List[Dict[str, Any]]) -> str:
-        """The title of the dialog a group's Edit button opens."""
+        """The title of the modal a group's Edit button opens."""
         if self.text_edit_button_label is not None:
             return self.text_edit_button_label
         if _title_fits(group_name):
@@ -2081,7 +1882,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
     def _edit_id(self, fields: List[Dict[str, Any]]) -> str:
         """The id of the Edit button that opens ``fields``, a group's typed fields.
 
-        The dialog holding the form's first typed field keeps the id the
+        The modal holding the form's first typed field keeps the id the
         form's one Edit button had, so a posted panel's Edit button still
         opens it; any other is keyed by its own first typed field, so a
         posted panel's button opens the same answers when the groups are
@@ -2203,7 +2004,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
     def _dialog_names(self, dialogs: List[tuple]) -> List[str]:
         """What each of the dense card's Edit buttons names, so no two read alike.
 
-        A group's name, when it has one no other dialog's group shares; else
+        A group's name, when it has one no other modal's group shares; else
         the label of its first typed field, which the button's id also keys on.
         """
         named = [

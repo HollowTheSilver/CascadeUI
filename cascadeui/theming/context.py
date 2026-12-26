@@ -18,7 +18,8 @@ _current_theme: contextvars.ContextVar[Optional["Theme"]] = contextvars.ContextV
 )
 
 # The view whose render the theme context belongs to, with the tab or step of it being
-# built, read by a stateful composite made during that render to find the one it replaces.
+# built, read by a stateful composite made during that render to find the one it replaces,
+# and a one-item list that is true while a pattern hook whose output the view keeps runs.
 _current_view: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
     "cascadeui_rendering_view", default=None
 )
@@ -34,6 +35,18 @@ def _rendering_part() -> Optional[tuple]:
     """The tab or step of the rendering view being built, or ``None`` for the rest of it."""
     rendering = _current_view.get()
     return rendering[1] if rendering else None
+
+
+def _drawing_view() -> Optional[Any]:
+    """The view running a pattern hook whose output it keeps, or ``None`` outside one.
+
+    Narrower than :func:`_rendering_view`, which also answers in ``on_load()``
+    and ``on_state_changed()``: those run before the draw, so what they
+    change is still to be drawn. A task the hook started stops answering once
+    the hook ends.
+    """
+    rendering = _current_view.get()
+    return rendering[0] if rendering and rendering[2][0] else None
 
 
 def _leave_render_context() -> None:
@@ -59,18 +72,13 @@ def get_current_theme() -> Optional["Theme"]:
     return _current_theme.get()
 
 
-def set_current_theme(theme: Optional["Theme"]) -> contextvars.Token:
-    """Set the active theme for the current execution context.
-
-    Returns a token for resetting the context variable to its
-    previous value via ``_current_theme.reset(token)``.
-    """
-    return _current_theme.set(theme)
-
-
 @contextlib.contextmanager
 def theme_context(
-    theme: Optional["Theme"], *, view: Optional[Any] = None, part: Optional[tuple] = None
+    theme: Optional["Theme"],
+    *,
+    view: Optional[Any] = None,
+    part: Optional[tuple] = None,
+    keeps: bool = False,
 ):
     """Establish ``theme`` as the ambient theme for the enclosed block.
 
@@ -87,11 +95,17 @@ def theme_context(
     ``from_data`` formatter, which runs before the view exists), and by
     default. ``part`` names the tab or step a builder draws (``("tab",
     name)``, ``("step", index)``), so each keeps its own composites' state.
+    ``keeps`` marks a hook whose output the pattern shows again without
+    running it (``build_extra_items()``, a leaderboard's page), so a change
+    that hook makes to a composite is drawn already.
     """
+    # A list, so ending it reaches the tasks that copied this context.
+    drawing = [keeps]
     token = _current_theme.set(theme)
-    view_token = _current_view.set(None if view is None else (view, part))
+    view_token = _current_view.set(None if view is None else (view, part, drawing))
     try:
         yield theme
     finally:
+        drawing[0] = False
         _reset_var(_current_view, view_token)
         _reset_var(_current_theme, token)

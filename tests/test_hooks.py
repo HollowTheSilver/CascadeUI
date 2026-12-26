@@ -2,9 +2,11 @@
 
 import copy
 import functools
+import types
 
+import discord
 import pytest
-from helpers import signatures_compare_with_type, until
+from helpers import make_interaction, signatures_compare_with_type, until
 
 from cascadeui.state.singleton import get_store
 from cascadeui.utils.hooks import is_async_callable
@@ -630,9 +632,16 @@ async def _takes_two(self, a, b):
 
 
 def _hook_cases():
-    from cascadeui import Collapsible, PaginatedRegion, StatefulLayoutView, StatefulView
+    from cascadeui import (
+        Collapsible,
+        PaginatedRegion,
+        PersistentLayoutView,
+        StatefulLayoutView,
+        StatefulView,
+    )
     from cascadeui.views.patterns import (
         FormLayoutView,
+        MenuLayoutView,
         PaginatedLayoutView,
         TabLayoutView,
         WizardLayoutView,
@@ -655,6 +664,26 @@ def _hook_cases():
         (FormLayoutView, "on_field_changed", _takes_two),
         (PaginatedRegion, "on_page_changed", _takes_nothing),
         (Collapsible, "on_toggle", _takes_nothing),
+        (FormLayoutView, "on_submit", _takes_one),
+        (WizardLayoutView, "on_finish", _takes_nothing),
+        (MenuLayoutView, "on_category_selected", _takes_one),
+        (StatefulLayoutView, "on_load", _takes_one),
+        (StatefulLayoutView, "on_pre_send", _takes_nothing),
+        (StatefulLayoutView, "seed_initial_state", _takes_nothing),
+        (StatefulLayoutView, "on_timeout", _takes_one),
+        (StatefulView, "on_error", _takes_two),
+        (StatefulLayoutView, "interaction_check", _takes_nothing),
+        (StatefulLayoutView, "on_unauthorized", _takes_nothing),
+        (StatefulLayoutView, "on_missing_permissions", _takes_one),
+        (StatefulLayoutView, "on_instance_limit", _takes_nothing),
+        (StatefulLayoutView, "on_participant_limit", _takes_one),
+        (StatefulLayoutView, "on_continue_failure", _takes_one),
+        (StatefulLayoutView, "get_nav_state", _takes_one),
+        (StatefulLayoutView, "restore_nav_state", _takes_nothing),
+        (StatefulLayoutView, "get_theme", _takes_one),
+        (StatefulLayoutView, "get_files", _takes_one),
+        (PersistentLayoutView, "on_bind", _takes_nothing),
+        (PersistentLayoutView, "on_restore", _takes_nothing),
     ]
 
 
@@ -691,6 +720,15 @@ class TestPostEventHookSignatures:
         type("Starred", (WizardLayoutView,), {"on_step_entered": star_args})
         type("Static", (PaginatedRegion,), {"on_page_changed": staticmethod(lambda page: None)})
 
+        async def by_name(self, user_id, *, interaction=None):
+            pass
+
+        async def any_name(self, user_id, **kwargs):
+            pass
+
+        async def required(self, user_id, interaction):
+            pass
+
         from cascadeui import StatefulLayoutView
 
         def plain_render(self, state):
@@ -699,6 +737,9 @@ class TestPostEventHookSignatures:
         async def render_with_default(self, state, action=None):
             pass
 
+        type("ByName", (StatefulLayoutView,), {"on_participant_limit": by_name})
+        type("AnyName", (StatefulLayoutView,), {"on_participant_limit": any_name})
+        type("Required", (StatefulLayoutView,), {"on_participant_limit": required})
         type("Plain", (StatefulLayoutView,), {"on_state_changed": plain_render})
         type("Defaulted", (StatefulLayoutView,), {"on_state_changed": render_with_default})
 
@@ -709,3 +750,192 @@ class TestPostEventHookSignatures:
             TypeError, match=r"Fix: async def on_validation_failed\(self, step_index, error, "
         ):
             type("Old", (WizardLayoutView,), {"on_validation_failed": _takes_two})
+
+
+class _LazyText:
+    """A lazily translated string: no str, and its text is read when it is sent."""
+
+    def __str__(self):
+        return "Nur der Besitzer."
+
+
+class TestAMessageAttributeIsText:
+    """An embed or a number set as a message was accepted, and the person was sent its repr."""
+
+    @staticmethod
+    def _bases():
+        from cascadeui import DynamicPersistentButton, Modal, StatefulLayoutView
+
+        view = (
+            "unauthorized_message",
+            "replaced_message",
+            "instance_limit_message",
+            "participant_limit_message",
+            "error_message",
+            "continue_failure_message",
+            "session_ended_message",
+        )
+        yield from ((StatefulLayoutView, name, {}) for name in view)
+        yield from ((Modal, name, {}) for name in ("error_message", "stale_submission_message"))
+        template = {"template": r"message_text:(?P<n>\d+)"}
+        for name in ("error_message", "unauthorized_message"):
+            yield DynamicPersistentButton, name, template
+
+    def test_an_object_with_no_text_of_its_own_is_refused(self):
+        for base, name, keywords in self._bases():
+            for bad in (discord.Embed(title="No"), 3, b"no", ["no"]):
+                with pytest.raises(TypeError, match=rf"Bad\.{name} must be a str or None, got"):
+                    types.new_class("Bad", (base,), keywords, lambda ns: ns.update({name: bad}))
+
+    def test_text_none_and_a_lazily_translated_string_are_taken(self):
+        from cascadeui import Modal, StatefulLayoutView
+
+        for base, name in ((StatefulLayoutView, "unauthorized_message"), (Modal, "error_message")):
+            for good in ("No.", None, _LazyText()):
+                assert getattr(type("Good", (base,), {name: good}), name) is good
+
+    async def test_one_view_is_held_to_the_same_rule(self):
+        from cascadeui import StatefulLayoutView
+
+        view = StatefulLayoutView(interaction=make_interaction())
+        with pytest.raises(TypeError, match="error_message must be a str or None, got Embed"):
+            view.set_class_attribute("error_message", discord.Embed())
+
+
+def _shapes():
+    """Functions and bound methods in every shape a parameter list takes."""
+
+    def none():
+        pass
+
+    def one(a):
+        pass
+
+    def two(a, b):
+        pass
+
+    def defaulted(a, b=1):
+        pass
+
+    def star(*args):
+        pass
+
+    def one_star(a, *args):
+        pass
+
+    def keyword(a, *, k):
+        pass
+
+    def keyword_default(a, *, k=1):
+        pass
+
+    def positional_only(a, /, b):
+        pass
+
+    async def coroutine(a, b=None):
+        pass
+
+    class Holder:
+        def method(self, a):
+            pass
+
+        def method_star(*args):
+            pass
+
+        def method_none():
+            pass
+
+        def method_keyword(self, *, k):
+            pass
+
+        def method_defaulted(self, a, b=2):
+            pass
+
+    holder = Holder()
+    functions = [
+        none,
+        one,
+        two,
+        defaulted,
+        star,
+        one_star,
+        keyword,
+        keyword_default,
+        positional_only,
+        coroutine,
+        lambda: None,
+        lambda a, *rest: None,
+    ]
+    methods = [
+        holder.method,
+        holder.method_star,
+        holder.method_none,
+        holder.method_keyword,
+        holder.method_defaulted,
+    ]
+    return functions, methods
+
+
+class TestPositionalArityIsReadOffTheCode:
+    """``can_accept_positional`` answers a plain function or bound method from its
+    code object; building an ``inspect.Signature`` and binding against it cost
+    most of every control's construction."""
+
+    def test_the_answer_matches_binding_the_signature(self):
+        import inspect
+
+        from cascadeui.utils.hooks import can_accept_positional
+
+        functions, methods = _shapes()
+        for fn in functions + methods:
+            for count in range(4):
+                try:
+                    inspect.signature(fn, follow_wrapped=False).bind(*([None] * count))
+                    expected = True
+                except TypeError:
+                    expected = False
+                except ValueError:
+                    expected = None
+                assert can_accept_positional(fn, count) is expected, (fn, count)
+
+    def test_a_second_positional_matches_the_signature(self):
+        """The declaration half, read with ``__wrapped__`` followed, as the signature is."""
+        import functools
+        import inspect
+
+        from cascadeui.utils.hooks import accepts_second_positional, can_accept_positional
+
+        def narrowing(interaction, values):
+            pass
+
+        @functools.wraps(narrowing)
+        def adapter(interaction):
+            pass
+
+        functions, methods = _shapes()
+        for fn in functions + methods + [adapter]:
+            try:
+                params = inspect.signature(fn).parameters.values()
+                declared = [
+                    p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                ]
+                expected = len(declared) >= 2 and can_accept_positional(fn, 2) is not False
+            except ValueError:
+                expected = False
+            assert accepts_second_positional(fn) is expected, fn
+
+    def test_a_plain_function_or_method_reads_no_signature(self, monkeypatch):
+        from cascadeui.utils import hooks
+
+        def unread(*args, **kwargs):
+            raise AssertionError("inspect.signature was read")
+
+        functions, methods = _shapes()
+        monkeypatch.setattr(hooks.inspect, "signature", unread)
+        method_none = methods[2]
+        for fn in functions + methods:
+            if fn is method_none:
+                continue  # inspect refuses to read it; the slow path answers None
+            for count in range(4):
+                hooks.can_accept_positional(fn, count)
+            hooks.accepts_second_positional(fn)

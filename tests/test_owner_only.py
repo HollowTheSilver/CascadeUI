@@ -72,6 +72,27 @@ class TestNonOwnerRejected:
             "Hands off!", ephemeral=True
         )
 
+    async def test_a_respond_override_naming_its_text_its_own_way_still_replies(self):
+        """The library hands respond() the text positionally, so an override that names that
+        parameter differently and passes it to super() gets the refusal and the error reply out;
+        sent by keyword, both raised TypeError and the person saw neither."""
+
+        class _Wrapped(StatefulView):
+            async def respond(self, interaction, text=None, **kwargs):
+                return await super().respond(interaction, text, **kwargs)
+
+        view = _Wrapped(interaction=_make_interaction(user_id=100))
+        refused = _make_interaction(user_id=999)
+        await view.interaction_check(refused)
+        refused.response.send_message.assert_called_once_with(
+            view.unauthorized_message, ephemeral=True
+        )
+
+        failed = _make_interaction(user_id=100)
+        await view._send_error_reply(failed)
+        (embed,) = [c.kwargs["embed"] for c in failed.response.send_message.call_args_list]
+        assert embed.description == view.error_message
+
 
 # // ========================================( Opt-Out )======================================== // #
 
@@ -508,6 +529,119 @@ class TestRequiredPermissions:
             interaction = await click(view, "Go", user_id=200, permissions=MANAGE)
 
         assert interaction.answered and interaction.replies == [] and ran == []
+
+    @pytest.mark.parametrize("private", [True, False], ids=["own-screen", "shared-screen"])
+    async def test_a_rule_of_ones_own_can_let_a_person_leave_their_own_screen(self, private):
+        """required_permissions let Exit through and an interaction_check() override
+        had no way to ask, so losing a role shut a person in their own screen."""
+        from discord.ui import TextDisplay
+
+        from cascadeui import StatefulLayoutView
+        from cascadeui.testing import click, stub_interaction
+
+        class _Staff(StatefulLayoutView):
+            owner_only = private
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("notes"))
+                self.add_exit_button()
+
+            async def interaction_check(self, interaction):
+                if not await super().interaction_check(interaction):
+                    return False
+                if self.is_way_out(interaction):
+                    return True
+                await self.respond(interaction, "Staff only.", ephemeral=True)
+                return False
+
+        view = _Staff(interaction=stub_interaction(user_id=100))
+        await view.send()
+
+        interaction = await click(view, "Exit", user_id=100)
+
+        assert view.is_finished() is private
+        assert interaction.replies == ([] if private else ["Staff only."])
+
+    async def test_a_method_of_the_bots_own_by_a_new_name_decides_nothing(self):
+        """The library's check asked the public is_way_out(), so a game's own method
+        by that name let a click past required_permissions; scoped_state read
+        through a scoped_state_from() of the bot's own the same way."""
+        from discord.ui import ActionRow
+
+        from cascadeui import StatefulButton, StatefulLayoutView
+        from cascadeui.testing import click, stub_interaction
+
+        ran = []
+
+        class _Maze(StatefulLayoutView):
+            required_permissions = MANAGE
+            state_scope = "user"
+
+            def is_way_out(self, tile):
+                return True
+
+            def scoped_state_from(self, save):
+                return "a save file"
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(ActionRow(StatefulButton(label="Open", callback=self.open_door)))
+
+            async def open_door(self, interaction):
+                ran.append(interaction)
+
+        view = _Maze(interaction=stub_interaction(user_id=100, permissions=MANAGE))
+        await view.send()
+
+        interaction = await click(view, "Open", user_id=100, permissions=discord.Permissions.none())
+
+        assert not ran
+        assert interaction.replies
+        assert view.scoped_state == {}
+
+    @pytest.mark.parametrize("rule", ["permissions", "own-check"])
+    async def test_a_lost_permission_does_not_shut_a_person_behind_continue(self, rule):
+        """A panel showing its Continue button has nothing else to click, so refusing
+        that click left the person stuck on it."""
+        from discord.ui import ActionRow
+
+        from cascadeui import StatefulButton, StatefulLayoutView
+        from cascadeui.testing import click, stub_interaction
+
+        ran = []
+
+        class _Panel(StatefulLayoutView):
+            required_permissions = MANAGE if rule == "permissions" else None
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(ActionRow(StatefulButton(label="Save", callback=self.save)))
+                self.add_exit_button()
+
+            async def save(self, interaction):
+                ran.append(interaction)
+
+            async def interaction_check(self, interaction):
+                if not await super().interaction_check(interaction):
+                    return False
+                if rule == "permissions" or self.is_way_out(interaction):
+                    return True
+                await self.respond(interaction, "Staff only.", ephemeral=True)
+                return False
+
+        view = _Panel(interaction=stub_interaction(user_id=100, permissions=MANAGE), timeout=None)
+        await view.send(ephemeral=True)
+        await view._arm_continue_button()
+        assert view._continue_armed
+
+        resumed = await click(view, "Continue Session", user_id=100)
+        assert not view._continue_armed and resumed.replies == []
+
+        refused = await click(view, "Save", user_id=100)
+        assert ran == [] and len(refused.replies) == 1
+        await click(view, "Exit", user_id=100)
+        assert view.is_finished()
 
     @pytest.mark.parametrize("control", ["button", "select"])
     async def test_a_controls_own_refusal_that_sends_nothing_is_answered_with_auto_defer_off(

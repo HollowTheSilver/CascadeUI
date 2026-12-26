@@ -416,6 +416,73 @@ def _stop_queue_listener() -> None:
         _queue_listener = None
 
 
+class _UnheardErrors(logging.NullHandler):
+    """Hands an error to discord.py's logger when nothing handles the library's.
+
+    ``Client.run()`` sets up logging for ``discord`` alone, and the package's
+    ``NullHandler`` silences Python's own last resort, so a crash in a bot's
+    callback, or a save that failed, would be reported nowhere. Anything below
+    ``ERROR`` stays silent until the bot sets up the library's logging.
+    """
+
+    def handle(self, record: LogRecord) -> bool:
+        if record.levelno < ERROR or _routed(logging.getLogger(record.name)):
+            return False
+        target = logging.getLogger("discord")
+        if target.isEnabledFor(record.levelno):
+            try:
+                _write_through(target, record)
+            except Exception:
+                # A filter on discord's logger raising here would raise out of
+                # the library's own log call.
+                self.handleError(record)
+        return True
+
+
+def _write_through(target: logging.Logger, record: LogRecord) -> None:
+    """Give ``record`` to the handlers ``target`` reaches, as ``Logger.handle`` does.
+
+    Not through ``target.handle()``: error trackers (Sentry) hook
+    ``Logger.callHandlers`` and would see the record once for the library's
+    logger and again for discord's, reporting one error twice.
+    """
+    if target.disabled:
+        return
+    kept = target.filter(record)
+    if not kept:
+        return
+    if isinstance(kept, LogRecord):
+        record = kept
+    source: Optional[logging.Logger] = target
+    while source is not None:
+        for handler in source.handlers:
+            if record.levelno >= handler.level:
+                handler.handle(record)
+        source = source.parent if source.propagate else None
+
+
+def _routed(source: Optional[logging.Logger]) -> bool:
+    """Whether what ``source`` logs reaches a handler that writes, or a logger set to keep it."""
+    while source is not None:
+        if any(not isinstance(handler, logging.NullHandler) for handler in source.handlers):
+            return True
+        if not source.propagate:
+            # The bot stopped these records here; silencing the library this way stays silent.
+            return True
+        source = source.parent
+    return False
+
+
+def _log_unheard_errors() -> None:
+    """Install the one ``_UnheardErrors`` on the package's logger."""
+    root_logger = logging.getLogger("cascadeui")
+    for handler in list(root_logger.handlers):
+        # By name: reloading the package leaves the previous class's handler here.
+        if type(handler).__name__ == _UnheardErrors.__name__:
+            root_logger.removeHandler(handler)
+    root_logger.addHandler(_UnheardErrors())
+
+
 def _teardown_handlers(root_logger: logging.Logger) -> None:
     """Detach and release everything a previous ``setup_logging`` call installed.
 
@@ -520,7 +587,8 @@ def setup_logging(
     """Configure logging for the ``cascadeui`` library.
 
     Attaches handlers to the ``"cascadeui"`` logger so all library modules
-    produce output. Without calling this, CascadeUI is silent.
+    produce output. Without calling this, errors go to discord.py's log, which
+    ``bot.run()`` shows, and the rest is silent.
 
     Log calls are non-blocking: the ``"cascadeui"`` logger receives a single
     ``QueueHandler``, and a background ``QueueListener`` thread owns the

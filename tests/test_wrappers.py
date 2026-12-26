@@ -600,6 +600,7 @@ class TestWithConfirmation:
             raise RuntimeError("cancel handler failed")
 
         component = _make_button()
+        component.view = None
         with_confirmation(component, on_cancel=boom)
         interaction = make_interaction()
 
@@ -1661,19 +1662,12 @@ class TestARefusedClickReachesNoWrapper:
 
         view = Picker(user_id=self.OWNER)
         view._message = MagicMock(id=999, edit=AsyncMock())
-        custom_id = view.select.custom_id
 
-        await self._click(
-            view, view.select, self.OWNER, component_type=3, custom_id=custom_id, values=["0"]
-        )
-        await self._click(
-            view,
-            view.select,
-            self.OWNER,
-            component_type=3,
-            custom_id=custom_id,
-            values=["0", "1"],
-        )
+        for values in (["0"], ["0", "1"]):
+            shown = view.select.custom_id
+            await self._click(
+                view, view.select, self.OWNER, component_type=3, custom_id=shown, values=values
+            )
 
         assert picks == [[1, 2]]
 
@@ -1975,6 +1969,61 @@ class TestAYesRunsInThePanelsTurn:
         await until(lambda: view.events == ["slow started"])
         return slow
 
+    @pytest.mark.parametrize("answer", ["yes", "no"])
+    async def test_an_answer_whose_code_raises_is_reported_by_the_panel(self, answer):
+        """The prompt's own view only logged it, so a person read "Confirmed." for
+        work that had failed, and the panel's on_error() never heard."""
+        reported = []
+
+        async def boom(interaction):
+            raise ConnectionError("the database is down")
+
+        class Panel(StatefulLayoutView):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.button = StatefulButton(label="Clear", callback=boom)
+                with_confirmation(self.button, on_cancel=boom)
+                self.add_item(ActionRow(self.button))
+
+            async def on_error(self, interaction, error, item):
+                reported.append((str(error), item, self._interaction_lock.locked()))
+                await super().on_error(interaction, error, item)
+
+        view = Panel(user_id=self.OWNER)
+        view._message = MagicMock(id=999)
+        prompt = await self._prompt_for(view)
+        click = self._answer()
+
+        await prompt.children[0 if answer == "yes" else 1].callback(click)
+
+        assert reported == [("the database is down", view.button, True)]
+        shown = click.followup.send.await_args.kwargs
+        assert shown["embed"].title == "Something went wrong" and shown["ephemeral"] is True
+        assert prompt.is_finished()
+
+    async def test_an_answer_on_a_plain_discord_view_reaches_its_on_error(self):
+        """As the same button reports there without the confirmation."""
+        reported = []
+
+        async def boom(interaction):
+            raise ConnectionError("the database is down")
+
+        class Plain(discord.ui.View):
+            async def on_error(self, interaction, error, item):
+                reported.append((str(error), item))
+
+        view = Plain()
+        button = StatefulButton(label="Clear", callback=boom)
+        with_confirmation(button)
+        view.add_item(button)
+        opening = make_interaction()
+        await button.callback(opening)
+        prompt = opening.response.send_message.call_args.kwargs["view"]
+
+        await prompt.children[0].callback(make_interaction())
+
+        assert reported == [("the database is down", button)]
+
     async def test_a_yes_on_an_open_panel_answers_in_one_request(self):
         view = self._panel()
         prompt = await self._prompt_for(view)
@@ -2089,6 +2138,20 @@ class TestAYesRunsInThePanelsTurn:
         assert view.ran == 0 and heard == [yes]
         assert yes.response.edit_message.call_args.kwargs == {"view": None}
 
+    async def test_an_on_session_ended_override_that_raises_is_answered(self):
+        async def on_session_ended(panel, interaction):
+            raise ValueError("no such translation")
+
+        view = self._panel(hook=on_session_ended)
+        prompt = await self._prompt_for(view)
+        view.stop()
+        yes = self._answer()
+
+        await prompt.children[0].callback(yes)
+
+        embed = yes.followup.send.call_args.kwargs["embed"]
+        assert embed.description == view.error_message
+
     async def test_a_yes_waits_for_a_click_running_on_the_panel(self):
         view = self._panel()
         prompt = await self._prompt_for(view)
@@ -2201,7 +2264,7 @@ class TestWrapperLabelsAreChecked:
     )
     def test_a_label_past_the_cap_is_refused_when_applied(self, wrap, where):
         button = StatefulButton(label="Fire", callback=AsyncMock())
-        with pytest.raises(ValueError, match=rf"{where} is 81 characters, over the 80"):
+        with pytest.raises(ValueError, match=rf"{where} is 81 characters, over Discord's 80"):
             wrap(button, "x" * 81)
 
         wrap(StatefulButton(label="Fire", callback=AsyncMock()), "x" * 80)

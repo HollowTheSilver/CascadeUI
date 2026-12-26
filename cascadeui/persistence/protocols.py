@@ -250,14 +250,16 @@ class PersistenceBackend(Protocol):
     async def get_schema_version(self, table: str) -> int:
         """Return the on-disk schema version for ``table``. Returns
         ``0`` when the table has no recorded version: a fresh install,
-        or a database that predates schema versioning -- the migration
-        runner tells the two apart by whether the table has rows."""
+        or a database that predates schema versioning. A table with rows,
+        and any table of a raw-SQL backend, is then migrated from version 1;
+        an empty one elsewhere is recorded as current."""
         ...
 
     async def set_schema_version(self, table: str, version: int) -> None:
         """Record ``version`` as the current on-disk schema version for
-        ``table``. Written atomically with the migration that produced
-        it."""
+        ``table``. Called once a migrator has returned, in a call of its
+        own: a process killed between the two runs that migrator again on
+        the next start, so a migrator has to be safe to run twice."""
         ...
 
     # Raw SQL surface (Capability.RAW_SQL)

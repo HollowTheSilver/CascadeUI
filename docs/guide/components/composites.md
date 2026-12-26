@@ -16,7 +16,6 @@ class Standings(StatefulLayoutView):
     def __init__(self, *, standings, **kwargs):
         super().__init__(**kwargs)
         self.pager = PaginatedRegion(items=standings, per_page=5)  # (1)!
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -44,9 +43,10 @@ least 1). The view renders the slice however it likes. The region only slices it
 
 [`controls(view)`](../../api/components.md#controls-method) returns the page buttons as one action row, or nothing when everything fits on one page.
 Put the row in the card it pages, as above, or add it to the view. A click moves the page and redraws the
-view through the same path as before: a view that overrides [`redraw()`](../../api/views.md#redraw) runs it, a view with `build_ui()` runs that,
-a view that builds in [`on_load()`](../../api/views.md#on_load) loads again, and a tab view rebuilds its open tab. The edit answers the
-click in one request.
+view through the same path as before: a view that overrides [`redraw()`](../../api/views.md#redraw) runs it, a tab, wizard, paginator,
+or form view runs its own, a view with `build_ui()` runs that, and a view that builds in
+[`on_load()`](../../api/views.md#on_load) loads again. The edit answers the click in one request, except a reload
+inside a [`refresh_cooldown_ms`](../performance.md#timing-and-concurrency-knobs) window, which waits for its end.
 
 Data that loads in `on_load()` is set there, before the view reads `page_items`:
 
@@ -112,13 +112,21 @@ These raise when the subclass is defined:
 
 ### Moving the Page From Code { #moving-the-page-from-code }
 
-- [`set_page(n)`](../../api/patterns.md#set_page) moves the page and draws nothing. Use it before the first render or in [`restore_nav_state()`](../../api/views.md#restore_nav_state).
+- [`set_page(n)`](../../api/components.md#set_page) moves the page and draws nothing. Use it before the first render or in [`restore_nav_state()`](../../api/views.md#restore_nav_state).
+  It never runs `on_page_changed()`.
   A negative `n` counts from the end, as a list index does, and a number past either end stops there.
 - [`await show_page(n)`](../../api/components.md#show_page) moves the page and redraws the view, for a button of your own such as "Find me". Before
   the view's first render has called `controls()`, the region has no view to redraw and raises
   `RuntimeError`. `notify=False` leaves out [`on_page_changed`](../../api/patterns.md#on_page_changed), for a move the person did not ask for.
-- `on_page_changed(page)`, overridden in a subclass, runs after each move and before the redraw. `self.host`
-  is the view. An override that cannot take `page` is refused when the subclass is defined.
+- `on_page_changed(page)`, overridden in a subclass, runs after each move and before the redraw. `self.host` is the
+  view. An override that cannot take `page` is refused when the subclass is defined.
+      - **When it raises,** the region stays on the page it showed, and the person gets the view's
+        [`on_error()`](../../api/views.md#on_error) reply. From `show_page()`, the error reaches your code.
+      - **After a raise, or a redraw that never lands,** it runs again with the page still on screen, so an override
+        that counts moves counts two.
+      - **When fewer `items` move the region off its page,** it runs at the view's next
+        [`redraw()`](../../api/views.md#redraw). If your `on_load()` sets the `items` and loads that page itself, call
+        `self.pager.set_page(self.pager.page)` after setting them, or the page loads twice.
 
 ### Two Regions in One View { #two-regions-in-one-view }
 
@@ -153,7 +161,6 @@ class Filters(StatefulLayoutView):
             expanded_label="Done",
             reveal=lambda: choice_row(REGIONS, selected=self.region, on_select=self.pick),  # (1)!
         )
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -181,7 +188,9 @@ class Filters(StatefulLayoutView):
   raises `TypeError` when the collapsible is built. Load data in the view's `on_load()` and let `reveal` read
   it.
 - `expand()` and `collapse()` open and close it from code, `expanded` says which it is, and an
-  [`on_toggle(expanded)`](../../api/components.md#on_toggle) override in a subclass runs after each open or close, before the redraw. One that
+  [`on_toggle(expanded)`](../../api/components.md#on_toggle) override in a subclass runs after each open or close, before the redraw. When it
+  raises, the section goes back, the person gets the view's `on_error()` reply, and it runs again with what is still on
+  screen. One that
   cannot take `expanded` is refused when the subclass is defined.
 
 ### A Summary Beside the Button { #a-summary-beside-the-button }
@@ -219,12 +228,15 @@ their own `key`. Two with the same key are refused at send, naming the repeated 
     ![Two Filters cards, each open on its row of Europe, North America, and Asia. With trigger_first=True, the default, the Done button sits above the row. With trigger_first=False it sits under the row, labeled Cancel](../../assets/guide/components/composites/below.svg)
 
     <a id="built-on-every-redraw"></a>
-    **Built on every redraw.** A composite made while the view redraws (inside
-    `build_ui()`, `on_load()`, `on_state_changed()`, or a tab or step builder) takes the page or the open state of the one the view
-    last showed under the same `key` in the same tab or step, and a click hands its change on to the one the
-    redraw makes. A collapsible given `expanded=True` or `False` takes the view's value on every redraw instead. So does each
-    one a build makes after setting the state itself with `expand()`, `collapse()`, or `set_page()`: it starts
-    as built, so `if self.open: picker.expand()` closes the picker once `self.open` is false.
+        **Built on every redraw.** A composite made while the view redraws (inside `build_ui()`, `on_load()`,
+        `on_state_changed()`, or a tab or step builder) continues from the one it replaces: the one the view last
+        showed under the same `key` in the same tab or step. It takes that one's page or open state, and a click
+        hands its change on to the next.
+    
+        State the build sets itself wins instead. A collapsible given `expanded=True` or `False` takes that value
+        on every redraw. After a build has set the state itself with `expand()`, `collapse()`, or `set_page()`,
+        each one made later starts as built too, so `if self.open: picker.expand()` closes the picker once `self.open`
+        is false.
 
     When the build's state undoes a click, one warning says so. Two made up front, in `__init__`, keep their
     own state even when they share a key.
@@ -233,14 +245,16 @@ their own `key`. Two with the same key are refused at send, naming the repeated 
     redraw (a call from its `on_load()` into the other view's drawing code) builds that view's composites
     with the calling view's state and theme. Redraw a view through its own `redraw()`.
 
-    **Made in a pattern's hooks.** A composite made in a pattern's own hooks is drawn again on its click
+    **Made in a pattern's hooks.** A composite made in a pattern's own hooks is redrawn on its click
     too: the click runs `build_extra_items()` again, rebuilds a leaderboard's pages (fetching the entries,
-    as `reload(force=True)` does), or composes a paginator's page again. A view whose render never draws
-    it again gets one warning naming the fix.
+    as `reload(force=True)` does), or composes a paginator's page again. The same goes for a change your
+    code makes (`collapse()`, `set_page()`, or new `items`, from a callback or `on_load()`): the view's
+    next redraw or reload shows it. A view whose render never redraws it gets one warning naming the fix.
 
-    **Coming back with Back.** The page and the open state live on the objects the view built, and a [`pop()`](../../api/views.md#pop)
-    builds the view again, so they come back as a fresh open shows them. Name them in [`get_nav_state()`](../../api/views.md#get_nav_state) to
-    bring them back (see [What Comes Back on pop()](../views/navigation.md#what-a-pop-restores-and-what-it-does-not)).
+    **Coming back with Back.** The page and the open state live on the objects the view built, and a
+    [`pop()`](../../api/views.md#pop) rebuilds the view, so they come back as a fresh open shows them. Name them in
+    [`get_nav_state()`](../../api/views.md#get_nav_state) to bring them back (see [What Comes Back on
+    pop()](../views/navigation.md#what-a-pop-restores-and-what-it-does-not)).
 
     **A panel that survives a restart.** The button ids come from `key` alone, so the buttons keep working
     on a [persistent panel](../persistence/panels.md#persistent-views). The page and the open state start over

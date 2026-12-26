@@ -3,8 +3,8 @@
 A V2 panel is a tree of components, and Discord refuses the whole message when the tree has a shape it does
 not take. A panel built from the [layout builders](layout-builders.md) gets its shape right as it is built.
 The rules here matter when you use discord.py's components directly, and CascadeUI checks them before every
-send and edit, so a mistake is named where it is in the tree instead of coming back from Discord as an error
-that names neither.
+send and edit, so a mistake is named with its place in the tree and the fix. Discord's own error gives a path such as
+`components.1` and no fix.
 
 ![Animation: send() checks the Scoreboard's tree first and finds its Reset button on its own at the top level, so it raises ValueError naming the path, Scoreboard -> StatefulButton[1], and the fix, and nothing is sent. With Reset wrapped in an ActionRow the check passes and the panel posts](../../assets/guide/components/layout-rules/refused.svg)
 
@@ -49,7 +49,6 @@ class Filters(StatefulLayoutView):
             label="More Filters",
             reveal=lambda: [key_value({"Region": "EU", "Season": "12"})],
         )
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -100,7 +99,7 @@ class Scoreboard(StatefulLayoutView):
 ValueError: Invalid V2 placement: Button cannot be a child of LayoutView.
   Path: Scoreboard -> StatefulButton[1]
   Discord rejects this composition with HTTP 400.
-  Fix: Wrap the Button in an ActionRow before adding it to the LayoutView.
+  Fix: wrap the Button in an ActionRow before adding it to the LayoutView.
 ```
 
 Here the fix is `ActionRow(StatefulButton(...))`, or a [`button_row()`](../../api/components.md#button_row). An edit whose tree has not changed
@@ -124,8 +123,8 @@ Discord refuses the rest when the message is sent, and CascadeUI checks for them
 - a button, a select, or a thumbnail at the top level or directly in a card
 - anything but buttons or a select in an action row, or a select beside anything else
 - anything but text beside a section's accessory, or an accessory that is not a button or a thumbnail
-- a modal's input (`Label`, [`TextInput`](../../api/components.md#textinput), [`RadioGroup`](../../api/components.md#radiogroup), [`CheckboxGroup`](../../api/components.md#checkboxgroup), [`Checkbox`](../../api/components.md#checkbox), [`FileUpload`](../../api/components.md#fileupload)) anywhere
-  in a panel
+- one of discord.py's modal inputs (`discord.ui.Label`, `TextInput`, `RadioGroup`, `CheckboxGroup`, `Checkbox`,
+  `FileUpload`) anywhere in a panel
 - an empty section, action row, or gallery, a gallery of more than ten items, empty text, and an option
   with an empty label or value
 - an empty media or link-button URL
@@ -141,7 +140,8 @@ does not know passes, so a component Discord adds later is not refused before th
 ## Generated Ids { #generated-ids }
 
 A button or select given no `custom_id` gets one each time the panel renders, worked out from what a click on
-it does (its callback and the values the callback carries) and from its label. A click finds its control by
+it does (its callback and the values the callback carries) and from its label. A dropdown's options count too,
+so the dropdown on a list's next page has another id when it offers other things. A click finds its control by
 that id, so a click sent from a screen that has changed since reaches a control only if it would still do the
 same thing. Any other click is acknowledged and dropped, and a panel still showing the older screen is drawn
 again.
@@ -151,12 +151,48 @@ from the render before is dropped too. Give such a control a `custom_id=` of its
 panel that survives a restart sets one on every control: see
 [A Panel That Comes Back](../persistence/panels.md#persistent-views).
 
-The id comes from what the callback carries, not from what it reads when it runs. A Lock button whose
-callback reads the match the page shows has one id on every page, so a click from the page before locks
-the match shown now. Pass the match to the callback instead (`functools.partial(lock, match)`, or a default
-argument), and the id changes with the page, so that click is dropped.
-
 ![Animation: a Vote button whose label counts, with no custom_id and with custom_id="vote". Mira votes and the message shows Vote (4). With no custom_id its id changes with the label, while Kael's screen still shows Vote (3). Kael clicks Vote (3): with no custom_id the id Kael's click carries is on no control any more, so the click is acknowledged and dropped and the count stays at 4. With custom_id="vote" the id is the same, so the vote counts and the button reads Vote (5)](../../assets/guide/components/layout-rules/ids.svg)
+
+The page shown counts as well, so a click made on the page before does not act on the next one.
+
+### When the Page Turns { #when-the-page-turns }
+
+A click can be sent just as the page turns. What it does depends on the control's id:
+
+![Animation: a paginator of matches with Lock and Refresh under every page. Kael clicks Lock on page 1, Falcons vs Owls, just as the page turns to Hawks vs Ravens: Lock has no custom_id, so the click is dropped and neither match is locked. Kael clicks Refresh the same way: it has custom_id=&quot;refresh&quot;, so load() runs for the page on screen, and the score reads 1 - 0.](../../assets/guide/components/layout-rules/turn.svg)
+
+| Control | A click made on the page before |
+|---|---|
+| No `custom_id` | Dropped |
+| A button with a `custom_id` of its own | Runs, for the page shown now |
+| A dropdown with a `custom_id` of its own | Runs, unless it names an option that is gone or came from a screen whose options were all different |
+| On a persistent panel, a [`choice_row()`](../../api/components.md#choice_row), [`button_row()`](../../api/components.md#button_row), or [`tab_nav()`](../../api/components.md#tab_nav) button with no `key` | Dropped when another entry has taken its place |
+| Page and tab buttons, Exit, a pushed screen's Back | Runs |
+| A wizard's Back and Next | Dropped |
+
+So leave the `custom_id` out on a button that acts on the page shown, such as Lock, and give one to a control that
+does the same everywhere, such as Refresh (`custom_id="refresh"`, or `button_row([...], custom_id="tools")`). A dropped
+click changes nothing, and the person clicks again.
+
+The page is a paginator's page, a tab, a wizard's step, or the page of a
+[`PaginatedRegion`](../../api/components.md#paginatedregion) or
+[`PaginationControls`](../../api/components.md#paginationcontrols), and it counts as turned while its data still loads.
+A page number your own view keeps, such as `self.page`, is not counted, so pass the entry to the callback
+(`functools.partial(lock, match)`). Do the same in two more cases:
+
+- An entry can be deleted, and the next one takes its place.
+- A button opens a modal. One that reads the page instead saves to the entry shown when it is submitted.
+
+On a persistent panel every control has a `custom_id`, so put the entry in a paged button's:
+`custom_id=f"lock:{match.id}"`.
+
+??? note "Less common cases"
+    **Options numbered by place.** Values of one to three digits (`"0"`, `"42"`) are taken as places in the list, so
+    the labels are compared as well. When the labels change on every redraw, as a countdown's do, give the options
+    values that name them (`"slot-1"`).
+
+    **A label that counts.** On a persistent panel, Yes (3) keeps its clicks as long as each button of the row has a
+    callback or a value of its own.
 
 ## Repeated Ids and Values { #repeated-ids-and-values }
 
@@ -185,7 +221,7 @@ Each raises a `ValueError` naming the component:
 ```text
 ValueError: Duplicate select option value: 'a47c3a95' is shared by the options 'Post 666' and 'Post 672' in the select 'photos' of QueueView.
   Discord rejects this message with HTTP 400 (code 50035: the specified option value is already used).
-  Fix: Give each option of the select its own value.
+  Fix: give each option of the select its own value.
 ```
 
 Values built from data, such as a hash or a name, are where a repeat creeps in: two records with the same
@@ -210,10 +246,22 @@ if self.total_components + count_components(details) <= MAX_MESSAGE_COMPONENTS:
 ![Animation: total_components counts a Server panel part by part: the card 1, two texts 1 each, a section 3 (itself, its text, its button), and a row 4 (itself and three buttons), 10 in all. count_components(details) counts the Details card 5, and 10 + 5 is within 40, so the card is added](../../assets/guide/components/layout-rules/count.svg)
 
 The text of a whole V2 message is capped too, at 4000 characters across every text display. No one display
-has to be over its own limit for the total to cross it, so the send or edit that takes a panel over logs a
-warning naming the total. `content_length()` gives the panel's running total, and [`count_characters()`](../../api/views.md#count_characters) what a
+has to be over its own limit for the total to cross it, and Discord refuses the message, so the send or edit raises
+`ValueError` naming the total. `content_length()` gives the panel's running total, and [`count_characters()`](../../api/views.md#count_characters) what a
 part would add, to compare against [`MAX_MESSAGE_CHARACTERS`](../../api/components.md#max_message_characters). Both count text displays only: button labels and
 select text are not in them.
+
+## Checking a Plain discord.py View { #plain-views }
+
+A `discord.ui.LayoutView` you build and post without CascadeUI gets none of these checks.
+[`validate_view()`](../../api/views.md#validate_view) runs them on it, in a test or before you post:
+
+```python
+from cascadeui import validate_view
+
+validate_view(summary)
+await channel.send(view=summary)
+```
 
 ## Turning the Check Off { #turning-the-check-off }
 
@@ -226,7 +274,7 @@ class Dashboard(StatefulLayoutView):
 
 It is for a shape Discord has started to accept before the check knows it. For anything else, a refusal
 points at a real mistake, and fixing the tree is the way through. The checks under
-[Repeated Ids and Values](#repeated-ids-and-values) still run.
+[Repeated Ids and Values](#repeated-ids-and-values) and the message's text total still run.
 
 ??? note "Less common cases"
     **The path.** Each step of the path in an error carries its position, so the component at fault is

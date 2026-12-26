@@ -83,12 +83,11 @@ select, and text, a section's accessory included. Exactly 40 is legal. discord.p
 MAX_MESSAGE_CHARACTERS = 4000
 ```
 
-The most display text in one V2 message, summed over every `TextDisplay`, each of which also caps at 4000 on its
-own: ten short texts pass every per-text check and can still cross this one. Nothing refuses a tree over it.
-discord.py's running total, `LayoutView.content_length()`, raises nothing, and the library logs a warning naming the
-total whenever it sends or edits such a tree and leaves the refusal to Discord, since refusing a tree Discord would
-accept is the worse error. The total counts `TextDisplay` text alone, so a button label, a placeholder, or an
-option label reads as zero against it.
+The most display text in one V2 message or modal, summed over every `TextDisplay`, each of which also caps at 4000 on its
+own: ten short texts pass every per-text check and can still cross this one. Discord refuses a message over it, so the
+library raises `ValueError` first, naming the total, at a send, an edit, or `open_modal()`. Compare it with discord.py's
+running total, `LayoutView.content_length()`, to check before building. The total counts `TextDisplay` text alone, so a
+button label, a placeholder, or an option label adds nothing to it.
 
 ### `MAX_MEDIA_DESCRIPTION_CHARACTERS` { #max_media_description_characters }
 
@@ -270,7 +269,8 @@ teaches them.
 
 - `default_values`: what shows as picked. Each entry is an int id (not on `MentionableSelect`, which cannot tell
   a user's id from a role's), an object with an `.id` (a `Member`, `User`, `Role`, or channel), or a
-  `discord.SelectDefaultValue`, passed through. The library gives each entry the type its select needs
+  `discord.SelectDefaultValue`, passed through. The library gives each entry the type its select needs. A bare
+  `discord.Object` names no kind, so `MentionableSelect` refuses one
 - `owner_only` (bool): only the view's owner may pick; anyone else gets `on_unauthorized()`, as on
   `StatefulSelect`. Raises `TypeError` when not a bool
 - `**kwargs`: the discord.py select's own, with its `min_values` and `max_values` checked as on `StatefulSelect`
@@ -341,9 +341,10 @@ class CloseTicket(
 
 | Class attribute | Default | Meaning |
 |---|---|---|
-| `auto_defer_delay` | `2.5` | Seconds before the library acknowledges a click `on_click` has not answered. A number above 0 and under 3.0, Discord's deadline |
+| `auto_defer_delay` | `2.5` | Seconds after the click (as Discord timed it) before the library acknowledges a click `on_click` has not answered. A number above 0 and under 3.0, Discord's deadline |
 | `allow_double_click` | `False` | Run a person's second click while their first is still running and has shown them nothing. By default it is dropped, judged per person, button, and message |
 | `unauthorized_message` | `"You cannot interact with this."` | The ephemeral reply the default `on_unauthorized()` sends to a click `interaction_check` refused. `None` acknowledges the click with no reply |
+| `error_message` | `"That didn't work because of an error in the bot."` | The text of the default `on_error()`'s ephemeral reply to a click whose code raised. `None` logs the error and acknowledges the click with no reply |
 | `required_permissions` | `None` | A `discord.Permissions` every click must hold, read from `interaction.permissions` on each click. A click `interaction_check` admits without them is refused, and answered by `on_missing_permissions()` |
 | `missing_permissions_message` | `"You need {permissions} to use this."` | The ephemeral reply the default `on_missing_permissions()` sends to a click without `required_permissions`; `{permissions}` names only what the person lacks, in bold, as Discord's role settings name each permission ("the **Manage Channels** permission"). `None` acknowledges the click with no reply |
 
@@ -369,8 +370,8 @@ registered class to the bot, and `PersistenceManager.reattach()` hands any defin
 <a id="interaction_checkinteraction-bool"></a>
 
 Return `False` to refuse the click, which `on_unauthorized()` then answers. The default returns `True`. A check
-that raises is logged at ERROR and the click acknowledged. The click's acknowledgement timer starts before the
-check.
+that raises refuses the click, which [`on_error()`](#dynamic-on_error) answers. The click's acknowledgement timer
+starts before the check.
 
 #### `on_unauthorized(interaction)` *(async, override)* { #dynamic-on_unauthorized }
 
@@ -378,16 +379,23 @@ Answers a click `interaction_check` refused. The default sends `unauthorized_mes
 nothing when it is `None`. It is not called when the check answered the click itself.
 
 An override may reply through `respond()`. One that answers through `interaction.response` after the click was
-acknowledged gets `unauthorized_message` sent in its place, with a WARNING naming `respond()`. One that sends nothing, or raises (logged with its traceback), leaves
-the click acknowledged.
+acknowledged gets `unauthorized_message` sent in its place, with a WARNING naming `respond()`. One that sends nothing leaves the click
+acknowledged, and one that raises goes to [`on_error()`](#dynamic-on_error), so the person gets `error_message`.
 
 #### `on_missing_permissions(interaction, missing)` *(async, override)* { #dynamic-on_missing_permissions }
 
 Answers a click `interaction_check` admits that lacks `required_permissions`. `missing` is a
 `discord.Permissions` holding only what the clicker lacks. The default sends `missing_permissions_message`, its
 `{permissions}` naming them, as an ephemeral reply, or nothing when it is `None`. An override is handled as
-`on_unauthorized()` is: a late raw answer gets the default sent in its place, and one that sends nothing or
-raises leaves the click acknowledged.
+`on_unauthorized()` is: a late raw answer gets the default sent in its place, one that sends nothing leaves the click
+acknowledged, and one that raises goes to `on_error()`.
+
+#### `on_error(interaction, error)` *(async, override)* { #dynamic-on_error }
+
+Runs when `on_click()`, or the `interaction_check` before it, raises; a check that raises refuses the click. The
+default logs the error with its traceback and replies with `error_message` in the private embed a
+[view's `on_error()`](views.md#on_error) sends. An override is handled as `on_unauthorized()` is, except that
+what it raises itself is logged: by discord.py after `on_click()`, by the library after a check.
 
 #### `on_click(interaction)` *(async, override)* { #on_click }
 
@@ -403,12 +411,24 @@ the message's components, not the panel's view.
 Sends a reply, as a followup once the click is acknowledged, where a bare `interaction.response.send_message()`
 raises `InteractionResponded`. Takes what `send_message()` takes and returns the message it posted, or `None`.
 
+#### `edit_message(interaction, *, content=..., embed=..., embeds=..., attachments=..., view=..., allowed_mentions=..., delete_after=None)` *(async)* { #dynamic-edit_message }
+
+Edits the message the button is on. It answers the click when nothing has, and otherwise edits the message
+itself, where a bare `interaction.response.edit_message()` raises `InteractionResponded` and
+`interaction.edit_original_response()` would change the button's own reply. What is not given stays as it is, and
+`view=None` removes the buttons.
+
+Returns the edited message, or `None` when Discord's answer carried none. Raises `discord.HTTPException` when
+Discord refuses the edit. An edit that gets no answer while it acknowledges the click is sent once more, and if that
+one gets none either, its error is raised (one of [`DISCORD_CALL_ERRORS`](errors.md#discord_call_errors)). A
+live view on the message draws over the edit at its next redraw.
+
 #### `open_modal(interaction, modal, *, fallback_message=None)` *(async)* { #dynamic-open_modal }
 
 <a id="await-open_modalinteraction-modal-fallback_messagenone-bool"></a>
 
 Opens `modal` and returns `True`. Once the click is acknowledged a modal can no longer open, so it sends
-`fallback_message` as an ephemeral reply ("Could not open the dialog. Please try again." when `None`) and returns
+`fallback_message` as an ephemeral reply ("Could not open the form. Please try again." when `None`) and returns
 `False`. Raises `ValueError` for a modal with no inputs or with an item Discord would refuse, as
 [`open_modal()`](views.md#open_modal) does, and `RuntimeError` for one that already took a submission or timed out.
 
@@ -430,7 +450,7 @@ fast: an exception here is logged by discord.py and the click goes unanswered.
 A `discord.ui.Modal` that runs each input's validators on a submission and hands the callback the values.
 [Modals and Inputs](../guide/components/modals.md) teaches it.
 
-- `title` (str): the dialog's title
+- `title` (str): the modal's title
 - `inputs` (list): the five inputs on this page, or discord.py's own: a `discord.ui.TextInput`, or a
   `discord.ui.Label` around any modal input, which is how a select goes into a modal. A `discord.ui.TextDisplay`
   among them is shown as text and submits nothing. Discord caps a modal at 5 top-level inputs
@@ -459,7 +479,8 @@ Raises `ValueError` for:
 
 | Class attribute | Default | Meaning |
 |---|---|---|
-| `auto_defer_delay` | `2.5` | Seconds before the library acknowledges a submission nothing has answered, across the access check, the validators, and the callback. A number above 0 and under 3.0, checked when the class is defined: raise it on a subclass with a slow validator |
+| `auto_defer_delay` | `2.5` | Seconds after the submission (as Discord timed it) before the library acknowledges one nothing has answered, across the access check, the validators, and the callback. A number above 0 and under 3.0, checked when the class is defined: raise it on a subclass with a slow validator |
+| `error_message` | `"That didn't work because of an error in the bot."` | The text of the default `on_error()`'s ephemeral reply to a submission whose validator, check, or callback raised. A modal that leaves the default uses the `error_message` of the view or dynamic button that opened it. `None` logs the error and acknowledges the submission with no reply |
 | `stale_submission_message` | `"This form is no longer open. Please open it again."` | The ephemeral reply to a submission from someone the modal was not opened for. `None` acknowledges it with no reply |
 
 What a submission does:
@@ -471,7 +492,7 @@ What a submission does:
   `stale_submission_message`, and logs a warning naming the `custom_id`
 - A modal takes one submission: discord.py stops it once a submission returns, a rejected one included, so build a
   new `Modal` for each open. One a person closed without submitting is let go when they open another through
-  `open_modal()`, unless someone else still has it open (Discord sends nothing when a dialog closes). It is not
+  `open_modal()`, unless someone else still has it open (Discord sends nothing when a modal closes). It is not
   stopped, so it can be opened again
 - A modal opened from a button on a view answers its submission with that view's re-render, in one request, when
   the callback re-renders the view, as a click is answered. The callback then replies with `respond()`, since
@@ -480,10 +501,19 @@ What a submission does:
 - When the view has closed by the time the callback runs, the callback still runs, and the person is told the
   session ended unless the callback answered (see [When the View Closes First](../guide/components/modals.md#when-the-view-closes-first))
 
-Open a modal from a callback with [`self.open_modal(interaction, modal)`](views.md#open_modal), which sends a
-fallback message when the click was already acknowledged, rather than `interaction.response.send_modal()`.
+Open a modal from a callback with [`self.open_modal(interaction, modal)`](views.md#open_modal), and from a slash
+command with [`open_modal_safe(interaction, modal)`](views.md#open_modal_safe). Both send a fallback message when the
+interaction was already acknowledged, which `interaction.response.send_modal()` does not.
 
-#### `submit(interaction, values)` *(async)* { #submit }
+#### `on_error(interaction, error)` *(async, override)* { #modal-on_error }
+
+Runs when a validator, a check, or the callback raises. The default logs the error with its traceback, as
+discord.py's does, and replies with `error_message`. Override it for another reply, through
+`self.respond(interaction, ...)`: an answer through `interaction.response` after the submission was
+acknowledged gets the default sent in its place, with a WARNING. [`submit()`](#submit) runs it too, and then raises
+the error to the test.
+
+#### `submit(interaction, values, *, raise_errors=True)` *(async)* { #submit }
 
 <a id="await-modalsubmitinteraction-values-bool"></a>
 
@@ -497,37 +527,72 @@ teaches it.
   single pick, and one value for a radio group. A label comes from a `discord.ui.Label`'s text or an input's own label, never from a
   raw component's deprecated `label`, and when a raw input's `custom_id` equals another input's label, the
   `custom_id` wins
+- `raise_errors` (bool): `False` returns `False` when a validator, a check, or the callback raised, for a test of
+  the reply `on_error()` sends
 
 Returns `True` when the submission was accepted and the callback ran, `False` when a validator refused it.
+It also returns `False` for a submission refused where a real one is: from someone the modal was not opened for,
+by the access check of the view or dynamic button that opened it, or by the modal's own `interaction_check`.
 
-Raises `ValueError` for a key naming no input (listing the ones that exist), a choice value no option has, and a
-list that names an option twice, more options than the control's `max_values`, or some but fewer than its
-`min_values`, as Discord never sends any of these (it does send an optional control left empty), and
-`TypeError` for a choice value that is not text, or not a list of text for a select or a checkbox group. Raises `RuntimeError` when an input has
-no storage behind its value (discord.py moved the attribute), and when the pipeline never ran: an `on_submit()`
-override must `await super().on_submit(interaction)`. It starts at `on_submit`, so an `interaction_check` override
-does not see it: call that check directly to test it. Calling the stored callback directly skips the validators,
-and a test written that way passes on input the modal would refuse.
+An error a validator, a check, or the callback raised is raised here once `on_error()` has run, unless
+`raise_errors` is `False`. An error `on_error()` itself raises is raised either way.
+
+Raises `ValueError` for:
+
+- a key naming no input, listing the ones that exist
+- a choice value no option has
+- a list Discord never sends: one that names an option twice, more options than the control's `max_values`, or some
+  but fewer than its `min_values`. An empty list for an optional control is accepted
+
+Discord's modal checks an input's `min_length` and `max_length`, and that a required one is filled, before it sends
+anything. `submit()` does not, so only a [validator](validation.md) can refuse text here.
+
+Raises `TypeError` for a choice value that is not text, or not a list of text for a select or a checkbox group, and
+for a `raise_errors` that is not a bool. Raises `RuntimeError` when an input has no storage behind its value
+(discord.py moved the attribute), and when the pipeline never ran: an `on_submit()` override must `await
+super().on_submit(interaction)`. Calling the stored callback directly skips the validators, and a test written that
+way passes on input the modal would refuse.
 
 ```python
-modal = screen.build_rename_modal()
+from cascadeui import Modal, TextInput, min_length
 
-assert await modal.submit(interaction, {"Name": "ab"}) is False   # too short
+modal = Modal("Rename", [TextInput("Name", validators=[min_length(3)])])
+
+assert await modal.submit(interaction, {"Name": "ab"}) is False   # the validator refuses it
 assert await modal.submit(interaction, {"Name": "Ada"}) is True
 ```
 
 #### `wait()` *(async)* { #modal-wait }
 
 Returns once the modal is submitted (`False`) or times out (`True`), as discord.py's `wait()` does. Awaited in a
-click's callback on the view that opened it through `open_modal()`, it gives up the view's
+click's callback on the view that opened it through `open_modal()`, a plain `discord.ui.Modal`'s too, it gives up the view's
 [click turn](../guide/views/responding.md#clicks-take-turns) while it waits and takes it back before returning, so
 other clicks on the view run meanwhile and the code after `wait()` runs after them. Discord sends nothing when the
-person closes the dialog, so that `wait()` never returns, and the view goes on working without it.
+person closes the modal, so that `wait()` never returns, and the view goes on working without it.
 
 It is the view's [`release_turn()`](views.md#release_turn) around discord.py's `wait()`, so a timeout around it
 (`asyncio.timeout()`, or `asyncio.wait_for()` from Python 3.12) resumes the callback holding the turn again. Before
-3.12 `wait_for()` runs the wait in a task of its own, which keeps the turn, so give the modal a `timeout` there. A
-plain `discord.ui.Modal`'s `wait()` keeps the turn unless it is inside `release_turn()`.
+3.12 `wait_for()` runs the wait in a task of its own, which keeps the turn, so give the modal a `timeout` there.
+
+#### `release_turn()` { #modal-release_turn }
+
+The [`release_turn()`](views.md#release_turn) of the view that opened this modal, for a subclass that was not handed
+the view: other clicks on the panel run while its work waits. It does nothing for a modal no view opened.
+
+```python
+from cascadeui import Modal, TextInput
+
+
+class DeleteMessages(Modal):
+    def __init__(self, channel):
+        super().__init__("Delete Messages", [TextInput("Reason")], callback=self.delete)
+        self.channel = channel
+
+    async def delete(self, interaction, values):
+        await self.respond(interaction, "Deleting...", ephemeral=True)
+        async with self.release_turn():
+            await self.channel.purge(limit=100)
+```
 
 #### `on_submit(interaction)` *(async, override)* { #on_submit }
 
@@ -540,6 +605,18 @@ Sends a reply, as a followup once the submission is acknowledged (by a slow vali
 instance), where `interaction.response.send_message()` raises `InteractionResponded`. Returns the message it posted,
 or `None`.
 
+#### `from_fields(title, fields, *, callback=None, values=None, timeout=None, view_id=None, custom_id=None)` *(classmethod)* { #from_fields }
+
+Builds a modal from the field list a [`FormView`](patterns.md#formview) takes: dicts or `FormField` objects, up to
+five. Each field becomes the input a form's Edit modal gives it, keyed by its `id`.
+
+The callback receives the answers keyed by field id and parsed by type, as a form's `on_submit` gets them; an answer
+that does not parse is refused like a failing validator. `values` maps field ids to current answers to open on. Called
+on a subclass, it returns that subclass. See [A Modal From a Field List](../guide/components/modals.md#from-fields).
+
+Raises `TypeError` and `ValueError` as a form does for its fields, and `ValueError` for no fields or more than five,
+a key of `values` that is no field's id, and a field setting `group` or `secret`.
+
 #### `add_item(item)` { #modal-add_item }
 
 discord.py's `add_item`, refusing a button and a select passed without its `Label` with `TypeError`, since Discord
@@ -547,7 +624,7 @@ refuses a modal holding either when it opens. A raw checkbox group, file upload,
 `min_values` is 0 while it is required raises `ValueError`, since no pick can satisfy both. A modal holds five
 items, and discord.py raises `ValueError` at a sixth.
 
-### `TextInput(label, placeholder=None, default=None, required=True, min_length=None, max_length=None, style=TextStyle.short, validators=None, description=None)` { #textinput }
+### `TextInput(label, placeholder=None, default=None, required=True, min_length=None, max_length=None, style=TextStyle.short, validators=None, description=None, key=None)` { #textinput }
 
 A text field. Inside a `Modal` it is a `discord.ui.Label` around a `discord.ui.TextInput`.
 [TextInput](../guide/components/modals.md#textinput) teaches it.
@@ -574,13 +651,18 @@ Raises `TypeError` for a text that is not a str and a `style` that is not a `dis
 The `custom_id` is `input_` and the label's ASCII letters and digits, lowercased, each other run of characters one
 underscore (`"Preferred Roles"` gives `input_preferred_roles`). When an earlier input on the same modal already
 holds that id (a label in another script or of emoji, or one differing only in punctuation or case), the later
-input takes a code made from its label after it. After a submission `.value` holds the answer, a str.
+input takes a code made from its label after it.
 
-### `Checkbox(label, default=False, validators=None, description=None)` { #checkbox }
+With `key=` the `custom_id` is the key itself, and the
+callback's `values` holds the answer under it; a key that is not a str of 1 to 100 characters, not all spaces,
+raises, and so does one an earlier input on the modal already holds. All five inputs take `key=`. After a
+submission `.value` holds the answer, a str.
+
+### `Checkbox(label, default=False, validators=None, description=None, key=None)` { #checkbox }
 
 A single checkbox. `default` (bool) is its starting state. After a submission `.value` holds a bool.
 
-### `CheckboxGroup(label, options, required=True, min_values=None, max_values=None, validators=None, description=None)` { #checkboxgroup }
+### `CheckboxGroup(label, options, required=True, min_values=None, max_values=None, validators=None, description=None, key=None)` { #checkboxgroup }
 
 A group of checkboxes, any number picked. [CheckboxGroup and RadioGroup](../guide/components/modals.md#checkboxgroup)
 teaches it.
@@ -599,13 +681,13 @@ Raises:
 
 After a submission `.values` holds the picked values, a list of str.
 
-### `RadioGroup(label, options, required=True, validators=None, description=None)` { #radiogroup }
+### `RadioGroup(label, options, required=True, validators=None, description=None, key=None)` { #radiogroup }
 
 A group of options, one picked. `options` takes what `CheckboxGroup`'s takes, 2 to 10 of them, and raises
 `ValueError` as it does. After a submission `.value` holds the picked value, a str, or `None` when nothing was
 picked.
 
-### `FileUpload(label, required=True, min_values=None, max_values=None, validators=None, description=None)` { #fileupload }
+### `FileUpload(label, required=True, min_values=None, max_values=None, validators=None, description=None, key=None)` { #fileupload }
 
 A file picker. `min_values` (int, 0 to 10) and `max_values` (int, 1 to 10) set how many files, and raise
 `ValueError` out of range, out of order, or at 0 while `required` is `True`. After a submission `.values` holds a list of `discord.Attachment`.
@@ -654,7 +736,8 @@ card(
 
 A `TextDisplay` with one line per pair, the label in bold. `data` is a dict, or a sequence of `(label, value)`
 pairs where a label may repeat (two players with one name), each value shown through `str()`.
-[Labeled Values](../guide/components/layout-builders.md#labeled-values) teaches it.
+[Labeled Values](../guide/components/layout-builders.md#labeled-values) teaches it. Raises `ValueError` for empty
+`data`, since Discord takes no empty text: show a line of your own for someone with no numbers yet.
 
 ```python
 from cascadeui import key_value
@@ -667,8 +750,8 @@ key_value({"Status": "Online", "Users": 42})   # **Status:** Online / **Users:**
 <a id="stats_cardtitle-stats-colornone-footernone-spoilerfalse"></a>
 
 A `card` with `title` as its heading, `stats` shown as `key_value` shows it, and `footer` as small text below. An
-empty `title` gives no heading, and `color` and `spoiler` work as on `card`. A refused `stats` raises naming
-`stats_card`.
+empty `title` gives no heading, and `color` and `spoiler` work as on `card`. A refused `stats`, an empty one
+included, raises naming `stats_card`.
 
 ```python
 from cascadeui import stats_card
@@ -682,7 +765,7 @@ stats_card("Match Stats", {"Goals": 3, "Shots": 11}, footer="Updated live")
 
 A colored `Container` with an emoji before `message`. `level` is `"success"` (green), `"warning"` (gold),
 `"error"` (red), or `"info"` (blurple). [Status Messages](../guide/components/layout-builders.md#status-messages)
-teaches it.
+teaches it. Raises `ValueError` for another `level`.
 
 ### `divider(large=None, id=None)` { #divider }
 
@@ -711,15 +794,16 @@ from cascadeui import action_section
 action_section("Click to refresh", label="Refresh", callback=self.on_refresh, emoji="\N{ANTICLOCKWISE DOWNWARDS AND UPWARDS OPEN CIRCLE ARROWS}")
 ```
 
-### `toggle_section(text, *, active, callback, labels=("Enabled", "Disabled"), emoji=None, custom_id=None, disabled=False, id=None)` { #toggle_section }
+### `toggle_section(text, *, active, on_toggle, labels=("Enabled", "Disabled"), emoji=None, custom_id=None, disabled=False, id=None)` { #toggle_section }
 
 <a id="toggle_sectiontext-active-callback-labelsenabled-disabled-emojinone-custom_idnone-disabledfalse"></a>
 
 A `Section` with `text` beside a button, green while `active` and red otherwise. [An On/Off Switch](../guide/components/layout-builders.md#an-onoff-switch)
 teaches it.
 
-- `callback`: takes `(interaction)`, or `(interaction, active)` to receive the state the click asks for (the flip
-  of the drawn `active`), as `toggle_button` and `cycle_button` do. One that can take neither raises `TypeError`
+- `on_toggle`: takes `(interaction)`, or `(interaction, active)` to receive the state the click asks for (the flip
+  of the drawn `active`), the keyword `toggle_button` takes. One that can take neither raises `TypeError`, as does
+  leaving it out. `callback=` is its old name, deprecated since 4.3.0: it warns, and passing both raises `TypeError`
 - `labels`: the button's text while active and while not
 
 Raises `TypeError` for `labels` given as a str or as no sequence, and `ValueError` for a sequence that does not hold
@@ -748,7 +832,7 @@ since Discord's section holds three. [A Thumbnail](../guide/components/layout-bu
 
 Left out, `description` and `spoiler` take a `discord.File`'s own, and a value given wins.
 
-### `confirm_section(text, *, on_confirm, on_cancel, confirm_label="Confirm", cancel_label="Cancel", confirm_emoji="✅", cancel_emoji="❌", confirm_style=ButtonStyle.success, cancel_style=ButtonStyle.danger, custom_id=None)` { #confirm_section }
+### `confirm_section(text, *, on_confirm, on_cancel, confirm_label="Confirm", cancel_label="Cancel", confirm_emoji="✅", cancel_emoji="❌", confirm_style=ButtonStyle.success, cancel_style=ButtonStyle.secondary, custom_id=None)` { #confirm_section }
 
 <a id="confirm_sectiontext-on_confirm-on_cancel-confirm_labelconfirm-cancel_labelcancel-confirm_emoji-cancel_emoji-confirm_stylebuttonstylesuccess-cancel_stylebuttonstyledanger-custom_idnone"></a>
 
@@ -758,8 +842,8 @@ add to the view. Both callbacks take the interaction alone, and one that require
 finishes is dropped, whoever sent it. [Asking to Confirm](../guide/components/layout-builders.md#asking-to-confirm)
 teaches it.
 
-The default styles suit a constructive prompt. A destructive one swaps them
-(`confirm_style=ButtonStyle.danger, cancel_style=ButtonStyle.secondary`), or the button that deletes shows green.
+The default styles suit a constructive prompt. A destructive one passes `confirm_style=ButtonStyle.danger`, or the
+button that deletes shows green.
 
 ```python
 from cascadeui import confirm_section
@@ -868,7 +952,9 @@ One `ActionRow` that picks one option, or several: a row of buttons, the picked 
 - `custom_id` (str): the base of the ids. Each option's suffix is its `Choice.key`, else its position: a button's
   id is `{custom_id}_{suffix}`, and a dropdown option's value is the suffix. Inside a persistent view the ids are
   kept, so give each control its own `custom_id` and its options keys (or a fixed order), since a position names
-  whichever option sits there now. Outside one, the ids come from what each option does
+  whichever option sits there now. Outside one, the ids come from what each option does, and passing a `custom_id`
+  other than the default `"choice"` keeps a click made just as the page turns, for a control that does the same on
+  every page ([When the Page Turns](../guide/components/layout-rules.md#when-the-page-turns))
 
 A pick that would leave a multi-select under `min_values` (sent from a copy of the message drawn before the
 minimum changed, from behind another toggle, or a dropdown pick of options sharing a value), and a dropdown pick
@@ -918,13 +1004,13 @@ from cascadeui import Choice
 Choice("Goals", Event.GOAL, emoji="\N{SOCCER BALL}", description="Match goals", key="goals")
 ```
 
-### `toggle_button(*, active, on_toggle, labels=("Enabled", "Disabled"), emoji=None, custom_id=None, id=None)` { #toggle_button }
+### `toggle_button(*, active, on_toggle, labels=("Enabled", "Disabled"), emoji=None, disabled=False, custom_id=None, id=None)` { #toggle_button }
 
 <a id="toggle_button-active-on_toggle-labelsenabled-disabled-emojinone-custom_idnone"></a>
 
 A button that switches between `labels`, green while `active`: the `toggle_section` button without its text, for
 an `ActionRow`. `on_toggle` takes `(interaction, active)`, the new state, and one that cannot take both raises
-`TypeError`.
+`TypeError`. `disabled=True` greys it out, as on `toggle_section`.
 
 `labels` is checked as `toggle_section` checks it. The second click of a double-click is dropped, and a click the
 callback leaves unanswered is answered with the view's current render (one the library acknowledged first is
@@ -959,7 +1045,8 @@ Raises:
 
 - `TypeError` for `values` or `labels` given as a str, or a `start` that is not an int
 - `TypeError` for both `selected` and a nonzero `start`
-- `ValueError` for a `selected` not among `values`
+- `ValueError` for a `selected` not among `values`, or a `start` past its end
+- `ValueError` for empty `values`, or `labels` that do not match them one for one
 - `ValueError` for a label over 80 characters (every label is checked when built, since each shows only once the
   button reaches its value)
 
@@ -982,9 +1069,10 @@ teaches it.
 - `buttons`: a `{label: callback}` dict, `(label, callback)` pairs, or [`RowButton`](#rowbutton) entries. Each
   callback takes the interaction alone, and one that requires a second argument raises `TypeError`
 - `style`, `emoji`: for entries that set none
-- `custom_id` (str): matters inside a persistent view, where it is the base of each button's id,
-  `{custom_id}_{key}` with its `RowButton.key`, else its position. Outside one, each id comes from what the button
-  does
+- `custom_id` (str): inside a persistent view, the base of each button's id, `{custom_id}_{key}` with its
+  `RowButton.key`, else its position. Outside one, each id comes from what the button does, and passing a `custom_id`
+  keeps a click made just as the page turns, for buttons that do the same on every page
+  ([When the Page Turns](../guide/components/layout-rules.md#when-the-page-turns))
 - `allow_double_click` (bool): for every button, as on `StatefulButton`
 
 Raises `ValueError` for:
@@ -1064,7 +1152,7 @@ non-str. Raises `ValueError` for:
 
 - a size below 1
 - any other str as labels, so a mistyped preset is caught rather than drawn one character per row
-- more labels than a preset has
+- more labels than a preset has, or a list of labels that is not one per row or column
 - a `corner` without both axes labeled
 - a board past 4000 characters
 
@@ -1110,11 +1198,12 @@ for row in button_grid(3, 3, lambda r, c: StatefulButton(label=board[r][c], call
 ## V2 Composites { #v2-composite-components }
 
 Objects that live inside a `StatefulLayoutView` and keep their own state across clicks.
-[Composites](../guide/components/composites.md) teaches them. One made while the view renders (in
-`build_ui()`, `on_load()`, `on_state_changed()`, or a tab or step builder) takes the page or open state of the one
-the view last showed under the same `key` in the same tab or step, so either can be built once in `__init__` or anew
-on every render. One given `expanded=True` or `False` starts as built, and so does each one a build makes after setting the state itself (`expand()`,
-`collapse()`, `set_page()`).
+[Composites](../guide/components/composites.md) teaches them. Build one once in `__init__`, or anew on every render.
+
+One made during a render (in `build_ui()`, `on_load()`, `on_state_changed()`, or a tab or step builder) takes the page
+or open state of the one the view last showed under the same `key` in the same tab or step. Two kinds start as built
+instead: a collapsible given `expanded=True` or `False`, and each one made after a build has set the state itself
+(`expand()`, `collapse()`, `set_page()`).
 
 ### `PaginatedRegion(*, items=None, per_page=10, key="page")` { #paginatedregion }
 
@@ -1150,8 +1239,8 @@ def build_ui(self):
     self.add_item(card("## Tasks", *rows, *self.pager.controls(self)))
 ```
 
-A click moves the index and re-runs whichever render the view has: its `build_ui()`, a `TabLayoutView`'s tab, or
-`reload()`. The new slice renders before the refresh.
+A click moves the index and redraws the view: its `redraw()` override, else a tab, wizard, paginator, or form
+view's own redraw, else its `build_ui()`, else `on_load()` again. The new slice renders before the edit.
 
 #### `controls(view, *, compact=False)` { #controls-method }
 
@@ -1174,32 +1263,38 @@ self.add_item(ActionRow(*self.pager.control_buttons(self, compact=True), self.ma
 
 <a id="async-on_page_changedpage-none"></a>
 
-Runs after the index moves, before the refresh, for analytics or a prefetch (read `self.host` for the view). The
-default does nothing. When the re-render does not land, the region stays on the page it showed and the hook is not
-called again.
+Runs after the index moves, before the refresh, to load what the page shows or to count views (read `self.host` for
+the view). The default does nothing.
 
-#### `show_page(index, *, notify=True)` *(async)* { #show_page }
+When it raises or the re-render does not land, the region goes back to the page still on screen and the hook runs
+again with that page, so data loaded here matches it. A raise also gets a click the view's `on_error()` reply. It runs
+too at the view's next `redraw()` when fewer `items` moved the region off its page.
+
+#### `show_page(index, *, notify=True) -> RenderOutcome | None` *(async)* { #show_page }
 
 <a id="await-show_pageindex-notifytrue"></a>
 
-Jumps to a zero-based page, calls `on_page_changed`, and re-renders the view: a nav click made from code, for a
-search hit or a "find me" button. `notify=False` skips the hook, for a jump the view makes on its own (a return to
-the first page after inactivity, run by a timer `on_page_changed` re-arms, would otherwise cancel itself). When the
-edit does not land, the index goes back to the page on screen.
+Jumps to a zero-based page, calls `on_page_changed`, and re-renders the view: a nav click made from code, for a search
+hit or a "find me" button. `notify=False` skips the hook, for a jump the view makes on its own, such as a timer that
+returns to the first page. When the edit does not land, the index goes back to the page on screen. Returns the view
+render's [`RenderOutcome`](views.md#renderoutcome), or `CLOSED` with nothing moved once the view has closed.
 
-Raises `RuntimeError`, moving nothing, before `controls()` gave the region a view: seek with `set_page()` then. The
-render waits for a reload or a state render the view is already running in another task, unless it runs inside
-that one (in the view's `on_load()` or `on_state_changed()`, or a task either started, such as
-`asyncio.gather(region.show_page(n))`). A view that overrides [`redraw()`](views.md#redraw) renders through it. A view
-with neither that, `build_ui()`, nor tabs renders by running `on_load()` again, so inside its own `on_load()` the call raises `RuntimeError` and the page goes back: call `set_page()`
-before the tree is built there.
+The render goes through the view's own [`redraw()`](views.md#redraw): an override, or a tab, wizard, paginator, or form
+view's. A plain view with no `build_ui()`, and a leaderboard, render by running `on_load()` again. The render waits for
+a reload or a state render another task is running, unless the call was made inside that one.
+
+Raises `RuntimeError`, with the page left where it was. Call `set_page()` instead:
+
+- before `controls()` has given the region a view
+- inside the `on_load()` of a view that renders by running `on_load()`
 
 #### `set_page(index)` { #set_page }
 
 <a id="set_pageindex-page-page_count"></a>
 
 Moves the index to a zero-based page without re-rendering, for before the region is attached (restoring a page in
-`restore_nav_state`). It and `show_page()` raise `TypeError` for an index that is not an int (a bool included),
+`restore_nav_state`). It never runs `on_page_changed()`. Called with the current page right after setting fewer `items`,
+it stops the hook from loading a page your own code has loaded. It and `show_page()` raise `TypeError` for an index that is not an int (a bool included),
 before anything moves.
 
 ### `Collapsible(*, label, reveal, summary=None, expanded_label=None, style=ButtonStyle.secondary, expanded_style=ButtonStyle.secondary, emoji=None, expanded_emoji=None, expanded=None, trigger_first=True, key="collapsible")` { #collapsible }
@@ -1224,7 +1319,8 @@ teaches it.
 - `trigger_first` (bool): the button above what it reveals, or below
 - `key` (str): tells two in one view apart. The button's id is `{key}_trigger`
 
-Raises `TypeError` for a `reveal` or `summary` that is async or requires arguments. Raises `ValueError` for:
+Raises `TypeError` for a `reveal` or `summary` that is async or requires arguments, and for an `expanded` that is
+neither a bool nor `None`. Raises `ValueError` for:
 
 - an empty `label`, or a `label` or `expanded_label` over 80 characters
 - a `key` that is empty or over 92 characters
@@ -1257,8 +1353,8 @@ def build_ui(self):
 <a id="async-on_toggleexpanded-none"></a>
 
 Runs after the state flips, before the re-render, to load data on open or record the change (read `self.host` for
-the view). The default does nothing. When the re-render does not land, the state flips back to match the screen
-and the hook is not called again.
+the view). The default does nothing. When it raises or the re-render does not land, the state flips back to match the
+screen and the hook runs again with it. A raise also gets the click the view's `on_error()` reply.
 
 ---
 
@@ -1292,11 +1388,12 @@ from cascadeui import ConfirmationButtons
 ConfirmationButtons(on_confirm=self.confirm, on_cancel=self.cancel).add_to_view(view)
 ```
 
-### `PaginationControls(page_count, current_page=0, on_page_change=None, custom_id=None)` { #paginationcontrols }
+### `PaginationControls(page_count, current_page=0, on_page_changed=None, custom_id=None)` { #paginationcontrols }
 
-Previous, page, and next buttons. `on_page_change` takes `(interaction, page)`, the new zero-based page, and one
+Previous, page, and next buttons. `on_page_changed` takes `(interaction, page)`, the new zero-based page, and one
 that cannot take both raises `TypeError`. It draws the page, so when it raises, the controls go back to the page
-they left before the error goes on.
+they left before the error goes on. `on_page_change` is its old name, deprecated since 4.3.0: it warns, and
+passing both raises `TypeError`.
 
 `page_count` and `current_page` take any int, clamped into range, and anything else raises `TypeError`. The ids
 are `{custom_id}_prev`, `{custom_id}_indicator`, and `{custom_id}_next`, and a `custom_id` over 90 characters
@@ -1304,7 +1401,7 @@ raises `ValueError`.
 
 Controls a restart rebuilds start from `current_page` while the message still shows the page it was on, so the
 first click on a restored panel moves from `current_page`. Repaint the panel in `on_restore()`, or keep the page
-where `__init__` can read it after a restart (a persistent slot, read with `read_slot`) and pass it as
+where `__init__` can read it after a restart (a saved slot, read with `read_slot`) and pass it as
 `current_page`.
 
 ### `ToggleGroup(options, on_select=None, default=None, row=None, key="toggle")` { #togglegroup }
@@ -1315,6 +1412,10 @@ picked first (the first option when left out), and `selected` reads the picked o
 `on_select` takes `(interaction, value)`, the option clicked, and one that cannot take both raises
 `TypeError`. `row` puts the buttons on a V1 row. Each id is `{key}_{option}`, the option lowercased with
 spaces as underscores.
+
+On a CascadeUI view the click's one answer shows the new highlight with whatever
+`on_select` draws, as for [`ToggleButton`](#togglebutton). On a plain discord.py view the click is acknowledged when
+there is no `on_select`, and otherwise `on_select` answers it.
 
 Raises `TypeError` for `options` given as a str (a button per character) or holding a non-str. Raises `ValueError`
 for no options, a `default` that is not one of them, and an id over 100 characters.
@@ -1368,7 +1469,12 @@ Yes runs in the view's click turn, so on a view with `serialize_interactions` on
 (acknowledged at once, answered when that click ends). Yes on a view that has closed runs nothing: the prompt shows
 the view's `session_ended_message`, or, when its class overrides `on_session_ended()`, loses its buttons while the
 override answers. On a view that moved to another screen, the session goes on there, and the prompt only loses
-its buttons.
+its buttons. When the page, tab, or step turned to one showing the same button, Yes runs nothing and the prompt shows
+`cancelled_message`, unless the callback carries its entry or, outside a persistent view, the button has a `custom_id`
+of its own.
+
+An error in the callback, or in `on_cancel`, goes to the panel's [`on_error()`](views.md#on_error), so the person is
+told after the prompt reads `confirmed_message`.
 
 - `title`, `message`, `color`: the prompt's embed
 - `confirm_label`, `cancel_label`, `confirm_style`, `cancel_style`: its buttons, styles checked as on
@@ -1400,7 +1506,8 @@ expensive button. `refresh_cooldown_ms` is a different tool, which paces a whole
   name
 
 Raises `TypeError` for a `seconds` that is not a number (a bool included) and `ValueError` for one that is NaN or
-negative, when the wrap is applied. On a refused click, one warning per view class is logged when two or more
+negative, for an unknown `scope`, and for a `message` with a placeholder other than `{remaining}`, when the wrap is
+applied. On a refused click, one warning per view class is logged when two or more
 buttons share a defaulted key while calling different callbacks. A `key=` or `custom_id=` given stays silent.
 
 The cooldowns live on the view, so wrapping a button the build makes fresh each render works, and they last as

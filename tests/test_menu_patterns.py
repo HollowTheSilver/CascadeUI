@@ -8,6 +8,8 @@ from discord.ui import Container, TextDisplay
 from helpers import make_interaction as _make_interaction
 from helpers import owe_redraw
 
+from cascadeui import StatefulButton
+from cascadeui.testing import StubInteraction, click
 from cascadeui.views import StatefulLayoutView, StatefulView
 from cascadeui.views.patterns import FormLayoutView, FormView, MenuLayoutView, MenuView
 
@@ -326,6 +328,43 @@ class TestMenuViewPush:
             assert kwargs["rebuild"](page)["embed"].title == "Plain"
             # Kept on the page, for the edits it makes after this push.
             assert page.nav_rebuild is MenuView.nav_rebuild
+
+    @pytest.mark.parametrize("ui_names_the_embed", [True, False])
+    async def test_a_page_is_drawn_whole_when_a_deeper_screen_returns_to_it(
+        self, ui_names_the_embed
+    ):
+        """The return ran build_embed() alone, so the buttons stayed as built."""
+
+        class _Deeper(StatefulView):
+            auto_back_button = True
+
+            def build_ui(self):
+                return {"embed": discord.Embed(title="Deeper")}
+
+        class _Page(StatefulView):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.add_item(StatefulButton(label="Off", custom_id="state"))
+
+            def build_embed(self):
+                return discord.Embed(title="Page")
+
+            def build_ui(self):
+                self.children[0].label = "On"
+                return {"embed": self.build_embed()} if ui_names_the_embed else None
+
+        menu = MenuView(
+            interaction=StubInteraction(user_id=100),
+            categories=[{"label": "Page", "view": _Page}],
+        )
+        await menu.send()
+        await click(menu, "Page", user_id=100)
+        await menu.current_view.push(_Deeper, StubInteraction(user_id=100))
+        await click(menu.current_view, "Back", user_id=100)
+
+        page = menu.current_view
+        assert page.children[0].label == "On"
+        assert page.message.embeds[0].title == "Page"
 
 
 # // ========================================( V2: MenuLayoutView )======================================== // #

@@ -231,7 +231,7 @@ class TestFactoryArguments:
     @pytest.mark.parametrize("factory", [min_value, max_value], ids=["min", "max"])
     @pytest.mark.parametrize("n", ["13", True, None, [1]], ids=["str", "bool", "none", "list"])
     def test_a_numeric_bound_must_be_a_number(self, factory, n):
-        """min_value("13") refused every value with "Must be a number >= 13"."""
+        """min_value("13") refused every value as no number."""
         with pytest.raises(TypeError, match=rf"{factory.__name__}\(n\) takes a number"):
             factory(n)
 

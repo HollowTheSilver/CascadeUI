@@ -501,5 +501,123 @@ class TestARestoreSaysItRunsNoOnLoad:
 
         assert not view.children
         assert any(
-            "OnlyOnLoad was restored with no components" in r.getMessage() for r in caplog.records
+            "OnlyOnLoad was restored with nothing to click" in r.getMessage()
+            for r in caplog.records
         )
+
+    @pytest.mark.parametrize("draws", [True, False])
+    async def test_a_panel_its_on_restore_draws_is_not_named(self, caplog, monkeypatch, draws):
+        """The remedy the warning gives logged the warning at every start."""
+        import logging
+        from unittest.mock import AsyncMock, MagicMock
+
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import StatefulButton
+        from cascadeui.persistence import PersistenceManager
+        from cascadeui.state.singleton import get_store
+        from cascadeui.testing import build_as_restored
+
+        class LoadsInRestore(PersistentLayoutView):
+            async def on_restore(self, bot):
+                if draws:
+                    self.add_item(
+                        ActionRow(StatefulButton(label="Go", custom_id="go", callback=print))
+                    )
+
+        monkeypatch.setattr("cascadeui.persistence.manager._restore_empty_warned", set())
+        manager = PersistenceManager(store=get_store())
+        manager._bot = MagicMock(wait_until_ready=AsyncMock())
+        caplog.set_level(logging.WARNING, logger="cascadeui.persistence.manager")
+        view = await build_as_restored(LoadsInRestore, "desk:22")
+        assert not caplog.records, "judged before on_restore() ran"
+
+        await manager._run_post_ready_restore([view])
+
+        named = [r.getMessage() for r in caplog.records if "nothing to click" in r.getMessage()]
+        assert len(named) == (0 if draws else 1)
+        assert draws or "panel 'desk:22'" in named[0]
+
+    async def test_a_test_builds_the_panel_as_a_restart_leaves_it(self):
+        """The restore marks its tree as not yet on screen, so a pick of an option
+        only the last run offered is delivered. The testing helper left the mark
+        out, and the same pick was dropped in a test."""
+        import discord
+        from discord.ui import ActionRow
+
+        from cascadeui import StatefulSelect
+        from cascadeui.testing import build_as_restored, pick, stub_message
+
+        picked = []
+
+        class Periods(PersistentLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                options = [discord.SelectOption(label="All", value="all")]
+                self.add_item(
+                    ActionRow(
+                        StatefulSelect(options=options, custom_id="period", callback=self.chosen)
+                    )
+                )
+
+            async def chosen(self, interaction, values):
+                picked.append(values)
+
+        panel = await build_as_restored(Periods, "periods:1")
+        panel.message = stub_message()
+
+        await pick(panel, "period", ["2024"])
+        assert picked == [["2024"]]
+
+        await panel.redraw()
+        await pick(panel, "period", ["2024"], raise_errors=False)
+        assert picked == [["2024"]]
+
+    @pytest.mark.parametrize("shown", ["buttons", "text"])
+    async def test_a_panel_whose_buttons_wait_for_its_data_is_named_at_restore(
+        self, shown, caplog, monkeypatch
+    ):
+        """It drew one "Loading" text, so it was not empty, and every button its
+        message still showed reached nothing with nothing logged. A panel whose
+        message shows no button has nothing to miss."""
+        import logging
+
+        from discord.ui import ActionRow, TextDisplay
+
+        from cascadeui import StatefulButton, get_store
+        from cascadeui.persistence import manager
+        from cascadeui.testing import stub_interaction
+
+        monkeypatch.setattr(manager, "_restore_empty_warned", set())
+
+        class Feed(PersistentLayoutView):
+            rows = None
+
+            async def on_load(self):
+                self.rows = ["one"]
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(TextDisplay("rows" if self.rows else "Loading..."))
+                if self.rows and shown == "buttons":
+                    self.add_item(ActionRow(StatefulButton(label="Go", custom_id="feed:go")))
+
+        posted = Feed(interaction=stub_interaction(), persistence_key="feed:1")
+        await posted.send()
+        restarted = manager.PersistenceManager(store=get_store())
+        restarted._bot = MagicMock()
+        caplog.set_level(logging.WARNING, logger="cascadeui.persistence.manager")
+
+        restored = []
+        await restarted._reattach_one(
+            {"persistence_key": "feed:1"}, Feed, {}, posted.message, "Feed", restored
+        )
+
+        # What the warning and the guide say to call in on_restore() draws the buttons.
+        [panel] = restored
+        assert not panel.is_dispatchable()
+        await panel.reload()
+        assert panel.is_dispatchable() is (shown == "buttons")
+
+        named = [r for r in caplog.records if "Feed was restored with nothing" in r.getMessage()]
+        assert len(named) == (1 if shown == "buttons" else 0)

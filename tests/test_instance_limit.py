@@ -524,6 +524,29 @@ class TestOutsideAServer:
         assert "_GuildOnly" in warned[0].getMessage()
         assert "@commands.guild_only()" in warned[0].getMessage()
 
+    @pytest.mark.parametrize("scope", ["user_guild", "user", "global"])
+    async def test_a_limit_per_person_warns_once_for_a_view_with_no_owner(self, caplog, scope):
+        """It counted nothing, with nothing said."""
+
+        class _Ownerless(StatefulView):
+            instance_limit = 1
+            instance_scope = scope
+            instance_policy = "reject"
+
+        _Ownerless.__qualname__ = f"_Ownerless_{scope}"  # the warning is once per name
+        channel = MagicMock(spec=discord.TextChannel, id=55, guild=MagicMock(id=66))
+        channel.send = AsyncMock(return_value=MagicMock(id=7200))
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            await _Ownerless(context=channel).send()
+            try:
+                await _Ownerless(context=channel).send()
+            except InstanceLimitError:
+                assert scope == "global"
+
+        said = [r for r in caplog.records if "counts nothing" in r.getMessage()]
+        assert len(said) == (0 if scope == "global" else 1)
+
     async def test_a_guild_limit_in_a_server_does_not_warn(self, caplog):
         class _GuildPanel(StatefulView):
             instance_limit = 1
@@ -1614,8 +1637,8 @@ class TestProtectAttached:
 
         assert call_order == ["on_replaced", "exit"]
 
-    async def test_on_replaced_error_does_not_block_send(self):
-        """Errors in on_replaced are logged but the new view still sends."""
+    async def test_on_replaced_error_does_not_block_send(self, caplog):
+        """Errors in on_replaced are logged, as errors, but the new view still sends."""
 
         class _BrokenNotify(StatefulView):
             instance_limit = 1
@@ -1634,6 +1657,8 @@ class TestProtectAttached:
 
         assert result is not None
         assert view2.id in get_store()._active_views
+        logged = [r for r in caplog.records if "on_replaced raised" in r.getMessage()]
+        assert [(r.levelname, r.exc_info[0]) for r in logged] == [("ERROR", RuntimeError)]
 
     async def test_replaced_message_sends_to_channel(self):
         """Default on_replaced sends replaced_message to the channel

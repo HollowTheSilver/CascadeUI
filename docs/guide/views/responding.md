@@ -22,10 +22,9 @@ async def increment(self, interaction: discord.Interaction):
 CascadeUI makes sure the click is answered, whichever way the callback goes:
 
 - **It redraws.** `redraw()` sends the new panel through [`refresh()`](../../api/views.md#refresh), which edits
-  the message as the answer to the click, so one request does both. A callback that dispatches an action the
-  view lists in [`subscribed_actions`](../../api/views.md#shared-class-attributes) is answered the same way,
-  since the view redraws as part of the dispatch. One the view does not list is acknowledged, and the panel
-  stays as it was.
+  the message as the answer to the click, so one request does both. A callback that dispatches an action in the view's
+  [`subscribed_actions`](../../api/views.md#shared-class-attributes) is answered the same way, since the view redraws
+  as part of the dispatch. For any other action the click is acknowledged, and the panel stays as it was.
 - **It finishes without answering.** The click is acknowledged as soon as the callback returns. This covers
   a callback that changed nothing on screen, or edited some other message.
 - **It is still running after 2.5 seconds.** The click is acknowledged then, before Discord's 3 seconds run
@@ -57,7 +56,7 @@ acknowledged, so it works at any point in a callback. It takes the keywords `sen
 
 ## Opening a Modal: open_modal() { #opening-a-modal-open_modal }
 
-Open modals with [`open_modal()`](../../api/views.md#open_modal), and handle the submission in the modal's
+Open a modal with [`open_modal()`](../../api/views.md#open_modal), and handle the submission in the modal's
 own callback:
 
 ```python
@@ -76,15 +75,14 @@ async def rename(self, interaction: discord.Interaction):
 ```
 
 A modal has to be the first answer to a click: Discord refuses one after the click was acknowledged. When
-that has already happened, `open_modal()` sends the person an ephemeral "Could not open the dialog. Please
+that has already happened, `open_modal()` sends the person an ephemeral "Could not open the form. Please
 try again." instead, and returns `False`. Pass `fallback_message=` to change the text.
 
 The submission is an interaction of its own, with its own 3 seconds, and it is answered the way a click is:
 the `redraw()` in `on_submit` answers it.
 
 Do not wait for the modal inside the click's callback. Discord reports nothing when the person closes a
-modal without submitting it, so a callback waiting for the submission never ends, and every later click on
-the view waits behind it.
+modal without submitting it, so code after that wait may never run.
 
 ## Slow Work: safe_defer() { #slow-work-safe_defer }
 
@@ -108,9 +106,18 @@ Clicks on one view run one at a time, in the order they arrived, so two quick cl
 over each other. A click waiting its turn is still answered in time: the 2.5-second timer runs while it
 waits. When its turn comes, the click is judged against the panel as it is then: if a click ahead of it drew
 the panel again with this control disabled, it runs nothing and is answered with the panel.
+A click on one of your own controls is also dropped when the panel has turned to another page since it was made
+([When the Page Turns](../components/layout-rules.md#when-the-page-turns)).
 
 A click that waited past `auto_defer_delay` (2.5 seconds) is acknowledged before its callback starts. Its `redraw()` then edits
 the message in a request of its own, and `open_modal()` sends its fallback message instead of the modal.
+
+A [modal](../components/modals.md) the panel opened with [`open_modal()`](../../api/views.md#open_modal) takes a
+turn too when it is submitted. A Cancel clicked while a modal's callback is still saving runs once the save is
+done, and a row removed meanwhile stays removed. The click that opened the modal can run beside it, since that
+click may be waiting for the answer.
+
+![Timeline: Kael submits a modal, and its save takes 2 seconds and holds the panel's turn. 500 milliseconds in, Kael clicks Cancel on the panel. Cancel waits for the save, so the screen first shows Ada saved, and then Cancel runs and goes back to Members.](../../assets/guide/views/responding/dialog-turn.svg)
 
 A callback that waits on something that may take minutes, or never come, keeps every later click on the view
 waiting with it. [`release_turn()`](../../api/views.md#release_turn) gives the turn up around the wait, so other
@@ -122,11 +129,11 @@ import asyncio
 
 async def ask(self, interaction: discord.Interaction):
     def from_them(message):
-        return message.author == interaction.user
+        return message.author == interaction.user and message.channel == interaction.channel
 
     try:
         async with self.release_turn():
-            reply = await self.bot.wait_for("message", check=from_them, timeout=120)
+            reply = await interaction.client.wait_for("message", check=from_them, timeout=120)
     except asyncio.TimeoutError:
         await self.respond(interaction, "No reply came in time.", ephemeral=True)
         return
@@ -134,17 +141,23 @@ async def ask(self, interaction: discord.Interaction):
     await self.redraw()
 ```
 
-![Timeline: Kael's click waits on a dialog while Mira clicks the same panel. Holding the turn, Mira's click waits until Kael's callback ends. Inside async with self.release_turn(), the turn is given up while the dialog is open, so Mira's click runs at once, and Kael's callback takes the turn back afterwards.](../../assets/guide/views/responding/release-turn.svg)
+![Timeline: Kael's click waits for a message while Mira clicks the same panel. Holding the turn, Mira's click waits until Kael's callback ends. Inside async with self.release_turn(), the turn is given up while it waits, so Mira's click runs at once, and Kael's callback takes the turn back afterwards.](../../assets/guide/views/responding/release-turn.svg)
+
+Reading what someone typed in a server needs the
+[message content intent](https://discordpy.readthedocs.io/en/stable/intents.html), switched on for the bot in the
+developer portal and in its `discord.Intents`. Without it, `reply.content` is empty.
 
 Other clicks draw the panel while the turn is given up, so leave it whole before the block and change it after.
 The view can close or move to another screen meanwhile: the block still ends, and `is_finished()` and
-`current_view` say what happened. A timeout belongs inside the block. A click that waits 30 seconds for its turn
-logs a warning naming the click that holds it.
+`current_view` say what happened. A timeout belongs inside the block.
 
-A [`Modal`](../../api/components.md#modal)'s [`wait()`](../../api/components.md#modal-wait) does this by itself:
-Discord sends nothing when someone closes the dialog, so that `wait()` never returns, and holding the turn would
-leave the panel dead for everyone. A plain `discord.ui.Modal`'s `wait()` keeps the turn unless it is inside
-`release_turn()`.
+After 30 seconds in line, a click logs a warning naming what holds the turn. A modal that has held it that long
+gives it up, and a modal that has waited 30 seconds itself runs beside the click. A click keeps the turn until its
+callback ends, however long that takes, so a wait that may never end belongs inside `release_turn()`.
+
+The [`wait()`](../../api/components.md#modal-wait) of a modal opened with `open_modal()` does this by itself:
+Discord sends nothing when someone closes the modal, so that `wait()` never returns, and holding the turn would
+leave the panel dead for everyone.
 
 ## Double Clicks { #double-clicks }
 
@@ -178,7 +191,8 @@ buttons set it.
 
 ??? note "More on double clicks"
     **What counts as showing the person something.** The library sees the replies and edits made through
-    it: `respond()`, `open_modal()`, a view's [`send()`](../../api/views.md#send), `redraw()`, and `refresh()`. A followup sent with
+    it: `respond()`, `open_modal()`, a view's [`send()`](../../api/views.md#send), `redraw()`, and `refresh()`, and a
+    dynamic button's [`edit_message()`](../../api/components.md#dynamic-edit_message). A followup sent with
     `interaction.followup.send()` is not seen, so until the callback finishes, the person's next click is
     still dropped. Reply through `respond()`.
 
@@ -198,16 +212,18 @@ Four class attributes control all of the above:
 
 - **[`auto_defer`](../../api/views.md#shared-class-attributes)** (default `True`): acknowledges a click the callback left unanswered, when the
   callback returns or after [`auto_defer_delay`](../../api/views.md#shared-class-attributes), whichever comes first.
-- **`auto_defer_delay`** (default `2.5`): seconds a callback may run before its click is
+- **`auto_defer_delay`** (default `2.5`): seconds after the click, as Discord timed it, before it is
   acknowledged. It must be under `3.0`, and a larger value raises `ValueError` when the class is defined.
 - **[`serialize_interactions`](../../api/views.md#shared-class-attributes)** (default `True`): runs clicks on one view one at a time.
 - **[`ack_first`](../../api/views.md#shared-class-attributes)** (default `False`): acknowledges every click before the access check and the
   callback.
 
 **`auto_defer = False`** hands the 3 seconds to your callback. The library still acknowledges a click while
-it does its own work (the access check, a navigation in progress, waiting for its turn), but it stops before
-your callback starts and does not acknowledge after it. A callback that leaves the click unanswered then
-makes Discord show "didn't respond in time".
+it does its own work (the access check, a navigation in progress, waiting for its turn). For a click that did
+not wait, it stops before your callback starts and does not acknowledge after it, so a callback that leaves
+the click unanswered makes Discord show "didn't respond in time". A click that waited for an earlier click,
+or for a push or pop, keeps its timer: the library acknowledges it `auto_defer_delay` after the click unless
+your callback answered first.
 
 If the library's own work ran past `auto_defer_delay`, the callback finds the click already acknowledged.
 Clicks the library handles itself, such as its page buttons, its Exit button, and dropped clicks, are still
@@ -220,7 +236,7 @@ message, since the click is acknowledged before the modal could be its answer.
 
 **`serialize_interactions = False`** lets clicks on one view run at the same time. Use it only where clicks
 touch separate data, such as a read-only display. A view whose clicks change shared data, such as a game
-board, keeps the default. Without it, a dropped click is acknowledged without the current panel.
+board, keeps the default. With the setting off, a dropped click is acknowledged and the panel is not redrawn.
 
 ??? note "Less common cases"
     **Someone the view does not accept.** They are told "You cannot interact with this."
@@ -230,26 +246,27 @@ board, keeps the default. Without it, a dropped click is acknowledged without th
     has since disabled or removed, is acknowledged and its callback does not run. When the panel on the
     person's screen is older than the view's, the view redraws it.
 
-    <a id="a-callback-that-answers-nothing"></a>**A callback that answers nothing.** When the callback leaves
-    a click, pick, or submission unanswered and the library would acknowledge it, the library answers with the
-    view's current render instead whenever a render was skipped, or a select pick on the view's own message has
-    not been redrawn, so the screen catches up with no extra request. When the library acknowledged the click
-    first (`ack_first`, or a callback slower than `auto_defer_delay`), a toggle's new label or a change the
-    callback made for a pick is drawn with one edit of the message, the edit the callback's own `redraw()`
-    would make. That edit follows a raise too, unless the raise cut a rebuild short, and a click that changed
-    nothing spends no edit.
+    <a id="a-callback-that-answers-nothing"></a>**A callback that answers nothing.** The library would
+    acknowledge such a click, pick, or submission. Two cases get the view's current render as the answer
+    instead, so the screen catches up with no extra request: a render was skipped, or a select pick on the
+    view's own message has not been redrawn.
 
-    A callback that keeps a pick for a later step draws it, marking the option `default` and calling
-    `refresh()`. When the answer (or the render a reply through `respond()` sends first) shows the select
-    still offering the value picked and marking none, the log gets one WARNING per view class naming the
-    select: the person sees its placeholder, which reads as the pick undone unless the select is meant to
-    clear after each pick. A [`choice_row()`](../../api/components.md#choice_row) dropdown is named by its
-    `custom_id` or its options, with `selected=` as the fix.
+    When the click was already acknowledged (`ack_first`, or a callback slower than `auto_defer_delay`), a
+    toggle's new label, or a change the callback made for a pick, is drawn with one edit of the message: the
+    edit the callback's own `redraw()` would make. That edit follows a raise too, unless the raise cut a
+    rebuild short. A click that changed nothing spends no edit.
+
+    A callback that keeps a pick for a later step draws it, marking the option `default` and calling `refresh()`. When
+    the answer shows the select with nothing marked, though it still offers the value picked, the person sees the
+    placeholder, as if the pick were undone. The log gets one WARNING per view class naming the select.
+
+    A select meant to clear after each pick can ignore it. The render a reply through `respond()` sends first is
+    checked the same way. A [`choice_row()`](../../api/components.md#choice_row) dropdown is named by its `custom_id`
+    or its options, with `selected=` as the fix.
 
     The render answer needs `serialize_interactions`. A `DynamicPersistentButton` click keeps its plain
-    acknowledgement, as does a modal submission that arrives while another click on the view runs. A
-    submission whose opening pick still waits on the modal (`modal.wait()`) is answered with the components alone,
-    while they are as the pick found them. A V1 view's embed or content comes from its [`nav_rebuild`](../../api/views.md#nav_rebuild), else its
+    acknowledgement. A submission whose opening pick still waits on the modal (`modal.wait()`) is answered with the
+    components alone, while they are as the pick found them. A V1 view's embed or content comes from its [`nav_rebuild`](../../api/views.md#nav_rebuild), else its
     [`on_state_changed()`](../../api/views.md#on_state_changed), else the dict its [`build_ui()`](../../api/views.md#build_ui) returns.
 
     **A callback that raises.** The view's [`on_error()`](../../api/views.md#on_error) logs the error and sends the person an ephemeral

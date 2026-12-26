@@ -31,7 +31,7 @@ The store keeps the last 100 actions, the last 100 redraws, and the last 500 run
 | Subscriber Timings | Subscriber, the 10 slowest | Which view is slow to run |
 | Refresh Timings | View class, slowest first | Which panel is slow to redraw |
 
-Each figure gives the minimum, p50 (half the samples are faster), p95 (95 in 100 are faster), and maximum, in milliseconds.
+Each card opens with the minimum, p50 (half the samples are faster), p95 (95 in 100 are faster), and maximum, in milliseconds. A row gives its count, p50, p95, and maximum.
 
 ### Exporting a Profile { #exporting-a-profile }
 
@@ -53,7 +53,7 @@ Each action records:
 | `subscribers` | How many subscribers the store had |
 | `edits` | The edits to Discord the action led to, other views' included |
 
-The timeline above is one click, measured with stand-ins for the waits a bot has: Discord takes 120 ms to accept each edit, and a middleware and a hook each sleep, as a database call would. The sample reads `middleware_ms` 30.9, `reducer_ms` 0.06, `notify_ms` 125.3, and `hooks_ms` 46.9. Kael sees the new count when that edit lands, at 156 ms. Mira's counter redraws at the same time, so its edit adds nothing to Kael's click, and [`dispatch()`](../api/views.md#dispatch) returns at 203 ms, after the hook.
+The timeline above is one click, measured with stand-ins for the waits a bot has: Discord takes 120 ms to accept each edit, and a middleware and a hook each sleep, as a database call would. The sample reads `middleware_ms` 35.3, `reducer_ms` 0.05, `notify_ms` 126.9, and `hooks_ms` 47.3. Kael sees the new count when that edit lands, at 162 ms. Mira's counter redraws at the same time, so its edit adds nothing to Kael's click, and [`dispatch()`](../api/views.md#dispatch) returns at 210 ms, after the hook.
 
 Actions dispatched inside a [`batch()`](state/batching.md#action-batching) record no sample of their own. The batch records one, [`BATCH_COMPLETE`](../api/actions.md#batch_complete), with a `batch_size`, and its `reducer_ms` and `middleware_ms` read 0, since each action's reducer ran when it was dispatched.
 
@@ -67,10 +67,10 @@ Start with the largest field:
 ### The Subscriber Card { #reading-the-subscriber-breakdown }
 
 ```text
-FleetPanel f3f5d7f0 n=34 p95=48.22ms max=156.03ms
+FleetPanel f3f5d7f0 n=34 p50=1.12ms p95=48.22ms max=156.03ms
 ```
 
-A view is named by its class and the first 8 characters of its id, and a [`store.subscribe()`](state/subscribers-slots.md#outside-a-view) subscriber by the id it was given. `n` counts the runs: the actions its [`subscribed_actions`](../api/views.md#shared-class-attributes) and [`state_selector()`](../api/views.md#state_selector) let through. A view's run is its [`on_state_changed()`](../api/views.md#on_state_changed), by default its [`build_ui()`](../api/views.md#build_ui) and its edit.
+A view is named by its class and the first 8 characters of its id, and a [`store.subscribe()`](state/subscribers-slots.md#outside-a-view) subscriber by the id it was given. `n` counts the runs: one per action its [`subscribed_actions`](../api/views.md#shared-class-attributes) and [`state_selector()`](../api/views.md#state_selector) let through, or fewer when several reach a view before its run starts, since those share it. A view's run is its [`on_state_changed()`](../api/views.md#on_state_changed), by default its [`build_ui()`](../api/views.md#build_ui) and its edit.
 
 - A high p95 over a low p50: usually fast, sometimes slow, often an edit waiting on Discord. If those runs change nothing on screen, a selector stops them before they start.
 - A high p50: real work on every run. Make the run cheaper, or rarer.
@@ -79,7 +79,9 @@ The Refresh card times [`refresh()`](../api/views.md#refresh) by view class, inc
 
 ## How an Action Reaches the Views { #how-the-dispatch-pipeline-handles-notifications }
 
-The view whose click dispatched an action runs inside `dispatch()`, so its redraw is the click's answer, sent in one request (see [Two Ways to Edit a Message](views/interactions.md#two-ways-to-edit-a-message)). Every other view the action reaches runs as a task of its own, so a slow one holds up no click. [`send()`](../api/views.md#send), [`push()`](../api/views.md#push), and [`pop()`](../api/views.md#pop) [batch their actions](state/batching.md#the-library-already-batches-its-own-pipelines) with the view being shown as the one that runs inside.
+The view whose click dispatched an action runs inside `dispatch()`, so its redraw is the click's answer, sent in one request (see [Two Ways to Edit a Message](views/interactions.md#two-ways-to-edit-a-message)). Every other view the action reaches runs as a task of its own, a few at a time ([two per channel](state/subscribers-slots.md#concurrent-updates)), so a slow one holds up no click. [`send()`](../api/views.md#send), [`push()`](../api/views.md#push), and [`pop()`](../api/views.md#pop) [batch their actions](state/batching.md#the-library-already-batches-its-own-pipelines) with the view being shown as the one that runs inside.
+
+![Animation: one match shown on seventeen panels in four channels. Kael clicks Goal on one, which dispatches GOAL_SCORED. Its own edit answers the click, reading 2 - 1. The other score panels redraw at the same time, two at a time in each channel, and a channel's third starts once a place is free. Twelve edits in all: the Lineup panels subscribe to the action, but their selector returns what it did before, and the Rules panels leave the action out, so neither sends anything.](../assets/guide/performance/reach.svg)
 
 Hooks run once the clicked view's run ends, alongside the other views' runs, so a hook can finish before another view has redrawn. A test that checks what another view did awaits [`flush_notifications()`](../api/testing.md#flush_notifications) first.
 
@@ -90,16 +92,16 @@ Every view an action reaches costs the event loop something before any work of i
 | The view | Per view, per action |
 |---|---|
 | Leaves the action out of `subscribed_actions` | A microsecond or a few |
-| Hears it, and its `state_selector()` returns what it did last time | A few microseconds |
-| Hears it and runs | Tens of microseconds, before its own build and edit |
+| Subscribes to it, and its `state_selector()` returns what it did last time | A few microseconds |
+| Subscribes to it and redraws | Tens of microseconds, before its own build and edit |
 
-The same loop answers every click in the bot. An action that 5,000 panels hear and run holds it for a tenth of a second or more on the machine measured, while every other click waits, so a bot with thousands of panels gives each one only the actions it needs.
+The same loop answers every click in the bot. An action that 5,000 panels subscribe to and run for takes about a fifth of a second of its time on the machine measured. The runs start a few at a time, so a click waits for a slice of that (about 25 ms at most) and not the whole, but every run is still work, so a bot with thousands of panels gives each one only the actions it needs.
 
 ## Fewer Runs { #the-primary-knob-state-selectors }
 
 Two settings decide whether a view runs at all. [Subscribers and Slots](state/subscribers-slots.md) has their rules:
 
-1. `subscribed_actions`, the action types the view hears. It is empty by default, so a view hears only an undo of its own, and an action left out costs the least.
+1. `subscribed_actions`, the action types the view subscribes to. It is empty by default, so a view gets only an undo of its own, and an action left out costs the least.
 2. `state_selector()`, what the panel shows. When it returns what it returned last time, nothing runs.
 
 ```python
@@ -117,7 +119,7 @@ class MatchPanel(StatefulLayoutView):
 1. Every other action passes this panel by.
 2. The two numbers the panel shows. A tuple of them compares in one step.
 
-<a id="minimal-selector"></a><a id="selector-return-value-rules"></a><a id="composite-selectors"></a>The selector runs inside `dispatch()` for every view that hears the action, so keep it a lookup, and return the values the panel shows rather than the dict they sit in. A dict is compared entry by entry whenever it is a new object, and after a `@cascade_reducer` runs every dict in the state is one, since the reducer works on a copy.
+<a id="minimal-selector"></a><a id="selector-return-value-rules"></a><a id="composite-selectors"></a>The selector runs inside `dispatch()` for every view subscribed to the action, so keep it a lookup, and return the values the panel shows rather than the dict they sit in. A dict is compared entry by entry whenever it is a new object, and after a `@cascade_reducer` runs every dict in the state is one, since the reducer works on a copy.
 
 <a id="when-a-selector-returns-none"></a>`None` is a value like any other: a selector that returns it after returning it runs nothing. <a id="undo-and-redo-bypass-the-action-filter-not-the-selector"></a>An undo reaches the views [Who Redraws After an Undo](state/undo.md#who-redraws) names, and their selectors are asked as for any other action.
 
@@ -156,14 +158,14 @@ The acknowledgement timer is a task on the event loop. A callback that awaits a 
 
 ### Watching the Safety Net { #watching-the-safety-net }
 
-The timer logs when it had to answer for the callback, naming the view and the handler:
+The timer logs when it had to answer for the callback, naming the view and the callback:
 
 ```text
-INFO     Auto-defer backstop acked for FleetPanel (FleetPanel.place_ship) after the handler used its full 2.50s budget: 2.61s since interaction creation by local clock
+INFO     Auto-defer backstop acked for FleetPanel (FleetPanel.place_ship) after its code used the full 2.50s budget: 2.61s since interaction creation by local clock
 WARNING  Auto-defer ack missed the 3s deadline in FleetPanel (FleetPanel.place_ship): 3.42s since interaction creation by local clock (event-loop congestion, slow pre-callback work, or a rate-limit wait inside an earlier HTTP call)
 ```
 
-The INFO line means the click worked only because the timer answered it, and a handler that logs it when the bot is quiet is the one that fails when the bot is busy. The WARNING means Discord had already dropped the click and the person saw "didn't respond in time". Both count from the click's arrival, so a wait for the view's earlier clicks is included. A handler with no name of its own is named by its control's label, placeholder, or `custom_id`.
+The INFO line means the click worked only because the timer answered it, and a callback that logs it when the bot is quiet is the one that fails when the bot is busy. The WARNING means Discord had already dropped the click and the person saw "didn't respond in time". Both count from when Discord created the click, so time the click spent waiting on a busy bot is included. A callback with no name of its own is named by its control's label, placeholder, or `custom_id`.
 
 ### Pacing a Panel vs. Guarding a Button { #pacing-a-panel-vs-guarding-a-button }
 
@@ -206,11 +208,11 @@ A view's `build_ui()` and [`on_load()`](../api/views.md#on_load) run before its 
 The library logs a WARNING, once per view class, when `on_load()` runs longer than `auto_defer_delay`:
 
 ```text
-ProfileView.on_load() took 4.2s, over auto_defer_delay (2.5s). Slow preloads on the render path delay navigation and compete with interaction acks. Keep HTTP off the render path -- resolve from cache or batch fetches into one round-trip.
+ProfileView.on_load() took 4.2s, over auto_defer_delay (2.5s). Slow preloads on the render path delay navigation and compete with interaction acks. Keep HTTP off the render path: resolve from cache, or batch fetches into one round-trip.
 ```
 
 ## Related { #see-also }
 
 - [DevTools](devtools.md): the inspector's other tabs and the `/cascadeui` commands.
-- [Subscribers and Slots](state/subscribers-slots.md): what a view hears and when it redraws.
+- [Subscribers and Slots](state/subscribers-slots.md): what a view subscribes to and when it redraws.
 - [Known Limitations](known-limitations.md): what happens when Discord is slow or a request fails.

@@ -98,9 +98,9 @@ def _refuse_misspelled_keys(
 
     A mapping the library reads by key keeps keys of its own, so an unknown
     key is left alone, but one a letter or two off a read key is a typo that
-    would be ignored: a ``"validate"`` step would run no check, a ``"requried"``
-    field would be optional, and a theme's ``"accent_color"`` would leave the
-    default accent.
+    would be ignored: a ``"validate"`` step or field would run no check, a
+    ``"requried"`` field would be optional, and a theme's ``"accent_color"``
+    would leave the default accent.
     ``known`` is the keys the library reads: for the forms with a typed
     twin, the dataclass's fields, since the typed form refuses the same
     mistake (``unexpected keyword argument``).
@@ -109,17 +109,20 @@ def _refuse_misspelled_keys(
     (``"primary_color_dark"``) is a key of the caller's own: a theme keeps
     variants of its colours, which score as close as a typo.
     """
-    known = list(known)
+    # A plural is compared as its singular too: "validate" is one letter off
+    # "validator" and too far from "validators".
+    read_keys = set(known)
+    spellings = {read.removesuffix("s"): read for read in known} | {read: read for read in known}
     for key in entry:
-        if not isinstance(key, str) or key in known:
+        if not isinstance(key, str) or key in read_keys:
             continue
-        if keep_suffixed and any(key.startswith(f"{read}_") for read in known):
+        if keep_suffixed and any(key.startswith(f"{read}_") for read in read_keys):
             continue
-        close = difflib.get_close_matches(key, known, n=1, cutoff=0.8)
+        close = difflib.get_close_matches(key, spellings, n=1, cutoff=0.8)
         if close:
             raise TypeError(
                 f"{label} has the key {key!r}, which is not read. Did you mean "
-                f"{close[0]!r}?\n  Fix: rename it to {close[0]!r}."
+                f"{spellings[close[0]]!r}?\n  Fix: rename it to {spellings[close[0]]!r}."
             )
 
 
@@ -294,6 +297,25 @@ def _permission_phrase(missing: Any) -> str:
     if len(names) == 1:
         return f"the {names[0]} permission"
     return f"the {', '.join(names[:-1])} and {names[-1]} permissions"
+
+
+def _refuse_no_modal(modal: Any) -> None:
+    """Refuse a modal class, or a value that is no modal, where a built one is opened."""
+    if isinstance(modal, type) or not hasattr(modal, "__dict__"):
+        given = f"the class {modal.__name__}" if isinstance(modal, type) else repr(modal)
+        raise TypeError(f"open_modal: modal must be a built Modal, got {given}")
+
+
+def _check_message_text(where: str, value: Any) -> None:
+    """Refuse a message attribute with no text of its own, such as an embed or a number.
+
+    Sent as it is, one reaches the person as its ``repr``. An object that
+    defines ``__str__`` passes, so a lazily translated string keeps working.
+    """
+    if value is None or isinstance(value, str):
+        return
+    if type(value).__str__ is object.__str__ or isinstance(value, (bytes, bytearray)):
+        raise TypeError(f"{where} must be a str or None, got {type(value).__name__}")
 
 
 def _check_format_template(where: str, value: Any, sample: dict) -> None:
@@ -505,8 +527,8 @@ def _check_button_label(where: str, label: Any) -> None:
     """
     if isinstance(label, str) and len(label) > _BUTTON_LABEL_MAX_CHARS:
         raise ValueError(
-            f"{where} is {len(label)} characters, over the {_BUTTON_LABEL_MAX_CHARS} Discord "
-            f"allows a button label.\n"
+            f"{where} is {len(label)} characters, over Discord's "
+            f"{_BUTTON_LABEL_MAX_CHARS}-character cap for a button label.\n"
             f"  Fix: shorten it to {_BUTTON_LABEL_MAX_CHARS} characters or fewer."
         )
 
@@ -677,6 +699,32 @@ def _check_default_length(where: str, default: Any, low: Any, high: Any) -> None
         )
 
 
+def _check_text_total(where: str, items: Iterable, *, holder: str, fix: str) -> None:
+    """Refuse text displays that together pass Discord's cap on one ``holder``.
+
+    ``holder`` is what they share, a message or a modal. Discord sums them and
+    refuses the whole with a 400 that names no component. The sum is
+    discord.py's ``content_length()``: ``TextDisplay`` content alone.
+    """
+    from ..components.types import MAX_MESSAGE_CHARACTERS
+
+    sizes = [
+        len(item.content)
+        for item in items
+        if isinstance(item, discord.ui.TextDisplay) and isinstance(item.content, str)
+    ]
+    total = sum(sizes)
+    if total <= MAX_MESSAGE_CHARACTERS:
+        return
+    displays = "one text display" if len(sizes) == 1 else f"{len(sizes)} text displays"
+    raise ValueError(
+        f"{where} holds {total} characters across {displays}, "
+        f"{total - MAX_MESSAGE_CHARACTERS} over the {MAX_MESSAGE_CHARACTERS} Discord takes "
+        f"in one {holder}.\n"
+        f"  Fix: {fix}"
+    )
+
+
 def _check_modal_items(modal: discord.ui.Modal) -> None:
     """Refuse a modal that Discord would refuse when it opens, naming the item.
 
@@ -686,7 +734,8 @@ def _check_modal_items(modal: discord.ui.Modal) -> None:
     the title, a ``Label``'s text and description, a text input's label,
     placeholder, and value, a select's placeholder, options, and option
     text, a select disabled inside a ``Label``, a ``TextDisplay``'s content,
-    and each ``custom_id``. A type not named here passes.
+    the text of them all together, and each ``custom_id``. A type not named
+    here passes.
     """
     from discord.ui.select import BaseSelect
 
@@ -743,6 +792,12 @@ def _check_modal_items(modal: discord.ui.Modal) -> None:
                     _check_emoji(f"{where} option {number}", getattr(option, "emoji", None))
         elif isinstance(inner, discord.ui.TextDisplay):
             _check_modal_text(where, "content", inner.content, _TEXTDISPLAY_MAX_CHARS, needed=True)
+    _check_text_total(
+        title,
+        modal.walk_children(),
+        holder="modal",
+        fix="shorten the text, or show part of it on the message the modal opens from.",
+    )
 
 
 def _items_of(value: Any, message: str) -> list:
@@ -762,7 +817,7 @@ def _items_of(value: Any, message: str) -> list:
     return list(iterator)
 
 
-def _as_frame_items(value: Any, owner: str, hook: str) -> list:
+def _as_frame_items(value: Any, owner: str, hook: str, *, takes: Optional[str] = None) -> list:
     """Normalize a frame hook's or a V2 builder's return into a component list.
 
     The frame hooks (a leaderboard's and a menu's ``build_header`` and
@@ -774,7 +829,8 @@ def _as_frame_items(value: Any, owner: str, hook: str) -> list:
     yields its keys. Bare strings wrap in ``TextDisplay``, matching
     ``card()``'s forgiveness, and blank text (:func:`_is_blank`), which
     Discord refuses to show, is nothing, as ``None`` is. Anything else raises
-    ``TypeError`` naming the hook.
+    ``TypeError`` naming the hook, or opening with ``takes`` for a value that
+    is an argument and no hook's return.
     """
     if value is None:
         return []
@@ -792,9 +848,9 @@ def _as_frame_items(value: Any, owner: str, hook: str) -> list:
     for item in resolved:
         if not isinstance(item, discord.ui.Item):
             raise TypeError(
-                f"{owner}.{hook}() must return V2 components or strings, "
+                f"{takes or f'{owner}.{hook}() must return'} V2 components or strings, "
                 f"got {type(item).__name__}\n"
-                f"  Fix: return card(...), TextDisplay(...), or a list of them."
+                f"  Fix: {'pass' if takes else 'return'} card(...), TextDisplay(...), or a list of them."
             )
     return resolved
 

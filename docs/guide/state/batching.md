@@ -1,6 +1,6 @@
 # Batching, Hooks, and Computed Values
 
-Three tools for the store beyond a single action: a batch makes several actions reach listening views as one, a
+Three tools for the store beyond a single action: a batch makes several actions reach subscribed views as one, a
 hook runs code after an action, and a computed value derives something from the state once for every view that
 reads it.
 
@@ -28,10 +28,6 @@ def set_setting(action, state):
 class SettingsPanel(StatefulLayoutView):
     subscribed_actions = {"SETTING_SET"}
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
-
     def build_ui(self):
         saved = read_slot(self.state_store.state, "settings", str(self.guild_id), default={})
         settings = {**DEFAULTS, **saved}
@@ -47,14 +43,14 @@ class SettingsPanel(StatefulLayoutView):
                 await self.dispatch("SETTING_SET", {"guild": str(self.guild_id), "key": key, "value": value})  # (2)!
 ```
 
-1. Every action dispatched inside the block runs its reducer at once, and the panel hears about all of them
+1. Every action dispatched inside the block runs its reducer at once, and the panel is notified of all of them
    together when the block ends.
 2. The action the panel's other controls send for one setting. Reset All reuses it four times.
 
-Inside the block the state is current at every line: a dispatch can read what the one before it wrote. What waits
-is the announcement. When the outermost block ends, a single [`BATCH_COMPLETE`](../../api/actions.md#batch_complete) action reaches every listener whose
-[`subscribed_actions`](../../api/views.md#shared-class-attributes) or filter names any action in the batch, carrying them all in `payload["actions"]`, and each
-listening view redraws once.
+Inside the block the state is current at every line: a dispatch can read what the one before it wrote. What waits is the
+announcement. When the outermost block ends, a single [`BATCH_COMPLETE`](../../api/actions.md#batch_complete) action
+reaches every subscriber whose [`subscribed_actions`](../../api/views.md#shared-class-attributes) or filter names any
+action in the batch, carrying them all in `payload["actions"]`, and each subscribed view redraws once.
 
 | Reset All writing four settings | Builds | Requests to Discord |
 |---|---|---|
@@ -65,7 +61,7 @@ With the batch, the panel shows the final settings after one request instead of 
 
 Open the batch with the view's `self.batch()`. It names the view as the one acting, so the view redraws before the
 `async with` block returns and its edit can answer the click. `store.batch()` opens the same kind of batch with no
-acting view, and every listener redraws on a task of its own once the block has returned.
+acting view, and every other subscriber redraws on a task of its own once the block has returned.
 
 ### When to Batch { #when-to-batch }
 
@@ -73,7 +69,7 @@ Batch when one click makes a change out of several actions: an existing action r
 does, or a mix of the library's helpers, such as a [`dispatch_scoped()`](../../api/views.md#dispatch_scoped) and an [`update_session()`](../../api/views.md#session-data) that belong
 together. When one reducer can make the whole change, one action is simpler and needs no batch.
 
-A batch does not speed up a slow reducer or a slow listener: it saves redraws, not work. To find where a dispatch
+A batch does not speed up a slow reducer or a slow subscriber: it saves redraws, not work. To find where a dispatch
 spends its time, use the [profiler](../performance.md).
 
 ### What Joins a Batch { #transitivity-and-helpers }
@@ -110,16 +106,18 @@ them all back. Anything that must not survive the raise is for the block to put 
 
 ### The Library's Own Batches { #the-library-already-batches-its-own-pipelines }
 
-[`send()`](../../api/views.md#send) registers a view in a batch of its own, so listeners hear one `BATCH_COMPLETE` holding its
-[`SESSION_CREATED`](../../api/actions.md#session_created) and [`VIEW_CREATED`](../../api/actions.md#view_created). [`push()`](../../api/views.md#push) and [`pop()`](../../api/views.md#pop) do the same for the screen they bring in, and the screen
-they leave is announced after it as one [`VIEW_DESTROYED`](../../api/actions.md#view_destroyed). There is no need to wrap any of them in a batch.
+[`send()`](../../api/views.md#send) registers a view in a batch of its own, so subscribers get one `BATCH_COMPLETE`
+holding its [`SESSION_CREATED`](../../api/actions.md#session_created) and
+[`VIEW_CREATED`](../../api/actions.md#view_created). [`push()`](../../api/views.md#push) and
+[`pop()`](../../api/views.md#pop) do the same for the screen they bring in, and the screen they leave is announced after
+it as one [`VIEW_DESTROYED`](../../api/actions.md#view_destroyed). There is no need to wrap any of them in a batch.
 
 !!! note "Undo"
     With [undo](undo.md) on, all the changes a view makes inside a batch are one undo step.
 
 ## Code That Runs After an Action { #event-hooks }
 
-![Diagram: the order a dispatch runs in, for one action and inside a batch. One action: the reducer cast_vote changes the state, the view that dispatched redraws, the hooks run with that state, so log_vote logs 100 voted Pizza with 1 vote so far, and then dispatch() returns. Other views redraw on tasks of their own. Inside a batch, both reducers run, Kael's vote and then Mira's. When the block ends the view redraws once. The hooks for each VOTE_CAST run in order with the state the batch left, so both log 2 votes so far. Then the hooks for BATCH_COMPLETE run, and the async with block returns.](../../assets/guide/state/batching/hooks.svg)
+![Diagram: what runs after an action. For one action, the reducer changes the state, the dispatching view redraws, the hooks run, and dispatch() returns. In a batch, both reducers run, and when the block ends the view redraws once. Then the hooks run for each VOTE_CAST, both logging 2 votes so far, and last for BATCH_COMPLETE. Other views redraw on tasks of their own.](../../assets/guide/state/batching/hooks.svg)
 
 A hook runs after each action of the type it names, wherever the action came from. One that logs each vote cast
 in the poll further down this page:
@@ -143,10 +141,10 @@ get_store().on("VOTE_CAST", log_vote)  # (2)!
 1. Called with the action and the state it left. A plain `def` or an `async def`.
 2. A custom action is named by its type. Remove the hook with [`get_store().off("VOTE_CAST", log_vote)`](../../api/store.md#off).
 
-- The library's own actions also take a lower-case name: [`store.on("view_created", ...)`](../../api/store.md#on) hears `VIEW_CREATED`.
-  The full list is in the [reference](../../api/store.md#onevent_name-callback). A custom action has no lower-case
-  form, so `store.on("vote_cast", ...)` hears nothing. When `VOTE_CAST` already has a reducer, the store logs a
-  WARNING asking whether you meant it.
+- The library's own actions also take a lower-case name: [`store.on("view_created", ...)`](../../api/store.md#on) runs
+  for `VIEW_CREATED`. The full list is in the [reference](../../api/store.md#onevent_name-callback). A custom action has
+  no lower-case form, so `store.on("vote_cast", ...)` never runs. When `VOTE_CAST` already has a reducer, the store logs
+  a WARNING asking whether you meant it.
 - Hooks run before `dispatch()` returns, after the view that dispatched has redrawn. A slow hook holds up the click
   that dispatched, so hand slow work to a task of its own. Other views redraw on tasks of their own, before or after
   the hooks.
@@ -157,7 +155,7 @@ get_store().on("VOTE_CAST", log_vote)  # (2)!
 - An action a middleware stops runs no hooks.
 - A hook may dispatch. Registering the same function twice runs it twice, and each [`off()`](../../api/store.md#off) removes one. A hook in a
   cog belongs in `cog_load()`, with its `off()` in `cog_unload()`: a reloaded cog registers again.
-- Treat the state as read-only. A write to it changes the store with no action, so no listener hears it and undo
+- Treat the state as read-only. A write to it changes the store with no action, so no subscriber is notified and undo
   cannot take it back.
 
 | | Runs | Can change the action | Hears |
@@ -212,7 +210,7 @@ def vote_totals(votes):  # (2)!
 |---|---|---|
 | Belongs to | The store, shared by every view | One view |
 | Answers | A value derived from the state | Whether this view should redraw |
-| Read with | `store.computed["name"]` | Called by the store on each action the view hears |
+| Read with | `store.computed["name"]` | Called by the store on each action the view subscribes to |
 | Stores | One result per name | One selection per view |
 
 Use `@computed` for a value several views show (totals, rankings, a leader). Use [`state_selector()`](../../api/views.md#state_selector) to keep a view
@@ -229,7 +227,7 @@ stale while the part of the state it reads stays the same. `/cascadeui reset` cl
   `vote_totals(read_slot(state, "votes", default={}))` works there.
 - One function per name. A second function with the same name, in another cog for instance, raises `ValueError`
   naming both. The same function decorated again, as a reloaded cog does, replaces its registration.
-- `store.computed` is a read-only mapping: `"vote_totals" in store.computed`, [`store.computed.get(name)`](../../api/store.md#computedvalue-get),
+- `store.computed` is a read-only mapping: `"vote_totals" in store.computed`, [`store.computed.get(name)`](../../api/store.md#properties),
   `list(store.computed)` for the names.
 
 ### Full Example { #full-example }
@@ -242,6 +240,6 @@ keeps each server's votes apart and shows the totals and the current leader.
 ## Related
 
 - [Store, Actions, and Reducers](store.md): what a dispatch does
-- [Subscribers and Slots](subscribers-slots.md): which views hear an action
+- [Subscribers and Slots](subscribers-slots.md): which views an action reaches
 - [Undo and Redo](undo.md): taking a batch back as one step
 - [Middleware](../middleware.md): code that runs around every reducer

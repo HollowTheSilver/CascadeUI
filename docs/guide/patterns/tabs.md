@@ -3,7 +3,7 @@
 A tab view keeps a few sections of one panel a click apart. A row of tab buttons sits on top, and clicking one
 draws its section below, in the same message.
 
-![Kael clicks the Stats tab: Stats turns blue and the card below shows the wins and losses. Kael clicks the Badges tab: Badges turns blue and the card shows the badges](../../assets/guide/patterns/tabs/switch.svg)
+![Animation: a profile with three tabs, each tab's builder beside it. Kael clicks Stats: build_stats() runs and its card takes the place of the overview, in one edit, and the Stats button turns blue. Kael clicks Badges, and build_badges() draws its card the same way.](../../assets/guide/patterns/tabs/switch.svg)
 
 <a id="tabview-tablayoutview"></a>
 
@@ -91,13 +91,13 @@ again, so it shows what its builder reads now.
 A switch whose drawing fails leaves the panel on the tab the person can still see. When the builder raises, they
 get the view's error reply (see [When a Callback Raises](../views/lifecycle.md#when-a-callback-raises)).
 
-[`switch_tab(name)`](../../api/patterns.md#switch_tab) opens a tab from code, and [`active_tab`](../../api/patterns.md#active_tab) is the name of the tab that is open. A name the view
-does not have raises `ValueError` listing the tabs. Called before [`send()`](../../api/views.md#send), `switch_tab()` opens the view on that
+[`show_tab(tab)`](../../api/patterns.md#show_tab) opens a tab from code, by its name or its index, and [`active_tab`](../../api/patterns.md#active_tab) is the name of the tab that is open. A name the view
+does not have raises `ValueError` listing the tabs. Called before [`send()`](../../api/views.md#send), `show_tab()` opens the view on that
 tab:
 
 ```python
 view = ProfileView(interaction=interaction)
-await view.switch_tab("Stats", notify=False)
+await view.show_tab("Stats", notify=False)
 await view.send()
 ```
 
@@ -108,17 +108,18 @@ A tab view that opens another screen with [`push()`](../../api/views.md#push) co
 
 ## Redrawing a Tab { #properties-and-methods }
 
-Call [`redraw()`](../../api/views.md#redraw) after a callback changes what the open tab's builder reads. It draws the tab again in
-place.
+Call [`redraw()`](../../api/views.md#redraw) after a callback changes what the open tab's builder reads. It redraws the
+tab in place.
 
-[`reload()`](../../api/views.md#reload) runs [`on_load()`](../../api/views.md#on_load) first, for data loaded there. A redraw made while a `reload()` runs waits for it and
-draws from the reloaded data. A state change the view receives (see [Redrawing When State
-Changes](../views/building.md#redrawing-when-state-changes)) draws the open tab again too.
+[`reload()`](../../api/views.md#reload) runs [`on_load()`](../../api/views.md#on_load) first, for data loaded there. A
+redraw made while a `reload()` runs waits for it and draws from the reloaded data. A state change the view receives (see
+[Redrawing When State Changes](../views/building.md#redrawing-when-state-changes)) redraws the open tab too.
 
 | Name | What it is |
 |---|---|
 | `active_tab` | The open tab's name. Read-only. |
-| `switch_tab(name, *, notify=True)` | Opens the tab named `name` and draws it. |
+| `current_tab`, `tab_count` | The open tab's place, counting from 0, and how many tabs there are. |
+| `show_tab(tab, *, notify=True)` | Opens a tab, by name or place, and draws it. Its old name, `switch_tab()`, is deprecated. |
 | `redraw()` | Draws the open tab again in place. Its old name, `refresh_content()`, is deprecated. |
 
 ## When the Tab Changes { #on_tab_switchedindex }
@@ -134,10 +135,13 @@ async def on_tab_switched(self, index):
 
 The default does nothing.
 
-An override may be plain or `async`, and the click waits for it. It cannot stop the switch: an exception it
-raises is logged and the tab opens. It does not run when the view first opens, on a click on the tab already
-open, or with `notify=False`, and a switch that fails after it ran does not run it again. An override that cannot
-take `index` is refused when its class is defined.
+An override may be plain or `async`, and the click waits for it. It does not run when the view first opens, on a click
+on the tab already open, or with `notify=False`.
+
+When the hook or the new tab's builder raises, the new tab does not open and the person gets
+[`on_error()`](../../api/views.md#on_error)'s reply. After that, or when the new tab's draw never lands, the view is
+back on the tab still on screen, and the hook runs again with that tab. An override that cannot take `index` is
+refused when its class is defined.
 
 ## Customizing { #customization_3 }
 
@@ -151,7 +155,8 @@ take `index` is refused when its class is defined.
 A link or premium style is refused when the class is defined, since those buttons send no click.
 
 [`build_extra_items()`](../../api/patterns.md#build_extra_items) adds controls of your own. The view calls it when built and keeps what it adds on every
-tab, below the tab's content.
+tab, below the tab's content. Give one that does the same everywhere a `custom_id` of its own
+([When the Page Turns](../components/layout-rules.md#when-the-page-turns)).
 
 ### Many Tabs { #tab-rows }
 

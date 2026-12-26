@@ -148,7 +148,7 @@ def test_corner_without_both_labels_raises():
 
 def test_content_length_cap():
     """Oversized grids must fail at construction, not at Discord send."""
-    with pytest.raises(ValueError, match="exceeds 4000-character"):
+    with pytest.raises(ValueError, match="over Discord's 4000-character"):
         emoji_grid(60, 60, fill="\U0001f7e6\U0001f7e6")
 
 
@@ -198,7 +198,7 @@ def test_fill_rect_takes_flat_index_corners():
     by_tuple = emoji_grid(4, 4, fill=".")
     by_tuple.fill_rect((1, 1), (2, 2), "#")
     assert by_index.content == by_tuple.content
-    with pytest.raises(ValueError, match="must be <= bottom_right"):
+    with pytest.raises(ValueError, match="is below or right of bottom_right"):
         by_index.fill_rect(10, 5, "#")
     with pytest.raises(TypeError, match="cell key must be int or"):
         by_index.fill_rect("a1", 5, "#")

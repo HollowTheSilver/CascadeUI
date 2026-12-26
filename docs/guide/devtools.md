@@ -2,7 +2,7 @@
 
 Two tools for seeing inside a running bot: the `/cascadeui` commands, which answer in one message, and the inspector, a panel of six tabs you click through. Both read the library's store, and only the bot's owner can run them.
 
-![Animation: Kael opens /cascadeui inspect in a server where two of the bot's panels are up. The inspector opens on Overview, which counts 2 views and 2 sessions in this server. Kael clicks Views, which lists both panels with a green dot for live, then Sessions, then History, which lists the last actions newest first, then Config, whose Persistence card names the backend each namespace saves to. Each click redraws the inspector in one request.](../assets/guide/devtools/inspector.svg)
+![The /cascadeui inspect panel. Kael clicks through its tabs, each drawn in one edit: Overview counts the views and sessions, Views lists the open ones, Sessions their shared data, History the last actions with the view that sent each, and Config the reducers, middleware, and persistence.](../assets/guide/devtools/inspector.svg)
 
 ## A Bot for Development { #recommended-dev-bot-setup }
 
@@ -56,6 +56,9 @@ The reasons are:
 
 - a view that has closed
 - a control that is disabled or no longer on the message (the click came from an older render)
+- a page, tab, or step the view has turned from since the click ([When the Page Turns](components/layout-rules.md#when-the-page-turns))
+- a dropdown choice the control no longer offers, or a row button another entry has replaced
+- a page whose data had to load again and came back different
 - a repeat of a click still being handled (a double-click, a second Finish or Submit)
 - an access check or a control's [`owner_only`](../api/views.md#shared-class-attributes) refusing the person
 
@@ -95,13 +98,12 @@ All four import from the package root, and [API: Utilities](../api/utilities.md#
 
 ### Tracing Clicks { #when-to-enable-tracing }
 
-`setup_logging(trace=True)`, or `/cascadeui trace on` while the bot runs, wraps discord.py's view store so a click that reaches a control whose view is already gone logs a `WARNING` with the store's whole dispatch table. discord.py drops that click without a word. At `DEBUG`, it also logs a line for each id the library keeps stable and each item it puts back on a rebuild. A click that routes normally logs nothing.
+`setup_logging(trace=True)`, or `/cascadeui trace on` while the bot runs, wraps discord.py's view store so a click that reaches a control whose view is already gone logs a `WARNING` with the store's whole dispatch table. A click whose `custom_id` no control on its message has logs one too, with the ids the message's controls do have. discord.py drops both without a word. At `DEBUG`, it also logs a line for each id the library keeps stable and each item it puts back on a rebuild. A click that routes normally logs nothing.
 
 Turn it on when:
 
 - A click does nothing and the normal log is silent.
-- A persistent panel does not answer after a restart, and you want the `custom_id`s discord.py is looking for.
-- A modal submission seems to reach the wrong view.
+- A persistent panel does not answer after a restart, and you want the `custom_id` the click carries beside the ones discord.py holds.
 
 At `DEBUG` a panel that rebuilds on every state change logs often enough to bury the rest, so turn tracing off again once the question is answered.
 
@@ -118,7 +120,7 @@ Only the bot's owner can run the commands: the group carries discord.py's `is_ow
 
 [`DevToolsCog.is_owner_tool`](../api/utilities.md#devtoolscog) is `True`. A bot that handles owner-only cogs apart from the rest, syncing them to a control server, say, reads `getattr(cog, "is_owner_tool", False)` rather than the class name, and an owner-only cog of your own can carry the same attribute.
 
-`/cascadeui` with no subcommand lists them all. Every reply is visible only to you.
+`!cascadeui` with no subcommand lists them all; Discord offers no bare `/cascadeui`. A slash command's reply is visible only to you, except the inspector, which posts in the channel for everyone there, with the ids it shows. A prefix command's reply is always public.
 
 ### Views and Sessions { #core-lifecycle-visual-inspector }
 
@@ -143,7 +145,7 @@ In a direct message, `views`, `sessions`, and `exitall` cover every server. `exi
 | `/cascadeui persistent` | Lists the bot's persistent view classes by module and name, then counts the library's own |
 | `/cascadeui unreachable [prune_older_than_days]` | Lists saved panels whose message could not be reached, and for how long. With the number, it re-checks each against Discord and deletes those unreachable that many days |
 | `/cascadeui scoped [slot_name]` | Shows a [scoped state](state/scoped.md) slot (default `scoped`), its keys counted by scope |
-| `/cascadeui computed [name]` | Lists the `@computed` values and whether each has been read, or reads the one named |
+| `/cascadeui computed [name]` | Lists the `@computed` values and whether each has been read, or reads the one named. A long value is cut |
 | `/cascadeui middleware` | Lists the installed middleware in the order an action passes through it |
 
 `unreachable` is the command form of [`prune_unreachable()`](persistence/maintenance.md).
@@ -152,10 +154,10 @@ In a direct message, `views`, `sessions`, and `exitall` cover every server. `exi
 
 | Command | What it does |
 |---|---|
-| `/cascadeui history [limit]` | The last `limit` actions (20 when left out, at most the store's `history_limit`, 100 by default), oldest first, with the view that sent each |
+| `/cascadeui history [limit]` | The last `limit` actions (20 when left out, at most the store's `history_limit`, 100 by default), oldest first, with the view that sent each. When they do not fit one message, the newest that do |
 | `/cascadeui perf [action]` | `on`, `off`, `clear`, or `status` (the default) for [profiling](performance.md) |
 | `/cascadeui trace [action]` | `on`, `off`, or `status` (the default) for [tracing](#when-to-enable-tracing) |
-| `/cascadeui subscribers` | Each subscriber and what it hears: the actions it lists, all actions, or its own undo only |
+| `/cascadeui subscribers` | Each subscriber and what it subscribes to: named actions, all actions, or its own undo only |
 
 ## The Inspector { #inspectorview }
 
@@ -164,7 +166,7 @@ In a direct message, `views`, `sessions`, and `exitall` cover every server. `exi
 <a id="history-tab"></a>
 | Tab | Shows | Controls |
 |---|---|---|
-| **Overview** | The scope, the views, sessions, and component records in it, the top-level keys of application state, the store's size, and how full the history is | Refresh, and when they apply Purge Stale, Flush to Disk, and Clear History |
+| **Overview** | The scope, the views and sessions in it, every server's component records, the top-level keys of application state, the store's size, and how full the history is | Refresh, and when they apply Purge Stale, Flush to Disk, and Clear History |
 | **Views** | Up to 8 views, each with a green dot for live or red for store-only, its owner, channel, and message, then a View Registry card | A select, Exit Selected, Exit All |
 | **Sessions** | Up to 6 sessions, each with its member count, when it was created, and up to five of its shared-data keys | A select, Clear Selected |
 | **History** | The last 20 actions, newest first, each with its time, type, and the view that sent it | Refresh |
@@ -207,7 +209,7 @@ No inspector lists itself or another inspector: the Views and Sessions tabs leav
 
 ## Live Updates { #live-auto-refresh }
 
-The inspector redraws its open tab when a view is created, updated, or closed, when a panel pushes, pops, or replaces a screen, and when a session is created or its data changes. It lists those eight actions in [`subscribed_actions`](../api/views.md#shared-class-attributes) and hears nothing else. Its [`state_selector`](../api/views.md#state_selector) returns the ids of the views and sessions it shows, not how many there are: a push closes one view and opens another, so the count does not change while the tabs do. A dashboard of your own that watches views it does not own needs the same: select the ids, not a count.
+The inspector redraws its open tab when a view is created, updated, or closed, when a panel pushes, pops, or replaces a screen, and when a session is created or its data changes. It names those eight actions in [`subscribed_actions`](../api/views.md#shared-class-attributes) and subscribes to nothing else. Its [`state_selector`](../api/views.md#state_selector) returns the ids of the views and sessions it shows, with each session's data keys, not how many there are: a push closes one view and opens another, so the count does not change while the tabs do. A dashboard of your own that watches views it does not own needs the same: select the ids, not a count.
 
 ## Opening It From Code { #direct-use }
 
@@ -227,7 +229,7 @@ Left out, `scope_guild_id` shows every server, where the command defaults to the
 | What you see | Where to look |
 |---|---|
 | A button does nothing | The `DEBUG` line for a dropped click, then `/cascadeui trace on` |
-| A view does not update | History shows whether the action was sent, `/cascadeui subscribers` whether the view hears it |
+| A view does not update | History shows whether the action was dispatched, `/cascadeui subscribers` whether the view subscribes to it |
 | A middleware seems not to run | `/cascadeui middleware`, for the order an action passes through |
 | Red dots on the Views tab | Exit All, or `/cascadeui exitall` |
 | A saved panel stopped answering after a restart | `/cascadeui unreachable` |

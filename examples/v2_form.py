@@ -1,61 +1,18 @@
 """
-V2 Form -- CascadeUI V2 Form & Validation
-==========================================
+V2 Form -- A Sign-Up Form From a List of Fields
+===============================================
 
-A registration form built entirely from a declarative ``fields=[...]``
-list on ``FormLayoutView``. Each group's ``"text"`` and ``"integer"``
-fields show their answers beside an Edit button that opens them in one
-:class:`cascadeui.Modal` pre-populated from ``self.values``; four of the
-builtin validator factories are demonstrated in one place, along with one
-async validator.
+A registration form written as a list. ``FormLayoutView`` draws it, opens the
+modals, checks the answers, and shows each problem beside its field.
 
-Each entry is a :class:`cascadeui.FormField` dataclass. The typed
-variant validates ``id``, ``label``, and ``type`` at construction --
-a typo like ``type="interger"`` raises ``ValueError`` immediately
-instead of surfacing as a render-time mystery. Patterns also accept
-the raw ``{...}`` dict shape for one-line prototypes; ``FormField``
-is the recommended form once a field list grows past a couple of
-entries.
-
-Fields collected:
-
-    - Username     text    min_length + regex + async "already taken" check
-    - Email        text    regex
-    - Password     text    min_length + regex
-    - Age          integer typed numeric range (min_value + max_value)
-    - Bio          text    max_length
-    - Country      select  choices validator
-
-Each group's Edit button opens a modal of that group's text and integer
-fields. A Discord modal holds five inputs, so ``FormLayoutView`` raises
-``ValueError`` at construction for a sixth such field in one group (or six
-with no group), before anyone clicks a button.
-
-V2 features on display:
-
-    - Native ``"text"`` field rendering beside each group's Edit button
-    - Typed ``"integer"`` field with numeric ``min_value`` / ``max_value``
-      kwargs -- the pattern parses the string to ``int`` before validation,
-      so range checks are type-preserving rather than string-matching
-    - Four builtin validator factories (``min_length``, ``max_length``,
-      ``regex``, ``choices``) + one async validator (simulated username
-      uniqueness check)
-    - Cross-field rule in ``on_submit`` via ``set_field_error`` -- a
-      constraint spanning two fields (age vs country) that a per-field
-      validator cannot express; setting the error keeps the form open
-    - Field grouping via the ``group`` kwarg -- fields next to each other
-      with the same group label render under one heading in the form's card
-    - ``on_field_changed`` hook -- selecting a country updates the
-      email field's placeholder with a domain hint for the next modal
-      open, keeping the suggestion out of the validated values
-    - ``MODAL_SUBMITTED`` dispatch flows through the Redux pipeline, so
-      text-edit hops show up in ``/cascadeui inspect`` History with the
-      form's view id as source
-    - One themed card with section dividers, option buttons, and an
-      Edit button per group, from the default ``FormLayoutView``
-      display (no override needed)
-    - ``build_extra_items()`` adds a Cancel button the form keeps through
-      every rebuild, so a user can close a form they abandoned
+Three things to notice:
+    - Each ``FormField`` says what it is and how it is checked. A misspelled
+      type raises when the form is built, not when someone opens it.
+    - Checks come at three levels: the modal's own limits, a field's
+      ``validators`` (one of them async, as a database lookup would be), and
+      ``on_submit()`` for a rule that needs two answers.
+    - ``on_submit()`` runs only with answers that passed. That is where a bot
+      saves them.
 
 Commands:
     /v2form   Open the registration form
@@ -91,9 +48,8 @@ _TAKEN_USERNAMES = {"admin", "root", "cascadeui", "hollow"}
 async def username_available(value, field, all_values):
     """Async validator: simulate a "username already taken" lookup.
 
-    Real deployments would hit a database or HTTP API here; the
-    ``asyncio.sleep`` keeps the demo honest about the I/O cost without
-    dragging in any external dependencies.
+    A real bot would query a database or an HTTP API here; the
+    ``asyncio.sleep`` stands in for the wait.
     """
     await asyncio.sleep(0.2)
     if value and value.lower() in _TAKEN_USERNAMES:
@@ -105,14 +61,10 @@ async def username_available(value, field, all_values):
 
 
 class RegistrationFormView(FormLayoutView):
-    """Declarative V2 registration form.
+    """Six fields in three groups, each group with an Edit button of its own.
 
-    The entire form is defined by ``fields=[...]``. Text and integer
-    fields show beside the Edit button ``FormLayoutView`` gives each group;
-    the select field's five countries render as a row of buttons with the
-    pick highlighted. On submit, ``on_submit`` receives the validated
-    values and renders a confirmation embed. Cancel closes the form without
-    submitting.
+    A modal holds five inputs, so a sixth text or integer field in one group
+    raises when the form is built.
     """
 
     instance_limit = 1
@@ -138,8 +90,8 @@ class RegistrationFormView(FormLayoutView):
             # a group when they sit together in this list (a group split by
             # another field shows twice).
             #
-            # A field's min_length / max_length become its Edit dialog's own
-            # input limits, so Discord's dialog keeps an answer in range; the
+            # A field's min_length / max_length become its Edit modal's own
+            # input limits, so Discord keeps an answer in range; the
             # validators are the form's check of every answer at Submit.
             FormField(
                 id="username",
@@ -169,16 +121,15 @@ class RegistrationFormView(FormLayoutView):
                 group="Account",
             ),
             FormField(
-                id="password",
-                label="Password",
+                id="invite",
+                label="Invite Code",
                 type="text",
                 required=True,
-                # secret masks the value in the form display: the entered
-                # password renders as dots, not plaintext. Discord modals
-                # cannot mask the input itself, so this covers the
-                # form's own display only.
+                # secret shows the answer as dots on the form, which the whole
+                # channel can read. Discord's modal shows what is typed, so a
+                # bot never asks for a password.
                 secret=True,
-                placeholder="8+ chars, letters and digits",
+                placeholder="8+ letters and digits",
                 style=discord.TextStyle.short,
                 min_length=8,
                 max_length=64,
@@ -243,8 +194,8 @@ class RegistrationFormView(FormLayoutView):
     def build_extra_items(self):
         # Built once; the form puts it back after each field change rebuilds
         # the tree. With instance_limit = 1, an abandoned form would otherwise
-        # hold the user's slot until the timeout.
-        self.add_exit_button(label="Cancel")
+        # hold the user's one open form until the timeout.
+        self.add_exit_button(label="Cancel", emoji=None)
 
     async def on_field_changed(self, field_id, old, new):
         """Fires after a field value changes (select, toggle, modal write-back).
@@ -278,16 +229,21 @@ class RegistrationFormView(FormLayoutView):
             await self.set_field_error("age", "Must be 20 or older to register with country JP.")
             return
 
+        # Save the answers here: every check has passed, e.g.
+        #     await db.create_account(interaction.user.id, **values)
+
+        # Typed text is escaped, so a * or _ in it shows as typed.
+        shown = discord.utils.escape_markdown
         embed = discord.Embed(
             title="\N{WHITE HEAVY CHECK MARK} Registration Complete",
             color=discord.Color.green(),
         )
-        embed.add_field(name="Username", value=values["username"], inline=True)
-        embed.add_field(name="Email", value=values["email"], inline=True)
+        embed.add_field(name="Username", value=shown(values["username"]), inline=True)
+        embed.add_field(name="Email", value=shown(values["email"]), inline=True)
         embed.add_field(name="Age", value=str(values["age"]), inline=True)
         embed.add_field(name="Country", value=values["country"].upper(), inline=True)
         if values.get("bio"):
-            embed.add_field(name="Bio", value=values["bio"], inline=False)
+            embed.add_field(name="Bio", value=shown(values["bio"]), inline=False)
         await self.respond(interaction, embed=embed, ephemeral=True)
         await self.exit()
 
@@ -306,16 +262,6 @@ class V2FormExample(commands.Cog, name="v2_form_example"):
         description="Open a V2 registration form with declarative fields and full validation.",
     )
     async def v2form(self, context: Context) -> None:
-        """Open the registration form.
-
-        Click Edit beside Account to fill in username, email, and
-        password, and beside Profile for age and bio. Pick a country
-        from its buttons, then hit Submit. Four builtin validator factories,
-        one typed integer field with numeric range, and one async
-        uniqueness check run on submit; failures surface per-field
-        inline on the form body, and a successful submit sends an
-        ephemeral confirmation.
-        """
         view = RegistrationFormView(context=context)
         await view.send()
 

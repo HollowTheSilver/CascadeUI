@@ -8,9 +8,10 @@ import inspect
 import logging
 import math
 import time
-from typing import Dict, FrozenSet, Iterable, List, Optional, Union
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Union
 
 import discord
+from discord.utils import MISSING
 
 from ..state.actions import ActionCreators
 from ..state.singleton import get_store
@@ -21,14 +22,17 @@ from ..utils.errors import _note_click_error
 from ..utils.guards import (
     _check_emoji,
     _check_format_template,
+    _check_message_text,
     _check_select_values,
     _checked_permissions,
+    _class_declarations,
     _holds_permissions,
     _missing_permissions,
     _permission_phrase,
     _require_callable,
 )
 from ..utils.hooks import (
+    _check_hook_override,
     _read_signature,
     accepts_second_positional,
     await_maybe,
@@ -42,6 +46,10 @@ from ..utils.responses import (
     _answered_too_late,
     _collect_replies,
     _collect_stalled_renders,
+    _edit_clicked,
+    _explain_late_answer,
+    _reply_privately,
+    _send_error_reply,
     ack_backstop,
     describe_discord_error,
     open_modal_safe,
@@ -95,8 +103,7 @@ def require_url(url, owner: str, label: str = "") -> None:
     if not isinstance(url, str):
         raise TypeError(
             f"{owner}{named}needs a str url, got {type(url).__name__}.\n"
-            f"  Fix: pass the address as a string -- str(url) if you are "
-            f"holding a URL object."
+            f"  Fix: pass the address as a string: str(url) for a URL object."
         )
     if url.strip():
         return
@@ -107,7 +114,7 @@ def require_url(url, owner: str, label: str = "") -> None:
     )
 
 
-def refuse_wrong_arity(fn, arity: int, message: str, *, where: str) -> None:
+def refuse_wrong_arity(fn, arity: int, message: Callable[[], str], *, where: str) -> None:
     """Refuse a callback that cannot take the argument list it will be given.
 
     A value that cannot be called at all is refused first, naming ``where``:
@@ -124,10 +131,14 @@ def refuse_wrong_arity(fn, arity: int, message: str, *, where: str) -> None:
 
     An unreadable signature reports ``None`` and is allowed through,
     matching every other introspection seam here.
+
+    ``message`` builds the refusal text and runs only on a refusal: the text
+    reads the callback's signature, and a check that passes runs for every
+    control a render builds.
     """
     _require_callable(where, fn)
     if can_accept_positional(fn, arity) is False:
-        raise TypeError(message)
+        raise TypeError(message())
 
 
 async def run_unless_repeat(item, run, *, key: Optional[str] = None) -> bool:
@@ -192,6 +203,25 @@ def _show_own_change(item, interaction) -> bool:
         return False
     note(item.view, interaction)
     return True
+
+
+async def _change_own_face(item, interaction, now, show, new, call) -> None:
+    """Show ``new`` on a control that changes its own face, and put the old value back if ``call`` raises.
+
+    ``now()`` reads the value the control shows and ``show(value)`` draws one.
+    ``call(answered)`` runs the callback; ``answered`` says whether the view
+    answers the click. Left changed, the control showed a setting as saved
+    beside the error reply, and the next click undid what was never done.
+    """
+    old = now()
+    show(new)
+    try:
+        await call(_show_own_change(item, interaction))
+    except Exception:
+        if now() == new:
+            show(old)
+            _show_own_change(item, interaction)
+        raise
 
 
 async def _drop_refused_choice(component, view, interaction, reason: str) -> None:
@@ -290,7 +320,7 @@ def _answer_buttons(owner: str, *answers: tuple) -> List["StatefulButton"]:
         refuse_wrong_arity(
             callback,
             1,
-            f"{owner}: {param} {_describe_callback(callback)} cannot be called with "
+            lambda: f"{owner}: {param} {_describe_callback(callback)} cannot be called with "
             f"(interaction); these buttons pass no second value.\n"
             f"  Fix: accept a single positional argument and close over any extra data.",
             where=f"{owner}: {param}",
@@ -348,7 +378,7 @@ def require_value_callback(
         raise TypeError(
             f"{owner}: {label} {_describe_callback(fn)} cannot be called "
             f"with (interaction, {value_name}).\n"
-            f"  Fix: accept (interaction, {value_name}) -- this control reports "
+            f"  Fix: accept (interaction, {value_name}); this control passes "
             f"{value_name} to its callback on every click."
         )
 
@@ -357,6 +387,77 @@ def _require_bool(owner: str, name: str, value) -> None:
     """Refuse a non-bool keyword the component reads with ``is True``, where it would mean off."""
     if not isinstance(value, bool):
         raise TypeError(f"{owner}: {name} must be a bool, got {type(value).__name__}")
+
+
+def _pager_buttons(
+    owner,
+    prefix: str,
+    *,
+    jumps: bool,
+    goto: bool,
+    at_first: bool,
+    at_last: bool,
+    callbacks: tuple,
+    row: Optional[int] = None,
+) -> list:
+    """The pager row for ``owner``: first, prev, the go-to or page indicator, next, and last.
+
+    First and last only with ``jumps``. With ``goto`` the middle button opens
+    the go-to box, else it is a disabled indicator. ``callbacks`` gives the
+    first, prev, go-to, next, and last callbacks, in that order. ``owner``
+    carries the ``*_button_label`` / ``_emoji`` / ``_style`` settings and the
+    two label resolvers, as the paginators and ``PaginatedRegion`` do. The
+    ids are ``{prefix}_first`` and so on, which a posted panel routes by.
+    """
+    on_first, on_prev, on_goto, on_next, on_last = callbacks
+    placed = {} if row is None else {"row": row}
+
+    def arrow(name, glyph, custom_id, disabled, callback, **extra):
+        label = getattr(owner, f"{name}_button_label")
+        emoji = getattr(owner, f"{name}_button_emoji")
+        return StatefulButton(
+            label=_arrow_label(label, emoji, glyph),
+            emoji=emoji,
+            style=getattr(owner, f"{name}_button_style"),
+            custom_id=f"{prefix}_{custom_id}",
+            disabled=disabled,
+            callback=callback,
+            **extra,
+            **placed,
+        )
+
+    buttons = []
+    if jumps:
+        buttons.append(arrow("first", "\u23ee", "first", at_first, on_first))
+    buttons.append(arrow("prev", "\u25c0", "prev", at_first, on_prev, allow_double_click=True))
+    if goto:
+        buttons.append(
+            StatefulButton(
+                label=owner._resolve_goto_label(),
+                emoji=owner.indicator_button_emoji,
+                style=owner.indicator_button_style,
+                custom_id=f"{prefix}_goto",
+                callback=on_goto,
+                **placed,
+            )
+        )
+    else:
+        # A disabled button in an accent colour reads as broken, so it stays secondary.
+        buttons.append(
+            discord.ui.Button(
+                label=owner._resolve_indicator_label(),
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"{prefix}_indicator",
+                disabled=True,
+                **placed,
+            )
+        )
+    buttons.append(arrow("next", "\u25b6", "next", at_last, on_next, allow_double_click=True))
+    if jumps:
+        buttons.append(arrow("last", "\u23ed", "last", at_last, on_last))
+    for button in buttons:
+        button._cascadeui_leaves_page = True
+    return buttons
 
 
 def _arrow_label(label: Optional[str], emoji, glyph: str) -> Optional[str]:
@@ -471,7 +572,7 @@ class StatefulComponent:
             refuse_wrong_arity(
                 original_callback,
                 2 if _pass_values else 1,
-                _callback_arity_message(component, original_callback, is_select),
+                lambda: _callback_arity_message(component, original_callback, is_select),
                 where=f"{type(component).__name__} callback",
             )
 
@@ -691,8 +792,9 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
                 # here so the mistake surfaces at construction, matching the cap
                 # choice_row already enforces for the same limit.
                 raise ValueError(
-                    f"{owner} has {len(options)} options; Discord accepts at most "
-                    f"{MAX_SELECT_OPTIONS}. Trim the list or split the choices across selects."
+                    f"{owner} has {len(options)} options, and Discord takes at most "
+                    f"{MAX_SELECT_OPTIONS}.\n"
+                    f"  Fix: trim the list, or split the choices across selects."
                 )
             # Discord 400s a select whose options share a value (50035, "the
             # specified option value is already used"), a rule its reference
@@ -724,8 +826,8 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
 
         The canonical way to reflect state in a select without rebuilding
         the whole component. Walks ``self.options`` once and sets
-        ``opt.default = (opt.value in targets)``, so callers can drop the
-        ``clear_items()`` + ``add_item()`` rebuild dance entirely::
+        ``opt.default = (opt.value in targets)``, so no ``clear_items()``
+        and ``add_item()`` rebuild is needed::
 
             def build_ui(self):
                 current = self.scoped_state.get("settings", {}).get("theme")
@@ -743,8 +845,7 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
         Values that do not match any existing option are silently
         ignored. State-driven rebuilds may temporarily reference values
         that no longer exist (e.g. after a config migration drops an
-        enum variant); silently no-op keeps the render alive rather
-        than crashing the rebuild path.
+        enum variant), and raising would fail that render.
         """
         if value is None:
             targets: set = set()
@@ -975,13 +1076,17 @@ def _answering_refusal(check):
                     missing = _missing_permissions(interaction, required)
                     allowed = False
             decided = True
-        except Exception:
+        except Exception as error:
+            # Answered as a raising on_click() is, and the click refused, with the
+            # timer still armed while on_error() runs. discord.py silently drops
+            # whatever a check raises, so an on_error() that fails is logged here.
+            try:
+                await self._report_error(interaction, error)
+            except Exception:
+                logger.exception(f"on_error() of {type(self).__name__} raised")
             self._ack_timer.cancel()
-            logger.exception(
-                f"interaction_check() of {type(self).__name__} raised; the click was refused"
-            )
             await trailing_ack(interaction, owner=type(self).__name__, log=logger)
-            raise
+            return False
         finally:
             if _destroyed():
                 raise
@@ -1071,21 +1176,44 @@ def _adopt_on_views_showing(interaction) -> None:
             view._adopt_handle(interaction)
 
 
+def _note_edited_elsewhere(interaction) -> None:
+    """Tell every live view on the clicked message that it no longer shows what they drew.
+
+    Their next redraw would otherwise match what they last sent and ship nothing.
+    """
+    message = getattr(interaction, "message", None)
+    if message is None:
+        return  # a test's click on a button that is on no message
+    for view in get_store()._views_showing((message.id,)):
+        if not view.is_finished():
+            view._screen.cover("a dynamic button edited the message", view._trees_sent)
+
+
+# What the library passes each hook of a dynamic button, checked when a class
+# is defined: one that cannot take it would fail on every click.
+_DYNAMIC_HOOKS = {
+    "on_click": "interaction",
+    "on_error": "interaction, error",
+    "on_unauthorized": "interaction",
+    "on_missing_permissions": "interaction, missing",
+}
+
+
 class DynamicPersistentButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=_NEVER_MATCH_TEMPLATE,
 ):
     """Persistent button whose state lives in its ``custom_id``.
 
-    Subclass this when a button's click handler depends only on IDs
+    Subclass this when a button's callback depends only on IDs
     encoded in the ``custom_id`` and no view-level state is involved.
     The subclass declares a ``template`` regex with named capture
     groups and defines ``__init__`` accepting those captures as
     keyword arguments; the default :meth:`from_custom_id` extracts and
-    coerces them. Override :meth:`on_click` for click handling.
+    coerces them. Override :meth:`on_click`, the button's callback.
 
     Unlike :class:`PersistentView`, this has no view-level lifecycle.
-    The click handler runs on a fresh instance re-constructed per
+    The callback runs on a fresh instance re-constructed per
     click from the ``custom_id`` alone. Reach for this when the state
     that matters is purely "which button was clicked" (role ID,
     category slug, ticket type) rather than "what does the view know
@@ -1151,6 +1279,10 @@ class DynamicPersistentButton(
     # (see StatefulButton).
     allow_double_click: bool = False
 
+    # The text of the default on_error()'s reply to a click whose on_click or
+    # interaction_check raised; None logs the error and sends nothing.
+    error_message: Optional[str] = "That didn't work because of an error in the bot."
+
     # The ephemeral reply to a click the subclass's interaction_check refused;
     # None acknowledges the click with no reply.
     unauthorized_message: Optional[str] = "You cannot interact with this."
@@ -1205,6 +1337,12 @@ class DynamicPersistentButton(
                 f"{cls.__name__}.allow_double_click must be a bool, "
                 f"got {type(cls.allow_double_click).__name__}"
             )
+        for name in ("error_message", "unauthorized_message"):
+            _check_message_text(f"{cls.__name__}.{name}", getattr(cls, name))
+        declared = _class_declarations(cls, DynamicPersistentButton)
+        for name, params in _DYNAMIC_HOOKS.items():
+            if name in declared:
+                _check_hook_override(cls, name, declared[name], params)
         own = cls.__dict__.get("from_custom_id")
         if isinstance(own, classmethod) and not getattr(
             own.__func__, "_cascadeui_for_click", False
@@ -1284,7 +1422,7 @@ class DynamicPersistentButton(
 
         An auto-defer timer is armed before ``on_click`` (the dynamic
         dispatch path has no ``_scheduled_task`` backstop), and a
-        post-callback defer acks a fast handler that edited via the
+        post-callback defer acks a fast callback that edited via the
         channel endpoint without touching the interaction response.
 
         A user's second click on the button, on the same message, sent while
@@ -1321,9 +1459,9 @@ class DynamicPersistentButton(
             with _collect_replies(replied), _collect_stalled_renders() as stalled:
                 await await_maybe(self.on_click(interaction))
         except Exception as error:
-            # discord.py logs it and goes on; a test helper delivering the click raises it.
-            _note_click_error(error)
-            raise
+            # Still the click's own: a second one is dropped until this has answered.
+            with _collect_replies(replied):
+                await self._report_error(interaction, error)
         finally:
             if _destroyed():
                 raise
@@ -1357,6 +1495,57 @@ class DynamicPersistentButton(
         """
         return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
+    async def edit_message(
+        self,
+        interaction,
+        *,
+        content: Optional[str] = MISSING,
+        embed: Optional[discord.Embed] = MISSING,
+        embeds: Sequence[discord.Embed] = MISSING,
+        attachments: Sequence[Union[discord.Attachment, discord.File]] = MISSING,
+        view: Optional[Union[discord.ui.View, discord.ui.LayoutView]] = MISSING,
+        allowed_mentions: Optional[discord.AllowedMentions] = MISSING,
+        delete_after: Optional[float] = None,
+    ) -> Optional[discord.Message]:
+        """Edit the message the button is on, however the click was answered.
+
+        The sibling of :meth:`respond` for the message itself. ``callback``
+        arms an auto-defer timer before ``on_click`` runs, so a direct
+        ``interaction.response.edit_message`` raises ``InteractionResponded``
+        once that timer has acked, and ``interaction.edit_original_response``
+        edits the button's own reply once it has sent one. This answers the
+        click with the edit when nothing has, and edits the message itself
+        otherwise.
+
+        Takes what every way of editing a message takes, and leaves what is not
+        given as it is; ``view=None`` removes the buttons. A live panel on the
+        message draws over the edit at its next redraw. Returns the edited
+        message, or None when Discord returned none with its answer.
+
+        Raises what discord.py's edits raise when Discord refuses the edit. One
+        whose connection drops while it answers the click is sent once more.
+        """
+        kwargs = {
+            "content": content,
+            "embed": embed,
+            "embeds": embeds,
+            "attachments": attachments,
+            "view": view,
+            "allowed_mentions": allowed_mentions,
+        }
+        kwargs = {name: value for name, value in kwargs.items() if value is not MISSING}
+        if delete_after is not None:
+            kwargs["delete_after"] = delete_after
+        message = await _edit_clicked(
+            interaction,
+            kwargs,
+            owner=type(self).__name__,
+            # As a view's one-request answer: the timer acks a click whose edit stalls.
+            bound=max(0.5, self.auto_defer_delay - 1.0),
+        )
+        _note_edited_elsewhere(interaction)
+        return message
+
     async def open_modal(
         self,
         interaction,
@@ -1373,8 +1562,72 @@ class DynamicPersistentButton(
         fallback instead. Returns ``True`` when the modal opened. A modal
         that already took a submission raises ``RuntimeError``, since
         discord.py never takes it back; build a new one for each open.
+
+        The submission passes this button's access check again (its
+        ``interaction_check`` and ``required_permissions``), so a modal left
+        open does not outlive a permission the person lost.
         """
+        # Read on submission, to check it as a click is checked.
+        from .inputs import _steps_of
+
+        _steps_of(modal)._opened_by_button = self
         return await open_modal_safe(interaction, modal, fallback_message=fallback_message)
+
+    async def _report_error(self, interaction, error: Exception) -> None:
+        """Call ``on_error()``, and answer for it when its own answer came too late."""
+        # A test helper delivering the click raises it.
+        _note_click_error(error)
+        replied: set = set()
+        try:
+            with _collect_replies(replied):
+                await await_maybe(self.on_error(interaction, error))
+        except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
+            if not _answered_too_late(failure, interaction, replied):
+                raise
+            logger.warning(
+                f"on_error() of {type(self).__name__} answered through interaction.response "
+                f"after the click was acknowledged ({describe_discord_error(failure)}), so the "
+                f"default error reply was sent in its place. Reply through respond(), which sends "
+                f"a followup once the click is acknowledged, {self.auto_defer_delay}s after it "
+                f"arrives. The click's error:",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            await _send_error_reply(
+                interaction, self.error_message, owner=type(self).__name__, log=logger
+            )
+
+    async def on_error(self, interaction, error: Exception) -> None:
+        """Called when ``on_click()``, or the ``interaction_check`` before it, raises.
+
+        The default logs the error with its traceback and replies with
+        ``error_message`` in an ephemeral embed, as a view's ``on_error()``
+        does. ``error_message = None`` sends nothing. Override for a reply or
+        logging of your own, replying through ``self.respond(interaction, ...)``;
+        the click is acknowledged after it when the override sends nothing.
+        """
+        owner = type(self).__name__
+        _explain_late_answer(
+            error,
+            interaction,
+            owner=owner,
+            delay=self.auto_defer_delay,
+            fix="answer through respond() or edit_message(), which work either way",
+        )
+        logger.error(
+            f"Error in a click on {owner} ({self.custom_id!r}): {error}",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        await _send_error_reply(interaction, self.error_message, owner=owner, log=logger)
+
+    async def _report_refused_error(self, interaction, error: Exception) -> None:
+        """``_report_error()`` for a refusal that raised; an ``on_error()`` that raises too leaves the default reply."""
+        try:
+            await self._report_error(interaction, error)
+        except Exception:
+            logger.exception(f"on_error() of {type(self).__name__} raised")
+            await _send_error_reply(
+                interaction, self.error_message, owner=type(self).__name__, log=logger
+            )
 
     async def _answer_refusal(self, interaction, replied, hook_name, *extra) -> None:
         """Answer a refused click through ``hook_name``, unless the check answered it."""
@@ -1389,8 +1642,7 @@ class DynamicPersistentButton(
                 await await_maybe(getattr(self, hook_name)(interaction, *extra))
         except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
             if not _answered_too_late(failure, interaction, replied):
-                logger.exception(f"{hook_name}() of {type(self).__name__} raised")
-                _note_click_error(failure)
+                await self._report_refused_error(interaction, failure)
             else:
                 logger.warning(
                     f"{hook_name}() of {type(self).__name__} answered through "
@@ -1401,8 +1653,8 @@ class DynamicPersistentButton(
                 )
                 await getattr(DynamicPersistentButton, hook_name)(self, interaction, *extra)
         except Exception as error:
-            logger.exception(f"{hook_name}() of {type(self).__name__} raised")
-            _note_click_error(error)
+            # The person was refused and told nothing, so they get the error reply.
+            await self._report_refused_error(interaction, error)
         # Whatever the hook left unanswered is acknowledged, so the click does not fail.
         await trailing_ack(interaction, owner=type(self).__name__, log=logger)
 
@@ -1415,15 +1667,13 @@ class DynamicPersistentButton(
         is acknowledged after it when the override sends nothing. It is not
         called when the check answered the click itself.
         """
-        if self.unauthorized_message is None:
-            return
-        try:
-            await respond_safe(interaction, self.unauthorized_message, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send unauthorized response in {type(self).__name__}: "
-                f"{describe_discord_error(e)}"
-            )
+        await _reply_privately(
+            interaction,
+            self.unauthorized_message,
+            what="unauthorized reply",
+            owner=type(self).__name__,
+            log=logger,
+        )
 
     async def on_missing_permissions(self, interaction, missing: discord.Permissions) -> None:
         """Called when the clicker lacks ``required_permissions``.
@@ -1436,13 +1686,13 @@ class DynamicPersistentButton(
         if self.missing_permissions_message is None:
             return
         text = self.missing_permissions_message.format(permissions=_permission_phrase(missing))
-        try:
-            await respond_safe(interaction, text, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send missing-permissions response in {type(self).__name__}: "
-                f"{describe_discord_error(e)}"
-            )
+        await _reply_privately(
+            interaction,
+            text,
+            what="missing-permissions reply",
+            owner=type(self).__name__,
+            log=logger,
+        )
 
     async def on_click(self, interaction) -> None:
         """Handle the click. Default: no-op.
@@ -1451,9 +1701,10 @@ class DynamicPersistentButton(
         values from the ``custom_id`` template are available as
         instance attributes that the subclass ``__init__`` set.
 
-        Use ``self.respond(interaction, ...)`` for replies: ``callback``
-        arms an auto-defer timer around this method, so a bare
-        ``interaction.response.send_message`` raises ``InteractionResponded``
-        once the timer has acked.
+        Use ``self.respond(interaction, ...)`` for replies and
+        ``self.edit_message(interaction, ...)`` to change the message the
+        button is on: ``callback`` arms an auto-defer timer around this method,
+        so a bare ``interaction.response.send_message`` or ``edit_message``
+        raises ``InteractionResponded`` once the timer has acked.
         """
         pass

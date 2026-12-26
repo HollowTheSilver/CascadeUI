@@ -90,10 +90,11 @@ class _LoadingMixin:
     # // ==================( Loading )================== // #
 
     async def on_load(self) -> None:
-        """Async data preload and tree rebuild before the view is displayed.
+        """Load the view's data before it is displayed.
 
         Override to fetch from a database, an API, or any other async
-        source and build the component tree against the result. The
+        source, and let ``build_ui()`` draw what it stored: the library
+        draws after every load. The
         library runs it when a view is sent or navigated to, and two
         methods run it on request. A state change, a page turn, or a tab
         switch re-renders from what was loaded, without calling it:
@@ -103,19 +104,16 @@ class _LoadingMixin:
           loaded data.
         - :meth:`push` / :meth:`pop` -- on the destination view before the
           navigation edit, so navigating to a child or back to a parent
-          re-reads its source (the reload-on-render pattern). Defining
-          ``on_load`` supersedes passing ``rebuild=lambda v:
-          v.load_and_build()``, since the navigation calls run it automatically.
-        - :meth:`reload` -- the out-of-band convenience (``on_load`` then
-          ``refresh``) for re-fetching from inside a callback.
+          re-reads its source.
+        - :meth:`reload` -- ``on_load`` then :meth:`redraw`, for
+          re-fetching from inside a callback.
         - :meth:`load` -- the same serialized ``on_load`` with no edit, for
           a view whose loaded data something other than its message reads.
 
-        The synchronous ``__init__`` builds against a placeholder (an
-        empty list, a "Loading..." card) so construction stays
-        inspectable; ``on_load`` is where the only genuinely async work
-        happens. Default is a no-op, so views without async preload pay
-        nothing.
+        Set what ``build_ui()`` reads to an empty value in ``__init__``, and
+        draw nothing there: a view already drawn is not drawn again by the
+        send, so its first message would show the empty panel. The default
+        does nothing.
         """
         return
 
@@ -135,7 +133,12 @@ class _LoadingMixin:
         if type(self).on_load is _LoadingMixin.on_load:
             return  # Default no-op -- skip the timing wrapper.
         start = time.monotonic()
-        await await_maybe(self.on_load())
+        held = self._pages_held()
+        try:
+            await await_maybe(self.on_load())
+        except (Exception, asyncio.CancelledError):
+            self._owe_moved_pages(held)
+            raise
         elapsed = time.monotonic() - start
         if elapsed > self.auto_defer_delay:
             cls_name = type(self).__name__
@@ -145,7 +148,7 @@ class _LoadingMixin:
                     f"{cls_name}.on_load() took {elapsed:.1f}s, over auto_defer_delay "
                     f"({self.auto_defer_delay}s). Slow preloads on the render path delay "
                     f"navigation and compete with interaction acks. Keep HTTP off the "
-                    f"render path -- resolve from cache or batch fetches into one round-trip."
+                    f"render path: resolve from cache, or batch fetches into one round-trip."
                 )
 
     async def load(self) -> bool:
@@ -163,10 +166,9 @@ class _LoadingMixin:
         an edit; a load ships nothing, so it runs as soon as its turn comes.
 
         Returns ``True`` when ``on_load`` ran. Returns ``False`` without
-        running it while an ephemeral view is armed for its refresh
-        handoff, since ``on_load`` would rebuild the tree over the refresh
-        button (the view shows that button until it is reopened), and once
-        the view has been torn down, whose ``on_load`` may read state the
+        running it while an ephemeral view shows its Continue button, since
+        ``on_load`` would rebuild the tree over that button, and once the
+        view has been torn down, whose ``on_load`` may read state the
         teardown cleared.
 
         Raises ``RuntimeError`` where :meth:`reload` does: when called from
@@ -177,7 +179,7 @@ class _LoadingMixin:
         """
         self._warn_if_handed_over("load()")
         async with self._reload_turn("load()"):
-            if self._refresh_armed or self._torn_down():
+            if self._continue_armed or self._torn_down():
                 return False
             await self._run_on_load()
             return True
@@ -190,7 +192,10 @@ class _LoadingMixin:
         data source and needs the display to re-fetch and re-render
         immediately (a create/edit/archive action, a manual refresh
         button). Equivalent to ``await self.on_load()`` followed by
-        ``await self.refresh()``.
+        ``await self.redraw()``, so ``build_ui()`` draws what the load
+        fetched; a pattern, whose ``on_load()`` is its draw, ships what its
+        load built. A ``redraw()`` override may itself end in ``reload()``:
+        the load is not run twice, and the inner call draws.
 
         Reloads on one view run one at a time. Interactions serialize on
         their own lock and state notifications coalesce, but a reload can
@@ -225,9 +230,9 @@ class _LoadingMixin:
         navigation in progress, a window that opened meanwhile, a rate
         limit). Work that depends on what ``on_load`` loaded belongs in
         ``on_load`` itself, which runs in both cases: at once, or at the
-        window boundary. On an ephemeral view armed for its refresh handoff,
-        ``on_load`` does not run, and the outcome is that of the refresh
-        button's render.
+        window boundary. On an ephemeral view showing its Continue button,
+        ``on_load`` does not run, and the outcome is that of that button's
+        render.
 
         Respects the refresh throttle at the reload layer: a reload landing
         inside an active cooldown (``refresh_cooldown_ms`` or a 429 backoff)
@@ -246,6 +251,10 @@ class _LoadingMixin:
         lost without anything raising.
         """
         self._warn_if_handed_over("reload()")
+        if self._reload_drawing is asyncio.current_task():
+            # A redraw() override that ends in reload(): this one's load has run.
+            return await _LoadingMixin.redraw(self)
+        await self._hear_owed()
         async with self._reload_turn("reload()"):
             return await self._reload_in_turn(kwargs)
 
@@ -262,8 +271,8 @@ class _LoadingMixin:
         self._render_unconfirmed = False
         # No acting waiver: the gate throttles the on_load fetch, and a
         # waiver would let a refresh button query the data source unbounded.
-        if self._refresh_armed:
-            # The tree carries the refresh button now; on_load would rebuild
+        if self._continue_armed:
+            # The tree carries the Continue button now; on_load would rebuild
             # it away, and the armed view takes no render that could put it back.
             return await self.refresh()
 
@@ -303,7 +312,7 @@ class _LoadingMixin:
             raise RuntimeError(
                 f"PaginatedRegion.show_page() was called inside the on_load() of its "
                 f"host {type(self).__name__} (or a task that on_load() started), and "
-                f"that host renders by running on_load(). Fix: call the region's "
+                f"that host renders by running on_load().\n  Fix: call the region's "
                 f"set_page() before on_load() builds the tree; the load in progress "
                 f"renders that page."
             )
@@ -313,11 +322,14 @@ class _LoadingMixin:
     async def _reload_render(self) -> Optional["RenderOutcome"]:
         """Render step of :meth:`reload`, after ``on_load`` runs.
 
-        The base ships a bare ``refresh()``, which is correct for V2 views
-        whose ``on_load`` rebuilds the component tree that ``refresh()`` then
-        ships. A V1 pattern whose content is an embed overrides this to route
-        through its embed-carrying render, so ``reload()`` updates the embed
-        instead of shipping an edit with no kwargs. An override calls its
+        A plain view draws through :meth:`redraw` (its own override
+        included), so ``build_ui()`` shows what the load fetched and a V1
+        view's embed changes with it. A pattern's load is its draw (a
+        library load in the MRO), so it ships the tree that load built, with
+        a bare ``refresh()``: a second draw would run a tab or step builder
+        again and drop an item an ``on_load()`` override added. A V1 pattern
+        whose content is an embed overrides this to route through its
+        embed-carrying render. An override calls its
         render body rather than the wrapper that takes the reload turn:
         ``reload()`` already holds the turn and has decided whether a render
         that outlasted a close still ships, and the wrapper's own check
@@ -328,7 +340,17 @@ class _LoadingMixin:
         final ``refresh(...)`` call; returning ``None`` makes ``reload()``
         report nothing for the run.
         """
-        return await self.refresh()
+        from .base import _is_library_load
+
+        if any(_is_library_load(k.__dict__.get("on_load")) for k in type(self).__mro__):
+            return await self.refresh()
+        self._reload_drawing = asyncio.current_task()
+        try:
+            return await self.redraw()
+        finally:
+            if _destroyed():
+                raise
+            self._reload_drawing = None
 
     def _validate_loaded_tree(self) -> None:
         """Check the tree ``on_load`` built, before the send registers anything.
@@ -363,8 +385,8 @@ class _LoadingMixin:
                     f"on_load(), "
                     f"a rebuild= or nav_rebuild hook, or the build_ui() a V1 view with no "
                     f"nav_rebuild is drawn with. Navigation runs on_load() itself and ships "
-                    f"the view once these return, so a reload here is not needed. "
-                    f"Fix: drop the {method}, and set any state the load reads before "
+                    f"the view once these return, so a reload here is not needed."
+                    f"\n  Fix: drop the {method}, and set any state the load reads before "
                     f"navigating (a constructor keyword, or push() a view built beforehand)."
                 )
             raise RuntimeError(
@@ -372,7 +394,7 @@ class _LoadingMixin:
                 f"{type(self).__name__}'s reload turn in this task: from its own on_load() "
                 f"or render path (a V1 send with no content draws its first embed from "
                 f"build_ui()), or another view's reload awaited from there. That run "
-                f"already loads this view. Fix: keep on_load to loading this view's own "
+                f"already loads this view.\n  Fix: keep on_load to loading this view's own "
                 f"data, and reload any other view after this one returns."
             )
         cycle = self._reload_wait_cycle(current)
@@ -382,7 +404,7 @@ class _LoadingMixin:
                 f"{method} on {type(self).__name__} would wait forever: the reload "
                 f"holding its lock is queued on {path}, whose lock this task holds. "
                 f"Views whose on_load awaits each other's reload()/load() deadlock "
-                f"when both start at once. Fix: keep on_load to loading this view's own "
+                f"when both start at once.\n  Fix: keep on_load to loading this view's own "
                 f"data, and reload any other view after this one returns."
             )
         render = self._live_render_task()
@@ -603,9 +625,9 @@ class _LoadingMixin:
         ``on_timeout`` override that dispatches instead of delegating to
         ``super()`` keeps its subscription, and its final render ships.
 
-        Once the ephemeral refresh button has been armed, subsequent
+        Once the Continue button has been armed, subsequent
         notifications are dropped: the view is intentionally frozen on the
-        refresh button so it stays clickable inside the 90-second
+        Continue button so it stays clickable inside the 90-second
         pre-warning window. Allowing rebuilds to proceed would clobber the
         button and leave the user with no recovery path once the
         interaction token expires. The check runs in ``_may_render_now``,
@@ -759,7 +781,8 @@ class _LoadingMixin:
         own, so a close made right after it (``exit_children()`` after a
         final dispatch) would otherwise reach the view before that task ran,
         and the render, declined as closing, would leave the screen from
-        before the change. Waits for those notifications and for the state
+        before the change. Starts the view's notification still waiting for
+        room (``_RenderScheduler.start_now``), then waits for it and for the state
         render round they are folded into: the round in progress, and the
         re-run it owes when one arrived while it ran. Later rounds stand for
         later dispatches, so a view rendering without pause does not hold its
@@ -777,8 +800,11 @@ class _LoadingMixin:
             _is_own_task(render) or self._render_mark in _RELOAD_LINEAGE.get()
         ):
             return
-        queued = self.state_store._queued_notification_tasks(self.id)
-        if not queued and render is None:
+        # Started now, not when the store has room: the renders holding it may
+        # be waiting on this close.
+        renders = self.state_store._renders
+        queued = renders.start_now(self.id)
+        if queued is None and render is None:
             return
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _QUEUED_RENDER_WAIT_SECONDS
@@ -787,9 +813,7 @@ class _LoadingMixin:
         try:
             # A queued notification becomes the render, or folds into the one
             # running, as it starts, on the loop's next turn.
-            while any(
-                task in queued for task in self.state_store._queued_notification_tasks(self.id)
-            ):
+            while queued is not None and renders.unstarted(self.id, queued):
                 if loop.time() >= deadline:
                     raise asyncio.TimeoutError
                 await asyncio.sleep(0)
@@ -881,7 +905,7 @@ class _LoadingMixin:
                     f"{cls_name}.on_state_changed() took {elapsed:.1f}s, over "
                     f"auto_defer_delay ({self.auto_defer_delay}s). A slow reactive "
                     f"rebuild competes with interaction acks. Keep HTTP off the "
-                    f"render path -- resolve from cache or batch fetches."
+                    f"render path: resolve from cache, or batch fetches into one round-trip."
                 )
 
     async def redraw(self) -> Optional["RenderOutcome"]:
@@ -919,6 +943,9 @@ class _LoadingMixin:
             What :meth:`refresh` returned, or ``None`` from a render that
             reports nothing.
         """
+        return await self._draw_heard(self._redraw_in_turn)
+
+    async def _redraw_in_turn(self) -> Optional["RenderOutcome"]:
         async with self._within_reload_turn("redraw()", lineage=True):
             build = getattr(self, "build_ui", None)
             content = {}
@@ -972,7 +999,7 @@ class _LoadingMixin:
         Checked by a render once it holds the reload turn, since the view can
         change while the render waits for it. A torn-down view has nothing
         left to build for: its close froze the tree as it stood. An armed
-        view's tree carries its refresh button, and a rebuild would remove it
+        view's tree carries its Continue button, and a rebuild would remove it
         with nothing able to bring it back. A view whose push or pop is in
         flight is neither: its render builds, and ``refresh()`` holds the
         edit for a rollback to ship, since replaying the state render would
@@ -980,7 +1007,7 @@ class _LoadingMixin:
         """
         if self._torn_down():
             return self._closed_outcome()
-        if self._refresh_armed:
+        if self._continue_armed:
             return RenderOutcome.SKIPPED
         return None
 

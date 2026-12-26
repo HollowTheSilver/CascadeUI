@@ -12,8 +12,8 @@ from ..utils.hooks import accepts_second_positional, await_maybe
 from ..utils.responses import trailing_ack
 from .base import (
     StatefulButton,
+    _change_own_face,
     _describe_callback,
-    _show_own_change,
     refuse_wrong_arity,
     require_url,
     run_unless_repeat,
@@ -124,11 +124,10 @@ class ToggleButton(StatefulButton):
             refuse_wrong_arity(
                 callback,
                 2 if wants else 1,
-                f"ToggleButton callback {_describe_callback(callback)} cannot be "
+                lambda: f"ToggleButton callback {_describe_callback(callback)} cannot be "
                 f"called with {raise_with}.\n"
                 f"  Fix: accept (interaction), or (interaction, toggled) to "
-                f"receive the new state -- a second declared parameter is what "
-                f"opts in.",
+                f"receive the new state.",
                 where="ToggleButton callback",
             )
 
@@ -154,21 +153,31 @@ class ToggleButton(StatefulButton):
     async def _toggle(self, interaction: Interaction) -> None:
         await run_unless_repeat(self, lambda: self._flip(interaction))
 
-    async def _flip(self, interaction: Interaction) -> None:
-        self.is_toggled = not self.is_toggled
-        self.label = self.toggled_label if self.is_toggled else self.original_label
-        self.style = ButtonStyle.success if self.is_toggled else ButtonStyle.secondary
-        answered = _show_own_change(self, interaction)
+    def _show_state(self, toggled: bool) -> None:
+        self.is_toggled = toggled
+        self.label = self.toggled_label if toggled else self.original_label
+        self.style = ButtonStyle.success if toggled else ButtonStyle.secondary
 
-        if self.user_callback:
-            # The two-parameter form receives the post-flip state, the same
-            # value the siblings deliver and the dispatch records.
-            if self._callback_wants_state:
-                await await_maybe(self.user_callback(interaction, self.is_toggled))
-            else:
-                await await_maybe(self.user_callback(interaction))
-        elif not answered:
-            # On a CascadeUI view, named the way the view's click log lines name a control.
-            click_owner = getattr(self.view, "_click_owner", None)
-            owner = click_owner(self) if callable(click_owner) else "ToggleButton"
-            await trailing_ack(interaction, owner=owner, log=logger)
+    async def _flip(self, interaction: Interaction) -> None:
+        async def call(answered: bool) -> None:
+            if self.user_callback:
+                # The two-parameter form receives the post-flip state, the same
+                # value the siblings deliver and the dispatch records.
+                if self._callback_wants_state:
+                    await await_maybe(self.user_callback(interaction, self.is_toggled))
+                else:
+                    await await_maybe(self.user_callback(interaction))
+            elif not answered:
+                # On a CascadeUI view, named the way the view's click log lines name a control.
+                click_owner = getattr(self.view, "_click_owner", None)
+                owner = click_owner(self) if callable(click_owner) else "ToggleButton"
+                await trailing_ack(interaction, owner=owner, log=logger)
+
+        await _change_own_face(
+            self,
+            interaction,
+            lambda: self.is_toggled,
+            self._show_state,
+            not self.is_toggled,
+            call,
+        )

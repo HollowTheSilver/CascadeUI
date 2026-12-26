@@ -76,6 +76,7 @@ from ..utils.tasks import (
     _outside_starter,
     _stop_acting_for,
 )
+from ._slot_rows import _has_row, _rowless, _SlotRecord
 from .config import (
     NAMESPACE_APPLICATION,
     NAMESPACE_REGISTRY,
@@ -84,11 +85,19 @@ from .config import (
     SlotPolicy,
     _validate_capabilities,
 )
-from .migrations import get_kwargs_migrator, get_schema_migrator, physical_table
+from .migrations import (
+    check_slot_keys,
+    get_kwargs_migrator,
+    get_schema_migrator,
+    physical_table,
+    split_slot_rows,
+)
 from .protocols import Capability, PersistenceBackend
 from .schema import (
     CURRENT_SCHEMA_VERSIONS,
     LEGACY_TABLE_RENAMES,
+    SLOT_BASE_KEY,
+    SLOT_KEY_COLUMNS,
     TABLE_APPLICATION_SLOTS,
     TABLE_PERSISTENT_VIEWS,
     TABLE_SCHEMA_META,
@@ -133,6 +142,13 @@ _PRUNE_ATTEMPTS = 3
 
 # How long the slot reload waits before reading again after a read failed.
 _RELOAD_RETRY_SECONDS = 5.0
+
+# Entries of one slot waiting to be read again are read with a select each up
+# to the larger of these, and past it as the whole slot in one select. Measured
+# on PostgreSQL 16: a select of one row takes about 0.4 ms, and a whole slot
+# about 0.008 ms an entry, so one select each wins up to one entry in 50.
+_ENTRY_READS_MAX = 32
+_ENTRY_READS_SHARE = 50
 
 # The hooks register_hook() takes: how many arguments the middleware passes
 # each, and the call its error message names.
@@ -190,12 +206,16 @@ def _restorable_kwargs(init_kwargs: dict[str, Any]) -> dict[str, Any]:
 # Classes already warned, on Python 3.10, that a restore's draw of them failed.
 _restore_draw_warned: set = set()
 
-# Classes already warned that a restore left them with no components.
+# Classes already warned that a restore left them with nothing to click.
 _restore_empty_warned: set = set()
 
 
 async def _ready_as_restored(
-    view: Any, *, user_id: Optional[int] = None, guild_id: Optional[int] = None
+    view: Any,
+    *,
+    user_id: Optional[int] = None,
+    guild_id: Optional[int] = None,
+    message: Any = None,
 ) -> None:
     """Draw and check a view a restore just built, before it meets its message.
 
@@ -205,7 +225,9 @@ async def _ready_as_restored(
     drawn as its send drew it, or discord.py would route the message's clicks
     to no items. The custom_ids are checked before discord.py attaches the
     view, so a subclass whose ids changed fails here instead of swallowing
-    clicks. ``build_as_restored()`` runs the same steps.
+    clicks. Last, the tree is recorded as a restore's, not yet on screen: until
+    its first render the message shows the run before. ``build_as_restored()``
+    runs the same steps.
     """
     # ``is not None`` (not truthy), so a stored user_id of 0 still restores.
     if user_id is not None:
@@ -220,23 +242,45 @@ async def _ready_as_restored(
             error,
             f"This was raised while a restore drew {name} from build_ui(). A restore runs no "
             f"on_load(), so build_ui() sees only what __init__ set. Draw the controls from what "
-            f"__init__ sets, and load data in on_restore(), for example with await self.load().",
+            f"__init__ sets, and load data in on_restore(), for example with await self.reload().",
             warned=_restore_draw_warned,
             key=f"{type(view).__module__}.{type(view).__qualname__}",
             log=logger,
         )
         raise
-    # A V2 panel drawn only in on_load() comes back with nothing to route clicks to.
+    from ..views.persistent import _PersistentMixin
+
+    # An on_restore() of the panel's own may draw it, so it is judged after that.
+    if getattr(view.on_restore, "__func__", None) is _PersistentMixin.on_restore:
+        _warn_nothing_to_click(view, message)
+    view._validate_custom_ids()
+    # The tree __init__ or build_ui() produced, before on_restore() renders
+    # anything. A pick or a teardown ahead of that render is judged against it
+    # (_pick_refusal, _teardown_edit_target).
+    view._screen.restore(view._compute_tree_digest(ignore_disabled=True))
+
+
+def _warn_nothing_to_click(view: Any, message: Any) -> None:
+    """Warn once per class of a restored panel that no click can reach.
+
+    A panel whose controls wait for on_load() comes back with nothing to route
+    clicks to, under a message that still shows them.
+    """
+    from ..views._interaction import _controls_shown
+
     key = f"{type(view).__module__}.{type(view).__qualname__}"
-    if view._is_layout() and not view.children and key not in _restore_empty_warned:
+    empty = view._is_layout() and not view.children
+    unrouted = not view.is_dispatchable() and any(c.custom_id for c in _controls_shown(message))
+    if (empty or unrouted) and key not in _restore_empty_warned:
         _restore_empty_warned.add(key)
         logger.warning(
-            f"{type(view).__name__} was restored with no components: a restore runs no on_load(), "
-            f"and nothing drew the panel, so its message's clicks reach nothing until something "
-            f"draws it. Fix: draw the controls in __init__ or build_ui(), and load data in "
-            f"on_restore()."
+            f"{type(view).__name__} was restored with nothing to click: a restore runs no "
+            f"on_load(), and neither __init__ nor build_ui() drew a control, so clicks on its "
+            f"message (panel {view._persistence_key!r}) reach nothing until something draws "
+            f"one. Fix: draw the controls in "
+            f"__init__ or build_ui() before any data is loaded, and load data in on_restore(), "
+            f"for example with await self.reload()."
         )
-    view._validate_custom_ids()
 
 
 def _bot_closed(bot: Any) -> bool:
@@ -340,22 +384,75 @@ async def _settle(task: asyncio.Task) -> None:
         task.exception()
 
 
-def _parse_slot_rows(rows: list) -> tuple[list, list]:
-    """Parse slot rows read for a reload, off the event loop.
+def _read_entry_rows(rows: Any) -> tuple[list, list, list]:
+    """The keys, values, and texts of a slot's entry rows.
 
-    Returns ``(row, value, saved form)`` for each row whose payload parses,
-    and ``(slot name, error)`` for each that does not. The saved form is the
-    value serialized again, the form a later change of the slot is compared
-    with, so a backend that normalizes JSON does not make it differ.
+    Parsed as one JSON array. When the rows hold the texts the library writes,
+    as a backend that stores the text it is given does, those texts are kept;
+    otherwise (PostgreSQL's ``JSONB`` writes a character past ASCII as itself,
+    where the library escapes it) each value is serialized again. A row that
+    does not parse raises ``ValueError`` naming its entry.
     """
-    parsed, corrupt = [], []
+    keys = [row[SLOT_KEY_COLUMNS[1]] for row in rows]
+    payloads = [row["payload"] for row in rows]
+    try:
+        values = json.loads("[" + ",".join(payloads) + "]")
+    except (TypeError, ValueError):
+        values = None
+    if values is None or len(values) != len(keys):
+        # One row is unreadable, or holds more than one value: find it.
+        values = []
+        for key, payload in zip(keys, payloads):
+            try:
+                values.append(json.loads(payload))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"entry {key!r}: {exc}") from exc
+    if json.dumps(values) == "[" + ", ".join(payloads) + "]":
+        return keys, values, payloads
+    return keys, values, [json.dumps(entry) for entry in values]
+
+
+def _parse_slot_rows(rows: list) -> tuple[list, list]:
+    """Build each saved slot from its rows.
+
+    A slot is its base row (``slot_key`` empty) with, when that row holds a
+    dict, each key row as one entry over it. Key rows of a slot with no base
+    row, or whose base holds no dict, belong to no value and are left out.
+
+    Returns ``(base row, value, record)`` for each slot whose rows parse, and
+    ``(slot name, error)`` for each with a row that does not. The record
+    holds the rows as read, serialized again so a backend that normalizes
+    JSON does not make them differ from a later change of the slot. A base
+    holding entries that have rows of their own (stored whole by an earlier
+    release) records only the others, so the next change writes those rows.
+    """
+    bases: dict = {}
+    key_rows: dict = {}
     for row in rows:
+        # A row an earlier release wrote to an open-row backend has no slot_key.
+        if (row.get(SLOT_KEY_COLUMNS[1]) or SLOT_BASE_KEY) == SLOT_BASE_KEY:
+            bases[row["slot_name"]] = row
+        else:
+            key_rows.setdefault(row["slot_name"], []).append(row)
+    parsed, corrupt = [], []
+    for name, base in bases.items():
         try:
-            value = json.loads(row["payload"])
+            value = json.loads(base["payload"])
         except (TypeError, ValueError) as exc:
-            corrupt.append((row["slot_name"], exc))
+            corrupt.append((name, exc))
             continue
-        parsed.append((row, value, json.dumps(value)))
+        base_text = json.dumps(value)
+        entries = None
+        if isinstance(value, dict):
+            entries = {key: json.dumps(value[key]) for key in _rowless(value)}
+            try:
+                keys, values, texts = _read_entry_rows(key_rows.get(name, ()))
+            except ValueError as exc:
+                corrupt.append((name, exc))
+                continue
+            value.update(zip(keys, values))
+            entries.update(zip(keys, texts))
+        parsed.append((base, value, _SlotRecord(json.dumps(value), base_text, entries)))
     return parsed, corrupt
 
 
@@ -423,7 +520,7 @@ def _log_late_announcement(task: asyncio.Task) -> None:
     """Report a ``REGISTRY_PRUNED`` dispatch that failed after its prune went on."""
     if not task.cancelled() and task.exception() is not None:
         logger.warning(
-            f"REGISTRY_PRUNED failed after the prune that sent it was cancelled: "
+            f"REGISTRY_PRUNED failed after the prune that dispatched it was cancelled: "
             f"{task.exception()}",
             exc_info=task.exception(),
         )
@@ -513,12 +610,12 @@ class PersistenceManager:
         # The middleware's reopen on a new event loop while it runs; close() waits for it.
         self._reopening: Optional[asyncio.Task] = None
         self._registry_rows: list[dict[str, Any]] = []
-        # The stored form of each application slot as last loaded or queued for
-        # a write. PersistenceMiddleware routes through it and skips a slot whose
-        # stored form has not changed. None marks a slot loaded or saved under
-        # another policy: its next change is written, and a reload still knows
-        # this process holds it.
-        self._slot_payloads: dict[str, Optional[str]] = {}
+        # The rows of each application slot as last loaded or queued for a
+        # write. PersistenceMiddleware routes through it and writes only the rows
+        # that changed. A record marked rewritten is a slot loaded or saved under
+        # another policy: its next change writes its base row, and a reload still
+        # knows this process holds it.
+        self._slot_payloads: dict[str, _SlotRecord] = {}
         # The expires_at of each slot with a TTL, as last loaded or queued, so an
         # expired slot can be dropped from the running bot as well as from disk.
         self._slot_expiry: dict[str, int] = {}
@@ -560,9 +657,14 @@ class PersistenceManager:
         # prune_unreachable_after_days is set. Cancelled by close().
         self._unreachable_sweeper_task: Optional[asyncio.Task] = None
         # Slots another process changed, waiting to be read again (see
-        # _reload_slots), or every slot when _reload_all is set. Read by one
-        # task at a time; cancelled by close().
-        self._reload_wanted: set[str] = set()
+        # _reload_slots): each to the entries to read, or None for the whole
+        # slot; every slot when _reload_all is set. Read by one task at a
+        # time; cancelled by close().
+        self._reload_wanted: dict[str, Optional[set]] = {}
+        # Slots a read found gone, or holding no entries, while a change to them
+        # waited: what this process holds of them is not known to be stored, so the
+        # next read takes them whole.
+        self._found_gone: set = set()
         self._reload_all: bool = False
         self._reload_task: Optional[asyncio.Task] = None
         # Whether the application backend tells this manager of writes.
@@ -631,11 +733,11 @@ class PersistenceManager:
                 self.application.backend,
             )
         self._slot_policies[name] = policy
-        # The stored row was written under the fallback policy: forgetting its
-        # form lets the next action that copies the state (any @cascade_reducer)
+        # The stored base row was written under the fallback policy: marking it
+        # lets the next action that copies the state (any @cascade_reducer)
         # rewrite it with this one's expiry.
         if name in self._slot_payloads:
-            self._slot_payloads[name] = None
+            self._slot_payloads[name] = self._slot_payloads[name].rewritten()
         if policy.persistent:
             self._register_persistent_slot(name)
 
@@ -1021,10 +1123,14 @@ class PersistenceManager:
         A missing version row is not automatically a fresh install: a
         table with rows predates the version record (a partial restore, a
         hand-edited schema table) and is assumed to sit at v1, walked
-        forward by the migrator chain from there; an empty table is a
-        genuine fresh install, recorded directly at the current version.
-        The row probe that tells them apart runs only on the boot that
-        writes the record.
+        forward by the migrator chain from there. So is a table on a
+        raw-SQL backend, with rows or without: every release creates all
+        four tables, so the table of a namespace configured for the first
+        time can be an earlier release's, and each migrator is a no-op
+        against a table already in its shape. An empty table on any other
+        backend is a fresh install, recorded directly at the current
+        version. The row probe runs only on the boot that writes the
+        record.
 
         Version resolution is keyed by table name, so
         :meth:`_reconcile_legacy_table_names` runs first: a database
@@ -1040,16 +1146,21 @@ class PersistenceManager:
             if ns_cfg.backend is None:
                 continue
             current = CURRENT_SCHEMA_VERSIONS[table]
-            on_disk = await ns_cfg.backend.get_schema_version(table)
+            # A custom backend's lookup naturally gives None for a table it has no record of.
+            on_disk = await ns_cfg.backend.get_schema_version(table) or 0
 
             if on_disk == 0:
                 # Rows without a version record walk forward from v1 (see the
-                # docstring); an empty table is a fresh install. A wrong guess
-                # only re-runs migrators, and every one is idempotent.
-                if await ns_cfg.backend.row_select(table):
+                # docstring), and so does any SQL table: every release creates
+                # all four, so an empty one can predate this release's shape.
+                # A wrong guess only re-runs migrators, and every one is idempotent.
+                sql = Capability.RAW_SQL in ns_cfg.backend.capabilities
+                if sql or await ns_cfg.backend.row_select(table):
                     on_disk = 1
                     await ns_cfg.backend.set_schema_version(table, on_disk)
                 else:
+                    if table == TABLE_APPLICATION_SLOTS:
+                        await check_slot_keys(ns_cfg.backend)
                     await ns_cfg.backend.set_schema_version(table, current)
                     continue
 
@@ -1061,7 +1172,12 @@ class PersistenceManager:
                         f"v{on_disk} -> v{on_disk + 1}; cannot upgrade"
                     )
                 caps = ns_cfg.backend.capabilities
-                if not caps & (Capability.OPEN_ROWS | Capability.RAW_SQL):
+                if table == TABLE_APPLICATION_SLOTS and not caps & Capability.RAW_SQL:
+                    await check_slot_keys(ns_cfg.backend)
+                    if not caps & Capability.OPEN_ROWS:
+                        # Its author keyed the table; the rows move through the row API.
+                        migrator = split_slot_rows
+                elif not caps & (Capability.OPEN_ROWS | Capability.RAW_SQL):
                     # With no raw-SQL surface the migrator cannot run its DDL,
                     # and skipping it is safe only for open-mapping rows. Unrefused,
                     # the first registry write carrying the new column would fail.
@@ -1166,29 +1282,29 @@ class PersistenceManager:
             raise PersistenceRehydrateError(
                 f"Failed to read {TABLE_APPLICATION_SLOTS}: {exc}"
             ) from exc
+        await self._remove_orphan_entries(rows)
 
+        parsed, corrupt = _parse_slot_rows(rows)
+        if corrupt:
+            slot_name, exc = corrupt[0]
+            raise PersistenceRehydrateError(
+                f"Corrupt payload for slot {slot_name!r}: {exc}"
+            ) from exc
         slots = {}
         expiry = {}
         payloads = {}
-        for row in rows:
+        for row, value, saved in parsed:
             slot_name = row["slot_name"]
-            try:
-                slots[slot_name] = json.loads(row["payload"])
-            except (TypeError, ValueError) as exc:
-                raise PersistenceRehydrateError(
-                    f"Corrupt payload for slot {slot_name!r}: {exc}"
-                ) from exc
+            slots[slot_name] = value
             if row.get("expires_at") is not None:
                 expiry[slot_name] = row["expires_at"]
-            # A row written under another TTL policy is recorded with no form, so
-            # the next action that copies the state rewrites it with the current
-            # policy's expiry.
+            # A base row written under another TTL policy is recorded to be
+            # written again, so the next action that copies the state rewrites it
+            # with the current policy's expiry.
             if self._stored_under_current_policy(slot_name, row):
-                # Serialized again rather than taken from the row: a backend may
-                # store its own normalized form, which would never match.
-                payloads[slot_name] = json.dumps(slots[slot_name])
+                payloads[slot_name] = saved
             else:
-                payloads[slot_name] = None
+                payloads[slot_name] = saved.rewritten()
         loaded = []
 
         def write():
@@ -1206,12 +1322,17 @@ class PersistenceManager:
         await self._store._write_in_turn(write, "rehydrating application slots")
         logger.info(f"Rehydrated {loaded[0]} application slot(s)")
 
+    def _pending_rows(self) -> set:
+        """The ``(slot_name, slot_key)`` rows with a write or delete still waiting."""
+        ns = getattr(self._middleware, "_ns_application", None)
+        return set(ns.dirty_rows) if ns is not None else set()
+
     def _pending_slots(self) -> set:
         """The application slots with a write or delete still waiting."""
         ns = getattr(self._middleware, "_ns_application", None)
         if ns is None:
             return set()
-        return set(ns.dirty_rows) | ns.deleted_keys
+        return {slot_name for slot_name, _ in ns.dirty_rows} | ns.deleted_keys
 
     def _registry_write_waiting(self, persistence_key: str) -> bool:
         """Whether a registry write for ``persistence_key`` is queued, or any registry write runs.
@@ -1241,10 +1362,12 @@ class PersistenceManager:
             else:
                 chosen = [name for name, at in self._slot_expiry.items() if at < expired_before]
             ns = getattr(self._middleware, "_ns_application", None)
+            dropping = set(chosen)
             for name in chosen:
                 self._slot_payloads.pop(name, None)
-                if ns is not None:
-                    ns.dirty_rows.pop(name, None)
+            if ns is not None and dropping:
+                for row_key in [key for key in ns.dirty_rows if key[0] in dropping]:
+                    del ns.dirty_rows[row_key]
             state = self._store.state
             application = state.get("application") or {}
             present = [name for name in chosen if name in application]
@@ -1258,23 +1381,33 @@ class PersistenceManager:
 
     # // ========================================( Slot reload )======================================== // #
 
-    def _on_slot_notification(self, namespace: Optional[str], key: str, own: bool) -> None:
+    def _on_slot_notification(
+        self, namespace: Optional[str], key: str, own: bool, entry: Optional[str] = None
+    ) -> None:
         """Queue a read of a saved slot another process wrote or removed.
 
         Called by a backend that sends notifications: ``key`` names the slot,
         an empty one every slot (an expiry sweep), and a ``namespace`` of
-        ``None`` says notifications may have been missed. This process's own
-        writes are skipped.
+        ``None`` says notifications may have been missed. ``entry`` names the
+        one row written, by its ``slot_key``; without it the whole slot is
+        read. This process's own writes are skipped.
         """
         if namespace is None:
             self._reload_all = True
         elif namespace != TABLE_APPLICATION_SLOTS or own or not isinstance(key, str):
             return
         elif key:
-            self._reload_wanted.add(key)
+            self._want_read(key, entry if isinstance(entry, str) else None)
         else:
             self._reload_all = True
         self._start_reload()
+
+    def _want_read(self, name: str, entry: Optional[str]) -> None:
+        """Queue ``entry`` of slot ``name`` to be read again, or the whole slot for ``None``."""
+        if entry is None or self._reload_wanted.get(name, ()) is None:
+            self._reload_wanted[name] = None
+        else:
+            self._reload_wanted.setdefault(name, set()).add(entry)
 
     def _start_reload(self) -> None:
         """Start the reload task when slots are waiting to be read and none runs."""
@@ -1306,8 +1439,8 @@ class PersistenceManager:
                 self._reload_all = False
                 self._reload_wanted.clear()
             elif self._reload_wanted:
-                names = set(self._reload_wanted)
-                self._reload_wanted.clear()
+                names = self._reload_wanted
+                self._reload_wanted = {}
             else:
                 return
             try:
@@ -1320,7 +1453,9 @@ class PersistenceManager:
                 if names is None:
                     self._reload_all = True
                 else:
-                    self._reload_wanted |= names
+                    for name, entries in names.items():
+                        for entry in (None,) if entries is None else entries:
+                            self._want_read(name, entry)
                 await asyncio.sleep(_RELOAD_RETRY_SECONDS)
                 continue
             if not changed:
@@ -1333,34 +1468,53 @@ class PersistenceManager:
             except Exception:
                 logger.error(
                     f"APPLICATION_SLOTS_RELOADED for {changed} raised; the slots are in the "
-                    f"store, but subscribers may not have heard",
+                    f"store, but subscribers may not have been notified",
                     exc_info=True,
                 )
 
-    async def _reload_slots(self, names: Optional[set]) -> list:
+    async def _reload_slots(self, names: Any) -> list:
         """Bring the slots another process changed into the store; the names changed.
 
-        ``names`` reads those slots, ``None`` every slot. Held under the
-        namespace's write lock, so no write of this process lands between the
-        read and the store taking the values. A slot this process has a write
-        waiting for is left as it is: that write lands after the other
-        process's and wins, as the later write does. A slot whose row is gone
-        leaves the store when this process had stored or loaded it. A slot
-        taken from the database is recorded as saved, so it is not written
-        back.
+        ``names`` maps a slot to the entries (``slot_key`` values) to read
+        again, or to ``None`` for the whole slot; a set of names reads those
+        slots whole, and ``None`` every slot. Held under the namespace's write
+        lock, so no write of this process lands between the read and the store
+        taking the values. An entry this process has a write waiting for is
+        left as it is: that write lands after the other process's and wins, as
+        the later write does, and the slot's other entries are taken. A slot
+        with its removal waiting is left whole. A slot whose base row is gone
+        leaves the store when this process had stored or loaded it. What is
+        taken is recorded as stored, so it is not written back.
         """
         backend = self.application.backend
         if backend is None:
             return []
+        if names is not None and not isinstance(names, dict):
+            names = dict.fromkeys(names)
         ns = getattr(self._middleware, "_ns_application", None)
         changed: list = []
         async with ns.write_lock if ns is not None else contextlib.nullcontext():
-            pending = self._pending_slots()
+            waiting = self._pending_rows()
+            removing = set(ns.deleted_keys) if ns is not None else set()
+            parts: dict = {}
             if names is None:
                 rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
             else:
                 rows = []
-                for name in sorted(names - pending):
+                for name, entries in sorted(names.items()):
+                    if name in removing:
+                        continue
+                    if (
+                        entries is not None
+                        and name not in self._found_gone
+                        and self._holds_entries(name)
+                        and len(entries) <= self._entry_reads_max(name)
+                    ):
+                        mine = {entry for slot, entry in waiting if slot == name}
+                        read = await self._read_entries(backend, name, entries - mine)
+                        if read is not None:
+                            parts[name] = read
+                            continue
                     rows.extend(
                         await backend.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": name})
                     )
@@ -1369,31 +1523,76 @@ class PersistenceManager:
                 logger.warning(f"Saved slot {name!r} another process wrote is unreadable: {exc}")
 
             def write():
+                waiting = self._pending_rows()
                 pending = self._pending_slots()
+                removing = set(ns.deleted_keys) if ns is not None else set()
                 state = self._store.state
                 application = state.get("application") or {}
                 updated = dict(application)
-                found = {name for name, _ in corrupt}
+                found = {name for name, _ in corrupt} | set(parts)
+                replaced = set()
                 for row, value, saved in parsed:
                     name = row["slot_name"]
                     found.add(name)
-                    if name in pending:
+                    if name in removing:
                         continue
-                    if name in application and self._slot_payloads.get(name) == saved:
+                    current = self._slot_payloads.get(name)
+                    mine = {entry for slot, entry in waiting if slot == name}
+                    if mine:
+                        # The other entries are taken; this process's own write
+                        # of the rest lands after the other process's.
+                        if saved.entries is not None and self._holds_entries(name, application):
+                            taken = {key: (value[key], t) for key, t in saved.entries.items()}
+                            gone = set(current.entries) - set(saved.entries)
+                            if self._take_entries(
+                                updated, name, taken, gone, mine, row, saved.base
+                            ):
+                                changed.append(name)
+                        elif saved.entries is None:
+                            replaced.add(name)
+                        continue
+                    if name in application and current is not None and current == saved:
                         continue
                     updated[name] = value
-                    # A row written under another TTL policy is recorded with no
-                    # form, as at a start, so this process's next change rewrites it.
+                    # A base row written under another TTL policy is recorded to be
+                    # written again, as at a start, so this process's next change does.
                     if self._stored_under_current_policy(name, row):
                         self._slot_payloads[name] = saved
                     else:
-                        self._slot_payloads[name] = None
+                        self._slot_payloads[name] = saved.rewritten()
                     if row.get("expires_at") is None:
                         self._slot_expiry.pop(name, None)
                     else:
                         self._slot_expiry[name] = row["expires_at"]
                     changed.append(name)
-                asked = set(self._slot_payloads) if names is None else names
+                for name, read in parts.items():
+                    if name in removing:
+                        continue
+                    if not self._holds_entries(name, application):
+                        # Changed in memory since the read began: read it whole.
+                        self._want_read(name, None)
+                        continue
+                    mine = {entry for slot, entry in waiting if slot == name}
+                    taken, gone, base_row, base_text = {}, set(), None, None
+                    for key, (row, entry) in read.items():
+                        if key == SLOT_BASE_KEY:
+                            base_row, base_text = row, json.dumps(entry)
+                            held = _rowless(entry)
+                            taken.update((k, (entry[k], json.dumps(entry[k]))) for k in held)
+                            gone.update(
+                                set(_rowless(self._slot_payloads[name].entries)).difference(held)
+                            )
+                        elif row is None:
+                            gone.add(key)
+                        else:
+                            taken[key] = (entry, json.dumps(entry))
+                    if self._take_entries(updated, name, taken, gone, mine, base_row, base_text):
+                        changed.append(name)
+                asked = set(self._slot_payloads) if names is None else set(names)
+                # Left as they are: the change waiting lands later. Another process can
+                # write the slot again first, without the entries it had removed.
+                self._found_gone -= found
+                self._found_gone |= replaced | ((asked - found) & pending)
                 for name in sorted(asked - found - pending):
                     if name not in self._slot_payloads:
                         continue
@@ -1407,6 +1606,111 @@ class PersistenceManager:
 
             await self._store._write_in_turn(write, "reloading application slots")
         return changed
+
+    def _entry_reads_max(self, name: str) -> int:
+        """How many entries of slot ``name`` are read one select each before the slot is read whole."""
+        return max(_ENTRY_READS_MAX, len(self._slot_payloads[name].entries) // _ENTRY_READS_SHARE)
+
+    def _holds_entries(self, name: str, application: Optional[dict] = None) -> bool:
+        """Whether slot ``name`` is a dict in memory with its entries recorded, so entries can be taken."""
+        if application is None:
+            application = self._store.state.get("application") or {}
+        record = self._slot_payloads.get(name)
+        return (
+            isinstance(application.get(name), dict)
+            and record is not None
+            and record.entries is not None
+        )
+
+    async def _read_entries(self, backend: Any, name: str, entries: set) -> Optional[dict]:
+        """Read the rows of ``entries`` of slot ``name``: ``{entry: (row, value)}``.
+
+        A row that is gone reads ``(None, None)``. ``None`` when the slot is
+        to be read whole instead: its base row is gone (the slot was
+        removed), holds no dict, or is unreadable. An unreadable entry is
+        left as it is, with a warning.
+        """
+        read: dict = {}
+        for entry in sorted(entries):
+            rows = await backend.row_select(
+                TABLE_APPLICATION_SLOTS, {"slot_name": name, SLOT_KEY_COLUMNS[1]: entry}
+            )
+            row = rows[0] if rows else None
+            if row is None:
+                if entry == SLOT_BASE_KEY:
+                    return None
+                read[entry] = (None, None)
+                continue
+            try:
+                value = json.loads(row["payload"])
+            except (TypeError, ValueError) as exc:
+                if entry == SLOT_BASE_KEY:
+                    return None
+                logger.warning(
+                    f"Saved slot {name!r} another process wrote is unreadable: "
+                    f"entry {entry!r}: {exc}"
+                )
+                continue
+            if entry == SLOT_BASE_KEY and not isinstance(value, dict):
+                return None
+            read[entry] = (row, value)
+        return read
+
+    def _take_entries(
+        self,
+        updated: dict,
+        name: str,
+        taken: dict,
+        gone: set,
+        mine: set,
+        base_row: Optional[dict],
+        base_text: Optional[str],
+    ) -> bool:
+        """Take entries another process wrote or removed into slot ``name``; whether it changed.
+
+        ``taken`` maps an entry to its value and text, ``gone`` names entries
+        removed; ``mine`` (this process's waiting writes) is left as it is.
+        A base row read records its expiry and text, the text only when it
+        was stored under the slot's current policy.
+        """
+        record = self._slot_payloads[name]
+        entries = dict(record.entries)
+        if SLOT_BASE_KEY in mine:
+            # The base row waiting carries every entry with no row of its own.
+            mine = mine.union(_rowless(entries), (key for key in taken if not _has_row(key)))
+        value: Optional[dict] = None
+        for key, (entry, entry_text) in taken.items():
+            if key in mine or entries.get(key) == entry_text:
+                continue
+            if value is None:
+                value = dict(updated[name])
+            value[key] = entry
+            entries[key] = entry_text
+        for key in gone:
+            if key in mine or key not in entries:
+                continue
+            if value is None:
+                value = dict(updated[name])
+            value.pop(key, None)
+            del entries[key]
+        base = record.base
+        if base_row is not None and SLOT_BASE_KEY not in mine:
+            if self._stored_under_current_policy(name, base_row):
+                base = base_text
+            else:
+                base = None
+            if base_row.get("expires_at") is None:
+                self._slot_expiry.pop(name, None)
+            else:
+                self._slot_expiry[name] = base_row["expires_at"]
+        if value is None and base == record.base:
+            return False
+        # The whole text is left unknown: the next change compares entry by entry.
+        self._slot_payloads[name] = _SlotRecord(None, base, entries)
+        if value is None:
+            return False
+        updated[name] = value
+        return True
 
     async def _rehydrate_registry(self) -> None:
         backend = self.registry.backend
@@ -1615,7 +1919,7 @@ class PersistenceManager:
 
         The same five buckets :meth:`reattach` returns, across
         every pass rather than the latest one. A key moves between buckets as
-        later passes re-verdict it (``skipped`` on the boot pass, ``restored``
+        later passes check it again (``skipped`` on the boot pass, ``restored``
         once its class imports) and appears in exactly one.
 
         This is the read for post-boot reconciliation. ``removed`` is the case
@@ -1623,7 +1927,7 @@ class PersistenceManager:
         consumer reading ``last_reattach_summary`` after a :meth:`reattach`
         re-drive sees an empty list and reconciles nothing. The pass's own
         deletion also dispatches ``REGISTRY_PRUNED`` with ``reason="gone"``,
-        so a subscriber registered before a pass ran hears of its removals
+        so a subscriber registered before a pass ran gets its removals
         both ways: act on reattach removals from one of the two, or skip a
         key already handled. :attr:`reattach_removed_messages` names the
         message each key under ``removed`` was on.
@@ -1639,7 +1943,7 @@ class PersistenceManager:
         subscriber registered after startup misses any made during it.
         The two together cover every row a reattach pass deletes (this
         property for the boot passes a late subscriber missed) and every later
-        deletion made while a subscriber listens. A panel that closes while
+        deletion made while a subscriber is registered. A panel that closes while
         the bot runs (its ``exit()``, including the one a deletion of its
         message runs) retires its own row instead, which neither reports; its
         ``exit()`` or ``on_message_delete()`` is the place to clear a record
@@ -1952,7 +2256,7 @@ class PersistenceManager:
                     self._log_prune_outcome(
                         "gone",
                         " mid-reattach",
-                        "The next pass re-verdicts them.",
+                        "The next pass checks them again.",
                         len(confirmed),
                         len(removed),
                         left,
@@ -2006,15 +2310,14 @@ class PersistenceManager:
                 f"no imported class on a reattach pass after the first; their messages "
                 f"stay dead until a class registers under the stored name. Unresolved: "
                 f"{unresolved}. A moved or renamed class re-registers by setting "
-                f"session_class_key to the stored name. Keys at DEBUG on this logger."
+                f"session_class_key to the stored name. The keys are logged at DEBUG."
             )
         if summary["unreachable"]:
             logger.warning(
                 f"{len(summary['unreachable'])} persistent view(s) could not be reached "
                 f"(missing permissions, no answer from Discord, a rate limit or server "
                 f"error, or a row re-posted mid-pass); the rows are kept and retried "
-                f"next restart. Keys at DEBUG "
-                f"on this logger."
+                f"next restart. The keys are logged at DEBUG."
             )
         return summary
 
@@ -2185,7 +2488,7 @@ class PersistenceManager:
         A re-read that fails is logged and the key returned as unverified,
         never confirmed. The caller is mid-pass and still owes its summary,
         and the safe direction is the one that does not delete: the row stays
-        on disk and the next pass re-verdicts it from scratch.
+        on disk and the next pass checks it again from scratch.
 
         A key whose row vanished from disk between the verdict and this
         re-read is vanished: the deletion it was headed for already happened
@@ -2209,7 +2512,7 @@ class PersistenceManager:
             except Exception as exc:
                 logger.warning(
                     f"Could not re-read {key!r} to confirm its prune: {exc}. "
-                    f"The row is kept; the next pass re-verdicts it."
+                    f"The row is kept; the next pass checks it again."
                 )
                 unverified.append(key)
                 continue
@@ -2375,17 +2678,13 @@ class PersistenceManager:
                 view,
                 user_id=None if row.get("user_id") is None else int(row["user_id"]),
                 guild_id=None if row.get("guild_id") is None else int(row["guild_id"]),
+                message=message,
             )
 
             # Set _message, not the public message setter, to avoid firing a
             # VIEW_UPDATED dispatch before _register_state runs.
             view._message = message
             view._registry_message_id = str(message.id)
-
-            # The tree __init__ produced, before on_restore renders anything.
-            # A teardown ahead of that render compares against it; see
-            # _StatefulMixin._teardown_edit_target.
-            view._reattach_baseline_digest = view._compute_tree_digest(ignore_disabled=True)
 
             # The recorded session is rejoined. A row without one keeps the
             # session __init__ derived, derived again for the owner set above.
@@ -2612,6 +2911,8 @@ class PersistenceManager:
                 try:
                     async with self._store.batch(source_id=view.id):
                         await await_maybe(view.on_restore(self._bot))
+                    if not view.is_finished():
+                        _warn_nothing_to_click(view, view._message)
                     return True
                 except Exception as exc:
                     logger.error(
@@ -2678,6 +2979,57 @@ class PersistenceManager:
         except asyncio.CancelledError:
             return
 
+    async def _remove_orphan_entries(self, rows: Optional[list] = None) -> None:
+        """Delete the entry rows of slots whose base row is gone.
+
+        An expiry delete takes base rows alone, since only they carry the
+        expiry. One statement on a backend that speaks SQLite's or PostgreSQL's
+        SQL; otherwise a read (or ``rows``, read already) and a delete per
+        row, where a slot written again between the two can lose an entry,
+        which takes two processes on such a backend. A failure is logged and
+        left to the next sweep: such rows belong to no slot, so nothing reads
+        them.
+        """
+        backend = self.application.backend
+        key = SLOT_KEY_COLUMNS[1]
+        try:
+            if (
+                Capability.RAW_SQL in backend.capabilities
+                and backend.placeholder_style in _TABLE_EXISTS_SQL
+            ):
+                table = physical_table(backend, TABLE_APPLICATION_SLOTS)
+                await backend.execute(
+                    f"DELETE FROM {table} WHERE {key} <> '' AND slot_name NOT IN "
+                    f"(SELECT slot_name FROM {table} WHERE {key} = '')"
+                )
+                return
+            if rows is None:
+                rows = await backend.row_select(TABLE_APPLICATION_SLOTS)
+            # A row with no slot_key is a base row an earlier release wrote.
+            bases = {row["slot_name"] for row in rows if not row.get(key)}
+            for row in rows:
+                if row.get(key) and row["slot_name"] not in bases:
+                    await backend.row_delete(
+                        TABLE_APPLICATION_SLOTS, {"slot_name": row["slot_name"], key: row[key]}
+                    )
+        except Exception as exc:
+            logger.warning(
+                f"Could not delete the entries of expired slots: {exc}; "
+                f"the next sweep or start tries again"
+            )
+
+    def _application_writes(self, method: str):
+        """Hold the application's writes while ``method`` deletes expired slots.
+
+        A write landing between the delete of a slot's base row and that of its
+        entries would lose the entries it wrote. Called from a persistence hook,
+        which runs inside a write that has landed, there is nothing to wait for.
+        """
+        ns = getattr(self._middleware, "_ns_application", None)
+        if ns is None or ns.writer is asyncio.current_task():
+            return contextlib.nullcontext()
+        return ns.writes(method)
+
     async def _sweep_expired_slots(self) -> None:
         """Delete expired slot rows, then drop the expired slots from the running bot.
 
@@ -2685,10 +3037,12 @@ class PersistenceManager:
         contract, so slots without a TTL are safe.
         """
         cutoff = int(time.time())
-        deleted = await self.application.backend.row_delete_where_lt(
-            TABLE_APPLICATION_SLOTS, "expires_at", cutoff
-        )
-        dropped = await self._drop_slots(expired_before=cutoff)
+        async with self._application_writes("The expiry sweep"):
+            deleted = await self.application.backend.row_delete_where_lt(
+                TABLE_APPLICATION_SLOTS, "expires_at", cutoff
+            )
+            await self._remove_orphan_entries()
+            dropped = await self._drop_slots(expired_before=cutoff)
         if deleted or dropped:
             await self._store.dispatch(
                 "APPLICATION_SLOTS_PRUNED",
@@ -2736,9 +3090,9 @@ class PersistenceManager:
         write still waiting for it, and its value in memory. When
         ``older_than_days`` is given, deletes rows whose ``expires_at`` passed
         more than that many days ago and drops those slots from memory too. The two
-        modes are mutually exclusive. Returns the number of rows deleted, and
-        dispatches ``APPLICATION_SLOTS_PRUNED`` only when a slot was removed,
-        from storage or from memory.
+        modes are mutually exclusive. Returns the number of slots deleted from
+        storage, and dispatches ``APPLICATION_SLOTS_PRUNED`` only when a slot
+        was removed, from storage or from memory.
 
         Raises ``ValueError`` when both are given. ``older_than_days`` takes an
         int or a float: anything else, a bool included, raises ``TypeError``,
@@ -2763,15 +3117,20 @@ class PersistenceManager:
             ns = getattr(self._middleware, "_ns_application", None)
             writes = ns.writes("prune_application()") if ns is not None else None
             async with writes if writes is not None else contextlib.nullcontext():
-                deleted = await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": slot})
+                # Its base row and a row per entry: one slot.
+                rows = await backend.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": slot})
+                deleted = 1 if rows else 0
                 dropped = await self._drop_slots([slot])
             cutoff = None
         elif older_than_days is not None:
             cutoff = _days_ago(older_than_days)
-            deleted = await backend.row_delete_where_lt(
-                TABLE_APPLICATION_SLOTS, "expires_at", cutoff
-            )
-            dropped = await self._drop_slots(expired_before=cutoff)
+            # Only base rows carry an expiry, so this counts slots.
+            async with self._application_writes("prune_application()"):
+                deleted = await backend.row_delete_where_lt(
+                    TABLE_APPLICATION_SLOTS, "expires_at", cutoff
+                )
+                await self._remove_orphan_entries()
+                dropped = await self._drop_slots(expired_before=cutoff)
         else:
             return 0
 
@@ -2838,7 +3197,7 @@ class PersistenceManager:
         A row this call knows it deleted is reported. A delete that raises is
         reported only when a second read finds the row gone, so one whose key
         was posted again meanwhile is not. When two prunes race on one row,
-        both can report it, so a handler should act on a key only
+        both can report it, so a subscriber should act on a key only
         while the message it recorded matches the one in ``messages``: that
         also skips a deletion of an older post under a key posted again.
 
@@ -2848,7 +3207,7 @@ class PersistenceManager:
         if isinstance(persistence_keys, (str, bytes)):
             raise TypeError(
                 f"prune_registry() persistence_keys takes a list of keys, not a "
-                f"{type(persistence_keys).__name__}. Fix: pass [{persistence_keys!r}]."
+                f"{type(persistence_keys).__name__}.\n  Fix: pass [{persistence_keys!r}]."
             )
         if persistence_keys is not None:
             persistence_keys = list(persistence_keys)
@@ -2858,7 +3217,7 @@ class PersistenceManager:
                 if not isinstance(key, str):
                     raise TypeError(
                         f"prune_registry() persistence_keys holds str keys, not "
-                        f"{type(key).__name__} {key!r}. Fix: pass the key the panel "
+                        f"{type(key).__name__} {key!r}.\n  Fix: pass the key the panel "
                         f"registered under, a str."
                     )
             # Each key once: a repeat would delete a panel posted again between
@@ -3338,8 +3697,8 @@ class PersistenceManager:
         if not announcement.done():
             logger.warning(
                 f"REGISTRY_PRUNED for {len(pruned)} pruned row(s) was still running "
-                f"{_ANNOUNCE_HOLD_SECONDS:g}s after the prune that sent it was "
-                f"cancelled; it goes on, and the cancel goes ahead."
+                f"{_ANNOUNCE_HOLD_SECONDS:g}s after the prune that dispatched it was "
+                f"cancelled; the dispatch keeps running, and the cancel is raised now."
             )
         announcement.add_done_callback(_log_late_announcement)
         if held is not None:
@@ -3650,7 +4009,7 @@ class PersistenceManager:
     # // ========================================( Shutdown )======================================== // #
 
     async def flush_all(self) -> None:
-        """Drain every namespace's pending writes synchronously.
+        """Write every namespace's pending changes now, and return once they are written.
 
         Call from devtools or operator-facing commands that want an immediate
         disk write without tearing the manager down. No-op for a manager

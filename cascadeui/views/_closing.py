@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Dict, Optional, Tuple
 import aiohttp
 import discord
 
+from ..utils.errors import _note_click_error
 from ..utils.hooks import await_maybe
 from ..utils.responses import _rewind_files, describe_discord_error
 from ..utils.tasks import _destroyed, _in_teardown_scope, _is_own_task, _outside_starter
@@ -22,6 +23,7 @@ from ._common import (
     _checked_timeout,
     _newer_render,
 )
+from ._screen import _ScreenStatus
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +130,9 @@ class _ClosingMixin:
         # Stop this view (also repairs the dynamic-item registry, see stop()).
         # Only after the children have closed, and with nothing awaited before
         # the unsubscribe below: stop() resolves View.wait(), and a waiter
-        # that opens the panel again must find the instance slot free.
+        # that opens the panel again must find its instance limit free.
+        if self._close_reason == "timeout" and not self.is_finished():
+            self._answer_wait_as_timeout()
         self.stop()
 
         # Unsubscribe before tearing down so the view's own subscriber does
@@ -217,6 +221,9 @@ class _ClosingMixin:
         try:
             retired = False
             if not self._torn_down():
+                self._close_began = True
+                # The session can end with the view, before on_closed() reads it.
+                self._session_data_at_close = self.shared_data
                 exit_requested, message = self._close_request
                 if exit_requested:
                     await self._exit_body(message == _MESSAGE_DELETE)
@@ -234,6 +241,12 @@ class _ClosingMixin:
                 await self.state_store._destroy_view(self.id, source_id=self.id)
             # What the teardown finished stays finished if the settle is cut.
             message_closed, reclaim_owed = self._message_closed, self._reclaim_pending
+            try:
+                await self._tell_closed()
+            finally:
+                if _destroyed():
+                    raise
+                self._session_data_at_close = None
             await self._settle_close_request(retired)
         except GeneratorExit:
             raise
@@ -252,6 +265,49 @@ class _ClosingMixin:
                 self._end_closing_if_unowed()
             raise
         self._left_close = None
+
+    async def _tell_closed(self) -> None:
+        """Run ``on_closed()`` once, when this view's own close has torn it down.
+
+        A view a push or pop handed on, one a bot's restart released, and one
+        never shown were not closed by a close, so none of them runs it.
+        """
+        if self._closed_told or not (self._close_began and self._registered and self._torn_down()):
+            return
+        self._closed_told = True
+        reason = self._close_reason
+        if reason is None:
+            if self._timed_out:
+                reason = "timeout"
+            else:
+                reason = "message_deleted" if self._message_deleted else "exit"
+        try:
+            await await_maybe(self.on_closed(reason))
+        except Exception as error:
+            # An error, not the warning other hooks get: cleanup that failed is
+            # reported even by a bot that never set up logging.
+            logger.error(
+                f"on_closed() of {type(self).__name__} raised, so its cleanup may be unfinished: {error}",
+                exc_info=error,
+            )
+            _note_click_error(error)
+
+    async def on_closed(self, reason: str) -> None:
+        """Called once, after the view has closed, however it closed.
+
+        The place for cleanup that must run whichever way a panel ends: stop a
+        game, release a lock, save a result. ``reason`` is ``"exit"`` (its
+        ``exit()``, or its parent closed), ``"timeout"``, ``"replaced"`` (a
+        newer panel took its place) or ``"message_deleted"``.
+
+        The view has left the store and its message is frozen or deleted by
+        then, so draw a last screen before the close, in ``exit()`` or
+        ``on_timeout()``. ``dispatch()`` still works, and ``shared_data`` reads
+        what the session held. A push or pop hands the message to another view
+        and closes nothing, so it does not run this, and a panel that closes
+        on a pushed screen runs that screen's alone. The bot shutting down
+        does not run it. An error raised here is logged.
+        """
 
     def _close_waiting(self) -> bool:
         """Whether another close of this view waits for its turn."""
@@ -403,6 +459,16 @@ class _ClosingMixin:
         self._message_closed = max(
             self._message_closed, _MESSAGE_DELETE if delete_message else _MESSAGE_FREEZE
         )
+        landing = self._begin_close_edit()
+        try:
+            await self._close_message_now(delete_message)
+        finally:
+            if _destroyed():
+                raise
+            self._end_close_edit(landing)
+
+    async def _close_message_now(self, delete_message: bool) -> None:
+        """The body of :meth:`_close_message`."""
         if not delete_message:
             if not self._is_layout():
                 # A render started during the wait lands after it and strips
@@ -444,6 +510,15 @@ class _ClosingMixin:
                     quiet=True,
                 )
                 await self._carry_redraw(self._bounded(edit))
+                # The message shows no components now, as a closed V1 view's
+                # tree does once refresh() clears it.
+                stripped, _ = self._tree_digests(walk=())
+                self._note_edit(
+                    _ScreenStatus.LANDED,
+                    self._render_seq,
+                    digest=stripped,
+                    message_id=getattr(self._message, "id", None),
+                )
         except discord.NotFound:
             # Expected lifecycle: user dismissed the ephemeral, an
             # admin deleted the message, or the channel was deleted.
@@ -487,7 +562,7 @@ class _ClosingMixin:
         step 4 compares the frozen tree against the last render.
 
         1. A view restored from persistence that has not rendered and whose
-           content still matches ``_reattach_baseline_digest`` did not put
+           content still matches the tree it was restored with did not put
            its own tree on screen. The message shows the render from before
            the restart, so that is what gets frozen (see
            :meth:`_frozen_on_screen_view`).
@@ -503,9 +578,9 @@ class _ClosingMixin:
         3. A freeze that disabled something ships.
         4. A view that has rendered ships when its tree differs from the
            last render, or when ``owed`` (a failed navigation's redraw has
-           content for the message). ``_has_rendered`` is the gate, not
-           ``_last_tree_digest is not None``: the digest is also ``None``
-           after a deliberate drop (a stalled edit, a transport failure).
+           content for the message). Whether the view has rendered is the
+           gate, not whether its record holds a digest: the record holds none
+           after a stalled edit or a transport failure either.
         5. Any other view ships: a restored view whose teardown override
            composed new content, or a view bound to a message without
            rendering (the ``message`` setter), whose farewell card has to
@@ -514,7 +589,7 @@ class _ClosingMixin:
         restored_unrendered = self._restored_unrendered()
         if (
             restored_unrendered
-            and self._compute_tree_digest(ignore_disabled=True) == self._reattach_baseline_digest
+            and self._compute_tree_digest(ignore_disabled=True) == self._screen.restored
         ):
             self.freeze_components()
             return self._frozen_on_screen_view()
@@ -536,7 +611,7 @@ class _ClosingMixin:
                     f"already on screen instead."
                 )
                 return self._frozen_on_screen_view()
-            if self._has_rendered or self.children:
+            if self._screen.rendered or self.children:
                 logger.warning(
                     f"{name} was torn down with {rejected}; the freeze edit was "
                     f"skipped, so the message keeps its last render."
@@ -546,8 +621,8 @@ class _ClosingMixin:
             return None
         if froze:
             return self
-        if self._has_rendered:
-            changed = owed or self._compute_tree_digest() != self._last_tree_digest
+        if self._screen.rendered:
+            changed = owed or not self._screen.shows(self._compute_tree_digest())
             return self if changed else None
         return self
 
@@ -562,24 +637,42 @@ class _ClosingMixin:
         it. ``redrawn`` is the redraw's number, recorded once the edit lands.
         """
         kwargs = {**self._freeze_edit_kwargs(target), **content}
+        number = self._render_seq
         if self._is_layout():
-            at = self._number_for_now()
+            number = at = self._number_for_now()
             if _newer_render(at, self._mention_rules[1], False):
                 self._mention_rules = (content.get("allowed_mentions"), at, self._shown_digest())
         # A final card can show a file the message does not have yet. A copy
         # of what the message showed names only files it already has.
         message_id = self._message.id if target is self else None
-        edit = self._ship_with_files(self._message_edit(), kwargs, message_id, quiet=True)
-        await self._carry_redraw(self._bounded(edit))
+        send = self._message_edit()
+        shipped: list = []
+
+        async def freeze() -> None:
+            # Digested in the step that serializes the tree, as an edit's is.
+            # A copy of what the message showed is not the view's tree.
+            if target is self:
+                shipped.append(self._frozen_digest())
+            await self._ship_with_files(send, kwargs, message_id, quiet=True)
+
+        await self._carry_redraw(self._bounded(freeze()))
         self._redrawn_at = max(self._redrawn_at, redrawn)
+        if shipped and shipped[0] is not None:
+            self._note_edit(_ScreenStatus.LANDED, number, digest=shipped[0], message_id=message_id)
+
+    def _frozen_digest(self) -> Optional[int]:
+        """The digest of the frozen tree a teardown edit ships, or ``None`` if it cannot be read."""
+        try:
+            return self._tree_digests()[0]
+        except Exception:
+            return None
 
     def _freeze_edit_kwargs(self, view=None) -> Dict[str, Any]:
         """Edit kwargs for a teardown edit that ships the frozen tree.
 
-        The teardown edits (``on_timeout``, ``exit()``'s V2 branch, which
-        the ephemeral reopen cleanup also reaches) hand Discord the same
-        mention-bearing tree ``refresh()`` does, so they owe the same
-        mention rules. Without them the last edit a view ever makes is the
+        The teardown edits (``on_timeout``, ``exit()``'s V2 branch) hand
+        Discord the same mention-bearing tree ``refresh()`` does, so they owe
+        the same mention rules. Without them the last edit a view ever makes is the
         one edit that ignores the view's own ``allowed_mentions``. ``view``
         defaults to this view; a restored view that never rendered passes
         the frozen copy of its message instead, which still owes this
@@ -716,9 +809,9 @@ class _ClosingMixin:
     async def on_timeout(self) -> None:
         """Called when the view times out. Disables all components and cleans up state.
 
-        Freezing is unconditional here: ``exit_policy`` governs close
-        gestures, and an expiry is not one. Override this method to
-        delete the message on timeout instead. A timeout that fires while
+        ``timeout_policy`` decides what happens to the message: ``"disable"``
+        (the default) freezes it and ``"delete"`` removes it. ``exit_policy``
+        governs an ``exit()``. A timeout that fires while
         an ``exit()`` is closing the view waits for it and adds nothing. A
         state change dispatched before it is rendered first, as for
         ``exit()``.
@@ -728,7 +821,19 @@ class _ClosingMixin:
         await self._deliver_queued_renders("on_timeout()")
         # A push or pop from this view may be about to hand its message over.
         await self._wait_out_navigation("on_timeout()")
-        await self._close(exit=False, message=_MESSAGE_FREEZE)
+        if not self._closing and not self._torn_down():
+            self._close_reason = self._close_reason or "timeout"
+        if self.timeout_policy == "delete":
+            # Its registration goes too: the message it names is deleted.
+            await self._close(exit=True, message=_MESSAGE_DELETE)
+        else:
+            await self._close(exit=False, message=_MESSAGE_FREEZE)
+
+    def _answer_wait_as_timeout(self) -> None:
+        """Make ``wait()`` answer True, as for a timeout; ``stop()`` alone answers False."""
+        stopped = self._BaseView__stopped
+        if stopped is not None:
+            stopped.set_result(True)
 
     async def _timeout_body(self) -> None:
         """Tear the view down for ``on_timeout()``: freeze, keep the registration."""
@@ -746,10 +851,7 @@ class _ClosingMixin:
         # discord.py stops a view before its timer calls on_timeout(); a direct
         # call has not, and discord.py would keep routing the view's clicks.
         if not self.is_finished():
-            # wait() answers True for a timeout; stop() alone answers False.
-            stopped = self._BaseView__stopped
-            if stopped is not None:
-                stopped.set_result(True)
+            self._answer_wait_as_timeout()
             self.stop()
         self.state_store._unsubscribe(self.id)
         self.state_store._undo_enabled_views.pop(self.id, None)
@@ -759,6 +861,37 @@ class _ClosingMixin:
     async def _freeze_for_timeout(self) -> None:
         """Freeze the message as a timeout leaves it: every component disabled."""
         self._message_closed = max(self._message_closed, _MESSAGE_FREEZE)
+        landing = self._begin_close_edit()
+        try:
+            await self._freeze_for_timeout_now()
+        finally:
+            if _destroyed():
+                raise
+            self._end_close_edit(landing)
+
+    def _begin_close_edit(self) -> asyncio.Future:
+        """Mark a close's freeze or strip as under way, for a stalled render sent again to wait on."""
+        landing = asyncio.get_running_loop().create_future()
+        self._close_landing = landing
+        return landing
+
+    @staticmethod
+    def _end_close_edit(landing: asyncio.Future) -> None:
+        """Mark a close's freeze or strip as done, however it ended."""
+        if not landing.done():
+            landing.set_result(None)
+
+    def _close_edit_in_flight(self) -> bool:
+        """Whether the latest close's freeze or strip has begun and not ended.
+
+        Until it ends the screen record cannot say what the message shows: a freeze
+        that lands records the frozen tree, and one that fails records nothing.
+        """
+        landing = self._close_landing
+        return landing is not None and not landing.done()
+
+    async def _freeze_for_timeout_now(self) -> None:
+        """The body of :meth:`_freeze_for_timeout`."""
         # A render still in flight would land after the freeze.
         await self._wait_for_own_edits("Timing out")
         # _teardown_edit_target owns the freeze and decides what, if anything, ships.

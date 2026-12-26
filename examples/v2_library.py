@@ -17,8 +17,8 @@ What this example demonstrates:
 
     - nav_inside_container = True
         Wraps page content + nav row in a single Container so the
-        paginator renders as one cohesive card. Default ``False`` keeps
-        the original sibling layout.
+        paginator renders as one card. By default (``False``) the nav
+        row sits below the page.
 
     - nav_divider = True
         Adds a separator between the page content and the in-card nav
@@ -52,15 +52,14 @@ Usage:
 import discord
 from discord.ext import commands
 from discord.ext.commands import Context
-from discord.ui import ActionRow, TextDisplay
+from discord.ui import TextDisplay
 
 from cascadeui import (
     PaginatedLayoutView,
-    StatefulButton,
     StatefulLayoutView,
+    action_section,
     card,
     divider,
-    key_value,
 )
 
 # // ========================================( Data )======================================== // #
@@ -100,7 +99,7 @@ CATALOG = {
 
 # Per-category accent color. Picked at hub-button-click time and threaded
 # through to the paginated list so every page on the same category shares
-# the same Container border tint.
+# the same Container border tint. A category with no color here gets grey.
 CATEGORY_COLORS = {
     "Books": discord.Color.blurple(),
     "Music": discord.Color.green(),
@@ -122,7 +121,7 @@ def _make_formatter(name: str, accent: discord.Color):
     """
 
     def format_page(items: list) -> list:
-        lines = [f"**{item['name']}** -- *{item['by']}* ({item['year']})" for item in items]
+        lines = [f"**{item['name']}** by *{item['by']}* ({item['year']})" for item in items]
         return [
             card(
                 f"## {name}",
@@ -156,6 +155,8 @@ class CategoryListView(PaginatedLayoutView):
     # control strip does not butt against the last list row.
     nav_divider = True
     exit_policy = "disable"
+    # The hub gives the panel 5 minutes; a list opened from it gets the same.
+    timeout = 300.0
     state_scope = None
     # No Redux reactivity -- pagination state is pattern-internal.
     subscribed_actions = set()
@@ -165,7 +166,7 @@ class CategoryListView(PaginatedLayoutView):
 
 
 class LibraryHubView(StatefulLayoutView):
-    """Top-level hub with one button per category.
+    """Top-level hub with one row per category.
 
     Each button builds a paginated ``CategoryListView`` via
     ``from_data`` and pushes it onto the navigation stack. The
@@ -179,13 +180,10 @@ class LibraryHubView(StatefulLayoutView):
     instance_policy = "replace"
     replace_policy = "delete"  # delete the previous hub on re-invoke
     exit_policy = "disable"
+    timeout = 300.0
     # Hub dispatches nothing; all navigation state is pattern-internal.
     state_scope = None
     subscribed_actions = set()
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -195,24 +193,24 @@ class LibraryHubView(StatefulLayoutView):
                 "## Library",
                 "Pick a category to browse.",
                 divider(),
-                key_value({name: f"{len(items)} items" for name, items in CATALOG.items()}),
+                # A row costs three of a message's forty components, so the
+                # hub holds eleven categories.
+                *[
+                    action_section(
+                        f"**{name}**\n{len(items)} items",
+                        label="Open",
+                        callback=self._make_category_callback(name),
+                    )
+                    for name, items in CATALOG.items()
+                ],
                 color=discord.Color.greyple(),
             )
         )
-
-        buttons = [
-            StatefulButton(
-                label=name,
-                style=discord.ButtonStyle.primary,
-                callback=self._make_category_callback(name),
-            )
-            for name in CATALOG
-        ]
-        self.add_item(ActionRow(*buttons, self.make_exit_button()))
+        self.add_exit_button()
 
     def _make_category_callback(self, name: str):
         items = CATALOG[name]
-        accent = CATEGORY_COLORS[name]
+        accent = CATEGORY_COLORS.get(name, discord.Color.greyple())
 
         async def callback(interaction: discord.Interaction):
             child = await CategoryListView.from_data(

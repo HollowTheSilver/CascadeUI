@@ -1,9 +1,11 @@
 # Saving Data
 
-The store lives in the bot's memory, so a restart empties it. Persistence saves the slots you mark: a marked slot
+The store lives in the bot's memory, so a restart empties it. Persistence saves the
+[slots](../state/subscribers-slots.md#persistent-slots) you mark (a slot is one top-level key of
+`state["application"]`): a marked slot
 is written to the database as it changes and read back into the store when the bot starts.
 
-![Animation: Kael's counter shows 2, and the scoped slot in the store and its row in the database both hold 2. Kael clicks +1: the counter and the store show 3, while the database still holds 2. Two seconds after the change, the slot is written, and the database holds 3. The bot restarts, and the store starts empty. At the start, setup_middleware() reads the slot back into the store, and the /counter Kael opens next, a new message, shows 3.](../../assets/guide/persistence/saving-data/restart.svg)
+![Animation: Kael's counter shows 2, and the scoped slot in the store and Kael's row in the database both hold 2. Kael clicks +1: the counter and the store show 3, while the row still holds 2. Two seconds after the change, Kael's row is written and holds 3. The bot restarts, and the store starts empty. At the start, setup_middleware() reads the slot back into the store, and the /counter Kael opens next, a new message, shows 3.](../../assets/guide/persistence/saving-data/restart.svg)
 
 ## Keep a Value Across a Restart { #keep-a-value }
 
@@ -20,14 +22,15 @@ class CounterView(StatefulLayoutView):
     subscribed_actions = {"SCOPED_UPDATE"}
     persistent_slots = ("scoped",)  # (1)!
 
-    # state_selector(), __init__(), build_ui(), and increment() as on Adding Shared State
+    # state_selector(), build_ui(), and increment() as on Adding Shared State
 ```
 
 1. Marks the scoped slot to be saved. The mark is made when the class is defined and kept for good, so every
    later change to the slot is saved, whichever view or reducer makes it.
 
 The counter that opens after a restart is a new panel, and its count comes from the saved slot. Every person's count is
-an entry in the scoped slot, so the one mark saves them all, together, as one row.
+an entry in the scoped slot, so the one mark saves them all. Each entry is a row of its own, and a change writes only
+the entries it changed.
 
 Two mistakes raise when the class is defined:
 
@@ -62,13 +65,13 @@ A marked slot is saved as JSON:
 | Dicts, lists, strings, numbers, `True`, `False`, `None` | The same |
 | A tuple | A list |
 | An `int` key, such as `42` | The string `"42"`, and the save logs an ERROR naming the key. Key by `str(user.id)` |
-| A set, or a discord.py object such as a `Member` | What was saved before: the slot is not saved, and the save logs an ERROR naming it |
-| The slot itself set to `None`, or removed | Nothing: its row is deleted |
+| A set, or a discord.py object such as a `Member` | What was saved before: that entry is not saved, and the save logs an ERROR naming it. The slot's other entries are saved |
+| The slot itself set to `None`, or removed | Nothing: its rows are deleted |
 
 Keep ids rather than discord.py objects:
 
 ```python
-await self.dispatch_scoped({"target": interaction.user})     # the slot is not saved
+await self.dispatch_scoped({"target": interaction.user})     # this person's entry is not saved
 await self.dispatch_scoped({"target": interaction.user.id})  # saved
 ```
 

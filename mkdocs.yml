@@ -150,7 +150,7 @@ nav:
       - Testing: api/testing.md
       - Errors: api/errors.md
       - Discord Limits: api/discord-limits.md
-      - Upgrading from 3.x: upgrading.md
+      - Upgrading: upgrading.md
       - Stability Policy: stability.md
       - Changelog: changelog.md
   - Contribute:

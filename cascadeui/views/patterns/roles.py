@@ -17,7 +17,7 @@ from ...components.base import (
 from ...components.patterns.v2 import card, divider
 from ...components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
 from ...state.singleton import get_store
-from ...utils.deprecation import REMOVED_IN, _in_library, warn_deprecated
+from ...utils.deprecation import _in_library, removal_note, warn_deprecated
 from ...utils.guards import _ACTION_ROW_MAX_ITEMS, _check_button_label, _check_emoji, _is_blank
 from ...utils.hooks import await_maybe, is_async_callable
 from ...utils.responses import DISCORD_CALL_ERRORS, describe_discord_error, respond_safe
@@ -402,8 +402,8 @@ class _BaseRolesMixin:
         if not _in_library(cls.__module__):
             base = next(k for k in cls.__mro__[1:] if _in_library(k.__module__))
             warn_deprecated(
-                f"{cls.__qualname__} subclasses {base.__name__}, which is deprecated and will "
-                f"be removed in {REMOVED_IN}: build the panel from a PersistentLayoutView whose "
+                f"{cls.__qualname__} subclasses {base.__name__}, which is "
+                f"{removal_note('4.0.0')}: build the panel from a PersistentLayoutView whose "
                 f"buttons add or remove the role in their callback (a DynamicPersistentButton "
                 f"keeps working after a restart)."
             )
@@ -586,9 +586,7 @@ class _BaseRolesMixin:
                 if roles_removed:
                     await member.remove_roles(*roles_removed, reason="Role panel swap")
         except discord.Forbidden as exc:
-            logger.warning(
-                f"Missing permission to toggle role {role.name!r} for " f"{member}: {exc}"
-            )
+            logger.warning(f"Missing permission to toggle role {role.name!r} for {member}: {exc}")
             await await_maybe(cls.on_role_error(interaction, exc))
             return
         except DISCORD_CALL_ERRORS as exc:

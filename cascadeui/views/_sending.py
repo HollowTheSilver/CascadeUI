@@ -18,6 +18,7 @@ from ..utils.identity import _drop
 from ..utils.responses import (
     DISCORD_CALL_ERRORS,
     _answer_owed_pick,
+    _delete_loading,
     _note_reply,
     _replying,
     _rewind_files,
@@ -35,6 +36,7 @@ from ._common import (
     _UNRESOLVED_REFERENCE_OUTCOME,
     _HeldCancel,
 )
+from ._screen import _ScreenStatus
 
 logger = logging.getLogger(__name__)
 
@@ -181,8 +183,14 @@ class _SendingMixin:
     """
 
     # Attributes a send resets before its post that describe the message the
-    # view is on; a failed re-send of a live view puts them back.
+    # view is on; a failed re-send of a live view puts them back. Each class
+    # lists its own, and the send reads every class's (_send_record_names).
     _send_records: tuple = ("_sent_fields",)
+
+    @classmethod
+    def _send_record_names(cls) -> set:
+        """Every _send_records name the class and its bases declare."""
+        return {name for klass in cls.__mro__ for name in vars(klass).get("_send_records", ())}
 
     # // ==================( Send Pipeline )================== // #
 
@@ -257,6 +265,12 @@ class _SendingMixin:
                 message = await self._run_send(
                     send_kwargs, ephemeral=ephemeral, cut=cut, began=began
                 )
+                if message is None and self._thinking_on is not None:
+                    # A private reply took a public one down already, on record.
+                    if ephemeral:
+                        await _delete_loading(self._thinking_on, private=True)
+                    else:
+                        await _take_down_loading(self._thinking_on)
             except GeneratorExit:
                 raise
             except BaseException:
@@ -318,8 +332,8 @@ class _SendingMixin:
                 self._ephemeral,
                 getattr(self, "_refresh_handoff_resolved", None),
                 self._ephemeral_arm_deadline,
-                self._refresh_armed,
-                {name: getattr(self, name) for name in self._send_records},
+                self._continue_armed,
+                {name: getattr(self, name) for name in self._send_record_names()},
             )
             if live
             else None
@@ -343,6 +357,9 @@ class _SendingMixin:
         # The Continue button belongs to the message this send leaves; the new
         # one shows the view's own panel.
         self._disarm()
+        # The command whose loading message this send's own defer puts up, taken
+        # down again when the send posts nothing to replace it.
+        self._thinking_on = None
         # Views attached before now outlive a send that is refused.
         self._attached_before_send = frozenset(map(id, self._attached_children))
         # A refresh handoff pending from an earlier send of this instance
@@ -380,9 +397,7 @@ class _SendingMixin:
                 and self.interaction is not None
                 and not self.interaction.response.is_done()
             ):
-                send_defer_task = asyncio.create_task(
-                    self._send_defer_timer(ephemeral, self._ack_time_left(began))
-                )
+                send_defer_task = asyncio.create_task(self._send_defer_timer(ephemeral, began))
 
             # -- Stage 0a: async preload --
             # Under the reload turn, so another task's reload cannot run a
@@ -445,25 +460,27 @@ class _SendingMixin:
                     try:
                         self.state_store._register_view(self)
                         await self._register_state()
-                        # Seed hook fires after registration so the view exists in
-                        # state, but inside the batch so any seeding dispatches join
-                        # the same BATCH_COMPLETE notification. Subscribers see the
-                        # seeded slot from frame one. Default is a no-op.
-                        seeds = (
-                            getattr(self.seed_initial_state, "__func__", None)
-                            is not _SendingMixin.seed_initial_state
-                        )
-                        held = self.state_store._application_names() if seeds else None
-                        await await_maybe(self.seed_initial_state(self.state_store.state))
-                        if seeds:
-                            # The hook was handed the state itself; a slot it
-                            # changed in place is saved as a dispatch's would be,
-                            # and one it removed is deleted.
-                            self.state_store._note_writes_in_place(held)
+                        # Before the seed hook, so a send a busy participant
+                        # refuses has written nothing for a panel nobody sees.
                         claimed = (
                             not self.auto_register_participants
                             or await self._auto_register_participants()
                         )
+                        # The seed hook fires after registration so the view exists
+                        # in state, but inside the batch so any seeding dispatches
+                        # join the same BATCH_COMPLETE notification. Subscribers see
+                        # the seeded slot from frame one. Default is a no-op.
+                        seeds = claimed and (
+                            getattr(self.seed_initial_state, "__func__", None)
+                            is not _SendingMixin.seed_initial_state
+                        )
+                        if seeds:
+                            held = self.state_store._application_names()
+                            await await_maybe(self.seed_initial_state(self.state_store.state))
+                            # The hook was handed the state itself; a slot it
+                            # changed in place is saved as a dispatch's would be,
+                            # and one it removed is deleted.
+                            self.state_store._note_writes_in_place(held)
                     except GeneratorExit:
                         raise
                     except BaseException:
@@ -486,12 +503,12 @@ class _SendingMixin:
                 raise
 
             # -- Stage 4: ephemeral refresh-handoff resolution --
-            # auto_refresh_ephemeral=None derives from timeout at each
+            # auto_continue_button=None derives from timeout at each
             # ephemeral send (900s is the token's life); the declaration itself
             # is never assigned. _ephemeral follows every send, so an instance
             # sent again publicly does not keep a stale True.
             self._ephemeral = ephemeral
-            if ephemeral and self.auto_refresh_ephemeral is None:
+            if ephemeral and self.auto_continue_button is None:
                 self._refresh_handoff_resolved = self.timeout is None or self.timeout > 900
             proceeding = True
         finally:
@@ -537,7 +554,7 @@ class _SendingMixin:
             raise
         async with turn:
             try:
-                shipped_digest, stalled = await self._deliver_send(
+                shipped_digest, posted_at, stalled = await self._deliver_send(
                     send_kwargs, ephemeral, send_defer_task, turn, cut=cut, left=left
                 )
                 delivered = True
@@ -574,8 +591,7 @@ class _SendingMixin:
             # The render-hash baseline: the tree as it was serialized for the
             # send. For a V1 send with embed kwargs the embed is outside the
             # digest, which refresh() only trusts when it is passed no kwargs.
-            self._has_rendered = True
-            self._last_tree_digest = shipped_digest
+            self._note_edit(_ScreenStatus.LANDED, posted_at, digest=shipped_digest)
             self._note_landed()
 
             await self._post_send_step(
@@ -599,14 +615,14 @@ class _SendingMixin:
                 # timer fires (_arm_when_due). Counted from the interaction, so a slow
                 # load before the post does not move it past the token's end.
                 self._ephemeral_arm_deadline = max(
-                    time.monotonic() + 1, self._token_expires - self.refresh_warning_seconds
+                    time.monotonic() + 1, self._token_expires - self.continue_warning_seconds
                 )
                 # A view stopped meanwhile (its bot closed, or a stop() it is
                 # frozen for) has no panel to hand on.
                 if not self.is_finished():
                     await self._post_send_step(
-                        "starting the ephemeral refresh timer",
-                        self._schedule_ephemeral_refresh,
+                        "starting the Continue button's timer",
+                        self._schedule_continue_button,
                         cut,
                     )
 
@@ -701,7 +717,7 @@ class _SendingMixin:
         """Initialize per-view state slots before the first subscriber notification.
 
         Called once during :meth:`send`, inside the registration batch, after
-        the view is registered but before participant claiming and before the
+        the view is registered and its participants claimed, and before the
         batch's BATCH_COMPLETE notification fires. Subclasses override this to
         dispatch actions or write to ``state["application"]`` so subscribers
         see the seeded state from frame one instead of an empty slot followed
@@ -747,14 +763,14 @@ class _SendingMixin:
         *,
         cut: _HeldCancel,
         left: Optional[dict] = None,
-    ) -> Tuple[Optional[int], Optional[dict]]:
+    ) -> Tuple[Optional[int], int, Optional[dict]]:
         """Stages 5 and 6 of :meth:`_send_pipeline`: validate, send, re-fetch.
 
         Returns the digest of the tree as it was serialized, which becomes
-        the render baseline, and the renders that answered a select pick and
-        stalled, for Stage 7 to send again. Rolls the send back and re-raises on failure,
-        releasing ``turn`` (the reload turn the send holds) before the
-        rollback. ``ack_timer`` is the send-scoped ack backstop, stood down
+        the render baseline, the render number the post took, and the renders
+        that answered a select pick and stalled, for Stage 7 to send again.
+        Rolls the send back and re-raises on failure, releasing ``turn`` (the
+        reload turn the send holds) before the rollback. ``ack_timer`` is the send-scoped ack backstop, stood down
         immediately before the HTTP call with no await between them. Once the
         message is posted, a cancel is held in ``cut`` for the caller to
         raise after the rest of the send, not raised here. ``left`` is what
@@ -804,18 +820,12 @@ class _SendingMixin:
                 # Checked against the view attach_child() will attach to.
                 self._pending_parent._last_successor()._check_attachment(self)
 
-            # The baseline certifies the tree as serialized here. A digest
-            # taken after the send would certify whatever the tree became
-            # while the request was in flight.
-            shipped_digest = self._shipped_digest()
-            self._note_tree_sent()
             # Renders asked for until now are in the tree the post carries. The
             # post takes a number of its own, after theirs: a render that shares
             # a number with the one that set the mention rules is a later
             # refresh of the same late render, and replaces them.
             self._render_seq += 1
             posted_at = self._render_seq
-            posted_shows = self._shown_digest()
             self._stand_down(ack_timer)
             # A private panel posted after the library's own public defer of the
             # command would replace its loading message, publicly.
@@ -847,6 +857,14 @@ class _SendingMixin:
                         f"  Fix: send it again from a click on the panel, or from a new command."
                     )
                 through = own
+
+            # The baseline certifies the tree as serialized here, after the
+            # awaits above and with none before the post: a digest taken
+            # earlier, or after the send, would certify a tree that other work
+            # rebuilt meanwhile.
+            items: list = []
+            shipped_digest, posted_shows = self._shipped_digests(items)
+            self._note_tree_sent(items if shipped_digest is not None else None)
 
             if self.context and hasattr(self.context, "send") and through is own:
                 if ephemeral:
@@ -908,7 +926,9 @@ class _SendingMixin:
 
             else:
                 raise RuntimeError(
-                    f"{class_name}.send() requires either 'context' or 'interaction' to be set."
+                    f"{class_name}.send() requires either 'context' or 'interaction' to be set.\n"
+                    f"  Fix: build the view with interaction=, or with context=: a command's "
+                    f"context, or the channel or user to post to."
                 )
         except GeneratorExit:
             raise
@@ -944,7 +964,7 @@ class _SendingMixin:
         self._message_deleted = False
         # A new message comes with a new token, so an arming of the old one is
         # over (the send put the panel back at its start).
-        self._refresh_armed = False
+        self._continue_armed = False
         self._armed_children = []
         self._armed_from = []
         self._armed_disabled = []
@@ -995,7 +1015,7 @@ class _SendingMixin:
         else:
             self._message = message
 
-        return shipped_digest, stalled
+        return shipped_digest, posted_at, stalled
 
     def _take_posted_visibility(self, message: Any, asked: bool) -> bool:
         """Return the visibility Discord gave ``message``, adopting it when it differs from ``asked``.
@@ -1011,7 +1031,7 @@ class _SendingMixin:
             return asked
         posted = flags.ephemeral
         self._ephemeral = posted
-        if posted and self.auto_refresh_ephemeral is None:
+        if posted and self.auto_continue_button is None:
             self._refresh_handoff_resolved = self.timeout is None or self.timeout > 900
         name = type(self).__qualname__
         if name not in _VISIBILITY_MISMATCH_WARNED:
@@ -1031,7 +1051,7 @@ class _SendingMixin:
         if timer is not None and not timer.done():
             timer.cancel()
 
-    async def _send_defer_timer(self, ephemeral: bool, delay: Optional[float] = None) -> None:
+    async def _send_defer_timer(self, ephemeral: bool, since: Optional[float] = None) -> None:
         """Defer a slow send's interaction before the 3s wall (the send's ack backstop).
 
         The send pipeline's pre-ack stages (on_pre_send, on_load, instance
@@ -1039,17 +1059,22 @@ class _SendingMixin:
         entered from a slash command. Defers with the pending send's ephemeral
         flag so a followup after this ack renders in the right visibility.
         Cancelled before the send when the pre-send work finishes in time.
-        ``delay`` defaults to ``auto_defer_delay``.
+        It fires ``auto_defer_delay`` after the interaction was created, or
+        after ``since`` (when ``send()`` was called) if that is earlier.
         """
-        if self.interaction is None:
+        interaction = self.interaction
+        if interaction is None:
             return
-        await ack_backstop(
-            self.interaction,
-            self.auto_defer_delay if delay is None else delay,
+        acked = await ack_backstop(
+            interaction,
+            self.auto_defer_delay,
             owner=type(self).__name__,
             log=logger,
             ephemeral=ephemeral,
+            since=since,
         )
+        if acked and interaction.type is discord.InteractionType.application_command:
+            self._thinking_on = interaction
 
     @contextlib.asynccontextmanager
     async def _acked_while(self, armed: Optional[asyncio.Task], ephemeral: bool, began: float):
@@ -1062,9 +1087,10 @@ class _SendingMixin:
         back). Those get the backstop whatever ``auto_defer`` says, as a
         dropped click gets its acknowledgement; a defer only turns the post into
         a followup. ``armed`` is the send's own backstop, which already covers
-        the work. The backstop fires ``auto_defer_delay`` after ``began``, the
-        loop time ``send()`` was called at, since the view's own hooks and an
-        earlier wait spent the same 3 seconds.
+        the work. The backstop fires ``auto_defer_delay`` after the interaction
+        was created or after ``began`` (the loop time ``send()`` was called at),
+        whichever is earlier, since the view's own hooks and an earlier wait
+        spent the same 3 seconds.
         """
         timer = None
         if (
@@ -1072,17 +1098,11 @@ class _SendingMixin:
             and self.interaction is not None
             and not self.interaction.response.is_done()
         ):
-            timer = asyncio.create_task(
-                self._send_defer_timer(ephemeral, self._ack_time_left(began))
-            )
+            timer = asyncio.create_task(self._send_defer_timer(ephemeral, began))
         try:
             yield
         finally:
             self._stand_down(timer)
-
-    def _ack_time_left(self, began: float) -> float:
-        """What is left of ``auto_defer_delay`` since ``began`` (when ``send()`` was called)."""
-        return max(0.0, self.auto_defer_delay - (asyncio.get_running_loop().time() - began))
 
     async def _post_send_step(self, what: str, run: Callable[[], Any], cut: _HeldCancel) -> None:
         """Run one step of a send whose message Discord has accepted, logging a failure.
@@ -1184,11 +1204,11 @@ class _SendingMixin:
                 self._rearm()
             if (
                 self._ephemeral_arm_deadline is not None
-                and not self._refresh_armed
+                and not self._continue_armed
                 and not self.is_finished()
             ):
                 # The send cleared the deadline, which stood its timer down.
-                self._schedule_ephemeral_refresh()
+                self._schedule_continue_button()
             return
         # A refused or vetoed send leaves no side effects, so a view attached
         # before it began keeps its message; it outlives a parent that never
@@ -1224,23 +1244,23 @@ class _SendingMixin:
         name = type(self).__name__
         if self._lifecycle_sending:
             raise RuntimeError(
-                f"{name}.send() was called while the view is already being sent. "
-                f"Fix: await the first send() before sending the view again."
+                f"{name}.send() was called while the view is already being sent."
+                f"\n  Fix: await the first send() before sending the view again."
             )
         if self._successor is not None or self._discarded:
             raise RuntimeError(
                 f"{name}.send() was called on a view that handed its panel on (a push() "
                 f"or pop() from it, or a restart "
                 f"that restored the panel), or that a "
-                f"failed push() or pop() returned. The panel belongs to another view. "
-                f"Fix: construct a new view."
+                f"failed push() or pop() returned. The panel belongs to another view."
+                f"\n  Fix: construct a new view."
             )
         if self._closed():
             raise RuntimeError(
                 f"{name}.send() was called on a view that has closed (exit(), a "
                 f"timeout, stop(), or a send that failed or was refused), or whose "
                 f"exit(), timeout, or replace() has begun. Its buttons would answer "
-                f"nothing. Fix: construct a new view."
+                f"nothing.\n  Fix: construct a new view."
             )
 
     async def _send_finished(self) -> None:

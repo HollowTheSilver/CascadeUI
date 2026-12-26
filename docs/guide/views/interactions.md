@@ -51,10 +51,13 @@ panel goes out as that first followup.
 
 ![Kael runs /profile, whose on_load() takes 3 seconds. At 2.5 seconds it is still loading, so the library defers the command, and Discord shows CascadeUI is thinking... When the load returns at 3 seconds, the panel goes out as the first followup and takes that message's place](../../assets/guide/views/interactions/thinking.svg)
 
-CascadeUI works with that rule in two places. When the library deferred a slow public send itself and then refuses
-it privately (an instance limit, a full panel), or the command then sends a panel privately, it deletes its own
-"thinking" message first, so the reply stays private. A panel sent after a defer of your own gets the defer's visibility, and the view treats it as what Discord
-posted, with a warning naming the defer.
+CascadeUI works with that rule in two places:
+
+- **After a defer of its own.** When a slow public send was deferred and the library then replies privately (an instance
+  limit, a full panel, a private panel the command sends instead), it deletes its own "thinking" message first, so the
+  reply stays private.
+- **After a defer of yours.** The panel takes your defer's visibility. The view treats it as what Discord posted, and
+  logs a warning naming the defer.
 
 [`respond()`](../../api/views.md#respondinteraction-contentnone-ephemeralfalse-kwargs) sends the answer when
 the interaction has none yet, and a followup when it does.

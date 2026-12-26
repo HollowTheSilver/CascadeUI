@@ -16,7 +16,7 @@ from cascadeui import Theme
 ember = Theme("ember", {"primary_color": 0xE67E22, "header_emoji": "\N{FIRE}"})
 ```
 
-The name is how [`set_default_theme()`](../api/theming.md#set_default_theme) and [`get_theme()`](../api/views.md#get_theme) find the theme, and must be a non-empty str. A color
+The name is how [`set_default_theme()`](../api/theming.md#set_default_theme) and [`get_theme()`](../api/theming.md#get_theme) find the theme, and must be a non-empty str. A color
 is a `discord.Colour`, an int from `0x000000` to `0xFFFFFF` (stored as a `Colour`), or `None` for no color: a
 card then has no accent bar, and [`apply_to_embed()`](../api/theming.md#apply_to_embed) clears the embed's color. Any other value raises, naming
 the theme and the style.

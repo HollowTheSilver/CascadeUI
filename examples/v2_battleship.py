@@ -26,7 +26,7 @@ CascadeUI patterns demonstrated
   challenge before the opponent sees it, for either player.
 * Instance limiting (``instance_limit=1``, ``instance_scope="user_guild"``)
   with ``auto_register_participants`` to claim both players atomically.
-* Ephemeral fleet panels with ``auto_refresh_ephemeral`` for the 15-min
+* Ephemeral fleet panels with ``auto_continue_button`` for the 15-min
   token handoff, ``parent=`` kwarg for automatic cleanup attachment, and
   ``instance_policy="replace"`` for dedup. The panel reads the game view
   back through ``self.parent`` rather than keeping a second reference of
@@ -67,7 +67,7 @@ Usage:
 import asyncio
 import logging
 import random
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import discord
 from discord import SelectOption, app_commands
@@ -228,7 +228,7 @@ def _ship_status_line(ships: dict[str, list[int]], sunk_ships: set[str], emoji: 
 #     state["application"]["battleship"] = {
 #         match_id: {
 #             "fleets":      {player_id: {ship_name: [cell_indices]}},
-#             "phase":       "setup" | "active" | "finished",
+#             "phase":       "setup" | "active",
 #             "shots_fired": int,   # per-match counter, reset on REMATCH
 #         },
 #         ...
@@ -239,7 +239,7 @@ def _ship_status_line(ships: dict[str, list[int]], sunk_ships: set[str], emoji: 
 
 
 @cascade_reducer("BATTLESHIP_REROLL")
-async def battleship_reroll_reducer(action, state):
+def battleship_reroll_reducer(action, state):
     """Record the rerolled fleet so selectors can detect per-player changes."""
     match = access_slot(state, "battleship", action["payload"]["match_id"])
     fleets = match.setdefault("fleets", {})
@@ -248,7 +248,7 @@ async def battleship_reroll_reducer(action, state):
 
 
 @cascade_reducer("BATTLESHIP_STARTED")
-async def battleship_started_reducer(action, state):
+def battleship_started_reducer(action, state):
     """Transition phase to active so setup-only UI elements drop out."""
     match = access_slot(state, "battleship", action["payload"]["match_id"])
     match["phase"] = "active"
@@ -256,7 +256,7 @@ async def battleship_started_reducer(action, state):
 
 
 @cascade_reducer("BATTLESHIP_SHOT")
-async def battleship_shot_reducer(action, state):
+def battleship_shot_reducer(action, state):
     """Increment the shot counter so every shot produces a selector delta."""
     match = access_slot(state, "battleship", action["payload"]["match_id"])
     match["shots_fired"] = match.get("shots_fired", 0) + 1
@@ -264,7 +264,7 @@ async def battleship_shot_reducer(action, state):
 
 
 @cascade_reducer("BATTLESHIP_REMATCH")
-async def battleship_rematch_reducer(action, state):
+def battleship_rematch_reducer(action, state):
     """Reset per-match fields and place fresh ship layouts for both players.
 
     Lifetime stats live under user_guild scope and survive the
@@ -281,11 +281,14 @@ async def battleship_rematch_reducer(action, state):
     return state
 
 
-@cascade_reducer("BATTLESHIP_FINISHED")
-async def battleship_finished_reducer(action, state):
-    """Mark the match finished in the shared game slot."""
-    match = access_slot(state, "battleship", action["payload"]["match_id"])
-    match["phase"] = "finished"
+@cascade_reducer("BATTLESHIP_CLOSED")
+def battleship_closed_reducer(action, state):
+    """Drop a match whose board has closed.
+
+    Every custom reducer is handed a copy of the whole state, so a match
+    left behind by each finished game would slow every action in the bot.
+    """
+    read_slot(state, "battleship", default={}).pop(action["payload"]["match_id"], None)
     return state
 
 
@@ -324,7 +327,7 @@ class BattleshipChallengeView(StatefulLayoutView):
     """Pre-game challenge prompt that the opponent must accept or decline.
 
     Only the opponent can interact (via allowed_users). No instance_limit
-    so challenges don't take an instance slot before the game starts.
+    so a challenge doesn't count toward a limit before the game starts.
     """
 
     unauthorized_message = "Only the challenged player can respond."
@@ -341,7 +344,6 @@ class BattleshipChallengeView(StatefulLayoutView):
         self.opponent = opponent
         self.allowed_users = {opponent.id}
         self._expires_at = discord.utils.utcnow() + timedelta(seconds=self.timeout)
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -389,7 +391,7 @@ class BattleshipChallengeView(StatefulLayoutView):
             opponent_id=self.opponent.id,
         )
 
-        # auto_register_participants = True on BattleshipView claims a slot
+        # auto_register_participants = True on BattleshipView claims a place
         # for both players from allowed_users during send(), all or nothing.
         # A None return means no game was posted, so the challenge stays up
         # and on_instance_limit has told the opponent who is busy.
@@ -574,6 +576,8 @@ class BattleshipView(StatefulLayoutView):
         self._last_result: str | None = None  # "Hit!", "Miss!", "Sunk the Carrier!"
         self._rematch_votes: set[int] = set()
         self._ready: set[int] = set()
+        self._starts_at: datetime | None = None  # set with the setup countdown
+        self._expired = False
 
         # Selected coordinates (from selects)
         self._selected_row: int | None = None
@@ -634,7 +638,8 @@ class BattleshipView(StatefulLayoutView):
                 "## \N{ANCHOR} Fleet Setup",
                 TextDisplay(
                     "Open your fleet to preview or re-generate your board.\n"
-                    f"Hit **Ready** to lock in, or auto-starts in **{SETUP_TIMEOUT}s**."
+                    "Hit **Ready** to lock in. The game starts by itself "
+                    f"{discord.utils.format_dt(self._starts_at, 'R')}."
                 ),
                 divider(),
                 TextDisplay(f"{p1_mark} <@{self.player_1}>"),
@@ -660,7 +665,6 @@ class BattleshipView(StatefulLayoutView):
                 StatefulButton(
                     label="Cancel",
                     style=discord.ButtonStyle.danger,
-                    emoji="\N{CROSS MARK}",
                     callback=self._cancel_setup,
                 ),
             )
@@ -691,6 +695,12 @@ class BattleshipView(StatefulLayoutView):
                 color=color,
             )
         )
+
+        if self._expired:
+            # The board and whose turn it was stay as a record, without the
+            # controls.
+            self.add_item(alert("No result: nobody moved for 10 minutes.", level="warning"))
+            return
 
         if self._last_result:
             if "Sunk" in self._last_result:
@@ -844,8 +854,23 @@ class BattleshipView(StatefulLayoutView):
             # Notify open MyShipsView instances so their re-roll button hides.
             await self.dispatch("BATTLESHIP_STARTED", {"match_id": self._match_key})
 
+    async def _refuse_out_of_turn(self, interaction: discord.Interaction) -> bool:
+        """Reply to a player acting out of turn, and return whether they were.
+
+        Both players may use every control on the board, so each callback
+        that belongs to one turn asks first. The target picks ask too: the
+        board holds one target, and a pick by the other player would move it.
+        """
+        current_id = self._current_player_id()
+        if interaction.user.id == current_id:
+            return False
+        await self.respond(interaction, f"It's <@{current_id}>'s turn!", ephemeral=True)
+        return True
+
     async def _on_row_select(self, interaction: discord.Interaction, values: list[str]):
         """Store the selected row and draw it as the select's default."""
+        if await self._refuse_out_of_turn(interaction):
+            return
         self._selected_row = int(values[0])
         # A pick is answered with the screen the view holds, so one that is
         # only stored would show the placeholder again.
@@ -853,6 +878,8 @@ class BattleshipView(StatefulLayoutView):
 
     async def _on_col_select(self, interaction: discord.Interaction, values: list[str]):
         """Store the selected column and draw it as the select's default."""
+        if await self._refuse_out_of_turn(interaction):
+            return
         self._selected_col = int(values[0])
         await self.redraw()
 
@@ -860,10 +887,7 @@ class BattleshipView(StatefulLayoutView):
         """Fire at the selected cell, marking both players' grids in place."""
         if self.phase != "active" or self.winner is not None:
             return
-        current_id = self._current_player_id()
-
-        if interaction.user.id != current_id:
-            await self.respond(interaction, f"It's <@{current_id}>'s turn!", ephemeral=True)
+        if await self._refuse_out_of_turn(interaction):
             return
 
         if self._selected_row is None or self._selected_col is None:
@@ -1036,6 +1060,17 @@ class BattleshipView(StatefulLayoutView):
             delete_message = self.phase == "setup" and self.winner is None
         await super().exit(delete_message=delete_message)
 
+    async def on_timeout(self):
+        # A finished board already says who won, and freezes as it is.
+        if self.winner is None:
+            self._expired = True
+            self.build_ui()
+        await super().on_timeout()
+
+    async def on_closed(self, reason: str) -> None:
+        """Remove this match from the store, however its board closed."""
+        await self.dispatch("BATTLESHIP_CLOSED", {"match_id": self._match_key})
+
     async def on_instance_limit(self, error: InstanceLimitError) -> None:
         # blocked_user_id identifies who actually collided -- either the
         # owner (instance_policy reject) or a participant who is already
@@ -1059,6 +1094,7 @@ class BattleshipView(StatefulLayoutView):
         when the view exits, and its ``key`` cancels the countdown started
         before, leaving the view's other tasks alone.
         """
+        self._starts_at = discord.utils.utcnow() + timedelta(seconds=SETUP_TIMEOUT)
         self.create_task(self._auto_start(), key="setup_timer")
 
     async def _auto_start(self):
@@ -1070,7 +1106,7 @@ class BattleshipView(StatefulLayoutView):
             await self.dispatch("BATTLESHIP_STARTED", {"match_id": self._match_key})
 
     async def _finish_game(self, forfeit: bool):
-        """Dispatch game result and close any private fleet panels.
+        """Record the result for both players and close any private fleet panels.
 
         The game view stays up for Rematch or Close; the fleet panels
         have nothing left to show, so they close here. Stats are keyed
@@ -1080,10 +1116,6 @@ class BattleshipView(StatefulLayoutView):
         winner_id = self.player_1 if self.winner == 1 else self.player_2
         loser_id = self.player_2 if self.winner == 1 else self.player_1
         async with self.batch():
-            await self.dispatch(
-                "BATTLESHIP_FINISHED",
-                {"winner": self.winner, "forfeit": forfeit, "match_id": self._match_key},
-            )
             await self._record_player_stats(winner_id, won=True, forfeit=False)
             await self._record_player_stats(loser_id, won=False, forfeit=forfeit)
         await self.exit_children()
@@ -1138,14 +1170,14 @@ class MyShipsView(StatefulLayoutView):
     Lifecycle ownership map:
 
     +--------------------------------+------------------------------------------+
-    | Event                          | Handler                                  |
+    | Event                          | What closes or redraws the panel         |
     +================================+==========================================+
     | User clicks "Close"            | self.exit() -> deletes via exit_policy   |
     +--------------------------------+------------------------------------------+
     | User dismisses ephemeral in UI | Library replace path on next View Fleet  |
     |                                | (instance_limit=1 evicts the stale entry)|
     +--------------------------------+------------------------------------------+
-    | Token nearing 15-min expiry    | auto_refresh_ephemeral shows the Refresh |
+    | Token nearing 15-min expiry    | auto_continue_button shows the Continue  |
     |                                | button; a click brings the panel back on |
     |                                | the same message                         |
     +--------------------------------+------------------------------------------+
@@ -1182,11 +1214,10 @@ class MyShipsView(StatefulLayoutView):
     # close it.
     timeout = None
 
-    # ``auto_refresh_ephemeral`` installs a Refresh button shortly before
-    # the 15-minute interaction token expires; clicking it brings the panel
-    # back on the same message, with another 15 minutes from the click.
-    auto_refresh_ephemeral = True
-    refresh_button_label = "Refresh"
+    # ``auto_continue_button`` installs a Continue Session button shortly
+    # before the 15-minute interaction token expires; clicking it brings the
+    # panel back on the same message, with another 15 minutes from the click.
+    auto_continue_button = True
 
     def state_selector(self, state):
         """Return the state tuple this view depends on.
@@ -1214,13 +1245,6 @@ class MyShipsView(StatefulLayoutView):
             read_slot(state, "battleship", match_key, "phase"),
             read_slot(state, "battleship", match_key, "shots_fired", default=0),
         )
-
-    def __init__(self, **kwargs):
-        # parent= attaches this panel to the game view for cleanup, and
-        # self.parent reads it back, so the panel keeps no reference of
-        # its own. Resolved by the time build_ui runs below.
-        super().__init__(**kwargs)
-        self.build_ui()
 
     def _own_ships(self) -> dict[str, list[int]]:
         return self.parent.ships_1 if self.user_id == self.parent.player_1 else self.parent.ships_2
@@ -1416,7 +1440,7 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         win_rate = (wins / games * 100) if games else 0.0
 
         body = stats_card(
-            f"Battleship -- {target.display_name}",
+            f"Battleship \N{MIDDLE DOT} {discord.utils.escape_markdown(target.display_name)}",
             {
                 "Games": str(games),
                 "Wins": str(wins),
@@ -1445,6 +1469,7 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
             return
 
         class _BattleshipLeaderboard(LeaderboardLayoutView):
+            timeout = 300.0
             # Section mode renders each entry as a two-line card with an avatar
             # thumbnail: top 10 across two pages of 5.
             leaderboard_top_n = 10
@@ -1482,7 +1507,7 @@ class BattleshipExample(commands.Cog, name="v2_battleship_example"):
         view = _BattleshipLeaderboard(
             context=context,
             entries=entries,
-            title=f"Battleship Leaderboard -- {context.guild.name}",
+            title=f"Battleship Leaderboard \N{MIDDLE DOT} {discord.utils.escape_markdown(context.guild.name)}",
             # The base view stores bot= for the default get_avatar_url, which
             # resolves each entry's avatar from the user cache (no hook needed).
             bot=self.bot,

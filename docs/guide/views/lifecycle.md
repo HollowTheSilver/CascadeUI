@@ -15,7 +15,7 @@ Every view goes through the same four stages:
 4. **Closed.** The view takes no more clicks, leaves the store, and frees its place in its
    [instance limit](instances.md). The panel stays on screen without working controls, or is deleted.
 
-This view closes when someone clicks Exit, or 5 minutes after the last click:
+This view closes when someone clicks Exit, or 5 minutes after the last click or edit:
 
 ```python
 import discord
@@ -29,7 +29,6 @@ class CounterView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.count = 0
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -46,18 +45,18 @@ class CounterView(StatefulLayoutView):
         await self.redraw()
 ```
 
-1. Seconds without a click before the view closes on its own.
+1. Seconds without a click or an edit before the view closes on its own.
 2. [`make_exit_button()`](../../api/views.md#make_exit_button) comes with every view: an Exit button that closes the
    view and leaves the panel on screen with its buttons disabled.
 
-![A click on +1 edits the message to Count 1 and starts the 300-second timeout again. When it runs out, on_timeout() edits the panel once more with both buttons disabled and closes the view](../../assets/guide/views/lifecycle/timeout.svg)
+![A click on +1 edits the message to Count 1 and starts the 300-second timeout again, as any click or edit does. When it runs out, on_timeout() edits the panel once more with both buttons disabled and closes the view](../../assets/guide/views/lifecycle/timeout.svg)
 
 A closed view cannot be sent again: `send()` raises `RuntimeError`. It raises too for a view already being
 sent, and for one that has handed its panel on with [`push()`](../../api/views.md#push) or [`pop()`](../../api/views.md#pop). Build a new instance instead.
 
 ## Timeout { #timeout }
 
-A view closes on its own 180 seconds after its last click. Set [`timeout`](../../api/views.md#timeout) in the class body, or pass `timeout=`
+A view closes on its own 180 seconds after its last click or edit. Set [`timeout`](../../api/views.md#timeout) in the class body, or pass `timeout=`
 to the constructor, which wins over the class:
 
 ```python
@@ -70,7 +69,8 @@ view = SettingsView(interaction=interaction, timeout=None)  # never times out
 
 The count runs from the last click or the last edit that reached Discord, so a panel your code keeps redrawing
 stays up. That includes a card with nothing to click: it closes `timeout` seconds after its last edit, and one
-that should stay up between edits sets `timeout=None`. A click on a
+that should stay up between edits sets `timeout=None` (a [one-off card](building.md#one-off-cards) still closes 15
+minutes after its last edit). A click on a
 [`DynamicPersistentButton`](../persistence/dynamic-buttons.md) the view drew, such as a role button, counts
 as a click on the view.
 
@@ -80,9 +80,10 @@ does the same. The value is a number of seconds, at least `0`, or `None`. Anythi
 in a class body when the class is defined: `TypeError` for a string or a bool, `ValueError` for NaN or a
 negative number.
 
-A [persistent view](../persistence/panels.md) never times out. Its `timeout` is `None`, and any number other
-than `0`, which it reads as `None` when the view is built, raises `ValueError`. A screen pushed onto a persistent panel goes back to
-the panel when it times out, rather than leaving the panel frozen, unless it defines its own [`on_timeout()`](../../api/views.md#on_timeout).
+A [persistent view](../persistence/panels.md) never times out. Its `timeout` is `None`, and setting a number raises
+`ValueError`. The one exception is `0`, which is read as `None` when the view is built. A screen pushed onto a
+persistent panel goes back to the panel when it times out, rather than leaving the panel frozen, unless it defines its
+own [`on_timeout()`](../../api/views.md#on_timeout).
 
 A public panel can be edited for as long as its view lives: after the send, the view reads its message back
 through the channel, so its edits do not depend on the command's 15-minute interaction token. If that read never
@@ -95,7 +96,8 @@ ephemeral panel cannot be read back that way, and [Ephemeral Views](ephemeral.md
 [`on_timeout()`](../../api/views.md#on_timeout-async-override) closes the view: it closes the views attached
 to it, leaves the store, frees its place in its instance limit, and edits the panel with every control
 disabled. It freezes the panel even under `exit_policy = "delete"`, since nobody closed it and the person may
-still be reading it. A view with nothing to click closes without an edit.
+still be reading it. Set `timeout_policy = "delete"` to delete the message instead. A view with nothing to click
+closes without an edit.
 
 Override it to change the last screen. Draw the screen, then call `super()`:
 
@@ -109,14 +111,6 @@ class MatchView(StatefulLayoutView):
 
 1. This view's [`build_ui()`](../../api/views.md#build_ui) draws "Match abandoned" when `abandoned` is set.
 2. Closes the view and sends the final screen with its controls disabled, in one edit.
-
-To delete the panel when the view times out, close it with `exit()`:
-
-```python
-class MatchView(StatefulLayoutView):
-    async def on_timeout(self):
-        await self.exit(delete_message=True)
-```
 
 !!! warning "An override must close the view"
     An `on_timeout()` override calls `super().on_timeout()` or `exit()`. One that calls neither leaves the
@@ -164,12 +158,48 @@ Close a view with `exit()`, not [`stop()`](../../api/views.md#stop). discord.py'
 leaves it in the store and holding its place in its instance limit. A card with nothing to click closes with
 `exit(delete_message=False)` and no edit, since there is nothing to disable.
 
+### Cleanup When a Panel Closes { #on-closed }
+
+[`on_closed(reason)`](../../api/views.md#on_closed) runs once, after the view has closed, whichever way it ended. It
+does not run for a view that closed before its panel was posted, or for a bare `stop()`.
+Use it for cleanup, such as removing a finished match:
+
+```python
+class MatchView(StatefulLayoutView):
+    async def on_closed(self, reason):
+        await self.dispatch("MATCH_CLOSED", {"match_id": self.match_id})
+```
+
+| `reason` | The panel closed because |
+|---|---|
+| `"exit"` | `exit()` ran, or its parent closed |
+| `"timeout"` | Its timeout ended |
+| `"replaced"` | A newer panel took its place |
+| `"message_deleted"` | Someone deleted its message |
+
+The message is already frozen or deleted by then, so draw a last screen in `on_timeout()` or before `exit()`.
+The bot stopping does not run it: save what must survive a restart as it changes
+([Saving Data](../persistence/saving-data.md)).
+
+!!! warning "With more than one screen, put it on a class they share"
+    Only the screen on the panel when it closes runs this. Opening another screen with `push()` closes nothing, and
+    if the panel then ends on that screen, the view that opened it never runs its own. Put `on_closed()` on a base
+    class every screen uses, and keep what it needs in [session data](../state/session.md), which it can still read:
+
+    ```python
+    class MatchScreen(StatefulLayoutView):
+        async def on_closed(self, reason):
+            await self.dispatch("MATCH_CLOSED", {"match_id": self.shared_data["match_id"]})
+    ```
+
 ### What a Closed Panel Looks Like { #what-a-closed-panel-looks-like }
 
-| | `exit()`, freezing | `exit()`, deleting | Timeout |
+| | `exit()`, freezing | `exit()`, deleting | Timeout, freezing |
 |---|---|---|---|
 | [`StatefulLayoutView`](../../api/views.md#statefullayoutview) | Stays, with its controls disabled | Deleted | Stays, with its controls disabled |
 | [`StatefulView`](../../api/views.md#statefulview) | Keeps its embeds and text, and the controls are removed | Deleted | Keeps its embeds and text, and the controls are disabled |
+
+With `timeout_policy = "delete"` a timeout deletes the message, for either class.
 
 ![The page's CounterView, closed by exit() or by its timeout, stays on screen showing Count: 1 with +1 and Exit disabled. A StatefulView twin keeps its embed after exit(), with the buttons removed, and after its timeout, with the buttons disabled. exit(delete_message=True) deletes the message, for either class](../../assets/guide/views/lifecycle/closing.svg)
 
@@ -194,11 +224,12 @@ view, for a panel that should wait with its controls off. Call `refresh()` after
     `exit(delete_message=True)` deletes the message. One called while another close is running waits for
     it, for up to 30 seconds.
 
-    **State changes dispatched before the close.** `exit()`, a timeout, [`exit_children()`](../../api/views.md#exit_children), and [`replace()`](../../api/views.md#replace)
-    wait for the views they close to render a state change dispatched before them, for up to 30 seconds. A
-    close made from inside that render, or one the render is waiting on, goes on without it, and so does
-    a view whose message is already gone (deleted, or never sent), since nothing would show it. A change
-    dispatched inside a [`batch()`](../../api/views.md#batch) is announced when the batch closes, so close after the batch, not inside it.
+    **State changes dispatched before the close.** `exit()`, a timeout,
+    [`exit_children()`](../../api/views.md#exit_children), and [`replace()`](../../api/views.md#replace) wait for the
+    views they close to render a state change dispatched before them, for up to 30 seconds. Three closes do not wait:
+    one made from inside that render, one the render itself is waiting on, and one on a view with no message left to
+    show it (deleted, or never sent). A change dispatched inside a [`batch()`](../../api/views.md#batch) is announced
+    when the batch closes, so close after the batch, not inside it.
 
     **Closing during a send.** An `exit()` on a view still being sent is carried out by the send, which then
     returns `None`. See [When Nothing Is Sent](building.md#when-nothing-is-sent).
@@ -227,6 +258,8 @@ A view can own other views that close with it, such as the private panels of the
 
 ```python
 class GameView(StatefulLayoutView):
+    owner_only = False  # every player may click Show Hand
+
     async def show_hand(self, interaction: discord.Interaction):
         hand = HandView(interaction=interaction, parent=self)
         await hand.send(ephemeral=True)
@@ -270,6 +303,8 @@ its instance limit, and drops a persistent panel's registration. Three signals t
 | Someone deleted it, or purged it in bulk | The gateway's message-delete events | `guild_messages` (or `dm_messages` in a DM) |
 | Its channel or thread was deleted | The channel and thread delete events, since Discord sends no message deletions for these | `guilds` |
 | Either of the above, while the bot missed the event | The view's next edit returns "Unknown Message" | none |
+
+![Animation: a match panel in a channel. Someone deletes the message: Discord's delete event reaches the bot, on_message_delete() closes the view, and on_closed() runs with "message_deleted". The view is out of the store and its place under instance_limit is free. The second time the bot misses the event: the view's next edit is answered Unknown Message, on_message_gone() runs, and then the same close.](../../assets/guide/views/lifecycle/deleted.svg)
 
 The third row is why a bot that trims its intents still closes the views of deleted panels. Without the
 message intents, the view of a deleted panel stays until its next edit, its timeout, or a restart. A plain
@@ -332,12 +367,16 @@ point. `interaction.response` works until the click's timer acknowledges it, [`a
 by default) after the click arrived. An answer through `interaction.response` after that is replaced by the
 default message, with a warning in the log.
 
-Whatever the override leaves unanswered is acknowledged after it returns. With `auto_defer = False`, a click
-on a control with its own callback is the override's to answer, as in discord.py. See [Responding to
-Clicks](responding.md).
+Whatever the override leaves unanswered is acknowledged after it returns. With `auto_defer = False`, the override has to
+answer a click on a control with its own callback, as in discord.py. A click that waited in line is still acknowledged
+`auto_defer_delay` after it was made. See [Responding to Clicks](responding.md).
 
 `on_error()` runs in the click's turn: with [`serialize_interactions`](../../api/views.md#shared-class-attributes) on, the default, the view's next click
 waits until it returns. Do slow work, such as a message to the bot owner, in a task. [Errors](../../api/errors.md) lists what the library raises and logs.
+
+A [modal](../components/modals.md) and a [dynamic button](../persistence/dynamic-buttons.md) answer the same way,
+through an `error_message` and an `on_error(interaction, error)` of their own. A modal that sets no
+`error_message` uses that of the panel that opened it.
 
 ## Related
 

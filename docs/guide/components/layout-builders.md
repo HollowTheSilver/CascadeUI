@@ -17,7 +17,6 @@ class SettingsView(StatefulLayoutView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.notify = True
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -25,7 +24,7 @@ class SettingsView(StatefulLayoutView):
             "## Settings",  # (1)!
             key_value({"Region": "EU West", "Tier": "Gold"}),
             divider(),
-            toggle_section("Notifications", active=self.notify, callback=self.toggle_notify),
+            toggle_section("Notifications", active=self.notify, on_toggle=self.toggle_notify),
             action_section("Put every setting back.", label="Reset", callback=self.reset),
         ))
 
@@ -129,7 +128,7 @@ argument raises `TypeError` when the section is built. `style=` and `emoji=` dre
 
 ### An On/Off Switch { #an-onoff-switch }
 
-[`toggle_section()`](../../api/components.md#toggle_sectiontext-active-callback-labelsenabled-disabled-emojinone-custom_idnone-disabledfalse)
+[`toggle_section()`](../../api/components.md#toggle_section)
 draws a green Enabled button when `active` is true and a red Disabled one when it is false:
 
 ```python
@@ -137,16 +136,15 @@ from cascadeui import card, toggle_section
 
 self.add_item(card(
     "## Toggle Section",
-    toggle_section("Notifications", active=self.notify, callback=self.toggle_notify),
+    toggle_section("Notifications", active=self.notify, on_toggle=self.toggle_notify),
 ))
 ```
 
 ![Two cards headed Toggle Section: Notifications beside a green Enabled button, and Notifications beside a red Disabled button](../../assets/guide/components/layout-builders/toggle_section.svg)
 
-The callback takes `(interaction)` or `(interaction, active)`. The second form receives the state the click
-asks for, the opposite of what was drawn, so the handler assigns it instead of working it out, as
-`toggle_notify` does in the first example. A callback that can take neither raises `TypeError` when the
-section is built.
+The callback takes `(interaction)` or `(interaction, active)`. The second form receives the state the
+click asks for, the opposite of what was drawn, so the callback assigns it as it is, as `toggle_notify`
+does in the first example. A callback that can take neither raises `TypeError` when the section is built.
 
 The section shows what `active` says, so the callback redraws the view for the switch to change.
 `labels=("On", "Off")` changes the two words, `emoji=` adds an emoji, and `disabled=True` greys it out.
@@ -196,8 +194,8 @@ come close:
 
 - **Keep the thumbnail.** Use `image_section` for each row, number the rows in their text, and put one
   [`choice_row`](choice-controls.md#picking-one-option) under the list with
-  options labeled to match. It costs the same at four rows or twenty, and it turns into a dropdown on its
-  own past its `button_threshold`. Pass `allow_reselect=True` when picking a row does something rather than
+  options labeled to match. It turns into a dropdown on its own past its `button_threshold`, where it costs two
+  components however many options it holds. The rows cost at least three each, so about a dozen fit in a message. Pass `allow_reselect=True` when picking a row does something rather than
   marking it as the choice, or the last pick stays disabled.
 - **Keep the button.** Use `action_section` for each row and show the images full width with [`gallery()`](../../api/components.md#gallery)
   above or below. The images no longer read as belonging to their rows, which is usually why the first
@@ -205,8 +203,9 @@ come close:
 
 ![Keep the thumbnail: three image_section rows, each a numbered name and role beside an avatar, with buttons 1, 2 and 3 under them. Keep the button: the three avatars in a gallery above three rows, each a name and role beside an Open button](../../assets/guide/components/layout-builders/keep.svg)
 
-A row of `image_section` with its own `ActionRow` of buttons also works, but costs five components a row,
-so eight rows fill Discord's 40-component budget (seven inside a card, which counts as one).
+A row of `image_section` with its own `ActionRow` of buttons also works, but costs at least five components: the
+section, its text, its image, the row, and a button, plus one for each more line of text or button. Discord's
+40-component budget then holds five to seven rows inside a card.
 
 ## Asking to Confirm { #asking-to-confirm }
 
@@ -232,9 +231,9 @@ Each callback takes the interaction alone, and one that needs a second argument 
 prompt is built. The prompt takes one answer: once one button's callback runs, a click on either button sent
 before it finishes is dropped, whoever sent it.
 
-By default Confirm is green with a check and Cancel red with a cross, which suits a prompt that adds
-something. A prompt that destroys something, like this one, reads better with the styles swapped, so the
-button that deletes is not the green one:
+By default Confirm is green with a check and Cancel grey with a cross, which suits a prompt that adds
+something. In a prompt that destroys something, like this one, make Confirm red, so the button that deletes is
+not the green one:
 
 ```python
 confirm_section(
@@ -242,7 +241,6 @@ confirm_section(
     on_confirm=self._do_delete,
     on_cancel=self._do_cancel,
     confirm_style=discord.ButtonStyle.danger,
-    cancel_style=discord.ButtonStyle.secondary,
 )
 ```
 
@@ -358,7 +356,7 @@ Discord shows a file here only when it was uploaded with the message, so `file_a
 for images to look at, and `file_attachment()` for files to download.
 
 ??? note "Less common cases"
-    **A builder's `id=`.** Every builder takes `id=`, Discord's number for a component within its message
+    **A builder's `id=`.** Every builder that returns one component takes `id=`, Discord's number for a component within its message
     (1 to 2147483647, unrelated to `custom_id`). Discord numbers any component left without one.
 
     **Persistent panels.** Inside a persistent view, give `action_section`, `toggle_section`, and

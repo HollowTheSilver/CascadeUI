@@ -44,20 +44,23 @@ _ACTING_INTERACTION_TYPES = (
     discord.InteractionType.modal_submit,
 )
 
-# Answers after which a component click's original response is the clicked
-# message.
-_MESSAGE_UPDATES = frozenset(
-    {
-        discord.InteractionResponseType.deferred_message_update,
-        discord.InteractionResponseType.message_update,
-    }
-)
-
 # What Discord does with an attachment:// reference no file in the request
 # matches, as the send and edit warnings state it.
 _UNRESOLVED_REFERENCE_OUTCOME = (
     "Discord refuses a request in which a component names a missing file, "
     "and an embed image naming one shows nothing."
+)
+
+# What a person hears from a view that has closed, and what they hear when the
+# bot's own code ran on the modal's answer they sent it. The library cannot tell
+# what that code did with the answer, so the second states only the order.
+_SESSION_ENDED = "This session has ended."
+_CLOSED_BEFORE_ANSWER = "This panel had already closed when you sent your answer."
+
+# Whether that code ran, for the default on_session_ended(), whose signature
+# carries the interaction alone.
+_ANSWER_HANDLED: contextvars.ContextVar = contextvars.ContextVar(
+    "cascadeui_answer_handled", default=False
 )
 
 # [view, number, task] of a render in progress that can outlast its view's close
@@ -82,19 +85,12 @@ def _newer_render(seq: int, at: int, resending: bool) -> bool:
     return seq > at or (seq == at and not resending)
 
 
-async def _rewind_and_raise(error: BaseException, rewind) -> None:
-    """Call ``rewind`` after a render that raised ``error``, then raise ``error``.
-
-    A page turn, tab switch, or step change that fails puts back what the
-    person left, by drawing it again. When a setting broke every page, tab, or
-    step, that draw fails the same way, and ``error`` still names the one they
-    turned to.
-    """
+def _running_task() -> Optional[asyncio.Task]:
+    """The task running now, or ``None`` outside one (a build called with no loop running)."""
     try:
-        await await_maybe(rewind())
-    except Exception:
-        raise error from None
-    raise error
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 # // ========================================( View Registry )======================================== // #

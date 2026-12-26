@@ -4,7 +4,7 @@ Persistence is set up once, in the bot's `setup_hook`, and closes when the bot c
 what was saved and puts each saved panel back on its message before the bot connects. At the close it writes what
 is still waiting and closes the database.
 
-![Diagram: a bot's start and close, in the order they run. Starting: setup_hook(), the code you write, loads the cogs, which registers their persistent panel classes, and calls setup_middleware(). CascadeUI opens the backends, applies migrations, and reads what was saved into the store, then puts each saved panel back on its message and runs its on_bind(). setup_hook() returns, and discord.py connects the bot and fires on_ready, and then each restored panel's on_restore() runs. Closing: an override of close() on your bot class runs first. discord.py's close() unloads the cogs, running their cog_unload(), and closes the client. CascadeUI then releases the bot's views, writes every change still waiting, and closes the backends, each within 10 seconds.](../../assets/guide/persistence/setup/start-and-close.svg)
+![Diagram: a bot's start and close, in order. Start: setup_hook() loads the cogs, then setup_middleware() opens the backends, migrates them, reads what was saved, and puts each panel back on its message. The bot connects, then each panel's on_restore() runs. Close: your close() and the cogs' cog_unload() run, then CascadeUI releases the views, writes what is waiting, and closes the backends.](../../assets/guide/persistence/setup/start-and-close.svg)
 
 ## Setup { #setup }
 
@@ -123,10 +123,11 @@ to stop, and a change made since the close is written first. A SIGTERM handler o
 On Windows, a process ended from outside (Task Manager, most process managers) runs no cleanup at all, so stop a
 bot there with Ctrl+C or `await bot.close()`.
 
-A program that ends without closing its bot (`await bot.start()` stopped by Ctrl+C, a bot never started, or no
-bot at all) still saves what is waiting: persistence closes when the event loop it opened on ends, as
-`asyncio.run()` ends it. A program that drives a loop by hand and closes it without `loop.shutdown_asyncgens()`
-gets no such turn, and closes persistence itself:
+<a id="a-program-that-ends-without-closing-its-bot"></a>
+A program that ends without closing its bot (`await bot.start()` stopped by Ctrl+C, a bot never started, or no bot at
+all) still saves what is waiting: persistence closes when the event loop it opened on ends, as `asyncio.run()` ends it.
+A program that runs a loop by hand and closes it without `loop.shutdown_asyncgens()` skips that step, so it has to close
+persistence itself:
 
 ```python
 from cascadeui import get_store
@@ -158,7 +159,7 @@ The views a bot leaves are handled as a process restart would handle them, with 
 bot closes, each view sent through it stops:
 
 - its timeout never fires
-- its instance slot is freed
+- its place in its instance limit is freed
 - code awaiting its `wait()` is cancelled, as it would be when the process ends (a later `wait()` on it raises
   `asyncio.CancelledError` too)
 - nothing is edited, since the client it was sent through has closed
@@ -176,13 +177,3 @@ while its `setup_hook` is still restoring leaves the panels it had not restored 
 restores them. Code that kept a reference to the old panel reaches the restored one through
 [`current_view`](../../api/views.md#current_view). On any other view from before the restart, [`refresh()`](../../api/views.md#refresh) and
 [`exit()`](../../api/views.md#exit) do nothing.
-
-## A Program That Ends Without Closing Its Bot { #a-program-that-ends-without-closing-its-bot }
-
-The changes still waiting are written when persistence closes, which with `bot=` is when the bot closes.
-`bot.run()` and `async with bot:` close the bot when the program ends.
-
-A program that ends another way, without closing its bot (or, with no `bot=`, without closing persistence), loses
-those changes. On [`SQLiteBackend`](../../api/persistence.md#sqlitebackend) it also does not exit until it is
-stopped from outside: the database runs on a thread that keeps the interpreter alive until the backend closes. asyncio tells the
-library nothing when the loop is about to end, so the close has to come from the program.

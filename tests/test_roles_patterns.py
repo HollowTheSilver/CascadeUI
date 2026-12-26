@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import discord
 import pytest
+from helpers import forget_screen
 
 from cascadeui.views.patterns.roles import (
     _ROLE_EVENT_HOOKS,
@@ -87,7 +88,7 @@ def _make_interaction(member, guild_roles=None) -> MagicMock:
 
 
 class TestTheRolesPatternIsDeprecated:
-    """The roles pattern is deprecated in 4.0.0 and removed in 5.0.0. A panel class
+    """The roles pattern is deprecated since 4.0.0. A panel class
     a bot defines warns once, naming the class it subclasses, at the bot's own line;
     the library's classes define without a warning."""
 
@@ -101,7 +102,9 @@ class TestTheRolesPatternIsDeprecated:
         messages = [str(w.message) for w in seen if "RolesLayoutView" in str(w.message)]
         assert len(messages) == 1
         assert f"DeprecatedPanel subclasses {base.__name__}" in messages[0]
-        assert "will be removed in 5.0.0" in messages[0]
+        assert "deprecated since 4.0.0; it can be removed in a minor release from 4.2.0 on" in (
+            messages[0]
+        )
         attributed = [w for w in seen if "RolesLayoutView" in str(w.message)][0]
         assert attributed.filename.replace("\\", "/").endswith("tests/test_roles_patterns.py")
 
@@ -115,7 +118,7 @@ class TestTheRolesPatternIsDeprecated:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             warnings.simplefilter("error", CascadeUIDeprecationWarning)
-            with pytest.raises(CascadeUIDeprecationWarning, match="will be removed in 5.0.0"):
+            with pytest.raises(CascadeUIDeprecationWarning, match="deprecated since 4.0.0"):
                 type("CategoryPanel", (RolesLayoutView,), {"categories": categories})
         assert issubclass(CascadeUIDeprecationWarning, DeprecationWarning)
 
@@ -1013,7 +1016,7 @@ class TestPersistentRolesLayoutView:
         # when the rebuilt tree matches what ``__init__``'s build_ui
         # cached. Production restart flows hit this path via either a
         # categories change or a tree_digest miss on first restore.
-        view._last_tree_digest = None
+        forget_screen(view)
 
         await view.on_restore(bot=MagicMock())
 

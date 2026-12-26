@@ -18,16 +18,14 @@ This is what happens when Kael clicks **+1** on the counter from [Adding Shared 
    ([Middleware](../guide/middleware.md)).
 4. **The reducer** works on a copy of the state and returns the new state, and the store keeps it. Reducers run
    one at a time ([Store, Actions, and Reducers](../guide/state/store.md)).
-5. **The views that listen are told.** A view that lists the action redraws: [`on_state_changed()`](../api/views.md#on_state_changed) calls
+5. **The subscribed views are notified.** A view with the action in its `subscribed_actions` redraws: [`on_state_changed()`](../api/views.md#on_state_changed) calls
    [`redraw()`](../api/views.md#redraw), which runs [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh). A view with a selector redraws only when what its selector returns has
    changed ([Subscribers and Slots](../guide/state/subscribers-slots.md)).
 6. **The edits go out.** The clicked view's refresh answers the click and edits its message in one request. Every
    other view that redraws does so on a task of its own and edits its own message, so a slow one never holds up
    the click ([Responding to Clicks](../guide/views/responding.md)).
 
-When the callback returns, the library records a click on a [`StatefulButton`](../api/components.md#statefulbutton) or [`StatefulSelect`](../api/components.md#statefulselect) that leaves
-the view open as a [`COMPONENT_INTERACTION`](../api/actions.md#component_interaction) action, which takes the
-same path.
+When the callback of a [`StatefulButton`](../api/components.md#statefulbutton) or [`StatefulSelect`](../api/components.md#statefulselect) returns and the view is still open, the library dispatches a [`COMPONENT_INTERACTION`](../api/actions.md#component_interaction) action to record the click. It takes the same path.
 
 A callback can also change the view's own attributes and call [`redraw()`](../api/views.md#redraw), as
 [Your First Panel](first-panel.md) does. That redraws the panel that was clicked and no other: only an action reaches the rest.
@@ -36,8 +34,8 @@ A callback can also change the view's own attributes and call [`redraw()`](../ap
 
 <a id="state-topology"></a>
 
-`store.state` is one dict with six keys. Your data lives under `application`, and the library keeps the other five,
-and reading them helps when you debug.
+`store.state` is one dict with six keys. Your data lives under `application`. The library keeps the other five, which
+are worth reading when you debug.
 
 ![Diagram: store.state holds six keys. views, sessions, components, and modals are written by the library as views are sent, clicked, and closed, and are empty after a restart. persistent_views is written by the library as persistent panels are sent and closed, and is read back after a restart when persistence is set up. application holds your reducers' slots and the scoped slot dispatch_scoped() writes, and the slots you save come back after a restart.](../assets/learn/how-it-thinks/tree.svg)
 
@@ -66,7 +64,7 @@ hand it from screen to screen ([Navigation](../guide/views/navigation.md)).
 |---|---|---|---|
 | A view | The object behind one panel, on one message | Until it closes: [`exit()`](../api/views.md#exit), its timeout, its message deleted, or a newer panel replacing it | [Lifecycle](../guide/views/lifecycle.md) |
 | A session | One per panel: the view and every screen pushed from it belong to it and share its `shared_data` | Until its last screen closes | [Session Data](../guide/state/session.md) |
-| Navigation | `push()` shows another screen on the same message, `pop()` builds the one before again, and [`replace()`](../api/views.md#replace) swaps the panel for a new message, with no way back | As long as the panel: each screen hands the stack to the next | [Navigation](../guide/views/navigation.md) |
+| Navigation | `push()` adds a screen to the stack, `pop()` rebuilds the previous one, and [`replace()`](../api/views.md#replace) swaps the panel for a new message, with no way back | As long as the panel: each screen hands the stack to the next | [Navigation](../guide/views/navigation.md) |
 
 ## Next { #whats-next }
 

@@ -16,8 +16,8 @@ store = get_store()
 
 ## `StateStore` { #statestore }
 
-The one store in a process: the state, the reducers that change it, and the code that listens. Reach it with
-[`get_store()`](#get_store).
+The one store in a process: the state, the reducers that change it, and the code subscribed to it. Reach
+it with [`get_store()`](#get_store).
 
 ### Methods { #methods }
 
@@ -25,16 +25,16 @@ The one store in a process: the state, the reducers that change it, and the code
 
 <a id="dispatchaction_type-payloadnone-source_idnone"></a>
 
-Sends an action through the middleware and the reducer for its type, tells everything that listens, and
+Sends an action through the middleware and the reducer for its type, notifies its subscribers and hooks, and
 returns the store's state after it. The action is a dict with `type`, `payload`, `source`, and `timestamp`. A
-type with no reducer changes nothing and still reaches its listeners.
+type with no reducer changes nothing and still reaches its subscribers and hooks.
 [Actions and Dispatch](../guide/state/store.md#actions-and-dispatch) explains it.
 
 - `action_type` (str): the action's type, such as `"COUNT_ADDED"`
 - `payload`: the action's data, handed on as given, with `None` becoming `{}`
-- `source_id` (str): the id of the view dispatching it, kept as the action's `source`. That view hears the
-  action before `dispatch()` returns, so its redraw can answer the click it is handling. Other listeners hear
-  it on tasks of their own
+- `source_id` (str): the id of the view dispatching it, kept as the action's `source`. That view is
+  notified before `dispatch()` returns, so its redraw can answer the click it is handling. Other
+  subscribers are notified on tasks of their own
 
 Raises:
 
@@ -56,13 +56,13 @@ shows it.
 - `subscriber_id` (str): a name for the registration, used again with `unsubscribe()`
 - `callback`: a plain function or a coroutine function taking `(state, action)`. It runs on a task of its own,
   unless `subscriber_id` is the `source_id` the action was dispatched with
-- `action_filter` (set of str): the action types to hear, or `None` for every action. A set is kept as given,
-  so adding to it later changes what the subscriber hears. A list or tuple is read as a set. A str, a mapping,
-  or an entry that is not a str raises `TypeError`, since a str would match action types by substring. Wrap
-  one type in a set: `{"SETTINGS_UPDATED"}`
+- `action_filter` (set of str): the action types to subscribe to, or `None` for every action. A set is
+  kept as given, so adding to it later changes what the subscriber gets. A list or tuple is read as a set.
+  A str, a mapping, or an entry that is not a str raises `TypeError`, since a str would match action types
+  by substring. Wrap one type in a set: `{"SETTINGS_UPDATED"}`
 - `selector`: a plain function `(state) -> value` picking what the subscriber shows. Its first value is taken
   when subscribing, and `callback` runs only when the value differs from the last one taken. A selector that
-  raises is logged once at WARNING, and `callback` then runs on every action
+  raises is logged once at ERROR, and `callback` then runs on every action
 
 An UNDO or REDO reaches the view whose history it takes a step from, and every subscriber whose filter names an
 action type in that step. Inside a batch, a filtered subscriber gets one `BATCH_COMPLETE` for the batch,
@@ -118,13 +118,14 @@ committed. [Several Changes as One](../guide/state/batching.md#action-batching) 
 what a raise inside one does.
 
 - `source_id` (str): the acting view's id. That view redraws before the block's exit returns, so its edit can
-  answer the click it is handling, and every other listener redraws on a task of its own. A view's
-  [`self.batch()`](views.md#batch) passes its own id. With `None`, every listener redraws on a task
+  answer the click it is handling, and every other subscriber redraws on a task of its own. A view's
+  [`self.batch()`](views.md#batch) passes its own id. With `None`, every subscriber redraws on a task
+  of its own, a few at a time ([two per channel](../guide/state/subscribers-slots.md#concurrent-updates)).
 
 The context manager has `closed` (bool), `True` once its block has ended, and `source_id`, which code inside
 the block may set when the acting view is built during it. A block that dispatched nothing announces nothing.
 
-A write to a persistent slot is queued at its commit, as outside a batch. With the profiler on, the batch
+A write to a saved slot is queued at its commit, as outside a batch. With the profiler on, the batch
 records one sample, with `batch_size`, instead of one per action. Entering the same batch a second time raises
 `RuntimeError`.
 
@@ -216,8 +217,8 @@ says what each field times.
 - `persistence_manager`: the [`PersistenceManager`](persistence.md#persistencemanager) once
   `PersistenceMiddleware` has initialized, else `None`
 - `computed` (read-only mapping): the [`@computed`](#computed) values by name. `store.computed["vote_totals"]`
-  reads one, computing it only when its selection changed. `"vote_totals" in store.computed` and
-  `store.computed.get(name, default)` look the name up without computing, and `list(store.computed)` and
+  reads one, computing it only when its selection changed. `store.computed.get(name, default)` does
+  the same with a default for a name nobody registered, `"vote_totals" in store.computed` looks it up without computing, and `list(store.computed)` and
   `len(store.computed)` give the registered names. Assignment raises `TypeError`.
 
 ---
@@ -544,17 +545,26 @@ class MyBot(commands.Bot):
 Returns `None`. Raises `TypeError` for a middleware that cannot be called with `(action, state, next_fn)`,
 which is not installed.
 
-After a bot closes, a call puts each middleware in the place of the one installed before of the same kind (the
-same class, or for a function the same code), the second of a kind in one call taking the place of the second
-installed, and adds one with no match at the end. A restart in the same process builds a new bot object, and
-its `setup_hook` calling this again gives a chain with no middleware holding the old bot.
+After a bot closes, a call replaces each middleware installed before with the new one of its kind: the
+same class, or for a function the same code. The second of a kind in one call replaces the second
+installed. One with no match is added at the end. A restart in the same process builds a new bot object,
+and its `setup_hook` calling this again gives a chain with no middleware holding the old bot.
 
 While one bot runs, a second of a kind is added beside the first. The store sees a bot's close once the bot has
 sent a view or been given to `PersistenceMiddleware(bot=)`. Before either, a later call adds beside.
 
-`UndoMiddleware`, `PersistenceMiddleware`, and `LoggingMiddleware` are one per store and always take the
+`UndoMiddleware`, `PersistenceMiddleware`, `LoggingMiddleware`, and `DirectWriteCheck` are one per store and always take the
 installed one's place. The same object passed again stays where it is. `initialize()` runs on every call, on the
 middleware the chain keeps, so it must be safe to run twice.
+
+## `DirectWriteCheck()` { #directwritecheck }
+
+For development: logs an error when `state["application"]` or a session's `shared_data` was changed with no action,
+as `self.scoped_state["count"] = 99` does. The line names the slot and the first key that changed, or the slot
+added, replaced, or deleted whole, never the values, and comes at the next action. A write in `seed_initial_state()` and one through `set_scoped()` are not reported.
+
+It writes the state out around every action, which about doubles an action's cost.
+[Finding Direct Writes](../guide/middleware.md#direct-write-check) shows it.
 
 ## `LoggingMiddleware(level="INFO")` { #loggingmiddleware }
 

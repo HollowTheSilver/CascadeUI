@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from discord.ui import ActionRow
-from helpers import NoWalk, RenderableLayoutView, make_interaction, until
+from helpers import NoWalk, RenderableLayoutView, forget_screen, make_interaction, until
 
 from cascadeui.components.base import StatefulButton
 from cascadeui.state.store import StateStore
@@ -249,7 +249,7 @@ class TestOnMessageGoneHook:
     async def test_refresh_404_nulls_message_and_fires_hook(self):
         store = StateStore()
         view = _make_view(store)
-        view._last_tree_digest = None  # skip the render-hash short-circuit
+        forget_screen(view)  # skip the render-hash short-circuit
         view._check_placement = lambda: None
         view._message.edit = AsyncMock(
             side_effect=discord.NotFound(MagicMock(status=404), "Not Found")
@@ -265,7 +265,7 @@ class TestOnMessageGoneHook:
     async def test_a_raising_hook_is_logged_and_the_view_still_torn_down(self, caplog):
         store = StateStore()
         view = _make_view(store)
-        view._last_tree_digest = None
+        forget_screen(view)
         view._check_placement = lambda: None
         view._message.edit = AsyncMock(
             side_effect=discord.NotFound(MagicMock(status=404), "Not Found")
@@ -286,7 +286,7 @@ class TestOnMessageGoneHook:
         on an ordinary Exit."""
         store = StateStore()
         view = _make_view(store)
-        view._last_tree_digest = None
+        forget_screen(view)
         deleted = asyncio.Event()
 
         async def edit(**kwargs):
@@ -314,7 +314,7 @@ class TestOnMessageGoneHook:
         finished."""
         store = StateStore()
         view = _make_view(store)
-        view._last_tree_digest = None
+        forget_screen(view)
         view._message.edit = AsyncMock(
             side_effect=discord.NotFound(MagicMock(status=404), "Unknown Message")
         )
@@ -576,7 +576,7 @@ class TestADeleteLooksUpItsOwnMessage:
 
 
 def _deleted_under(view):
-    view._last_tree_digest = None
+    forget_screen(view)
     view._check_placement = lambda: None
     view._message.edit = AsyncMock(
         side_effect=discord.NotFound(MagicMock(status=404), "Unknown Message")
@@ -619,7 +619,7 @@ class TestTeardownAfterAnEditFindsTheMessageGone:
         view._message.edit = AsyncMock(
             side_effect=discord.NotFound(MagicMock(status=404), "Unknown Message")
         )
-        view._last_tree_digest = None
+        forget_screen(view)
 
         with caplog.at_level(logging.WARNING, logger="cascadeui"):
             await view.refresh()
@@ -779,7 +779,7 @@ class TestTeardownAfterAnEditFindsTheMessageGone:
     async def test_an_expired_ephemeral_token_is_not_a_deletion(self):
         store = StateStore()
         view = _make_view(store)
-        view._last_tree_digest = None
+        forget_screen(view)
         view._check_placement = lambda: None
         view._ephemeral = True
         view._message.edit = AsyncMock(
@@ -865,7 +865,7 @@ class TestAMessageTheViewHasLeft:
             raise self._not_found()
 
         old.edit = edit_then_404
-        view._last_tree_digest = None
+        forget_screen(view)
         refreshing = asyncio.create_task(view.refresh())
         await asyncio.wait_for(editing.wait(), 1)
         second, new = self._interaction(2)
@@ -902,7 +902,7 @@ class TestAMessageTheViewHasLeft:
         await view.send()
         view._message = old
         old.edit = AsyncMock(side_effect=self._not_found())
-        view._last_tree_digest = None
+        forget_screen(view)
         await getattr(view, render)()
         await asyncio.wait_for(view._message_gone_task, 5)
 
@@ -929,7 +929,7 @@ class TestAMessageTheViewHasLeft:
         await view.send()
         view._message = old
         old.edit = AsyncMock(side_effect=self._not_found())
-        await view.switch_tab("B")
+        await view.show_tab("B")
         await asyncio.wait_for(view._message_gone_task, 5)
 
         assert view._message is new
@@ -951,7 +951,7 @@ class TestAMessageTheViewHasLeft:
             raise self._not_found()
 
         old.edit = edit_then_404
-        view._last_tree_digest = None
+        forget_screen(view)
         refreshing = asyncio.create_task(view.refresh())
         await asyncio.wait_for(editing.wait(), 1)
         second, new = self._interaction(2)
@@ -1050,7 +1050,7 @@ class TestARenderTellsADeletionFromAClose:
         view = self._panel(interaction)
         await view.send()
         message.edit = AsyncMock(side_effect=TestAMessageTheViewHasLeft._not_found())
-        view._last_tree_digest = None
+        forget_screen(view)
 
         assert await view.refresh() == "no_message"
         await until(view._torn_down)

@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from io import BytesIO
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import aiohttp
 import discord
@@ -23,11 +23,13 @@ from discord.ui import (
     TextDisplay,
     Thumbnail,
 )
-from helpers import RenderableLayoutView, make_interaction, until
+from helpers import RenderableLayoutView, make_interaction, still_clock, until
 
 from cascadeui import (
     Choice,
     Collapsible,
+    LeaderboardLayoutView,
+    PaginatedLayoutView,
     PaginatedRegion,
     StatefulButton,
     StatefulLayoutView,
@@ -270,12 +272,34 @@ class TestToggleSection:
         pass
 
     def test_active_renders_success(self):
-        result = toggle_section("Module", active=True, callback=self._noop)
+        result = toggle_section("Module", active=True, on_toggle=self._noop)
         assert result.accessory.style == discord.ButtonStyle.success
         assert result.accessory.label == "Enabled"
 
+    def test_the_old_keyword_warns_and_still_builds(self):
+        with pytest.warns(DeprecationWarning) as seen:
+            result = toggle_section("Module", active=True, callback=self._noop)
+
+        assert str(seen[0].message).startswith(
+            "toggle_section(callback=) is deprecated since 4.3.0; it can be removed in a minor "
+            "release from 4.5.0 on"
+        )
+        assert str(seen[0].message).endswith("pass on_toggle= instead.")
+        assert seen[0].filename.replace("\\", "/").endswith("tests/test_v2_helpers.py")
+        assert result.accessory.label == "Enabled"
+
+    def test_both_keywords_are_refused(self):
+        with pytest.raises(TypeError, match=r"got both on_toggle= and callback="):
+            toggle_section("Module", active=True, on_toggle=self._noop, callback=self._noop)
+
+    def test_leaving_out_on_toggle_is_refused_naming_it(self):
+        with pytest.raises(
+            TypeError, match=r"missing 1 required keyword-only argument: 'on_toggle'"
+        ):
+            toggle_section("Module", active=True)
+
     def test_inactive_renders_danger(self):
-        result = toggle_section("Module", active=False, callback=self._noop)
+        result = toggle_section("Module", active=False, on_toggle=self._noop)
         assert result.accessory.style == discord.ButtonStyle.danger
         assert result.accessory.label == "Disabled"
 
@@ -283,7 +307,7 @@ class TestToggleSection:
         result = toggle_section(
             "Module",
             active=True,
-            callback=self._noop,
+            on_toggle=self._noop,
             labels=("On", "Off"),
         )
         assert result.accessory.label == "On"
@@ -291,21 +315,21 @@ class TestToggleSection:
         result2 = toggle_section(
             "Module",
             active=False,
-            callback=self._noop,
+            on_toggle=self._noop,
             labels=("On", "Off"),
         )
         assert result2.accessory.label == "Off"
 
     def test_text_preserved(self):
-        result = toggle_section("\u2705 **Moderation**", active=True, callback=self._noop)
+        result = toggle_section("\u2705 **Moderation**", active=True, on_toggle=self._noop)
         assert result.children[0].content == "\u2705 **Moderation**"
 
     def test_disabled_default_false(self):
-        result = toggle_section("Module", active=True, callback=self._noop)
+        result = toggle_section("Module", active=True, on_toggle=self._noop)
         assert result.accessory.disabled is False
 
     def test_disabled_true(self):
-        result = toggle_section("Module", active=True, callback=self._noop, disabled=True)
+        result = toggle_section("Module", active=True, on_toggle=self._noop, disabled=True)
         assert result.accessory.disabled is True
 
     async def _click(self, section):
@@ -327,8 +351,8 @@ class TestToggleSection:
         async def cb(interaction, active):
             received.append(active)
 
-        await self._click(toggle_section("Module", active=True, callback=cb))
-        await self._click(toggle_section("Module", active=False, callback=cb))
+        await self._click(toggle_section("Module", active=True, on_toggle=cb))
+        await self._click(toggle_section("Module", active=False, on_toggle=cb))
 
         assert received == [False, True]
 
@@ -338,13 +362,13 @@ class TestToggleSection:
         async def cb(*args):
             received.append(args)
 
-        await self._click(toggle_section("Module", active=True, callback=cb))
+        await self._click(toggle_section("Module", active=True, on_toggle=cb))
 
         assert [len(args) for args in received] == [1]
 
     def test_callback_accepting_neither_shape_refused(self):
         with pytest.raises(TypeError, match=r"toggle_section: .*\(interaction, active\)"):
-            toggle_section("Module", active=True, callback=lambda: None)
+            toggle_section("Module", active=True, on_toggle=lambda: None)
 
 
 # // ========================================( Image Section )======================================== // #
@@ -483,7 +507,7 @@ class TestAlert:
         assert "Something happened" in result.children[0].content
 
     def test_invalid_level_raises(self):
-        with pytest.raises(ValueError, match="Unknown alert level"):
+        with pytest.raises(ValueError, match="alert: level must be one of"):
             alert("msg", level="critical")
 
 
@@ -712,7 +736,7 @@ class TestToggleSectionEmoji:
     """toggle_section gains emoji kwarg for parity with action_section."""
 
     def test_emoji_kwarg_passthrough(self):
-        result = toggle_section("Lights", active=True, callback=_noop, emoji="\U0001f4a1")
+        result = toggle_section("Lights", active=True, on_toggle=_noop, emoji="\U0001f4a1")
         assert isinstance(result, Section)
         # Emoji lives on the accessory button.
         button = result.accessory
@@ -746,11 +770,14 @@ class TestConfirmSection:
         assert isinstance(result[0], TextDisplay)
         assert isinstance(result[1], ActionRow)
 
-    def test_confirm_button_is_success(self):
+    def test_the_default_buttons_each_show_their_emoji(self):
+        """Cancel's red cross could not be seen on a red button."""
         result = confirm_section("Sure?", on_confirm=_noop, on_cancel=_noop)
         buttons = list(result[1].children)
-        assert buttons[0].style == discord.ButtonStyle.success
-        assert buttons[1].style == discord.ButtonStyle.danger
+        assert [(b.style, str(b.emoji)) for b in buttons] == [
+            (discord.ButtonStyle.success, "\N{WHITE HEAVY CHECK MARK}"),
+            (discord.ButtonStyle.secondary, "\N{CROSS MARK}"),
+        ]
 
     def test_custom_labels(self):
         result = confirm_section(
@@ -858,7 +885,7 @@ class TestButtonRow:
             button_row({})
 
     def test_overflow_raises(self):
-        with pytest.raises(ValueError, match="5-per-ActionRow"):
+        with pytest.raises(ValueError, match="one ActionRow holds at most 5"):
             button_row({str(i): _noop for i in range(6)})
 
     def test_two_param_callback_refused(self):
@@ -1155,6 +1182,12 @@ class TestToggleButton:
         btn = toggle_button(active=True, on_toggle=_noop_with_value, labels=("Dark", "Light"))
         assert btn.label == "Dark"
 
+    def test_disabled_greys_it_out_as_toggle_section_does(self):
+        assert toggle_button(active=True, on_toggle=_noop_with_value).disabled is False
+        assert (
+            toggle_button(active=True, on_toggle=_noop_with_value, disabled=True).disabled is True
+        )
+
     def test_one_param_on_toggle_refused(self):
         with pytest.raises(
             TypeError, match=r"toggle_button: on_toggle callback .*\(interaction, active\)"
@@ -1173,7 +1206,7 @@ class TestToggleButton:
         from cascadeui import Modal, PaginationControls, TextInput, ToggleGroup
 
         Modal(title="Form", inputs=[TextInput(label="Name")], callback=None)
-        PaginationControls(page_count=2, on_page_change=None)
+        PaginationControls(page_count=2, on_page_changed=None)
         ToggleGroup(options=["a", "b"], on_select=None)
 
 
@@ -1211,7 +1244,7 @@ class TestDoubleClickOnAStatefulControl:
             state["on"] = not state["on"]
             await asyncio.sleep(0)
 
-        section = toggle_section("Alerts", active=False, callback=flip)
+        section = toggle_section("Alerts", active=False, on_toggle=flip)
         view.add_item(section)
 
         # One user's double-click, which the per-user rule names.
@@ -1241,7 +1274,7 @@ class TestDoubleClickOnAStatefulControl:
             state["on"] = not state["on"]
             await asyncio.sleep(0)
 
-        section = toggle_section("Alerts", active=False, callback=flip)
+        section = toggle_section("Alerts", active=False, on_toggle=flip)
         view.add_item(section)
 
         await self._double(view, section.accessory)
@@ -1281,7 +1314,7 @@ class TestDoubleClickOnAStatefulControl:
         async def slow(interaction):
             await asyncio.sleep(0)
 
-        section = toggle_section("Alerts", active=False, callback=slow, custom_id="alerts")
+        section = toggle_section("Alerts", active=False, on_toggle=slow, custom_id="alerts")
         view.add_item(section)
         second = make_interaction(user_id=101)
         second.data = {"custom_id": "alerts_as_clicked", "component_type": 2}
@@ -1373,7 +1406,7 @@ class TestDoubleClickOnAStatefulControl:
             recorded.append(action["payload"]["user_id"])
 
         if control == "toggle":
-            section = toggle_section("Alerts", active=False, callback=answer)
+            section = toggle_section("Alerts", active=False, on_toggle=answer)
             view.add_item(section)
             first = second = section.accessory
         else:
@@ -1802,7 +1835,7 @@ class TestTabNav:
             tab_nav({})
 
     def test_overflow_raises(self):
-        with pytest.raises(ValueError, match="5-per-ActionRow"):
+        with pytest.raises(ValueError, match="one ActionRow holds at most 5"):
             tab_nav({str(i): _noop for i in range(6)})
 
     def test_two_param_callback_refused(self):
@@ -1969,7 +2002,7 @@ class _FakeHost:
     async def refresh(self, **kwargs):
         self.refresh_calls += 1
 
-    async def _render_as_answer(self, interaction, render):
+    async def _render_as_answer(self, interaction, render, item):
         self.answered.append(interaction)
         await render()
 
@@ -1979,7 +2012,7 @@ class _FakeHost:
     async def open_modal(self, interaction, modal):
         self.opened_modal = modal
 
-    async def _answer_if_closed(self, interaction):
+    async def _answer_if_closed(self, interaction, item):
         return self._finished
 
 
@@ -2004,33 +2037,6 @@ class _OnLoadHost:
 
     async def refresh(self, **kwargs):
         self.refresh_calls += 1
-
-
-class _TabHost:
-    """Host that rebuilds via _refresh_tabs (the TabLayoutView seam).
-
-    A composite placed inside a tab must route its re-render through
-    ``_refresh_tabs`` -- the tab view has no build_ui and its bare reload()
-    would refresh a stale tree.
-    """
-
-    def __init__(self):
-        self.tab_refreshes = 0
-        self._finished = False
-
-    def is_finished(self):
-        return self._finished
-
-    async def _refresh_tabs(self, *, lineage=False):
-        assert lineage, "a region's tab render joins the turn of the task that started it"
-        self.tab_refreshes += 1
-
-    # A real TabLayoutView also inherits reload(); _refresh_tabs must win.
-    async def reload(self):
-        raise AssertionError("reload() should not be called for a tab host")
-
-    async def refresh(self, **kwargs):
-        raise AssertionError("bare refresh() should not be called for a tab host")
 
 
 def _ids(row):
@@ -2687,7 +2693,8 @@ class TestPaginatedRegionNavigation:
             await asyncio.wait_for(host.region.show_page(2), 2)
 
         assert host.region.page == 2
-        assert host.redrawn == [2]
+        # A reload then draws once more through the override, on the page the turn left.
+        assert host.redrawn == ([2, 2] if from_load else [2])
         shown = [c.content for c in host.walk_children() if isinstance(c, TextDisplay)]
         assert shown == ["row 6", "row 7", "row 8"]
 
@@ -2859,7 +2866,7 @@ class TestPaginatedRegionNavigation:
         else:
             await asyncio.wait_for(host.dispatch("JUMP"), 2)
 
-        assert host.results == [None, None]
+        assert not [r for r in host.results if isinstance(r, BaseException)], host.results
         assert host.most == 1
         assert (host.a.page, host.b.page) == (1, 1)
 
@@ -3248,7 +3255,7 @@ class TestPaginatedRegionNavigation:
         await host.send()
         host.jump = True
 
-        with pytest.raises(RuntimeError, match=r"inside the on_load\(\).*set_page\(\)"):
+        with pytest.raises(RuntimeError, match=r"(?s)inside the on_load\(\).*set_page\(\)"):
             await asyncio.wait_for(host.reload(), 2)
         assert host.region.page == 0
 
@@ -3523,15 +3530,6 @@ class TestPaginatedRegionNavigation:
         assert region.page == 1
         assert host.reload_calls == 1
 
-    async def test_rerender_uses_refresh_tabs_for_tab_host(self):
-        # Inside a TabLayoutView the region re-renders via _refresh_tabs.
-        region = PaginatedRegion(per_page=2, items=list(range(6)))
-        host = _TabHost()
-        region.controls(host)
-        await region._make_step(1)(make_interaction())
-        assert region.page == 1
-        assert host.tab_refreshes == 1
-
 
 class TestPaginatedRegionGoto:
     """The goto button opens a modal that jumps to a typed page number."""
@@ -3561,10 +3559,11 @@ class TestPaginatedRegionGoto:
         region.controls(host)
         await region._open_goto_modal(make_interaction())
         modal = host.opened_modal
-        modal.page_input._value = "abc"
+        modal.page_input._value = "a_b"
         await modal.on_submit(make_interaction())
         assert region.page == 0  # unchanged
-        assert host.responded  # error message sent
+        # What was typed shows as typed, not as Markdown.
+        assert host.responded == ["'a\\_b' is not a valid page number."]
         assert host.refresh_calls == 0
 
     async def test_goto_submit_clamps_overshoot(self):
@@ -3624,6 +3623,34 @@ class TestPaginatedRegionGoto:
         submit.response.defer.assert_not_awaited()
         host._message.edit.assert_not_awaited()
 
+    async def test_a_page_the_go_to_cannot_load_is_reported_as_a_click_is(self):
+        """The modal is discord.py's own Modal, whose on_error only logs, so the
+        page stayed and nothing said why."""
+        region = PaginatedRegion(per_page=2, items=list(range(10)))
+        reported = []
+
+        class _Host(RenderableLayoutView):
+            async def build_ui(self):
+                raise ConnectionError("the database is down")
+
+            async def on_error(self, interaction, error, item):
+                reported.append((str(error), item, interaction.response.is_done()))
+                await super().on_error(interaction, error, item)
+
+        host = _Host(interaction=make_interaction())
+        region.controls(host)
+        opening = make_interaction()
+        await region._open_goto_modal(opening)
+        modal = opening.response.send_modal.call_args.args[0]
+        modal.page_input._value = "3"
+        submit = make_interaction()
+
+        await modal.on_submit(submit)
+
+        assert reported == [("the database is down", modal.page_input, False)]
+        shown = submit.response.send_message.await_args.kwargs
+        assert shown["embed"].title == "Something went wrong" and shown["ephemeral"] is True
+
     async def test_goto_submit_after_the_host_closed_says_so_and_stays(self):
         """The modal outlives the host; a page typed after it closed turned
         nothing and said nothing."""
@@ -3679,7 +3706,7 @@ class TestChoiceRowConstruction:
             choice_row({}, on_select=_noop_select)
 
     def test_over_25_raises(self):
-        with pytest.raises(ValueError, match="25-option limit"):
+        with pytest.raises(ValueError, match="Discord takes at most 25"):
             choice_row({str(i): i for i in range(26)}, on_select=_noop_select)
 
     def test_max_select_options_constant_exported(self):
@@ -5598,15 +5625,6 @@ class TestCollapsibleToggle:
         assert c.expanded is True
         assert host.reload_calls == 1
 
-    async def test_toggle_uses_refresh_tabs_for_tab_host(self):
-        # Inside a TabLayoutView the composite re-renders via _refresh_tabs.
-        c = Collapsible(label="Edit", reveal=_reveal_one)
-        host = _TabHost()
-        c.render(host)
-        await c._toggle(make_interaction())
-        assert c.expanded is True
-        assert host.tab_refreshes == 1
-
     async def test_toggle_skips_finished_view(self):
         c = Collapsible(label="Edit", reveal=_reveal_one)
         host = _FakeHost(finished=True)
@@ -5905,10 +5923,11 @@ class TestACompositeBuiltEachRenderKeepsItsState:
         assert self._labels(view)[:2] == ["Hide", "◀"]
 
         made.clear()
+        # The load, the reload's own draw, and the build below each make one.
         await view.reload()
         view.build_ui()
-        assert len(made) == 2
-        assert [(d.queue.expanded, d.pager.page) for d in made] == [(False, 0), (False, 0)]
+        assert len(made) == 3
+        assert [(d.queue.expanded, d.pager.page) for d in made] == [(False, 0)] * 3
 
     async def test_a_region_built_in_build_ui_pages_before_its_rows_are_read(self):
         class Tasks(StatefulLayoutView):
@@ -6311,11 +6330,11 @@ class TestACompositeBuiltEachRenderKeepsItsState:
         await _press(view, _labelled_button(view, "Alpha details"))
         assert "alpha body" in self._texts(view)
 
-        await view.switch_tab("Beta")
+        await view.show_tab("Beta")
         assert "Beta details" in self._labels(view)
         assert "beta body" not in self._texts(view)
 
-        await view.switch_tab("Alpha")
+        await view.show_tab("Alpha")
         assert "alpha body" in self._texts(view)
 
     async def test_each_tab_keeps_its_own_region_page_under_one_key(self):
@@ -6338,10 +6357,10 @@ class TestACompositeBuiltEachRenderKeepsItsState:
         await _press(view, _labelled_button(view, "▶"))
         assert "alpha 3" in self._texts(view)
 
-        await view.switch_tab("Beta")
+        await view.show_tab("Beta")
         assert "beta 0" in self._texts(view)
 
-        await view.switch_tab("Alpha")
+        await view.show_tab("Alpha")
         assert "alpha 3" in self._texts(view)
 
     async def test_each_step_keeps_its_own_collapsible_under_one_key(self):
@@ -6424,6 +6443,35 @@ class TestACompositeBuiltEachRenderKeepsItsState:
         view.build_ui()
         assert made[-1].page == 0, "the region must stay on the slice still shown"
 
+    async def test_one_a_render_replaced_still_moves_what_the_panel_shows(self):
+        """A hook holds the region it ran on, and a redraw meanwhile built another: a
+        move made on the first went by the page it was built with, or changed nothing."""
+
+        class Host(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.pager = PaginatedRegion(items=list("abcd"), per_page=1)
+                self.more = Collapsible(label="More", reveal=lambda: TextDisplay("more"))
+                for item in (*self.pager.controls(self), *self.more.render(self)):
+                    self.add_item(item)
+
+        view = Host(interaction=make_interaction())
+        await view.send()
+        pager, more = view.pager, view.more
+        await view.redraw()
+        await view.pager.show_page(2)
+        assert view.pager is not pager
+
+        pager.set_page(3)
+        more.expand()
+        assert (view.pager.page, view.more.expanded) == (3, True)
+        more.collapse()
+        assert view.more.expanded is False
+
+        await view.pager.show_page(1)
+        await pager._make_step(1)(make_interaction())
+        assert view.pager.page == 2
+
     @pytest.mark.parametrize("per_render", [False, True], ids=["kept", "per_render"])
     async def test_a_seek_to_the_last_page_a_reload_moves_is_announced(self, per_render):
         """A seek to the last page that only the host's reload moves is announced
@@ -6434,9 +6482,12 @@ class TestACompositeBuiltEachRenderKeepsItsState:
 
         class Region(PaginatedRegion):
             async def on_page_changed(self, page):
-                heard.append((page, self))
+                heard.append((page, self is self.host.pager))
+                self.host.loaded = page
 
         class Host(StatefulLayoutView):
+            loaded = None
+
             def __init__(self, **kwargs):
                 super().__init__(**kwargs)
                 self.rows, self.grow = 15, False
@@ -6444,7 +6495,7 @@ class TestACompositeBuiltEachRenderKeepsItsState:
 
             async def on_load(self):
                 if self.grow:
-                    self.rows += 3
+                    self.rows, self.grow = self.rows + 3, False
                 items = [f"row {n}" for n in range(self.rows)]
                 if per_render:
                     self.pager = Region(items=items, per_page=3)
@@ -6452,6 +6503,7 @@ class TestACompositeBuiltEachRenderKeepsItsState:
                     self.pager.items = items
                 self.clear_items()
                 self.add_item(card("## Rows", *self.pager.page_items, *self.pager.controls(self)))
+                self.add_item(TextDisplay(f"loaded {self.loaded}"))
 
         view = Host(interaction=make_interaction())
         await view.send()
@@ -6463,8 +6515,9 @@ class TestACompositeBuiltEachRenderKeepsItsState:
         await view.pager.show_page(-1)
 
         assert (view.pager.page, view.pager.page_count) == (5, 6)
-        assert [page for page, _ in heard] == [5]
-        assert heard[0][1] is view.pager
+        assert heard == [(5, True)]
+        # Drawn again, since the page was on screen before its data was loaded.
+        assert view.children[-1].content == "loaded 5"
 
     async def test_another_views_render_from_a_dispatch_runs_in_its_own_context(self):
         """A view that dispatched from its ``on_load()`` passed its render context to
@@ -6498,6 +6551,32 @@ class TestACompositeBuiltEachRenderKeepsItsState:
         await get_store()._flush_notifications()
 
         assert seen == [(board, board_theme)]
+
+
+@pytest.fixture
+def undrawn(monkeypatch, caplog):
+    """The "did not draw it again" warnings logged so far, as text."""
+    from cascadeui.components.patterns import v2
+
+    monkeypatch.setattr(v2, "_UNDRAWN_WARNED", set())
+    caplog.set_level(logging.WARNING, logger="cascadeui")
+    return lambda: [
+        r.getMessage()
+        for r in caplog.records
+        if r.name.startswith("cascadeui") and "did not draw it again" in r.getMessage()
+    ]
+
+
+def _with_own_redraw(view, body, **attrs):
+    """``view`` built again from a subclass whose ``redraw()`` calls ``body``."""
+
+    async def redraw(self):
+        if body == "super":
+            return await super(host, self).redraw()
+        return await getattr(self, body)()
+
+    host = type("Own", (type(view),), {"redraw": redraw, **attrs})
+    return host(interaction=make_interaction(), **view._init_kwargs)
 
 
 class TestACompositeInAPatternHookRedrawsOnItsClick:
@@ -6584,22 +6663,18 @@ class TestACompositeInAPatternHookRedrawsOnItsClick:
     def _labels(view):
         return [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
 
-    @pytest.fixture
-    def undrawn(self, monkeypatch, caplog):
-        from cascadeui.components.patterns import v2
-
-        monkeypatch.setattr(v2, "_UNDRAWN_WARNED", set())
-        caplog.set_level(logging.WARNING, logger="cascadeui")
-        return lambda: [
-            r
-            for r in caplog.records
-            if r.name.startswith("cascadeui") and "did not draw it again" in r.message
-        ]
-
+    @pytest.mark.parametrize("own", [None, "reload", "super"])
     @pytest.mark.parametrize("each", [False, True], ids=["built once", "built each time"])
     @pytest.mark.parametrize("kind", KINDS)
-    async def test_the_click_opens_and_closes_it(self, kind, each, undrawn):
+    async def test_the_click_opens_and_closes_it(self, kind, each, own, undrawn):
+        """``own``: what the host's own ``redraw()`` calls, which the click then runs.
+
+        A paginator composed its tree only when an input changed, and a leaderboard
+        built its pages only when the entries did, so such a click changed nothing.
+        """
         view = self._host(kind, each)
+        if own:
+            view = _with_own_redraw(view, own)
         await view.send()
 
         await _press(view, _labelled_button(view, "Up Next"))
@@ -6620,10 +6695,14 @@ class TestACompositeInAPatternHookRedrawsOnItsClick:
         assert "Hide" in self._labels(view) and "Page 2/2" in self._labels(view)
 
     async def test_a_click_a_cooldown_postpones_does_not_warn(self, undrawn):
-        """A reload inside a cooldown window waits for its end: no acting click waives it."""
+        """A reload inside a cooldown window waits for its end: no acting click waives it.
+
+        A leaderboard header is built from the entries, so its composite still reloads;
+        the other patterns draw theirs through ``redraw()`` and answer at once.
+        """
         from helpers import still_clock
 
-        view = self._host("paginator extras", each=False)
+        view = self._host("board header", each=False)
         view.set_class_attribute("refresh_cooldown_ms", 60_000)
         await view.send()
         with still_clock():
@@ -6655,7 +6734,7 @@ class TestACompositeInAPatternHookRedrawsOnItsClick:
 
         assert self._labels(view) == ["Up Next"]
         assert len(undrawn()) == 1
-        assert "Once" in undrawn()[0].message and "build_ui()" in undrawn()[0].message
+        assert "Once" in undrawn()[0] and "build_ui()" in undrawn()[0]
 
     async def test_a_render_that_takes_it_away_does_not_warn(self, undrawn):
         class Picker(StatefulLayoutView):
@@ -6681,6 +6760,434 @@ class TestACompositeInAPatternHookRedrawsOnItsClick:
 
         assert "Up Next" not in self._labels(view)
         assert undrawn() == []
+
+
+_composite_host = TestACompositeInAPatternHookRedrawsOnItsClick._host
+_button_labels = TestACompositeInAPatternHookRedrawsOnItsClick._labels
+
+
+class _Counted(LeaderboardLayoutView):
+    def __init__(self, **kw):
+        self.calls = []
+        super().__init__(**kw)
+
+    def build_header(self, page):
+        self.calls.append("header")
+        if not hasattr(self, "_queue"):
+            self._queue = Collapsible(
+                label="Up Next", expanded_label="Hide", reveal=lambda: "queued"
+            )
+        return [card("queue", *self._queue.render(self))]
+
+    def build_extra_items(self):
+        self.calls.append("extras")
+        if not hasattr(self, "_extra"):
+            self._extra = Collapsible(
+                label="More", expanded_label="Less", reveal=lambda: "more", key="more"
+            )
+        for item in self._extra.render(self):
+            self.add_item(item)
+
+
+class TestACompositeChangeIsDrawnOnce:
+    """A pattern draws a changed composite again at its next draw, once, in the hook that drew it.
+
+    A pattern keeps what its hooks drew, and did not see a composite in it change, so
+    ``collapse()`` in a callback and then ``redraw()`` left the section open.
+    """
+
+    async def _board(self, cls=_Counted):
+        view = cls(interaction=make_interaction(), entries=[(1, {"wins": 3})])
+        await view.send()
+        view.calls.clear()
+        return view
+
+    async def test_an_unchanged_redraw_or_reload_runs_no_hook(self):
+        view = await self._board()
+        await _press(view, _labelled_button(view, "Up Next"))
+        await _press(view, _labelled_button(view, "More"))
+        view.calls.clear()
+
+        await view.redraw()
+        await view.reload()
+        await view.show_page(0)
+
+        assert view.calls == []
+
+    async def test_a_header_click_leaves_the_extras_hook_alone(self):
+        view = await self._board()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+
+        assert "Hide" in _button_labels(view)
+        assert view.calls == ["header"]
+
+    async def test_an_extras_click_builds_a_boards_page_too(self):
+        """As the forced reload did: a header can show what the extras composite's hook changed."""
+        view = await self._board()
+
+        await _press(view, _labelled_button(view, "More"))
+
+        assert "Less" in _button_labels(view)
+        assert sorted(view.calls) == ["extras", "header"]
+
+    async def test_a_build_that_sets_the_state_itself_builds_once(self):
+        """``expand()`` inside the build is the build's own state: no draw is owed for it."""
+
+        class Opens(LeaderboardLayoutView):
+            calls = 0
+
+            def build_header(self, page):
+                type(self).calls += 1
+                queue = Collapsible(label="Up Next", expanded_label="Hide", reveal=lambda: "q")
+                queue.expand()
+                return [card("queue", *queue.render(self))]
+
+        view = Opens(interaction=make_interaction(), entries=[(1, {"wins": 3})])
+        await view.send()
+        Opens.calls = 0
+
+        await view.redraw()
+        await view.redraw()
+
+        assert Opens.calls == 0
+
+    async def test_a_draw_nothing_made_is_made_by_the_next_one(self, undrawn):
+        """An override that only refreshes leaves the click undrawn; the view's next load draws it."""
+        made = _composite_host("paginator extras", each=False)
+
+        view = _with_own_redraw(made, "refresh")
+        await view.send()
+
+        await _press(view, _labelled_button(view, "Up Next"))
+        assert "Hide" not in _button_labels(view)
+        assert len(undrawn()) == 1 and "Own.redraw()" in undrawn()[0]
+
+        await view.reload()
+        assert "Hide" in _button_labels(view)
+
+    @pytest.mark.parametrize("kind", ["board header", "tabs extras", "paginator extras"])
+    async def test_a_click_whose_edit_was_dropped_is_drawn_back(self, kind):
+        """The failed render drew the open state into the tree and the click was put back."""
+        view = _composite_host(kind, each=False)
+        await view.send()
+        down = aiohttp.ClientConnectionError("down")
+        edit, view._message.edit = view._message.edit, type(view._message.edit)(side_effect=down)
+        button = _labelled_button(view, "Up Next")
+        interaction = make_interaction(message=view._message)
+        interaction.response.edit_message.side_effect = down
+        interaction.data = {"component_type": 2, "custom_id": button.custom_id}
+
+        await view._scheduled_task(button, interaction)
+        assert view._queue.expanded is False
+        view._message.edit = edit
+
+        await view.redraw()
+
+        assert "Hide" not in _button_labels(view) and "Up Next" in _button_labels(view)
+
+    @pytest.mark.parametrize("kind", ["tabs extras", "paginator extras"])
+    async def test_a_click_whose_way_back_failed_too_is_drawn_back(self, kind):
+        """The hook raised for the state gone back to, so nothing was drawn from it then."""
+        view = _composite_host(kind, each=False)
+        await view.send()
+        view._queue.on_toggle = AsyncMock(side_effect=[None, RuntimeError("still down"), None])
+        down = aiohttp.ClientConnectionError("down")
+        edit, view._message.edit = view._message.edit, AsyncMock(side_effect=down)
+        button = _labelled_button(view, "Up Next")
+        interaction = make_interaction(message=view._message)
+        interaction.response.edit_message.side_effect = down
+        interaction.data = {"component_type": 2, "custom_id": button.custom_id}
+
+        await view._scheduled_task(button, interaction)
+        assert view._queue.on_toggle.await_args_list == [call(True), call(False)]
+        view._message.edit = edit
+        await view.redraw()
+
+        assert "Hide" not in _button_labels(view) and "Up Next" in _button_labels(view)
+
+    @pytest.mark.parametrize("call", ["redraw", "reload"])
+    @pytest.mark.parametrize("kind", TestACompositeInAPatternHookRedrawsOnItsClick.KINDS)
+    async def test_a_state_set_from_code_shows_on_the_next_draw(self, kind, call):
+        """``expand()`` or ``collapse()`` in a callback, then the view's own draw."""
+        view = _composite_host(kind, each=False)
+        await view.send()
+
+        view._queue.expand()
+        await getattr(view, call)()
+        assert "Hide" in _button_labels(view)
+
+        view._queue.collapse()
+        await getattr(view, call)()
+        assert "Up Next" in _button_labels(view) and "Hide" not in _button_labels(view)
+
+    async def test_a_click_while_another_reload_fetches_still_draws(self, undrawn):
+        """The reload already running took its entries before the click; the click's own draws it."""
+        parked, gate = asyncio.Event(), asyncio.Event()
+        made = _composite_host("board header", each=False)
+
+        async def get_entries(self):
+            if self.slow:
+                self.slow = False
+                parked.set()
+                await gate.wait()
+            return [(1, {"wins": 3})]
+
+        view = _with_own_redraw(made, "reload", get_entries=get_entries)
+        view.slow = False
+        await view.send()
+        view.slow = True
+        running = asyncio.create_task(view.reload())
+        await parked.wait()
+
+        click = asyncio.create_task(_press(view, _labelled_button(view, "Up Next")))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(running, click)
+
+        assert "Hide" in _button_labels(view)
+        assert undrawn() == []
+
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras", "paginator page"])
+    async def test_a_click_a_cooldown_postponed_draws_at_the_window_end(self, kind, undrawn):
+        """The override returns nothing, so only the pending reload says the click is waiting."""
+        made = _composite_host(kind, each=False)
+
+        async def redraw(self):
+            await self.reload()
+
+        host = type("Own", (type(made),), {"redraw": redraw})
+        view = host(interaction=make_interaction(), **made._init_kwargs)
+        await view.send()
+        with still_clock() as now:
+            view._cooldown_not_before = now[0] + 0.05
+
+            await _press(view, _labelled_button(view, "Up Next"))
+            assert view._reload_pending is True
+            assert undrawn() == []
+
+            now[0] += 1
+            await asyncio.wait_for(view._deferred_refresh_task, 5)
+        assert "Hide" in _button_labels(view)
+        await view.exit()
+
+    async def test_a_build_that_closes_what_a_click_opened_builds_once(self):
+        """The build's own ``collapse()`` is shown by the build running, so it owes no draw."""
+
+        class Closes(LeaderboardLayoutView):
+            calls = 0
+
+            def build_header(self, page):
+                type(self).calls += 1
+                if not hasattr(self, "_queue"):
+                    self._queue = Collapsible(label="Up Next", reveal=lambda: "q")
+                self._queue.collapse()
+                return [card("queue", *self._queue.render(self))]
+
+        view = Closes(interaction=make_interaction(), entries=[(1, {"wins": 3})])
+        await view.send()
+        await _press(view, _labelled_button(view, "Up Next"))
+        Closes.calls = 0
+
+        await view.redraw()
+
+        assert Closes.calls == 0
+
+
+class _Paged:
+    """A region of six letters, two a page, drawn by whichever hook the host names."""
+
+    def drawn(self):
+        self.draws = getattr(self, "draws", 0) + 1
+        if not hasattr(self, "_region"):
+            self._region = PaginatedRegion(items=list("abcdef"), per_page=2)
+        return [card("".join(self._region.page_items), *self._region.controls(self))]
+
+
+class _RegionBoard(_Paged, LeaderboardLayoutView):
+    def build_header(self, page):
+        return self.drawn()
+
+
+class _RegionPager(_Paged, PaginatedLayoutView):
+    def build_extra_items(self):
+        for item in self.drawn():
+            self.add_item(item)
+
+
+class _RegionPage(_Paged, PaginatedLayoutView):
+    def __init__(self, **kw):
+        super().__init__(**{**kw, "pages": [lambda: self.drawn()]})
+
+
+def _region_host(kind, body=None):
+    if kind == "board header":
+        view = _RegionBoard(interaction=make_interaction(), entries=[(1, {"wins": 3})])
+    else:
+        host = _RegionPage if kind == "paginator page" else _RegionPager
+        view = host(interaction=make_interaction(), pages=["one"])
+    return _with_own_redraw(view, body) if body else view
+
+
+def _texts(view):
+    return [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
+
+
+class TestARegionInAPatternHookTurnsItsPage:
+    """The same for a ``PaginatedRegion``: its page, and the items it is given."""
+
+    @pytest.mark.parametrize("body", ["reload", "super"])
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras"])
+    async def test_under_the_hosts_own_redraw(self, kind, body):
+        view = _region_host(kind, body)
+        await view.send()
+        turn = next(
+            c for c in view.walk_children() if getattr(c, "custom_id", None) == "region_page_next"
+        )
+
+        await _press(view, turn)
+
+        assert "cd" in _texts(view)
+
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras"])
+    async def test_set_page_from_code_shows_on_the_next_redraw(self, kind):
+        view = _region_host(kind)
+        await view.send()
+
+        view._region.set_page(2)
+        await view.redraw()
+        assert "ef" in _texts(view)
+
+        view.draws = 0
+        view._region.set_page(2)
+        await view.redraw()
+        assert view.draws == 0, "a seek to the page already shown asks for no draw"
+
+    @pytest.mark.parametrize("where", ["callback", "on_load", "on_state_changed"])
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras", "paginator page"])
+    async def test_new_items_are_drawn(self, kind, where):
+        """Items given in ``on_load()`` are the documented shape, and the hook drew the old ones."""
+        base = type(_region_host(kind))
+        fresh = ["xy"]
+
+        class Host(base):
+            subscribed_actions = {"ITEMS_TEST_CHANGED"}
+
+            async def on_load(self):
+                if where == "on_load" and hasattr(self, "_region"):
+                    self._region.items = list(fresh[0])
+                await super().on_load()
+
+            async def on_state_changed(self, state):
+                if where == "on_state_changed":
+                    self._region.items = list(fresh[0])
+                await super().on_state_changed(state)
+
+        view = Host(interaction=make_interaction(), **_region_host(kind)._init_kwargs)
+        await view.send()
+        fresh[0] = "pq"
+
+        if where == "callback":
+            view._region.items = list(fresh[0])
+            await view.redraw()
+        elif where == "on_load":
+            await view.reload()
+        else:
+            await view.dispatch("ITEMS_TEST_CHANGED")
+
+        assert "pq" in _texts(view)
+
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras"])
+    async def test_a_turn_whose_edit_was_dropped_is_drawn_back(self, kind):
+        """The failed render drew page two into the tree and the region went back to page one."""
+        view = _region_host(kind)
+        await view.send()
+        down = aiohttp.ClientConnectionError("down")
+        turn = next(
+            c for c in view.walk_children() if getattr(c, "custom_id", None) == "region_page_next"
+        )
+        interaction = make_interaction(message=view._message)
+        interaction.response.edit_message.side_effect = down
+        interaction.data = {"component_type": 2, "custom_id": turn.custom_id}
+        edit, view._message.edit = view._message.edit, AsyncMock(side_effect=down)
+
+        await view._scheduled_task(turn, interaction)
+        assert view._region.page == 0
+        view._message.edit = edit
+        await view.redraw()
+
+        assert "ab" in _texts(view) and "cd" not in _texts(view)
+
+    async def test_a_turn_whose_way_back_failed_too_is_drawn_back(self):
+        """The hook raised for the page gone back to, so nothing was drawn from it then."""
+        view = _region_host("paginator extras")
+        await view.send()
+        changed = AsyncMock(side_effect=[None, RuntimeError("still down"), None])
+        view._region.on_page_changed = changed
+        down = aiohttp.ClientConnectionError("down")
+        turn = next(
+            c for c in view.walk_children() if getattr(c, "custom_id", None) == "region_page_next"
+        )
+        interaction = make_interaction(message=view._message)
+        interaction.response.edit_message.side_effect = down
+        interaction.data = {"component_type": 2, "custom_id": turn.custom_id}
+        edit, view._message.edit = view._message.edit, AsyncMock(side_effect=down)
+
+        await view._scheduled_task(turn, interaction)
+        assert changed.await_args_list == [call(1), call(0)]
+        view._message.edit = edit
+        await view.redraw()
+
+        assert "ab" in _texts(view) and "cd" not in _texts(view)
+
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras"])
+    async def test_items_from_a_task_the_hook_started_are_drawn(self, kind):
+        """The task copied the hook's context, and runs on after the hook's draw."""
+        go = asyncio.Event()
+
+        class Host(type(_region_host(kind))):
+            ticker = None
+
+            def drawn(self):
+                items = super().drawn()
+                if self.ticker is None:
+                    self.ticker = asyncio.create_task(self.tick())
+                return items
+
+            async def tick(self):
+                await go.wait()
+                self._region.items = list("pq")
+                await self.redraw()
+
+        view = Host(interaction=make_interaction(), **_region_host(kind)._init_kwargs)
+        await view.send()
+        go.set()
+        await view.ticker
+
+        assert "pq" in _texts(view)
+
+    @pytest.mark.parametrize("kind", ["board header", "paginator extras"])
+    async def test_a_hook_that_gives_the_items_itself_is_not_run_again(self, kind):
+        """The hook's own draw shows them, so the next load owes nothing."""
+
+        class Host(type(_region_host(kind))):
+            def drawn(self):
+                if hasattr(self, "_region"):
+                    self._region.items = list("abcdef")
+                return super().drawn()
+
+        view = Host(interaction=make_interaction(), **_region_host(kind)._init_kwargs)
+        await view.send()
+        view._region.set_page(1)
+        view.draws = 0
+        await view.reload()
+        assert view.draws == 1 and "cd" in _texts(view)
+
+        await view.reload()
+        await view.redraw()
+
+        assert view.draws == 1
 
 
 def _style_seams():
@@ -6893,7 +7400,7 @@ _AFTER_CLICK = [
     ),
     (
         lambda label: toggle_section(
-            "t", active=False, callback=_any_callback, labels=(label, "off")
+            "t", active=False, on_toggle=_any_callback, labels=(label, "off")
         ),
         r"toggle_section: labels\[0\]",
     ),
@@ -6910,9 +7417,96 @@ class TestALabelShownAfterAClickIsChecked:
 
     @pytest.mark.parametrize("make, where", _AFTER_CLICK, ids=lambda case: "")
     def test_past_the_cap_is_refused_when_built(self, make, where):
-        with pytest.raises(ValueError, match=rf"{where} is 81 characters, over the 80"):
+        with pytest.raises(ValueError, match=rf"{where} is 81 characters, over Discord's 80"):
             make("x" * 81)
 
     @pytest.mark.parametrize("make, where", _AFTER_CLICK, ids=lambda case: "")
     def test_at_the_cap_is_built(self, make, where):
         make("x" * 80)
+
+
+class TestACompositeOnAPatternDrawsThroughItsRedraw:
+    """A region or collapsible a pattern draws through its own seam (a step builder,
+    a page callable, ``build_extra_items()``) is drawn again by the pattern's
+    ``redraw()``. Its click went through ``reload()`` instead: ``on_load()`` ran
+    again on every click, and a ``refresh_cooldown_ms`` window turned the click
+    into a bare acknowledgement with the section opening only at the window's end."""
+
+    @staticmethod
+    def _hosts():
+        from cascadeui import FormLayoutView, PaginatedLayoutView, WizardLayoutView
+
+        def section():
+            return Collapsible(label="More", reveal=lambda: "revealed text")
+
+        class Counting:
+            refresh_cooldown_ms = 60000
+
+            async def on_load(self):
+                self.loads = getattr(self, "loads", 0) + 1
+                await super().on_load()
+
+        class Wizard(Counting, WizardLayoutView):
+            def __init__(self, **kwargs):
+                self.section = section()
+                super().__init__(steps=[{"name": "a", "builder": self.step}], **kwargs)
+
+            def step(self):
+                self.drawn = getattr(self, "drawn", 0) + 1
+                return [card(f"step {self.drawn}"), *self.section.render(self)]
+
+        class Pages(Counting, PaginatedLayoutView):
+            def __init__(self, **kwargs):
+                self.section = section()
+                super().__init__(pages=[self.page, "second"], **kwargs)
+
+            def page(self):
+                self.drawn = getattr(self, "drawn", 0) + 1
+                return [card(f"page {self.drawn}"), *self.section.render(self)]
+
+        class Form(Counting, FormLayoutView):
+            def __init__(self, **kwargs):
+                self.section = section()
+                super().__init__(fields=[{"id": "n", "type": "text", "label": "Name"}], **kwargs)
+
+            def build_extra_items(self):
+                for item in self.section.render(self):
+                    self.add_item(item)
+
+        class Tabs(Counting, TabLayoutView):
+            def __init__(self, **kwargs):
+                self.section = section()
+                super().__init__(tabs={"A": self.tab, "B": self.tab}, **kwargs)
+
+            def tab(self):
+                self.drawn = getattr(self, "drawn", 0) + 1
+                return [card(f"tab {self.drawn}"), *self.section.render(self)]
+
+        return [Wizard, Pages, Form, Tabs]
+
+    @pytest.mark.parametrize("index", [0, 1, 2, 3], ids=["wizard", "paginator", "form", "tabs"])
+    async def test_the_click_opens_the_section_in_one_request(self, index):
+        from cascadeui.testing import click, stub_interaction
+
+        host = self._hosts()[index](
+            interaction=stub_interaction(type=discord.InteractionType.application_command)
+        )
+        await host.send()
+        (
+            await host.set_form_error("warm")
+            if hasattr(host, "set_form_error")
+            else await host.redraw()
+        )
+        # An edit landed, so the cooldown window is open.
+        assert host.message.edits
+        loads = host.loads
+
+        clicked = await click(host, "More")
+
+        assert host.section.expanded is True
+        assert (len(clicked.edits), clicked.deferred) == (1, False)
+        assert any(
+            isinstance(item, TextDisplay) and item.content == "revealed text"
+            for item in host.walk_children()
+        )
+        assert host.loads == loads

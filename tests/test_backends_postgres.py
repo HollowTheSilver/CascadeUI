@@ -21,7 +21,7 @@ import logging
 import uuid
 
 import pytest
-from helpers import until
+from helpers import slot_rows, until, whole_slot_rows
 
 from cascadeui import PersistenceInitError
 from cascadeui.persistence import Capability
@@ -126,14 +126,15 @@ class TestPostgresJSONBRoundTrip:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "pref",
+                "slot_key": "",
                 "payload": '{"v": 1}',
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
-        rows = await pg_backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await pg_backend.row_select(TABLE_APPLICATION_SLOTS))
         # JSONB does not preserve whitespace; restringifying produces
         # canonical form. Test asserts json equivalence, not byte equality.
         assert json.loads(rows[0]["payload"]) == {"v": 1}
@@ -145,14 +146,15 @@ class TestPostgresJSONBRoundTrip:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "obj",
+                "slot_key": "",
                 "payload": {"nested": {"k": [1, 2, 3]}},
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
-        rows = await pg_backend.row_select(TABLE_APPLICATION_SLOTS)
+        rows = whole_slot_rows(await pg_backend.row_select(TABLE_APPLICATION_SLOTS))
         assert json.loads(rows[0]["payload"]) == {"nested": {"k": [1, 2, 3]}}
 
     async def test_jsonb_column_has_correct_type(self, pg_backend, postgres_dsn):
@@ -246,12 +248,13 @@ class TestPostgresListenNotify:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "pref",
+                "slot_key": "",
                 "payload": "{}",
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
 
         try:
@@ -479,7 +482,7 @@ class TestPostgresNotificationCheck:
         self, postgres_dsn, caplog
     ):
         backend = PostgresBackend(postgres_dsn)
-        backend._set_library_listener(lambda namespace, key, own: None)
+        backend._set_library_listener(lambda namespace, key, own, entry: None)
         await backend.initialize()
         try:
             checks = _notification_checks(backend)
@@ -499,7 +502,7 @@ class TestPostgresNotificationCheck:
         await pg_backend._listen_conn.remove_listener(pg_backend._channel, pg_backend._on_notify)
         with caplog.at_level(logging.WARNING, logger="cascadeui"):
             # Set on an open backend, as when the bot opened it before persistence did.
-            pg_backend._set_library_listener(lambda namespace, key, own: None)
+            pg_backend._set_library_listener(lambda namespace, key, own, entry: None)
             checks = _notification_checks(pg_backend)
             assert len(checks) == 1
             await asyncio.wait(checks, timeout=10)
@@ -641,7 +644,7 @@ class TestPostgresListenerHealth:
         backend.listener_poll_seconds = 0.05
         backend.listener_retry_seconds = 0.05
         heard = []
-        backend._set_library_listener(lambda namespace, key, own: heard.append(key))
+        backend._set_library_listener(lambda namespace, key, own, entry: heard.append(key))
         await backend.initialize()
         try:
             first = backend._listen_conn
@@ -682,7 +685,7 @@ class TestPostgresListenerHealth:
         backend = PostgresBackend(postgres_dsn, listener_dsn=await proxy.start())
         backend.listener_poll_seconds = 60.0
         heard = []
-        backend._set_library_listener(lambda namespace, key, own: heard.append(key))
+        backend._set_library_listener(lambda namespace, key, own, entry: heard.append(key))
         await backend.initialize()
         try:
             proxy.quiet()
@@ -1006,10 +1009,31 @@ class TestPostgresLeastPrivilegeRole:
                 await app.row_upsert(
                     TABLE_APPLICATION_SLOTS,
                     {"slot_name": "s", "payload": "{}", "updated_at": 1, "expires_at": None},
-                    ["slot_name"],
+                    ["slot_name", "slot_key"],
                 )
-                rows = await app.row_select(TABLE_APPLICATION_SLOTS)
+                rows = whole_slot_rows(await app.row_select(TABLE_APPLICATION_SLOTS))
                 assert [row["slot_name"] for row in rows] == ["s"]
+            finally:
+                await app.close()
+
+    @pytest.mark.parametrize("prefix", ["", "app_"], ids=["unprefixed", "prefixed"])
+    async def test_a_role_adds_a_missing_table_beside_the_owners(self, postgres_dsn, prefix):
+        """An upgrade that adds a table runs as a role that may create it and owns none
+        of the others, so only the missing objects may be created."""
+        owner = PostgresBackend(postgres_dsn, table_prefix=prefix)
+        await owner.initialize()
+        await owner.close()
+        async with _app_role(postgres_dsn, create=True) as (app_dsn, grant_tables):
+            await grant_tables(prefix)
+            admin = await asyncpg.connect(postgres_dsn)
+            try:
+                await admin.execute(f"DROP TABLE {prefix}{TABLE_APPLICATION_SLOTS}")
+            finally:
+                await admin.close()
+            app = PostgresBackend(app_dsn, table_prefix=prefix)
+            await app.initialize()
+            try:
+                assert await app.row_select(TABLE_APPLICATION_SLOTS) == []
             finally:
                 await app.close()
 
@@ -1169,19 +1193,20 @@ class TestPostgresPersistenceAcrossRestarts:
             TABLE_APPLICATION_SLOTS,
             {
                 "slot_name": "prefs",
+                "slot_key": "",
                 "payload": '{"k": 1}',
                 "schema_version": 1,
                 "updated_at": 1,
                 "expires_at": None,
             },
-            ["slot_name"],
+            ["slot_name", "slot_key"],
         )
         await a.close()
 
         b = PostgresBackend(postgres_dsn)
         await b.initialize()
         try:
-            rows = await b.row_select(TABLE_APPLICATION_SLOTS)
+            rows = whole_slot_rows(await b.row_select(TABLE_APPLICATION_SLOTS))
             assert len(rows) == 1
             assert json.loads(rows[0]["payload"]) == {"k": 1}
         finally:
@@ -1298,17 +1323,8 @@ class TestPostgresSlotReload:
         return other
 
     async def _writes(self, backend, slot, value):
-        await backend.row_upsert(
-            TABLE_APPLICATION_SLOTS,
-            {
-                "slot_name": slot,
-                "payload": json.dumps(value),
-                "schema_version": 1,
-                "updated_at": 1_800_000_000,
-                "expires_at": None,
-            },
-            ["slot_name"],
-        )
+        for row in slot_rows(slot, value):
+            await backend.row_upsert(TABLE_APPLICATION_SLOTS, row, ["slot_name", "slot_key"])
 
     async def _change(self, slot, value):
         from cascadeui import get_store
@@ -1328,6 +1344,92 @@ class TestPostgresSlotReload:
         from cascadeui import get_store
 
         return get_store().state["application"].get(slot)
+
+    async def test_a_slot_loaded_at_the_start_writes_only_the_entry_changed(self, postgres_dsn):
+        """JSONB stores a character past ASCII as itself where the library
+        escapes it, so the start records each entry as the library writes it;
+        taken as stored, the first change wrote every entry again."""
+        other = await self._other_process(postgres_dsn)
+        people = {f"user:{n}": {"name": "Zo\u00eb", "zeta": n, "alpha": [n]} for n in range(5)}
+        await self._writes(other, "stats", people)
+        middleware, mgr, backend = await self._this_process(postgres_dsn, "stats")
+        written = []
+        real = backend.row_upsert_many
+
+        async def recording(table, rows, key_columns):
+            written.extend((row["slot_name"], row["slot_key"]) for row in rows)
+            return await real(table, rows, key_columns)
+
+        backend.row_upsert_many = recording
+        try:
+            await self._change("stats", {**self._slot("stats"), "user:2": {"zeta": 9}})
+            await middleware._flush_all()
+            assert written == [("stats", "user:2")]
+        finally:
+            del backend.row_upsert_many
+            await other.close()
+            await mgr.close()
+
+    async def test_a_notification_names_the_slot_row_written(self, postgres_dsn):
+        """A key row names its slot_key, and removing the whole slot names none."""
+        listening = PostgresBackend(postgres_dsn)
+        heard = []
+        listening._set_library_listener(
+            lambda namespace, key, own, entry: heard.append((key, entry))
+        )
+        await listening.initialize()
+        other = await self._other_process(postgres_dsn)
+        try:
+            # A batch, as a flush writes, and one row on its own.
+            await other.row_upsert_many(
+                TABLE_APPLICATION_SLOTS,
+                slot_rows("stats", {"kael": 4}),
+                ["slot_name", "slot_key"],
+            )
+            await other.row_upsert(
+                TABLE_APPLICATION_SLOTS,
+                slot_rows("stats", {"mira": 2})[1],
+                ["slot_name", "slot_key"],
+            )
+            await other.row_delete(
+                TABLE_APPLICATION_SLOTS, {"slot_name": "stats", "slot_key": "kael"}
+            )
+            await other.row_delete(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})
+            expected = [
+                ("stats", ""),
+                ("stats", "kael"),
+                ("stats", "mira"),
+                ("stats", "kael"),
+                ("stats", None),
+            ]
+            await until(lambda: [h for h in heard if h[0] == "stats"] == expected)
+        finally:
+            await other.close()
+            await listening.close()
+
+    async def test_another_persons_entry_arrives_while_this_process_waits(self, postgres_dsn):
+        middleware, mgr, backend = await self._this_process(postgres_dsn, "stats")
+        other = await self._other_process(postgres_dsn)
+        try:
+            await self._change("stats", {"kael": 1, "mira": 1})
+            await middleware._flush_all()
+            ns = middleware._ns_application
+            ns.interval = ns.max_age = 60.0
+            await self._change("stats", {"kael": 1, "mira": 2})
+            await other.row_upsert(
+                TABLE_APPLICATION_SLOTS,
+                slot_rows("stats", {"kael": 7})[1],
+                ["slot_name", "slot_key"],
+            )
+            await until(lambda: self._slot("stats") == {"kael": 7, "mira": 2})
+            await middleware._flush_all()
+            rows = whole_slot_rows(
+                await other.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})
+            )
+            assert json.loads(rows[0]["payload"]) == {"kael": 7, "mira": 2}
+        finally:
+            await other.close()
+            await mgr.close()
 
     async def test_another_processs_write_reaches_the_store(self, postgres_dsn):
         middleware, mgr, backend = await self._this_process(postgres_dsn, "stats")
@@ -1362,7 +1464,9 @@ class TestPostgresSlotReload:
             await until(lambda: self._slot("stats") == {"kael": 4, "mira": 0})
             await self._change("stats", {**self._slot("stats"), "mira": 1})
             await middleware._flush_all()
-            rows = await other.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})
+            rows = whole_slot_rows(
+                await other.row_select(TABLE_APPLICATION_SLOTS, {"slot_name": "stats"})
+            )
             assert json.loads(rows[0]["payload"]) == {"kael": 4, "mira": 1}
         finally:
             await other.close()

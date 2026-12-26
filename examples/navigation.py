@@ -7,8 +7,9 @@ embed-based view hierarchy through Discord's component system, and how
 ``shared_data`` shares ephemeral state across the entire navigation chain.
 
 Patterns demonstrated:
-    - ``nav_rebuild`` on each view, naming the embed a push or pop edits in
-    - ``push(view_class, interaction, rebuild=...)`` to override that edit for
+    - ``build_ui()`` on each view, returning the embed every send, push, pop,
+      and redraw shows
+    - ``push(view_class, interaction, rebuild=...)`` to change that embed for
       one hop
     - ``pop(interaction)`` behind an explicit Back button, and
       ``auto_back_button`` supplying the same button
@@ -70,10 +71,6 @@ class MainMenuView(StatefulView):
     auto_back_button = False
     # Static content: nothing to re-render on a dispatch.
     subscribed_actions = set()
-    # Sub-views pop back here without passing rebuild=, so the hub names its
-    # own edit. A V1 destination with neither this nor a build_ui() ships
-    # components alone, and the sub-view's embed stays above the hub's buttons.
-    nav_rebuild = staticmethod(lambda v: {"embed": v.build_embed()})
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -96,6 +93,11 @@ class MainMenuView(StatefulView):
         )
         self.add_exit_button()
 
+    def build_ui(self):
+        # A V1 view's buttons stay as __init__ added them, and the embed that
+        # goes with them is returned here, for the send, a push, and a pop.
+        return {"embed": self.build_embed()}
+
     def build_embed(self):
         return discord.Embed(
             title="Main Menu",
@@ -104,9 +106,9 @@ class MainMenuView(StatefulView):
         )
 
     async def go_settings(self, interaction):
-        # An explicit rebuild= replaces the destination's own nav_rebuild for
-        # this one push: here it adds a footer naming where Settings was
-        # opened from. Later renders use the view's own embed again.
+        # rebuild= runs for this one push, and the embed it returns is shown in
+        # place of the one build_ui() gives: here with a footer naming where
+        # Settings was opened from. Later renders use the view's own again.
         await self.push(
             SettingsView,
             interaction,
@@ -116,7 +118,7 @@ class MainMenuView(StatefulView):
         )
 
     async def go_about(self, interaction):
-        # No rebuild= needed: AboutView names its own via nav_rebuild.
+        # No rebuild= needed: AboutView's build_ui() gives its embed.
         await self.push(AboutView, interaction)
 
 
@@ -137,10 +139,6 @@ class SettingsView(StatefulView):
 
     owner_only = True
     auto_defer = True
-    # Every navigation edit into this view renders the same way, so the
-    # view names its own rebuild once instead of each caller repeating
-    # it. push()/pop() fall back to this when given no rebuild= kwarg.
-    nav_rebuild = staticmethod(lambda v: {"embed": v.build_embed()})
     # No Redux state: this view uses session data, not scoped state.
     state_scope = None
     # This view draws its own Back button, which calls pop(); the other
@@ -190,14 +188,13 @@ class SettingsView(StatefulView):
             title="Settings",
             description=(
                 f"Dark Mode: **{status}**\n\n"
-                "Toggle the preference, then push deeper -- the nested\n"
-                "view reads the same session data without any kwargs."
+                "Toggle it, then open the nested page. Both read the same\n"
+                "session data, and nothing is passed between them."
             ),
             color=discord.Color.dark_theme() if dark else discord.Color.blue(),
         )
 
     def build_ui(self):
-        """V1 dict-return: ``redraw()`` sends it with the edit."""
         return {"embed": self.build_embed()}
 
     async def toggle_dark(self, interaction):
@@ -227,7 +224,6 @@ class NestedView(StatefulView):
     # Start Over closes this view through replace(): "disable" leaves the old
     # panel frozen in the channel above the new menu.
     exit_policy = "disable"
-    nav_rebuild = staticmethod(lambda v: {"embed": v.build_embed()})
     state_scope = None
     # push() adds a Back button that pops to the view below.
     auto_back_button = True
@@ -252,7 +248,10 @@ class NestedView(StatefulView):
         # than restored, so the new menu has no Back history. This view
         # closes by its own exit_policy, and the new view comes back unsent.
         view = await self.replace(MainMenuView, interaction)
-        await view.send(embed=view.build_embed())
+        await view.send()
+
+    def build_ui(self):
+        return {"embed": self.build_embed()}
 
     def build_embed(self):
         # Read session data written by SettingsView. No kwargs needed,
@@ -275,12 +274,14 @@ class AboutView(StatefulView):
 
     owner_only = True
     auto_defer = True
-    nav_rebuild = staticmethod(lambda v: {"embed": v.build_embed()})
     state_scope = None
     auto_back_button = True
     # Static page -- no Redux state to react to, so subscribe to nothing.
     subscribed_actions = set()
     timeout = 300.0
+
+    def build_ui(self):
+        return {"embed": self.build_embed()}
 
     def build_embed(self):
         return discord.Embed(
@@ -306,7 +307,7 @@ class NavigationExample(commands.Cog, name="navigation_example"):
     @commands.hybrid_command(name="navtest", description="Navigation stack demo with push/pop.")
     async def navtest(self, context: Context) -> None:
         view = MainMenuView(context=context)
-        await view.send(embed=view.build_embed())
+        await view.send()
 
 
 async def setup(bot) -> None:

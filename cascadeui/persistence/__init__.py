@@ -36,3 +36,9 @@ if "PostgresBackend" in _backends_all:
     from .backends import PostgresBackend  # noqa: F401
 
     __all__.append("PostgresBackend")
+
+
+def __getattr__(name: str):
+    from .backends import _missing_backend
+
+    return _missing_backend(name, __name__)

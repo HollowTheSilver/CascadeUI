@@ -107,14 +107,16 @@ def accepts_second_positional(fn: Any) -> bool:
     """
     if fn is None:
         return False
-    try:
-        sig = _read_signature(fn)
-    except (ValueError, TypeError):
-        return False
-    positional = [
-        p for p in sig.parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(positional) < 2:
+    declared = _declared_from_code(fn)
+    if declared is None:
+        try:
+            sig = _read_signature(fn)
+        except (ValueError, TypeError):
+            return False
+        declared = sum(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in sig.parameters.values()
+        )
+    if declared < 2:
         return False
     # The declaration above is the advertisement; this is whether the
     # callable that actually runs can honor it.
@@ -155,6 +157,56 @@ def _readable(fn: Any) -> Any:
     return fn
 
 
+def _declared_from_code(fn: Any) -> Optional[int]:
+    """How many positional parameters a plain function or bound method declares, or ``None``.
+
+    The count its signature shows, the bound ``self`` left out. ``None``
+    leaves it to the signature, as :func:`_positional_from_code` does, and
+    also for a ``functools.wraps`` adapter, whose signature is the one it
+    advertises.
+    """
+    shift = 0
+    if type(fn) is types.MethodType:
+        shift, fn = 1, fn.__func__
+    if (
+        type(fn) is not types.FunctionType
+        or getattr(fn, "__signature__", None) is not None
+        or getattr(fn, "__wrapped__", None) is not None
+    ):
+        return None
+    code = fn.__code__
+    if shift and not code.co_argcount and not code.co_flags & inspect.CO_VARARGS:
+        return None
+    return max(0, code.co_argcount - shift)
+
+
+def _positional_from_code(fn: Any, count: int) -> Optional[bool]:
+    """:func:`can_accept_positional`'s answer for a plain function or bound method, or ``None``.
+
+    Read off the code object, the same answer binding its signature gives,
+    without building one: a control's construction checks its callback this
+    way. ``None`` leaves the question to the signature: any other callable,
+    one carrying a ``__signature__``, and a method with no parameter to take
+    its ``self`` (which ``inspect`` cannot read).
+    """
+    shift = 0
+    if type(fn) is types.MethodType:
+        shift, fn = 1, fn.__func__
+    if type(fn) is not types.FunctionType or getattr(fn, "__signature__", None) is not None:
+        return None
+    code = fn.__code__
+    takes = code.co_argcount
+    rest = bool(code.co_flags & inspect.CO_VARARGS)
+    if shift and not takes and not rest:
+        return None
+    keywords = code.co_varnames[takes : takes + code.co_kwonlyargcount]
+    defaults = fn.__kwdefaults__ or {}
+    if any(name not in defaults for name in keywords):
+        return False
+    given = count + shift
+    return takes - len(fn.__defaults__ or ()) <= given and (rest or given <= takes)
+
+
 def can_accept_positional(fn: Any, count: int) -> Optional[bool]:
     """Report whether ``fn`` can be called with ``count`` positional arguments.
 
@@ -181,6 +233,9 @@ def can_accept_positional(fn: Any, count: int) -> Optional[bool]:
     # signature cannot be read and which calls its function unchanged.
     if isinstance(fn, staticmethod):
         fn = fn.__func__
+    read = _positional_from_code(fn, count)
+    if read is not None:
+        return read
     try:
         sig = _read_signature(fn, follow_wrapped=False)
     except (ValueError, TypeError):
@@ -195,17 +250,14 @@ def can_accept_positional(fn: Any, count: int) -> Optional[bool]:
 async def call_hook_safe(
     hook, *args, owner: str = "", log: Optional[logging.Logger] = None
 ) -> None:
-    """Run a fire-and-forget user hook, logging any exception.
+    """Run a user hook nothing can be undone or answered for, logging any exception.
 
-    Post-event hooks fire after the state they report has already changed
-    but before the render that shows it. An override that raises must not
-    take the render down with it, or the cursor advances while the display
-    stays put: the page index moves and the page never turns.
+    For a hook called after something has settled, such as a panel another
+    one replaced. A hook whose failure the person can
+    be told of (a page turn's, a form answer's) is awaited where it runs
+    instead, and its error goes the way a button callback's does.
 
-    Reached from two layers: the view patterns call it through
-    ``_StatefulMixin._call_hook_safe``, and the V2 composites call it
-    directly, since ``components -> views`` is an import the package does
-    not make.
+    Views call it through ``_StatefulMixin._call_hook_safe``.
 
     Args:
         hook: The bound hook to run.
@@ -220,7 +272,7 @@ async def call_hook_safe(
     except Exception as exc:
         name = getattr(hook, "__name__", repr(hook))
         where = f" in {owner}" if owner else ""
-        (log or logger).warning(f"{name} raised{where}: {exc}")
+        (log or logger).error(f"{name} raised{where}: {exc}", exc_info=exc)
         # errors imports this module, so it is read here, on the error path only.
         from .errors import _note_click_error
 
@@ -246,7 +298,7 @@ def _check_hook_override(cls: type, name: str, value: Any, params: str) -> None:
         name: The hook's name.
         value: What the class declares under it.
         params: The arguments the library passes, comma separated, empty for
-            none.
+            none. One written ``name=...`` is passed by that name.
     """
     if isinstance(value, property):
         return
@@ -258,11 +310,30 @@ def _check_hook_override(cls: type, name: str, value: Any, params: str) -> None:
             return
     if not callable(bound):
         return
-    count = len([p for p in params.split(",") if p.strip()])
-    if can_accept_positional(bound, count) is not False:
+    names = [p.strip() for p in params.split(",") if p.strip()]
+    keywords = {p.partition("=")[0] for p in names if "=" in p}
+    count = len(names) - len(keywords)
+    if _can_be_called(bound, count, keywords):
         return
-    call = f"({params})" if count else "no arguments"
+    call = f"({params})" if names else "no arguments"
+    # The two the library reads while it draws take no async form.
+    define = "def" if name in ("get_files", "get_theme") else "async def"
     raise TypeError(
         f"{cls.__name__}.{name}() cannot be called with {call}, which the library passes it.\n"
-        f"  Fix: async def {name}(self{', ' + params if count else ''})"
+        f"  Fix: {define} {name}(self{', ' + params if names else ''})"
     )
+
+
+def _can_be_called(fn: Any, count: int, keywords: set) -> bool:
+    """Whether ``fn`` takes ``count`` positionals and ``keywords`` by name; ``True`` when it cannot be read."""
+    if not keywords:
+        return can_accept_positional(fn, count) is not False
+    try:
+        sig = _read_signature(fn, follow_wrapped=False)
+    except (ValueError, TypeError):
+        return True
+    try:
+        sig.bind(*([None] * count), **dict.fromkeys(keywords))
+    except TypeError:
+        return False
+    return True

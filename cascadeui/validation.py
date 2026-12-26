@@ -182,7 +182,7 @@ def min_value(n: Union[int, float], msg: Optional[str] = None):
             if not (float(value) >= n):
                 return ValidationResult(False, msg or f"Must be at least {n}")
         except (TypeError, ValueError):
-            return ValidationResult(False, msg or f"Must be a number >= {n}")
+            return ValidationResult(False, msg or f"Must be a number, at least {n}")
         return ValidationResult(True)
 
     return validator
@@ -197,7 +197,7 @@ def max_value(n: Union[int, float], msg: Optional[str] = None):
             if not (float(value) <= n):
                 return ValidationResult(False, msg or f"Must be at most {n}")
         except (TypeError, ValueError):
-            return ValidationResult(False, msg or f"Must be a number <= {n}")
+            return ValidationResult(False, msg or f"Must be a number, at most {n}")
         return ValidationResult(True)
 
     return validator

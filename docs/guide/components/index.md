@@ -1,19 +1,23 @@
 # Components
 
 The pieces a panel is built from. CascadeUI's components are discord.py's own with the library's checks and
-state added, and its builders put them together in shapes Discord accepts.
+state added, and its builders put them together in shapes Discord accepts. The examples show a view's class.
+[Your First Panel](../../learn/first-panel.md) shows how to post one from a command, and
+[`redraw()`](../../api/views.md#redraw), which many of them call, redraws the panel after a change.
 
 ## Pages
 
-- [Buttons and Selects](buttons-selects.md)
-- [Modals and Inputs](modals.md)
-- [Layout Builders](layout-builders.md)
-- [Choice and Toggle Controls](choice-controls.md)
-- [Files and Media](files.md)
-- [Layout Rules and Limits](layout-rules.md)
-- [Grids](grids.md)
-- [Composites](composites.md)
-- [Wrappers, Emoji, and V1 Composites](extras.md)
+| Page | For |
+|---|---|
+| [Buttons and Selects](buttons-selects.md) | Single controls, their callbacks, and keeping a pick on screen |
+| [Modals and Inputs](modals.md) | Asking for text, choices, or files, and checking the answers |
+| [Layout Builders](layout-builders.md) | Cards, labeled values, sections, alerts, and progress bars |
+| [Choice and Toggle Controls](choice-controls.md) | Rows of buttons and options, on/off toggles, and tabs |
+| [Files and Media](files.md) | Images from a link, and uploads that go with every edit |
+| [Layout Rules and Limits](layout-rules.md) | What goes where, what is checked before a send, and generated ids |
+| [Grids](grids.md) | Boards of buttons, and boards drawn in emoji |
+| [Composites](composites.md) | Paging or opening one part of a panel |
+| [Wrappers, Emoji, and V1 Composites](extras.md) | A confirmation, a cooldown, or a loading state on a button |
 
 ## Three Kinds of Component { #component-tiers }
 

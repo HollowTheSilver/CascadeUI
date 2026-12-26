@@ -9,6 +9,7 @@ on V2.
 """
 
 import asyncio
+import contextlib
 import logging
 import re
 from unittest.mock import AsyncMock, MagicMock
@@ -21,13 +22,16 @@ from helpers import make_interaction as _make_interaction
 from cascadeui.components.base import StatefulButton, StatefulSelect
 from cascadeui.components.inputs import Modal as CascadeModal
 from cascadeui.state.store import _CURRENT_INTERACTION
+from cascadeui.testing import stub_interaction
 from cascadeui.validation import ValidationResult, min_length, regex
 from cascadeui.views.patterns.form import (
     MAX_TEXT_FIELDS,
     FormLayoutView,
     FormView,
+    _as_typed,
     _build_form_modal,
     _parse_field_value,
+    _prefill_text,
     _resolve_modal_edit_label,
 )
 
@@ -167,19 +171,19 @@ class TestTextFieldCeiling:
             assert len(_modal_text_inputs(modal)) == 3
 
     def test_formview_counts_every_typed_field(self):
-        """A FormView opens one dialog, so the same six fields raise there."""
-        with pytest.raises(ValueError, match="6 modal fields"):
+        """A FormView opens one modal, so the same six fields raise there."""
+        with pytest.raises(ValueError, match="6 typed fields"):
             FormView(interaction=_make_interaction(), fields=self._two_groups(3))
 
     def test_formlayoutview_refuses_six_in_one_group_naming_it(self):
         fields = self._two_groups(3) + [
             {"id": f"C{i}", "type": "text", "label": f"C{i}", "group": "C"} for i in range(6)
         ]
-        with pytest.raises(ValueError, match="6 modal fields .* in group 'C'"):
+        with pytest.raises(ValueError, match="6 typed fields .* in group 'C'"):
             FormLayoutView(interaction=_make_interaction(), fields=fields)
 
     def test_one_label_in_two_groups_is_two_dialogs(self):
-        """The one-label rule holds per dialog: a label repeated in another group builds."""
+        """The one-label rule holds per modal: a label repeated in another group builds."""
         fields = [
             {"id": "a", "type": "text", "label": "Name", "group": "Player"},
             {"id": "b", "type": "text", "label": "Name", "group": "Coach"},
@@ -652,7 +656,7 @@ class TestBuildTextModal:
 
 
 class TestTheEditDialogReopensOnWhatWasTyped:
-    """A parse can change an answer's text ("0042" stores 42), and Discord refuses a dialog
+    """A parse can change an answer's text ("0042" stores 42), and Discord refuses a modal
     prefilled with text outside the input's length bounds, so every later Edit click failed."""
 
     PIN = {"id": "pin", "label": "PIN", "type": "integer", "min_length": 4, "max_length": 4}
@@ -745,6 +749,15 @@ class TestOnFieldChangedHook:
             if isinstance(child, StatefulButton) and child.label == label:
                 return child.callback
         raise AssertionError(f"no bool button with label {label}")
+
+    def test_a_wrong_arity_is_refused_naming_the_field_id(self):
+        """The hook receives the field's id, the name ``FormField(id=...)`` and
+        ``values`` use; the refusal named it ``field_name``."""
+        with pytest.raises(TypeError, match=r"\(field_id, old, new\)"):
+
+            class _Wrong(FormLayoutView):
+                async def on_field_changed(self, only_one):
+                    pass
 
     async def test_select_change_fires_hook_on_v2(self):
         changes = []
@@ -1107,7 +1120,7 @@ class TestInlineValidationErrors:
             ],
         )
         view._field_errors = {
-            "age": ["Must be at least 13."],
+            "age": ["Must be at least 13"],
             "email": ["Must be a valid email address"],
         }
         view._update_form_display = AsyncMock()
@@ -1355,7 +1368,7 @@ class TestParseFieldValue:
         parsed, err = _parse_field_value({"id": "x", "type": "date"}, "04/18/2026")
         assert parsed is None
         assert err is not None
-        assert "YYYY-MM-DD" in err
+        assert "Must be a date like 2026-01-31" in err
 
     def test_date_rejects_invalid_calendar_date(self):
         parsed, err = _parse_field_value({"id": "x", "type": "date"}, "2026-02-30")
@@ -1490,6 +1503,25 @@ class TestModalParseErrors:
         text_input = _modal_text_inputs(modal)[0]
         assert text_input.placeholder == "0"
 
+    @pytest.mark.parametrize("form_type", [FormLayoutView, FormView])
+    @pytest.mark.parametrize(
+        "bounds, hint",
+        [
+            ({"min_value": 13, "max_value": 120}, "13 to 120"),
+            ({"min_value": 13}, "13 or more"),
+            ({"max_value": 0.5}, "0.5 or less"),
+            ({"min_value": 10**120}, "0"),
+        ],
+    )
+    async def test_an_empty_number_box_names_the_range_it_takes(self, form_type, bounds, hint):
+        """The box suggested 0 on a field that refuses 0. A range too long for
+        Discord's hint falls back to it."""
+        view = form_type(
+            interaction=_make_interaction(),
+            fields=[{"id": "n", "type": "float", "label": "Count", **bounds}],
+        )
+        assert _modal_text_inputs(_build_form_modal(view, "Edit"))[0].placeholder == hint
+
 
 # // ========================================( Typed fields ride the grouped modal )======================================== // #
 
@@ -1560,11 +1592,11 @@ class TestSubmitAlwaysRevalidates:
             fields=[{"id": "age", "type": "integer", "required": True}],
         )
         view._update_form_display = AsyncMock()
-        view._field_errors = {"age": ["Must be a whole number, got 'x'."]}
+        view._field_errors = {"age": ["Must be a whole number, got 'x'"]}
         view._raw_drafts["age"] = "x"  # unparsed input lives in _raw_drafts, not values
 
         validate_spy = AsyncMock(
-            return_value=(False, {"age": ["Must be a whole number, got 'x'."]}, None)
+            return_value=(False, {"age": ["Must be a whole number, got 'x'"]}, None)
         )
         view._validate_form = validate_spy
 
@@ -2718,7 +2750,7 @@ class TestUpdateField:
 
     @pytest.mark.parametrize("cls", [FormView, FormLayoutView])
     async def test_an_edit_dialog_opened_before_a_change_is_checked_against_it(self, cls):
-        """The dialog parsed its answers against the fields as they were when it
+        """The modal parsed its answers against the fields as they were when it
         opened, so it stored a number and a pick the form no longer allowed, and
         Submit passed them."""
         from cascadeui.testing import stub_interaction
@@ -2733,7 +2765,7 @@ class TestUpdateField:
         await modal.submit(stub_interaction(), {"Age": "50"})
 
         assert view.values.get("age") is None
-        assert view._field_errors["age"] == ["Must be at most 10."]
+        assert view._field_errors["age"] == ["Must be at most 10"]
 
     async def test_a_pick_from_the_panel_as_it_was_keeps_the_answer(self):
         """A dropdown drawn before the change still offered the old option, and
@@ -2961,6 +2993,42 @@ class TestFormReload:
         await view.reload()
         embed = view.refresh.call_args.kwargs.get("embed")
         assert embed is not None  # was the empty-kwargs no-op before the fix
+
+    async def test_a_v1_reload_whose_load_outlasts_the_close_ships(self):
+        """reload() decides a late render still ships once on_load() returns,
+        so the form's reload draws through its render body; the public
+        redraw() would find the view closed and send nothing, leaving the
+        frozen panel, as the paginator, tab, and wizard tests of this name pin."""
+        from helpers import snapshot_edits
+
+        from cascadeui import RenderOutcome
+
+        building, release = asyncio.Event(), asyncio.Event()
+
+        class _Loading(FormView):
+            gate = False
+
+            async def on_load(self):
+                await super().on_load()
+                if self.gate:
+                    building.set()
+                    await release.wait()
+
+        view = _Loading(
+            interaction=_make_interaction(),
+            fields=[{"id": "n", "type": "text", "label": "Name"}],
+            title="Profile",
+        )
+        await view.send()
+        view.gate = True
+        reload = asyncio.create_task(view.reload())
+        await asyncio.wait_for(building.wait(), 2)
+        await view.exit(delete_message=False)
+        shipped = snapshot_edits(view)
+        release.set()
+
+        assert await asyncio.wait_for(reload, 2) is RenderOutcome.RENDERED
+        assert [edit["embed"].title for edit in shipped] == ["Profile"]
 
 
 class TestStatefulCallbackWiring:
@@ -3231,9 +3299,9 @@ class TestAFormRefusesWhatItCannotShow:
         self._form([{**field, "default": ["a", "a"]}])
 
     def test_a_default_is_measured_as_the_dialog_shows_it(self):
-        """The edit dialog shows the parsed value, so "007" shows as "7" and fits
+        """The edit modal shows the parsed value, so "007" shows as "7" and fits
         max_length=2, while 5 shows as "5.0" and does not; the refusal names the
-        field, not the dialog's input."""
+        field, not the modal's input."""
         self._form(
             [{"id": "n", "label": "N", "type": "integer", "default": "007", "max_length": 2}]
         )
@@ -3247,7 +3315,7 @@ class TestAFormRefusesWhatItCannotShow:
         ids=["over_max", "under_min"],
     )
     def test_a_text_default_outside_its_bounds_is_refused(self, bounds, match):
-        """The edit dialog shows the default as typed text, which Discord refuses there."""
+        """The edit modal shows the default as typed text, which Discord refuses there."""
         with pytest.raises(ValueError, match=f"field 'n'.*{match}"):
             self._form([{"id": "n", "label": "Name", "default": "abcd", **bounds}])
 
@@ -3302,7 +3370,7 @@ class TestAFormRefusesWhatItCannotShow:
             ({"type": "boolean", "default": "yes"}, TypeError, "must be True or False"),
             ({"type": "integer", "default": "abc"}, ValueError, "Must be a whole number"),
             ({"type": "integer", "default": 5, "min_value": 10}, ValueError, "at least 10"),
-            ({"type": "date", "default": "tomorrow"}, ValueError, "Must be YYYY-MM-DD"),
+            ({"type": "date", "default": "tomorrow"}, ValueError, "Must be a date like"),
             ({"type": "float", "default": float("nan")}, ValueError, "finite number"),
         ],
         ids=[
@@ -3420,6 +3488,47 @@ class TestAFormRefusesWhatItCannotShow:
         assert view._field_errors == {}
         await view.set_form_error("Fix the email")  # the form still renders
 
+    @pytest.mark.parametrize("form_type", [FormLayoutView, FormView])
+    @pytest.mark.parametrize("kind", ["integer", "float", "date"])
+    async def test_a_secret_answer_that_does_not_read_is_not_shown(self, form_type, kind):
+        """The line under a refused answer quoted what was typed, so a secret
+        field's showed in the clear on a panel everyone reads."""
+        from cascadeui.testing import click
+
+        view = form_type(
+            fields=[{"id": "pin", "label": "PIN", "type": kind, "secret": True}],
+            interaction=_make_interaction(),
+        )
+        await view.send()
+        edit = next(
+            item
+            for item in view.walk_children()
+            if (getattr(item, "label", None) or "").startswith("Edit")
+        )
+        opened = await click(view, edit)
+        await opened.modals[0].submit(_make_interaction(), {"PIN": "hunter2"})
+        after_edit = str(view._field_errors)
+        await click(view, "Submit")
+
+        assert "Must be" in after_edit and "hunter2" not in after_edit
+        assert "Must be" in str(view._field_errors) and "hunter2" not in str(view._field_errors)
+
+    def test_a_secret_default_the_field_refuses_stays_out_of_the_error(self):
+        with pytest.raises(ValueError, match="a default which the field refuses") as caught:
+            FormLayoutView(
+                fields=[
+                    {
+                        "id": "p",
+                        "label": "P",
+                        "type": "integer",
+                        "secret": True,
+                        "default": "hunter2",
+                    }
+                ],
+                interaction=_make_interaction(),
+            )
+        assert "hunter2" not in str(caught.value)
+
     async def test_the_default_submit_reply_masks_a_secret_field(self):
         view = self._form(
             [{"id": "user", "label": "User"}, {"id": "pw", "label": "Pw", "secret": True}]
@@ -3459,6 +3568,73 @@ class TestWhatTheFormShows:
 
         assert self._cards(view) == [["## Sign up", "**Role:** Coach\n**Tags:** Player, Coach"]]
         assert view.values == {"role": "c1", "tags": ["p1", "c1"]}
+
+    _TYPED = [
+        {"id": "email", "label": "Email"},
+        {"id": "bio", "label": "Bio"},
+        {"id": "pin", "label": "Pin", "secret": True},
+    ]
+
+    def test_a_typed_answer_shows_as_typed(self):
+        """An email lost its asterisks, and a line starting "# " became a heading."""
+        view = FormLayoutView(interaction=_make_interaction(), title="Join", fields=self._TYPED)
+        view.values.update(email="a*b*c@x.com", bio="# Hi", pin="*1*")
+        view._rebuild_display()
+
+        shown = "\n".join(text for card in self._cards(view) for text in card)
+        assert "**Email:** a\\*b\\*c@x.com" in shown and "**Bio:** \\# Hi" in shown
+        assert "**Pin:** " + "\N{BULLET}" * 8 in shown
+        assert view.values["email"] == "a*b*c@x.com"
+        assert "Email: a\\*b\\*c@x.com" in view._summary_lines(view.values)
+
+    def test_a_label_keeps_the_formatting_its_form_gave_it(self):
+        option = [{"label": "**Gold** tier", "value": "gold"}]
+        view = FormLayoutView(
+            interaction=_make_interaction(),
+            title="Join",
+            fields=[{"id": "tier", "label": "Tier", "type": "select", "options": option}],
+        )
+        assert view._format_field_value(view.fields[0], "gold") == "**Gold** tier"
+
+    def test_an_error_quotes_what_was_typed_as_typed(self):
+        field = {"id": "age", "label": "Age", "type": "integer"}
+        view = FormLayoutView(interaction=_make_interaction(), title="Join", fields=[field])
+        _, error = _parse_field_value(field, "_12_")
+        assert error == "Must be a whole number, got '\\_12\\_'"
+
+    @pytest.mark.parametrize("own_rules", [False, True], ids=["default", "subclass"])
+    async def test_a_typed_mention_notifies_nobody_unless_the_form_says_so(self, own_rules):
+        """The card showed a typed @everyone under the bot's own rules, which notify."""
+        rules = discord.AllowedMentions(users=True)
+
+        class Signup(FormLayoutView):
+            if own_rules:
+                allowed_mentions = rules
+
+        view = Signup(interaction=_make_interaction(), title="Join", fields=self._TYPED)
+        view._message = MagicMock(id=999)
+        view._message.edit = AsyncMock(return_value=view._message)
+        view.values["email"] = "@everyone"
+        view._rebuild_display()
+
+        await view.refresh()
+
+        sent = view._message.edit.call_args.kwargs["allowed_mentions"]
+        expected = rules if own_rules else discord.AllowedMentions.none()
+        assert sent.to_dict() == expected.to_dict()
+
+    def test_a_refused_default_is_quoted_plainly_in_the_traceback(self):
+        field = {"id": "age", "label": "Age", "type": "integer", "default": "a_b"}
+        with pytest.raises(ValueError, match=r"got 'a_b'$"):
+            FormLayoutView(interaction=_make_interaction(), title="Join", fields=[field])
+
+    def test_an_answer_of_markdown_takes_no_more_room_than_any_other(self):
+        """Escaping after the cut let 100 asterisks show as 200 characters."""
+        shown = _as_typed("*" * 150)
+        assert len(shown) <= 100 and shown.endswith("\N{HORIZONTAL ELLIPSIS}")
+        assert shown.startswith("\\*" * 40)
+        assert _as_typed("*" * 50) == "\\*" * 50
+        assert _as_typed("a" * 100) == "a" * 100
 
     def test_a_picked_option_button_is_the_one_highlighted(self):
         view = FormLayoutView(
@@ -3568,8 +3744,8 @@ class TestWhatTheFormShows:
 
 class TestALongAnswerShowsCut:
     """A text input takes 4000 characters; the form shows each answer cut at
-    100 and keeps it whole in ``values`` and the Edit dialog. Shown whole, a
-    V2 form's redraw after the dialog's submit raised at Discord's text cap,
+    100 and keeps it whole in ``values`` and the Edit modal. Shown whole, a
+    V2 form's redraw after the modal's submit raised at Discord's text cap,
     and a V1 group passed an embed field's 1024."""
 
     _LONG = "Support main for six seasons on the late-night team. " * 80
@@ -3660,7 +3836,7 @@ class TestALongAnswerShowsCut:
         view = FormView(interaction=_make_interaction(), fields=fields)
         view.values.update({f"t{k}": self._LONG for k in range(5)})
         view.values.update({f"s{k}": "v" for k in range(4)})
-        view._field_errors = {f"t{k}": ["Must be at most 120."] for k in range(5)}
+        view._field_errors = {f"t{k}": ["Must be at most 120"] for k in range(5)}
 
         embed = view._build_form_embed()
 
@@ -3682,7 +3858,13 @@ class TestAMisspelledFieldKeyIsRefused:
     """
 
     @pytest.mark.parametrize(
-        "key, meant", [("requried", "required"), ("lable", "label"), ("placholder", "placeholder")]
+        "key, meant",
+        [
+            ("requried", "required"),
+            ("lable", "label"),
+            ("placholder", "placeholder"),
+            ("validate", "validators"),
+        ],
     )
     def test_a_near_miss_names_the_key(self, key, meant):
         field = {"id": "name", "label": "Name", key: True}
@@ -3854,7 +4036,7 @@ class TestTheV2FormCard:
 
 
 class TestFieldsInModal:
-    """``fields_in_modal`` answers every field in the Edit dialog: the panel
+    """``fields_in_modal`` answers every field in the Edit modal: the panel
     lists the answers with one Edit and one Submit button."""
 
     FIELDS = [
@@ -4008,7 +4190,7 @@ class TestFieldsInModal:
 
     def test_every_yes_no_is_a_choice_only_a_required_one_must_answer(self):
         """Discord's checkbox cannot require an answer, so a required yes/no
-        field in the dialog could be left unticked and was stored as No."""
+        field in the modal could be left unticked and was stored as No."""
         from cascadeui.components.inputs import RadioGroup
 
         fields = [
@@ -4026,7 +4208,7 @@ class TestFieldsInModal:
 
     @pytest.mark.parametrize("base", [FormView, FormLayoutView], ids=["V1", "V2"])
     async def test_an_optional_yes_no_left_blank_stays_unanswered(self, base):
-        """A checkbox has no blank: submitting the dialog to fill in another
+        """A checkbox has no blank: submitting the modal to fill in another
         field stored No for a question the person never touched, where the
         card without fields_in_modal keeps it unanswered."""
         fields = [
@@ -4066,7 +4248,7 @@ class TestFieldsInModal:
 
     def test_two_fields_sharing_a_label_are_named_when_built(self):
         """Only the typed fields were checked, so a typed field and a yes/no
-        field sharing a label raised the dialog's own error, naming neither."""
+        field sharing a label raised the modal's own error, naming neither."""
         fields = [{"id": "a", "label": "Name"}, {"id": "b", "label": "Name", "type": "boolean"}]
 
         with pytest.raises(ValueError, match=r"label 'Name': 'a' and 'b'"):
@@ -4488,7 +4670,7 @@ class TestFormControlIds:
 
     @pytest.mark.parametrize("setting", ["auto_exit_button", "fields_in_modal"])
     def test_a_dialog_form_is_sized_when_a_setting_changes(self, setting):
-        # The dialog form's one card went unsized, so the setting landed and
+        # The modal form's one card went unsized, so the setting landed and
         # every later render raised.
         def make(extras):
             class Full(FormLayoutView):
@@ -4500,7 +4682,7 @@ class TestFormControlIds:
 
             return Full(title="T", fields=[{"id": "name", "label": "Name"}], user_id=1)
 
-        # The dialog card takes 8; a one-field form beside 35 extras draws its 5-component dense card.
+        # The modal card takes 8; a one-field form beside 35 extras draws its 5-component dense card.
         view = make(32 if setting == "auto_exit_button" else 35)
         assert view.total_components == 40
         with pytest.raises(ValueError, match=r"does not fit in one message"):
@@ -4540,14 +4722,14 @@ class TestFormControlIds:
 
     @pytest.mark.parametrize(
         "count, row, refused",
-        [(15, None, "'x13' (1 slot(s)) on any row"), (4, 1, "'x0' (1 slot(s)) on row 1")],
+        [(15, None, "'x13' (width 1) on any row"), (4, 1, "'x0' (width 1) on row 1")],
         ids=["first_free_row", "named_row"],
     )
     def test_turning_fields_in_modal_off_is_refused_when_the_extras_find_no_row(
         self, count, row, refused
     ):
         """Placed as discord.py places them: on the row an item names, else the
-        first with room. Both fit beside the dialog's buttons alone."""
+        first with room. Both fit beside the modal's buttons alone."""
 
         class _Crowded(FormView):
             fields_in_modal = True
@@ -4595,3 +4777,316 @@ class TestALongUnparsedAnswer:
 
         assert "age" in view._field_errors
         assert max(len(text) for card_texts in _card_texts(view) for text in card_texts) <= 4000
+
+
+class TestAnAnswerItsHookFailedOnIsPutBack:
+    """``on_field_changed`` loads what another field offers, or saves the answer.
+
+    When it raised, the answer stayed and only the log heard of it, so the
+    form showed one country's cities under another.
+    """
+
+    CITIES = {"us": "Boston", "jp": "Osaka"}
+
+    def _form(self, cls, **extra):
+        cities = self.CITIES
+
+        class Form(cls):
+            down = False
+            heard = ()
+
+            async def on_field_changed(self, field_id, old, new):
+                self.heard = (*self.heard, (field_id, old, new))
+                if field_id == "country" and new is not None:
+                    self.update_field("city", label=cities[new])
+                if self.down and new in ("jp", "Mira", "B"):
+                    raise ConnectionError("database down")
+
+        fields = [
+            {
+                "id": "country",
+                "type": "select",
+                "label": "Country",
+                "default": "us",
+                "options": [{"label": "US", "value": "us"}, {"label": "Japan", "value": "jp"}],
+            },
+            {"id": "city", "type": "text", "label": "Boston"},
+            {"id": "note", "type": "text", "label": "Note"},
+        ]
+        return Form(interaction=stub_interaction(), title="Trip", fields=fields, **extra)
+
+    @pytest.mark.parametrize("cls", [FormView, FormLayoutView], ids=["v1", "v2"])
+    async def test_a_pick(self, cls):
+        """V1 draws the field as a dropdown, V2 as a button an option."""
+        from cascadeui.testing import click, pick
+
+        def shown():
+            if cls is FormLayoutView:
+                buttons = [c for c in form.walk_children() if isinstance(c, discord.ui.Button)]
+                primary = discord.ButtonStyle.primary
+                return [
+                    b.label for b in buttons if b.label in ("US", "Japan") and b.style is primary
+                ]
+            select = next(c for c in form.walk_children() if isinstance(c, discord.ui.Select))
+            return [opt.label for opt in select.options if opt.default]
+
+        form = self._form(cls)
+        await form.send()
+        form.down = True
+        assert shown() == ["US"]
+
+        if cls is FormLayoutView:
+            picked = await click(form, "Japan", raise_errors=False)
+        else:
+            select = next(c for c in form.walk_children() if isinstance(c, discord.ui.Select))
+            picked = await pick(form, select, ["jp"], raise_errors=False)
+
+        assert form.values["country"] == "us"
+        assert form.heard == (("country", "us", "jp"), ("country", "jp", "us"))
+        assert next(f for f in form.fields if f["id"] == "city")["label"] == "Boston"
+        assert shown() == ["US"]
+        assert picked.sends[-1]["embed"].description == form.error_message
+
+    async def test_a_dialog_keeps_the_answers_whose_hooks_ran(self, caplog):
+        """The first error is raised and the others are logged, once the form shows what was kept."""
+        form = self._form(FormLayoutView)
+        await form.send()
+        form._typed["city"] = "Rome"
+        form.values["city"] = "Rome"
+        form.down = True
+        modal = _build_form_modal(form, "Edit")
+        submit = stub_interaction(message=form._message)
+
+        with pytest.raises(ConnectionError):
+            await modal.submit(submit, {"Boston": "Mira", "Note": "kept"})
+
+        assert (form.values["city"], form.values["note"]) == ("Rome", "kept")
+        assert (form._typed["city"], form._typed["note"]) == ("Rome", "kept")
+        assert form._raw_drafts == {}
+
+        with pytest.raises(ConnectionError):
+            await _build_form_modal(form, "Edit").submit(
+                stub_interaction(message=form._message), {"Boston": "Mira", "Note": "B"}
+            )
+        assert (form.values["city"], form.values["note"]) == ("Rome", "kept")
+        assert "on_field_changed raised in Form" in caplog.text
+
+    @pytest.mark.parametrize("fails", [True, False], ids=["fails", "saves late"])
+    async def test_a_newer_answer_outlives_an_older_save(self, fails):
+        """The older save ended last and put back, or wrote over, the answer already saved."""
+        saved, late = {}, asyncio.Event()
+
+        class Form(FormLayoutView):
+            async def on_field_changed(self, field_id, old, new):
+                if new == "a" and not late.is_set():
+                    await late.wait()
+                    if fails:
+                        raise ConnectionError("database down")
+                saved[field_id] = new
+
+        options = [{"label": v.upper(), "value": v} for v in "abc"]
+        fields = [{"id": "pick", "type": "select", "label": "Pick", "options": options}]
+        form = Form(interaction=stub_interaction(), title="Order", fields=fields)
+        await form.send()
+        older = asyncio.create_task(form._change_field("pick", "a"))
+        await asyncio.sleep(0)
+        await form._change_field("pick", "b")
+        late.set()
+        [ended] = await asyncio.gather(older, return_exceptions=True)
+
+        assert isinstance(ended, ConnectionError) is fails
+        assert (form.values["pick"], saved["pick"]) == ("b", "b")
+
+    async def test_an_answer_replaced_before_it_is_announced_is_not(self):
+        """A modal stores every answer and then announces each; one can change in between."""
+        heard = []
+
+        class Form(FormLayoutView):
+            async def on_field_changed(self, field_id, old, new):
+                heard.append((field_id, new))
+                if field_id == "name":
+                    await self._change_field("note", "newer")
+
+        fields = [{"id": i, "type": "text", "label": i.title()} for i in ("name", "note")]
+        form = Form(interaction=stub_interaction(), title="Order", fields=fields)
+        await form.send()
+        await _build_form_modal(form, "Edit").submit(
+            stub_interaction(message=form._message), {"Name": "Mira", "Note": "older"}
+        )
+        assert heard == [("name", "Mira"), ("note", "newer")]
+        assert form.values["note"] == "newer"
+
+    @pytest.mark.parametrize("first", ["a", "b"])
+    async def test_two_answers_that_both_fail_leave_the_saved_one(self, first):
+        """The second went back to the first, which nothing had saved."""
+        saved, gates = {"pick": "c"}, {"a": asyncio.Event(), "b": asyncio.Event()}
+
+        class Form(FormLayoutView):
+            async def on_field_changed(self, field_id, old, new):
+                if new in gates:
+                    await gates[new].wait()
+                    raise ConnectionError("database down")
+                saved[field_id] = new
+
+        options = [{"label": v.upper(), "value": v} for v in "abc"]
+        fields = [
+            {"id": "pick", "type": "select", "label": "Pick", "options": options, "default": "c"}
+        ]
+        form = Form(interaction=stub_interaction(), title="Order", fields=fields)
+        await form.send()
+        picks = [asyncio.create_task(form._change_field("pick", "a"))]
+        await asyncio.sleep(0)
+        picks.append(asyncio.create_task(form._change_field("pick", "b")))
+        await asyncio.sleep(0)
+        gates[first].set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        for gate in gates.values():
+            gate.set()
+        await asyncio.gather(*picks, return_exceptions=True)
+        assert (form.values["pick"], saved["pick"]) == ("c", "c")
+
+    async def test_an_answer_another_hook_tidied_is_announced_as_it_stands(self):
+        """The name's hook corrects the city the same modal sent, which was then never saved."""
+        saved = {}
+
+        class Form(FormLayoutView):
+            async def on_field_changed(self, field_id, old, new):
+                saved[field_id] = new
+                if field_id == "name":
+                    self.values["city"] = "Paris"
+
+        fields = [{"id": i, "type": "text", "label": i.title()} for i in ("name", "city")]
+        form = Form(interaction=stub_interaction(), title="Trip", fields=fields)
+        await form.send()
+        await _build_form_modal(form, "Edit").submit(
+            stub_interaction(message=form._message), {"Name": "Mira", "City": "paris"}
+        )
+        assert saved == {"name": "Mira", "city": "Paris"} == form.values
+
+    async def test_an_answer_its_own_hook_tidied_is_announced_once(self):
+        heard = []
+
+        class Form(FormLayoutView):
+            async def on_field_changed(self, field_id, old, new):
+                heard.append(new)
+                self.values[field_id] = new.strip()
+
+        fields = [{"id": "name", "type": "text", "label": "Name"}]
+        form = Form(interaction=stub_interaction(), title="Trip", fields=fields)
+        await form.send()
+        await form._change_field("name", " Mira ")
+        assert heard == [" Mira "]
+        assert form.values["name"] == "Mira"
+
+
+class TestADialogWhoseHookFailed:
+    """The form's edit modal answers for its fields as a pick on the panel does."""
+
+    @staticmethod
+    def _form(**extra):
+        class Form(FormLayoutView):
+            down = False
+            told = ()
+
+            async def on_field_changed(self, field_id, old, new):
+                if self.down:
+                    raise ConnectionError("database down")
+
+            async def on_error(self, interaction, error, item):
+                self.told = (*self.told, (type(error).__name__, type(item).__name__))
+                await self.respond(interaction, "Try again shortly.", ephemeral=True)
+
+        fields = [
+            {"id": "name", "type": "text", "label": "Name"},
+            {"id": "age", "type": "integer", "label": "Age"},
+        ]
+        return Form(interaction=stub_interaction(), title="Trip", fields=fields, **extra)
+
+    @staticmethod
+    async def _save(form, **values):
+        modal = _build_form_modal(form, "Edit")
+        sent = stub_interaction(message=form.message)
+        with contextlib.suppress(ConnectionError):
+            await modal.submit(sent, values)
+        return sent
+
+    async def test_the_forms_own_on_error_hears_it(self):
+        """The modal's default reply answered, past the words the form gives a pick."""
+        form = self._form()
+        await form.send()
+        form.down = True
+
+        sent = await self._save(form, Name="Mira", Age="")
+
+        assert form.told == (("ConnectionError", "TextInput"),)
+        assert [r.get("content") for r in sent.sends] == ["Try again shortly."]
+
+    async def test_what_was_typed_opens_the_next_dialog_and_is_not_shown_as_the_answer(self):
+        form = self._form()
+        await form.send()
+        form.down = True
+
+        await self._save(form, Name="Mira", Age="")
+
+        assert form.values.get("name") is None
+        texts = " ".join(c.content for c in form.walk_children() if hasattr(c, "content"))
+        assert "Mira" not in texts
+        assert _prefill_text(form, form.fields[0]) == "Mira"
+
+        form.down = False
+        await self._save(form, Name="Mira Vale", Age="")
+        assert (form.values["name"], form._unsaved) == ("Mira Vale", {})
+
+    async def test_the_draft_and_errors_it_had_come_back(self):
+        form = self._form()
+        await form.send()
+        await self._save(form, Name="Mira", Age="old")
+        errors, draft = dict(form._field_errors), dict(form._raw_drafts)
+        assert errors and draft
+        await form.set_form_error("Fix the age.")
+        form.down = True
+
+        await self._save(form, Name="Mira", Age="41")
+
+        assert (form._field_errors, form._raw_drafts) == (errors, draft)
+        assert form._form_error == "Fix the age."
+
+
+@pytest.mark.parametrize("cls", [FormView, FormLayoutView])
+async def test_a_field_whose_hook_failed_twice_is_heard_before_submit(cls):
+    """The hook loads what an answer allows; failing on the way back too left the other answer's."""
+    from cascadeui.testing import click, stub_interaction
+
+    class Trip(cls):
+        cities, down = "us", 0
+
+        async def on_field_changed(self, field_id, old, new):
+            if new == "us" and self.down:
+                self.down -= 1
+                raise ConnectionError("database down")
+            self.cities = new
+            if new == "jp":
+                raise ConnectionError("lost half way")
+
+        async def on_submit(self, interaction, values):
+            sent.append((values["country"], self.cities))
+
+    sent = []
+    options = [{"label": "US", "value": "us"}, {"label": "Japan", "value": "jp"}]
+    form = Trip(
+        fields=[
+            {"id": "country", "type": "select", "label": "C", "options": options, "default": "us"}
+        ],
+        interaction=stub_interaction(),
+    )
+    await form.send()
+    form.down = 1
+    with pytest.raises(ConnectionError, match="half way"):
+        await form._change_field("country", "jp")
+    assert (form.values["country"], form.cities) == ("us", "jp")
+
+    await click(form, "form_submit")
+    if not sent:
+        await click(form, "form_submit")
+    assert sent == [("us", "us")]

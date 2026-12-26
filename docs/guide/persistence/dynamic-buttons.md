@@ -2,7 +2,7 @@
 
 A dynamic button keeps what it needs in its own `custom_id`. When someone clicks it, the library builds a new button
 from that id and runs its [`on_click`](../../api/components.md#on_click), so the click works after a restart with no saved row and no panel to restore.
-It suits a button that differs from its siblings only by an id: a Close button on each ticket, a button for each
+It suits a button that differs from its siblings only by an id: a Close Ticket button on each ticket, a button for each
 role.
 
 ![Diagram: after a restart, Mira clicks Close Ticket on a ticket posted before it. The click carries the id ticket:close:4521. discord.py matches the whole id against CloseTicket's template, and the template's group channel_id reads 4521 as a number. from_custom_id builds CloseTicket(channel_id=4521), and its on_click answers: Closing ticket 4521.](../../assets/guide/persistence/dynamic-buttons/click.svg)
@@ -35,7 +35,7 @@ class CloseTicket(
 
 1. The template is a regular expression that must match the whole `custom_id`. Each named group in it becomes a
    keyword argument to `__init__`.
-2. `channel_id` comes in as an `int`: a group named [`user_id`](../../api/views.md#shared-constructor-parameters), [`guild_id`](../../api/views.md#shared-properties), `channel_id`, `role_id`, or `message_id`
+2. `channel_id` comes in as an `int`: a group named `user_id`, `guild_id`, `channel_id`, `role_id`, or `message_id`
    is read as a number, and any other group stays a `str`.
 
 Add it to a view like any other button, inside an `ActionRow` on a V2 view. A click needs only the class, not the
@@ -46,13 +46,30 @@ disabled.
 
 1. discord.py tries the click's `custom_id` against the template of every dynamic button class the bot knows.
 2. For each class whose template matches the whole id, [`from_custom_id`](../../api/components.md#from_custom_id) builds a new button from the named groups.
-3. `on_click` runs on that button. If it has not answered after [`auto_defer_delay`](../../api/views.md#shared-class-attributes) (a class attribute, 2.5 seconds
+3. `on_click` runs on that button. If it has not answered after [`auto_defer_delay`](../../api/components.md#dynamicpersistentbutton) (a class attribute, 2.5 seconds
    by default), the library acknowledges the click.
 
 Answer through [`self.respond()`](../../api/components.md#dynamic-respond) and [`self.open_modal()`](../../api/components.md#dynamic-open_modal), which still work once the click is acknowledged. A bare
-`interaction.response.send_message()` raises `InteractionResponded` then. The button `on_click` runs on is not the
+`interaction.response.send_message()` or `edit_message()` raises `InteractionResponded` then. The button `on_click` runs on is not the
 one you added, and `self.view` is a copy of the message's components rather than your panel: to reach the panel,
 look it up with [`get_store().get_active_view(persistence_key=...)`](../../api/store.md#get_active_view).
+
+To change the message the button is on, call [`self.edit_message()`](../../api/components.md#dynamic-edit_message). It edits that message however
+the click was answered, even after the button has replied:
+
+```python
+    # With `from cascadeui import card` at the top of the file
+    async def on_click(self, interaction):
+        await archive(self.channel_id)  # may take longer than 2.5 seconds
+        closed = discord.ui.LayoutView()
+        closed.add_item(card("## Ticket Closed"))
+        await self.edit_message(interaction, view=closed)
+```
+
+![Timeline: Kael clicks Close Ticket, and on_click() takes 3 seconds. The library acknowledges the click at 2.5 seconds, before Discord's 3-second limit. self.edit_message() then changes the message to Ticket Closed, where interaction.response.edit_message() raises InteractionResponded.](../../assets/guide/persistence/dynamic-buttons/slow-click.svg)
+
+If a live panel owns that message, change what the panel shows instead and redraw it: its next redraw replaces
+the edit.
 
 A person's second click, while their first is still running and has shown them nothing, is dropped. Set
 `allow_double_click = True` on the class to run every click. A click also restarts the timeout of a live view on
@@ -82,7 +99,8 @@ A start without `bot=` logs a WARNING naming the classes whose buttons will not 
 | Every subclass names its own `template=` | `TypeError` when the class is defined |
 
 A button `from_custom_id()` builds for a click stands for one already posted, so its id is not checked again. A click
-that fails shows "didn't respond in time" to the person who clicked.
+that fails before a button is built, such as letters in an id group or a raise in `from_custom_id()`, shows "didn't
+respond in time" to the person who clicked.
 
 ## Building From the Id Yourself { #dynamicpersistentbutton-timer-cannot-cover-from_custom_id }
 
@@ -101,11 +119,35 @@ class Vote(
     @classmethod
     async def from_custom_id(cls, interaction, item, match, /):
         return cls(poll_id=int(match["poll_id"]), choice=int(match["choice"]))
+
+    async def on_click(self, interaction):
+        await self.respond(interaction, f"Voted for option {self.choice}.", ephemeral=True)
 ```
 
 `item` is the button discord.py found on the message, and `match` is the template's match. `from_custom_id` runs
 before the library starts timing the click, so a slow lookup there counts against Discord's three seconds with
 nothing to acknowledge the click. Do slow work in `on_click`.
+
+## Turning Something On or Off { #turning-something-on-or-off }
+
+Put what the button does in its id, rather than flipping what is stored:
+
+```python
+class PauseButton(
+    DynamicPersistentButton, template=r"desk:(?P<action>pause|open):(?P<guild_id>[0-9]+)"
+):
+    def __init__(self, *, action: str, guild_id: int):
+        label = "Pause Desk" if action == "pause" else "Reopen Desk"
+        super().__init__(discord.ui.Button(label=label, custom_id=f"desk:{action}:{guild_id}"))
+        self.action, self.guild_id = action, guild_id
+
+    async def on_click(self, interaction):
+        await save_paused(self.guild_id, self.action == "pause")
+```
+
+Two moderators who both see Pause Desk and both click it then pause it twice, which changes nothing. With a flip,
+the second click would open the desk again. The panel draws whichever button fits, as the help desk in
+[v2_persistence.py](../../examples.md#v2_persistencepy) does.
 
 ## Who Can Click { #who-can-click }
 
@@ -124,8 +166,14 @@ with its [`missing_permissions_message`](../../api/components.md#dynamicpersiste
 [`interaction_check`](../../api/components.md#dynamic-interaction_check), which runs before the permissions are
 read, as a view checks its owner first. A click it refuses gets `unauthorized_message`,
 "You cannot interact with this." by default, as on views. Either message set to `None` acknowledges the click with
-no reply, a check that replies itself gets no second one, and a check that raises is logged at ERROR and the click
-acknowledged.
+no reply, and a check that replies itself gets no second one.
+
+When the check or `on_click()` raises, the person gets the private "Something went wrong" reply a panel's click
+gets, and the log has the traceback. `error_message` sets its text, and
+[`on_error(interaction, error)`](../../api/components.md#dynamic-on_error) replaces it.
+
+A modal the button opens through its `open_modal()` is checked the same way when it is submitted, so a modal
+left open does not outlive a permission the person lost.
 
 For a reply that depends on who clicked, override
 [`on_missing_permissions(interaction, missing)`](../../api/components.md#dynamic-on_missing_permissions) for a click
@@ -140,8 +188,8 @@ the matching message:
         )
 ```
 
-`missing` holds only the permissions the person lacks. An override that sends nothing, or raises (logged with its
-traceback), leaves the click acknowledged.
+`missing` holds only the permissions the person lacks. An override that sends nothing leaves the click
+acknowledged, and one that raises gets the person the "Something went wrong" reply.
 
 ## View or Button { #pattern-2-vs-pattern-3-which-to-reach-for }
 

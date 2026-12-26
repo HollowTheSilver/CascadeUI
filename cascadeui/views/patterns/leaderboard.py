@@ -7,6 +7,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import ClassVar, Dict, List, Optional, Tuple, Union
 
 import discord
@@ -28,6 +29,7 @@ from ...components.types import (
     MediaInput,
 )
 from ...utils.coercion import _id_of
+from ...utils.deprecation import refuse_removed
 from ...utils.guards import (
     _ATTACHMENT_SCHEME,
     _UNSET,
@@ -39,6 +41,7 @@ from ...utils.guards import (
 from ...utils.hooks import _read_signature, await_maybe, is_async_callable
 from ...utils.identity import _WeakIdentityMap
 from ...utils.responses import DISCORD_CALL_ERRORS
+from ...utils.tasks import _destroyed, _reset_var
 from .._common import _no_room_item
 from .._tree import _copy_of, _file_bytes, _upload_name
 from ..base import RenderOutcome, _library_load, _StatefulMixin
@@ -47,13 +50,18 @@ from .paginated import PaginatedLayoutView, _BasePaginatedMixin
 
 logger = logging.getLogger(__name__)
 
+# ``(view, ranked slice, page size)`` while a rebuild builds the page on
+# screen from entries it just read: its own task reads them through this,
+# while a page a turn builds meanwhile reads those the current pages hold.
+_REBUILDING: ContextVar = ContextVar("cascadeui_board_rebuilding", default=None)
+
 # What ``get_entries()`` resolves to. Public so a subclass can annotate its own
 # override, and the same annotation whether that override is sync or async: an
 # async function's return annotation names the value it resolves to.
 EntryList = List[Tuple[int, dict]]
 
 
-def _normalize_entries(entries, owner: str, source: str):
+def _normalize_entries(entries, owner: str, source: str, *, shown: Optional[int] = None):
     """Resolve leaderboard entries to the ``(user_id, stats)`` pairs the board reads.
 
     Every consumer unpacks two items and then reads the second as a mapping,
@@ -72,6 +80,9 @@ def _normalize_entries(entries, owner: str, source: str):
         owner: Class name for the message.
         source: Where the value came from, so the message points at the
             constructor kwarg or the overridden hook rather than at neither.
+        shown: How many entries the board shows, for a read of ``get_entries()``:
+            only those are checked and returned, since nothing past them is
+            drawn. ``None`` checks them all, for entries the view keeps.
     """
     if entries is None:
         raise TypeError(
@@ -88,6 +99,8 @@ def _normalize_entries(entries, owner: str, source: str):
                 f"{owner}: {source} must be a sequence of (user_id, stats_dict) "
                 f"pairs, got {type(entries).__name__}"
             ) from None
+    if shown is not None:
+        entries = entries[:shown]
     for index, entry in enumerate(entries):
         # A mapping answers len() and then indexes by key, so entry[1] would
         # raise KeyError from inside this check instead of naming the shape.
@@ -186,14 +199,8 @@ def _uploads_on(components):
 
 
 # A Section row costs four components (the Section, two text nodes, and
-# the thumbnail accessory), and the default single-page frame costs four
-# more. Measured against the message cap: nine rows land exactly on it,
-# ten overflow. A paged board fits fewer because it also pays a nav row.
+# the thumbnail accessory).
 _SECTIONS_ROW_COMPONENTS = 4
-_SECTIONS_FRAME_COMPONENTS = 4
-_SECTIONS_SINGLE_PAGE_MAX = (
-    MAX_MESSAGE_COMPONENTS - _SECTIONS_FRAME_COMPONENTS
-) // _SECTIONS_ROW_COMPONENTS
 
 _DEFAULT_AVATAR_CDN = "https://cdn.discordapp.com/embed/avatars/{index}.png"
 
@@ -338,8 +345,7 @@ class _BaseLeaderboardMixin:
     card_color: Optional[discord.Color] = None
 
     # Whether to render a horizontal divider below the title and above
-    # the rest of the card content. Disable for a more compact card
-    # without rewriting ``_build_leaderboard_pages``.
+    # the rest of the card content. Disable for a more compact card.
     show_title_divider: bool = True
 
     _POSITIVE_INT_ATTRS: ClassVar[tuple] = (
@@ -379,8 +385,9 @@ class _BaseLeaderboardMixin:
             and len(value) > MAX_MEDIA_DESCRIPTION_CHARACTERS
         ):
             raise ValueError(
-                f"{cls.__name__}.banner_description is {len(value)} characters; Discord caps "
-                f"a media description at {MAX_MEDIA_DESCRIPTION_CHARACTERS} "
+                f"{cls.__name__}.banner_description is {len(value)} characters, over Discord's "
+                f"{MAX_MEDIA_DESCRIPTION_CHARACTERS}-character cap.\n"
+                f"  Fix: shorten it to {MAX_MEDIA_DESCRIPTION_CHARACTERS} characters or fewer "
                 f"(MAX_MEDIA_DESCRIPTION_CHARACTERS)."
             )
 
@@ -430,6 +437,18 @@ class _BaseLeaderboardMixin:
         budget is refused when it builds (see ``_over_budget_message``).
         """
         super()._validate_class_attributes()
+        # The board builds one page at a time, so an override of the
+        # all-pages builder would never run.
+        for old in ("_build_leaderboard_pages", "_build_leaderboard_pages_inner"):
+            refuse_removed(
+                cls,
+                old,
+                "4.3.0",
+                instead="the board builds each page the first time it is shown",
+                fix="draw a page's parts through build_title(), build_subtitle(), "
+                "build_header(), build_footer(), and format_entry() (or format_primary() and "
+                "format_secondary()), which run for each page as it is built.",
+            )
         own = cls._declarations()
         for name in (
             "banner",
@@ -712,31 +731,32 @@ class _BaseLeaderboardMixin:
             return None
         return (_where(resolver), self.guild_id)
 
-    def _maybe_schedule_avatar_backfill(self, top, avatar_urls) -> None:
-        """Schedule an off-path avatar resolve when section-mode entries missed
-        the cache and rendered defaults.
+    def _maybe_schedule_avatar_backfill(self, page_idx, page_entries, avatar_urls) -> None:
+        """Schedule an off-path avatar resolve when a page's section rows
+        missed the cache and rendered defaults.
 
-        Runs at most once per entry set: the signature guard stops the
-        resolve -> reload(force=True) cycle from looping when some ids stay
-        unresolvable. No-op unless ``avatar_backfill`` is set and a bot is
-        available. The miss signal is the default-avatar URL the default
+        Runs at most once per page for the entries it shows: the guard stops
+        the resolve -> reload(force=True) cycle from looping when some ids
+        stay unresolvable. No-op unless ``avatar_backfill`` is set and a bot
+        is available. The miss signal is the default-avatar URL the default
         ``get_avatar_url`` returns on a cache miss, so this pairs with the
         default resolver, not a custom ``get_avatar_url`` override.
         """
         if not self.avatar_backfill or self._avatar_client() is None:
             return
-        signature = self._entries_signature_for(top)
-        if getattr(self, "_avatar_backfilled_signature", None) == signature:
+        signature = self._entries_signature_for(page_entries)
+        asked = self.__dict__.setdefault("_avatar_backfilled", {})
+        if asked.get(page_idx) == signature:
             return
         unresolved = [
             uid
-            for idx, (uid, _stats) in enumerate(top)
+            for idx, (uid, _stats) in enumerate(page_entries)
             if (snowflake := _snowflake_of(uid)) is not None
             and avatar_urls[idx] == _default_avatar_url(snowflake)
         ]
         if not unresolved:
             return
-        self._avatar_backfilled_signature = signature
+        asked[page_idx] = signature
         self.task_manager.create_task(self.id, self._backfill_avatars(unresolved))
 
     async def _backfill_avatars(self, user_ids: list) -> None:
@@ -780,22 +800,24 @@ class _BaseLeaderboardMixin:
 
     @property
     def ranked_entries(self) -> List[Tuple[int, dict]]:
-        """The loaded top-N ``(user_id, stats)`` slice for the current render.
+        """The loaded top-N ``(user_id, stats)`` slice the pages are built from.
 
-        Populated before each page build, so ``build_header`` /
-        ``build_footer`` / ``build_title`` overrides can compute stats over
-        the ranked rows without re-fetching. It holds only the top
-        ``leaderboard_top_n``; totals across every entry come from
+        Set when the entries are read, before the page on screen is built,
+        and read by every page built after it until the entries change, so
+        ``build_header`` / ``build_footer`` / ``build_title`` overrides can
+        compute stats over the ranked rows without re-fetching. It holds only
+        the top ``leaderboard_top_n``; totals across every entry come from
         :meth:`get_entries`. Empty until the first build.
         """
-        return getattr(self, "_ranked_entries", [])
+        return self._built_from()[0]
 
     def build_title(self, page: int) -> Union[Item, List[Item], None]:
         """Render optional components replacing the card's masthead.
 
         The masthead is the rankings card's identity strip: the
-        ``banner`` image and the ``## title`` heading. Called once per
-        page with the zero-based page index. Return a single V2
+        ``banner`` image and the ``## title`` heading. Called when its page
+        is built (see :meth:`build_header`), with the zero-based page
+        index. Return a single V2
         component or a list to render as the masthead for that page;
         return an empty list to render no masthead on that page; return
         ``None`` (default) to compose the masthead from the declarative
@@ -861,8 +883,8 @@ class _BaseLeaderboardMixin:
     def build_subtitle(self, page: int) -> Optional[str]:
         """Render the line above the ranked rows, as markdown.
 
-        Called once per page with the zero-based page index. Return a
-        string to render it above the rows (``"## Season 3"``,
+        Called when its page is built (see :meth:`build_header`), with the
+        zero-based page index. Return a string to render it above the rows (``"## Season 3"``,
         ``"-# Updated hourly"``); return an empty string to render no
         line and leave no gap, so the rows sit directly under the
         masthead; return ``None`` (default) to compose it from
@@ -892,9 +914,13 @@ class _BaseLeaderboardMixin:
     def build_header(self, page: int) -> Union[Item, List[Item], None]:
         """Render optional content above the rankings card.
 
-        Called once per page on every page rebuild, with the zero-based
-        ``page`` index (gate on it to frame only some pages, e.g.
-        ``if page != 0: return None``). A click on a ``Collapsible`` or
+        Called when its page is built, with the zero-based ``page`` index
+        (gate on it to frame only some pages, e.g. ``if page != 0: return
+        None``). The page on screen is built when the entries are read, and
+        any other page the first time it is shown, so a page nobody opens
+        calls no hook, and a hook that raises for a later page raises at the
+        turn to that page, which leaves the page before it on screen. The
+        title, subtitle, row, and footer hooks run at the same times. A click on a ``Collapsible`` or
         ``PaginatedRegion`` drawn here rebuilds the pages, fetching the
         entries again as ``reload(force=True)`` does. The returned component(s) are
         prepended to the page's top-level components as-is: a ``Container``
@@ -921,7 +947,8 @@ class _BaseLeaderboardMixin:
     def build_footer(self, page: int) -> Union[Item, List[Item], None]:
         """Render optional footer components, placed by return type.
 
-        Called once per page with the zero-based page index; a click on a
+        Called when its page is built (see :meth:`build_header`), with the
+        zero-based page index; a click on a
         ``Collapsible`` or ``PaginatedRegion`` drawn here rebuilds the pages,
         fetching the entries again as ``reload(force=True)`` does. A raw
         component (a caption ``TextDisplay``, a link row, a closing image)
@@ -1014,163 +1041,152 @@ class _BaseLeaderboardMixin:
             if declined is not None:
                 return declined
             await self.rebuild_pages()
+        owed = await self._hear_owed()
+        if await self._hear_clamped_page() or owed:
+            self._forget_shown_page()
         return await super().redraw()
 
-    async def on_state_changed(self, state):
-        """Draw the board again from its current entries: runs :meth:`redraw`."""
-        await await_maybe(self.redraw())
+    def _forget_shown_page(self) -> None:
+        if self.current_page < len(self.pages):
+            self.pages[self.current_page] = None
 
-    async def _build_leaderboard_pages(self, entries=None) -> list:
-        """Convert entries into a list of V2 component lists for pagination.
+    async def _build_board_page(self, page_idx: int) -> list:
+        """Build one page from the entries the pages were last read from.
 
-        Async because ``entry_layout = "sections"`` awaits
-        ``get_avatar_url`` once per entry to resolve optional thumbnails.
-        Lines mode never awaits but shares this coroutine so the two
-        render branches sit behind one coherent builder.
-
-        ``entries`` accepts a set already read from ``get_entries()`` so one
-        rebuild costs one read; omit it and the hook is consulted here.
-
-        The whole build runs inside the view's theme context so the
-        rankings card and every user hook invoked here (``build_title``,
-        ``build_subtitle``, ``build_header``, ``build_footer``) inherit the
-        view's accent colour, whichever caller triggered the rebuild.
+        :meth:`rebuild_pages` builds the page on screen when it reads the
+        entries, and ``_ensure_page_loaded`` builds any other page the first
+        time it is shown, so a page nobody opens runs no hook. The build runs
+        inside the view's theme context, so the rankings card and every hook
+        it calls inherit the view's accent colour, whichever caller asked for
+        the page.
         """
         from ...theming.context import theme_context
 
-        with theme_context(self.get_theme(), view=self):
-            return await self._build_leaderboard_pages_inner(entries)
+        top, per_page = self._built_from()
+        with theme_context(self.get_theme(), view=self, keeps=True):
+            if not top:
+                return await self._build_empty_page()
+            return await self._build_ranked_page(page_idx, top, per_page)
 
-    async def _build_leaderboard_pages_inner(self, entries=None) -> list:
-        # rebuild_pages passes what it already read, so an async source is
-        # queried once per rebuild and renders the set its signature describes.
-        if entries is None:
-            entries = await await_maybe(self.get_entries())
-        entries = _normalize_entries(entries, type(self).__name__, "get_entries()")
+    def _built_from(self) -> tuple:
+        """The ranked slice and page size a page built now reads.
 
-        if not entries:
-            # Cleared before the masthead and frames compose, so a hook
-            # reading ranked_entries sees an empty board rather than the
-            # slice from the last populated build.
-            self._ranked_entries = []
-            masthead = await self._build_masthead(0)
-            if masthead and self.show_title_divider:
-                masthead.append(divider())
-            owner = type(self).__name__
-            header = _as_frame_items(await await_maybe(self.build_header(0)), owner, "build_header")
-            footer = _as_frame_items(await await_maybe(self.build_footer(0)), owner, "build_footer")
-            # Composed here, not in the default hook (see on_leaderboard_empty).
-            empty = await await_maybe(self.on_leaderboard_empty())
-            # A callable stands for the page it builds, as a page value does.
-            if callable(empty) and not isinstance(empty, Item):
-                empty = empty()
-            if empty is None:
-                # A page of None reads as a cursor page still loading.
-                raise TypeError(
-                    f"{owner}.on_leaderboard_empty() must return V2 components or a "
-                    f"string, got None\n"
-                    f"  Fix: return card(...) or a string, or "
-                    f"super().on_leaderboard_empty() for the default card."
-                )
-            if isinstance(empty, str) and _is_blank(empty):
-                # The card says why the board is empty; blank text would leave
-                # it with nothing in it, which Discord refuses without a title.
-                raise ValueError(
-                    f"{owner}.on_leaderboard_empty() returned blank text, which shows nothing\n"
-                    f"  Fix: return the text the empty board shows, or "
-                    f"super().on_leaderboard_empty() for the default card."
-                )
-            body = _as_frame_items(empty, owner, "on_leaderboard_empty")
-            return [[*header, *self._empty_page(masthead, body, footer)]]
+        A rebuild's own task reads the entries it is building from; anyone
+        else reads those the current pages were built from.
+        """
+        building = _REBUILDING.get()
+        if building is not None and building is self.__dict__.get("_rebuilding_from"):
+            return building[1], building[2]
+        return getattr(self, "_ranked_entries", []), getattr(self, "_board_per_page", 1)
 
-        top = entries[: self.leaderboard_top_n]
-        # Expose the loaded top-N slice so build_header / build_footer /
-        # build_title overrides can read the ranked data (aggregate stats,
-        # counts) without re-fetching.
-        self._ranked_entries = top
-        total_entries = len(top)
-        per_page = self._resolve_per_page(total_entries)
-        total_pages = (total_entries + per_page - 1) // per_page
+    async def _build_empty_page(self) -> list:
+        """The one page an empty board shows, framed as a page with entries is."""
+        masthead = await self._build_masthead(0)
+        if masthead and self.show_title_divider:
+            masthead.append(divider())
+        owner = type(self).__name__
+        header = _as_frame_items(await await_maybe(self.build_header(0)), owner, "build_header")
+        footer = _as_frame_items(await await_maybe(self.build_footer(0)), owner, "build_footer")
+        # Composed here, not in the default hook (see on_leaderboard_empty).
+        empty = await await_maybe(self.on_leaderboard_empty())
+        # A callable stands for the page it builds, as a page value does.
+        if callable(empty) and not isinstance(empty, Item):
+            empty = empty()
+        if empty is None:
+            # A page of None reads as a page not built yet.
+            raise TypeError(
+                f"{owner}.on_leaderboard_empty() must return V2 components or a "
+                f"string, got None\n"
+                f"  Fix: return card(...) or a string, or "
+                f"super().on_leaderboard_empty() for the default card."
+            )
+        if isinstance(empty, str) and _is_blank(empty):
+            # The card says why the board is empty; blank text would leave
+            # it with nothing in it, which Discord refuses without a title.
+            raise ValueError(
+                f"{owner}.on_leaderboard_empty() returned blank text, which shows nothing\n"
+                f"  Fix: return the text the empty board shows, or "
+                f"super().on_leaderboard_empty() for the default card."
+            )
+        body = _as_frame_items(empty, owner, "on_leaderboard_empty")
+        return [*header, *self._empty_page(masthead, body, footer)]
 
-        # One fan-out over the whole slice, so the page loop below reads by
-        # absolute entry index. Per-entry fetch_user calls share one rate-limit
-        # bucket, so the gather is paced by it (see get_avatar_url).
+    async def _build_ranked_page(self, page_idx: int, top: list, per_page: int) -> list:
+        """Build page ``page_idx`` of the ranked slice ``top``, ``per_page`` rows a page."""
+        start = page_idx * per_page
+        page_entries = top[start : start + per_page]
+
+        # One fan-out over the page's rows. Per-entry fetch_user calls share
+        # one rate-limit bucket, so the gather is paced by it (see
+        # get_avatar_url).
         if self.entry_layout == "sections":
             avatar_urls = await asyncio.gather(
-                *(await_maybe(self.get_avatar_url(uid, stats)) for uid, stats in top),
+                *(await_maybe(self.get_avatar_url(uid, stats)) for uid, stats in page_entries),
                 return_exceptions=False,
             )
-            self._maybe_schedule_avatar_backfill(top, avatar_urls)
+            self._maybe_schedule_avatar_backfill(page_idx, page_entries, avatar_urls)
         else:
             avatar_urls = []
 
-        pages = []
-        for page_idx in range(total_pages):
-            start = page_idx * per_page
-            end = start + per_page
-            page_entries = top[start:end]
+        items: list = await self._build_masthead(page_idx)
+        if items and self.show_title_divider:
+            items.append(divider())
 
-            items: list = await self._build_masthead(page_idx)
-            if items and self.show_title_divider:
-                items.append(divider())
-
-            heading = await self._subtitle_line(page_idx)
-            if self.entry_layout == "sections":
-                if heading:
-                    items.append(TextDisplay(heading))
-                elif heading is None:
+        heading = await self._subtitle_line(page_idx)
+        if self.entry_layout == "sections":
+            if heading:
+                items.append(TextDisplay(heading))
+            elif heading is None:
+                # Preserve the vertical rhythm the H3 would have occupied
+                # so the rank rows do not butt up against the divider.
+                items.append(gap())
+            for offset, (uid, stats) in enumerate(page_entries):
+                rank = start + offset + 1
+                primary = await await_maybe(self.format_primary(rank, uid, stats))
+                secondary = await await_maybe(self.format_secondary(rank, uid, stats))
+                avatar = avatar_urls[offset]
+                # A whitespace-only override return can never resolve as
+                # media, so it takes the same stacked fallback as None
+                # instead of raising the empty-media error from inside a
+                # page build the library drives.
+                if isinstance(avatar, str) and not avatar.strip():
+                    avatar = None
+                if avatar:
+                    items.append(image_section(primary, secondary, url=avatar))
+                else:
+                    # A Section needs an accessory, so an entry with no
+                    # avatar stacks as a TextDisplay, dropping an empty half
+                    # as image_section does.
+                    stacked = "\n".join(part for part in (primary, secondary) if part)
+                    items.append(TextDisplay(stacked))
+        else:
+            lines = [
+                await await_maybe(self.format_entry(start + offset + 1, uid, stats))
+                for offset, (uid, stats) in enumerate(page_entries)
+            ]
+            body = "\n".join(lines)
+            if heading:
+                items.append(TextDisplay(f"{heading}\n{body}"))
+            else:
+                if heading is None:
                     # Preserve the vertical rhythm the H3 would have occupied
                     # so the rank rows do not butt up against the divider.
                     items.append(gap())
-                for offset, (uid, stats) in enumerate(page_entries):
-                    rank = start + offset + 1
-                    primary = await await_maybe(self.format_primary(rank, uid, stats))
-                    secondary = await await_maybe(self.format_secondary(rank, uid, stats))
-                    avatar = avatar_urls[start + offset]
-                    # A whitespace-only override return can never resolve as
-                    # media, so it takes the same stacked fallback as None
-                    # instead of raising the empty-media error from inside a
-                    # page build the library drives.
-                    if isinstance(avatar, str) and not avatar.strip():
-                        avatar = None
-                    if avatar:
-                        items.append(image_section(primary, secondary, url=avatar))
-                    else:
-                        # A Section needs an accessory, so an entry with no
-                        # avatar stacks as a TextDisplay, dropping an empty half
-                        # as image_section does.
-                        stacked = "\n".join(part for part in (primary, secondary) if part)
-                        items.append(TextDisplay(stacked))
-            else:
-                lines = [
-                    await await_maybe(self.format_entry(start + offset + 1, uid, stats))
-                    for offset, (uid, stats) in enumerate(page_entries)
-                ]
-                body = "\n".join(lines)
-                if heading:
-                    items.append(TextDisplay(f"{heading}\n{body}"))
-                else:
-                    if heading is None:
-                        # Preserve the vertical rhythm the H3 would have occupied
-                        # so the rank rows do not butt up against the divider.
-                        items.append(gap())
-                    items.append(TextDisplay(body))
+                items.append(TextDisplay(body))
 
-            # Placed by return type (see build_footer). A raw footer folded in
-            # also keeps the page one Container nav_inside_container can wrap.
-            footer = _as_frame_items(
-                await await_maybe(self.build_footer(page_idx)), type(self).__name__, "build_footer"
-            )
-            footer_cards = [f for f in footer if isinstance(f, Container)]
-            footer_inline = [f for f in footer if not isinstance(f, Container)]
-            card_children = [*items, *footer_inline] if footer_inline else items
-            page_components: list = [card(*card_children, color=self.card_color)]
-            header = _as_frame_items(
-                await await_maybe(self.build_header(page_idx)), type(self).__name__, "build_header"
-            )
-            pages.append([*header, *page_components, *footer_cards])
-
-        return pages
+        # Placed by return type (see build_footer). A raw footer folded in
+        # also keeps the page one Container nav_inside_container can wrap.
+        footer = _as_frame_items(
+            await await_maybe(self.build_footer(page_idx)), type(self).__name__, "build_footer"
+        )
+        footer_cards = [f for f in footer if isinstance(f, Container)]
+        footer_inline = [f for f in footer if not isinstance(f, Container)]
+        card_children = [*items, *footer_inline] if footer_inline else items
+        page_components: list = [card(*card_children, color=self.card_color)]
+        header = _as_frame_items(
+            await await_maybe(self.build_header(page_idx)), type(self).__name__, "build_header"
+        )
+        return [*header, *page_components, *footer_cards]
 
     def _empty_page(self, masthead: list, body: list, footer: list) -> list:
         """Compose the empty-state page the way a page with entries composes.
@@ -1353,6 +1369,10 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         # A reload(force=True) not yet taken by a rebuild; the next
         # rebuild_pages consumes it. See reload().
         self._force_rebuild = False
+        # The slice and page size the pages are built from; set by each
+        # rebuild that reads changed entries (see rebuild_pages).
+        self._ranked_entries: list = []
+        self._board_per_page = 1
         # Pages build lives in ``on_load()`` so the async ``get_avatar_url``
         # hook can resolve thumbnails before the first render. ``__init__``
         # hands the paginated base an empty list until then.
@@ -1543,12 +1563,14 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         action fires, so subscription-driven boards refresh without any
         extra plumbing. For an out-of-band refresh (a manual button,
         ``on_restore``), call :meth:`reload`, which rebuilds and ships the
-        edit; this method only rebuilds the page list. Updates the current
-        page if entry count shrinks. Async because page construction
+        edit; this method only rebuilds the page list. It builds the page
+        on screen; every other page is built the first time it is shown,
+        and ``view.pages`` holds ``None`` for a page not built. Updates the
+        current page if entry count shrinks. Async because page construction
         awaits ``get_avatar_url`` under ``entry_layout = "sections"``.
 
-        Short-circuits when ``get_entries()`` returns a sequence that
-        matches the signature captured on the previous rebuild. State
+        Short-circuits when the entries the board shows (the first
+        ``leaderboard_top_n``) match those of the previous rebuild. State
         dispatches that do not touch leaderboard data (e.g. the
         ``COMPONENT_INTERACTION`` fired by a page-flip button) return
         without re-resolving avatars. ``force=True`` bypasses the signature
@@ -1561,29 +1583,99 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         # when the forced reload was requested leaves the request for the next.
         force = force or self._force_rebuild
         self._force_rebuild = False
+        # Only the entries the board shows: nothing past them reaches a page or a hook.
         entries = _normalize_entries(
-            await await_maybe(self.get_entries()), type(self).__name__, "get_entries()"
+            await await_maybe(self.get_entries()),
+            type(self).__name__,
+            "get_entries()",
+            shown=self.leaderboard_top_n,
         )
-        signature = (self._entries_signature_for(entries), self._board_inputs())
+        # The counts of composite changes are read before the build, so one
+        # made while a hook awaits leaves the signature behind and builds
+        # again. Both kinds: a header can show what an extras composite's
+        # on_toggle() changed.
+        signature = (
+            self._entries_signature_for(entries),
+            self._board_inputs(),
+            self._composite_changes(),
+            self._composite_changes(extras=True),
+        )
         if not force and signature == getattr(self, "_entries_signature", None) and self.pages:
+            # The cursor can name a page no build has reached (one set
+            # directly before a reload).
+            self._clamp_page()
+            await self._load_current_page()
             return
-        pages = await self._build_leaderboard_pages(entries)
+        top = entries[: self.leaderboard_top_n]
+        per_page = self._resolve_per_page(len(top))
+        # An empty board still shows one page, its empty state.
+        pages: list = [None] * max(1, (len(top) + per_page - 1) // per_page)
+        # The pages on screen keep the slice they were built from until the
+        # new list replaces them, so a page a turn builds meanwhile reads its
+        # own list's entries. This build, and its hooks, read the new slice.
+        source = (self, top, per_page)
+        self.__dict__["_rebuilding_from"] = source
+        token = _REBUILDING.set(source)
+        try:
+            # Built into the new list before it replaces the old one. A page
+            # turn made while a hook awaited moves the cursor, so the build
+            # goes on until the page the cursor names is built.
+            page = min(self.current_page, len(pages) - 1)
+            while pages[page] is None:
+                pages[page] = await self._build_board_page(page)
+                page = max(0, min(self.current_page, len(pages) - 1))
+        finally:
+            if _destroyed():
+                raise
+            _reset_var(_REBUILDING, token)
+            # A task the build started copied the variable; this ends it there too.
+            if self.__dict__.get("_rebuilding_from") is source:
+                del self.__dict__["_rebuilding_from"]
         # Stamped only after the build returns: a raising hook (an avatar
         # resolver, a frame hook) leaves the signature unstamped, so the next
         # rebuild retries instead of short-circuiting onto the stale pages.
         self._entries_signature = signature
+        self._ranked_entries, self._board_per_page = top, per_page
         self.pages = pages
-        if self.current_page >= len(self.pages):
-            self.current_page = max(0, len(self.pages) - 1)
+        self._page_cache_order.clear()
+        for index, built in enumerate(pages):
+            if built is not None:
+                self._touch_cache(index)
+        self._touch_cache(page)
+        self._clamp_page()
+
+    async def _ensure_page_loaded(self, page_idx: int) -> None:
+        """Build the page at ``page_idx`` the first time it is shown, and keep it.
+
+        At most ``_cache_size`` pages besides the one on screen are kept; the
+        page least recently shown goes first and is built again if it is
+        shown again. A page turn takes no turn of the view's, so it never
+        waits behind a reload: the page reads the entries its list was built
+        from, and a rebuild that replaced the list meanwhile has built the
+        page the cursor names in its own.
+        """
+        pages = self.pages
+        if not 0 <= page_idx < len(pages):
+            return
+        if pages[page_idx] is None:
+            built = await self._build_board_page(page_idx)
+            # A rebuild that replaced the list meanwhile built its own page
+            # from other entries.
+            if self.pages is not pages:
+                return
+            pages[page_idx] = built
+        self._touch_cache(page_idx)
+        self._evict_if_needed()
 
     async def _reload_for_composite(self) -> Optional[RenderOutcome]:
-        """Reload for a region or collapsible, building the pages again.
+        """Reload for a region or collapsible, as a board's own load draws it.
 
         One drawn by ``build_header()`` or ``build_footer()`` is part of the
-        pages built from the entries, so its click rebuilds them, as
-        ``reload(force=True)`` does: the entries are fetched again.
+        pages built from the entries, so its click loads the board again: the
+        entries are fetched, and :meth:`rebuild_pages` builds the pages again
+        since the composite changed. Declared here so the click takes the
+        throttled reload rather than :meth:`redraw`.
         """
-        self._force_rebuild = True
         return await super()._reload_for_composite()
 
     async def reload(self, *, force: bool = False) -> Optional[RenderOutcome]:

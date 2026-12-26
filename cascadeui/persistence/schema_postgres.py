@@ -83,11 +83,13 @@ CREATE INDEX IF NOT EXISTS {INDEX_PERSISTENT_VIEWS_MESSAGE}
 
 DDL_APPLICATION_SLOTS_PG: Final[str] = f"""
 CREATE TABLE IF NOT EXISTS {TABLE_APPLICATION_SLOTS} (
-    slot_name TEXT PRIMARY KEY,
+    slot_name TEXT NOT NULL,
+    slot_key TEXT NOT NULL DEFAULT '',
     payload JSONB NOT NULL,
     schema_version INTEGER NOT NULL DEFAULT 1,
     updated_at BIGINT NOT NULL,
-    expires_at BIGINT
+    expires_at BIGINT,
+    PRIMARY KEY (slot_name, slot_key)
 )
 """
 
@@ -120,8 +122,6 @@ DDL_OBJECTS_PG: Final[tuple[tuple[str, str], ...]] = (
     (INDEX_APPLICATION_SLOTS_EXPIRES, DDL_APPLICATION_SLOTS_INDEX_PG),
     (TABLE_KV, DDL_KV_PG),
 )
-
-ALL_DDL_PG: Final[tuple[str, ...]] = tuple(ddl for _, ddl in DDL_OBJECTS_PG)
 
 
 # JSONB columns per table. PostgresBackend's row_upsert / row_select

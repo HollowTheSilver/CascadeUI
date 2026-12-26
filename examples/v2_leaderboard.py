@@ -68,6 +68,7 @@ Usage:
 
 import random
 
+import discord
 from discord.ext import commands
 from discord.ext.commands import Context
 from discord.ui import TextDisplay
@@ -177,6 +178,7 @@ class ServerLeaderboard(LeaderboardLayoutView):
     a Discord default avatar, so every Section renders with a thumbnail.
     """
 
+    timeout = 300.0
     leaderboard_top_n = _TARGET_SIZE
     leaderboard_per_page = 5
     # Jump buttons (first / last / go-to-page) appear at >= jump_threshold
@@ -247,7 +249,7 @@ class ServerLeaderboard(LeaderboardLayoutView):
             key_value(stats),
             action_section(
                 f"Win-rate bars: {'on' if self._detailed else 'off'}",
-                label="Toggle bars",
+                label="Toggle Bars",
                 callback=self._toggle_detail,
                 custom_id="lb_toggle_detail",
             ),
@@ -309,7 +311,8 @@ class LeaderboardCog(commands.Cog, name="v2_leaderboard_example"):
         view = ServerLeaderboard(
             context=context,
             entries=entries,
-            title=f"Leaderboard - {context.guild.name}",
+            # A server name can hold * or _, which a heading would read as formatting.
+            title=f"Leaderboard - {discord.utils.escape_markdown(context.guild.name)}",
             mode=mode,
             bot=context.bot,
             icon_url=context.guild.icon.url if context.guild.icon else None,

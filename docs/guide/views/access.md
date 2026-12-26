@@ -41,7 +41,7 @@ class ChallengeView(StatefulLayoutView):
 
 1. A `Member` is turned into its id, so the set can mix members and ids.
 
-![Ren, who is not in allowed_users, clicks Forfeit and is refused in a reply only Ren sees: the callback does not run and the panel is not edited. Mira, who is in the list, clicks Forfeit: the callback runs and the view closes with its button disabled](../../assets/guide/views/access/who-may-click.svg)
+![Ren, who is not in allowed_users, clicks Forfeit and is refused in a reply only Ren sees: the callback does not run and the panel is not edited. Mira, who is in the list, clicks Forfeit: the callback runs, replies to the channel that Mira forfeits, and the view closes with its button disabled](../../assets/guide/views/access/who-may-click.svg)
 
 [`StatefulView`](../../api/views.md#statefulview), [`StatefulLayoutView`](../../api/views.md#statefullayoutview), and the patterns built on them (paginated, tabs, wizard, form, menu,
 leaderboard) default to `owner_only = True`. The panels made for a whole channel default to `False`:
@@ -71,11 +71,13 @@ admits no one, the owner included. `None`, the default, turns the list off and l
 ### One Control for the Owner Alone { #one-control-for-the-owner-alone }
 
 On a panel open to everyone, `owner_only=True` on a single button or select keeps that control for the
-owner, such as a lobby's Start button. Every library button and select takes it, the role, channel, user, and
+owner, such as a lobby's Start button. The library's button and select classes take it, the role, channel, user, and
 mentionable selects included, and so do `action_section()` and a [`RowButton`](../../api/components.md#rowbutton)
-entry in `button_row()` or `tab_nav()`:
+entry in `button_row()` or `tab_nav()`. The other builders, such as `toggle_section()` and `choice_row()`, do not:
 
 ```python
+from cascadeui import RowButton, StatefulButton, button_row
+
 StatefulButton(label="Start", callback=self.start, owner_only=True)
 button_row([RowButton("Start", self.start, owner_only=True), RowButton("Leave", self.leave)])
 ```
@@ -112,7 +114,27 @@ class ModPanel(StatefulLayoutView):
 It adds to the rules above rather than replacing them: a click must pass `owner_only` or `allowed_users`
 first, then hold every permission named. It is read from `interaction.permissions` on each click, what Discord
 worked out for that person in that channel, so someone who loses the permission is refused from their next
-click. A dialog they opened before then can still be submitted, as in discord.py.
+click. A modal the panel opened through [`open_modal()`](../../api/views.md#open_modal) is checked again when it
+is submitted, against the view's rules (`allowed_users`, `owner_only`, `required_permissions`, and your own
+`interaction_check()`), so a modal left open does not outlive them. discord.py checks a modal only when it opens.
+
+A screen nobody could use is not opened. [`push()`](../../api/views.md#push) onto a screen that is only for the person
+pushing it, and needs a permission they lack, keeps the panel they are on and tells them what they lack.
+[`replace()`](../../api/views.md#replace) does not check, since its screen is sent as a message of its own.
+
+A screen others may use still opens, such as a request a member submits that becomes a card for staff, and so does one
+whose class has an [`interaction_check()`](#your-own-rule) of its own, which decides on each click. Code after the
+push runs either way:
+
+```python
+screen = await self.push(StaffNotes, interaction)
+if self.current_view is self:
+    return  # refused, or Discord did not take the edit
+```
+
+On a screen only they can use, a person's clicks on the library's Back and Exit always work, so losing a
+permission while it is open does not shut them in. A Cancel of your own is refused like any other button: build it
+with [`make_back_button(label="Cancel")`](../../api/views.md#make_back_button) and it lets them out too.
 
 A direct message holds no permissions, so its clicks are refused. Someone refused is told what they lack
 ("You need the **Manage Messages** permission to use this.") by
@@ -134,6 +156,8 @@ class StaffView(StatefulLayoutView):
     async def interaction_check(self, interaction):
         if not await super().interaction_check(interaction):
             return False
+        if self.is_way_out(interaction):
+            return True
         member = interaction.user
         if not (isinstance(member, discord.Member) and member.get_role(STAFF_ROLE_ID)):
             await self.respond(interaction, "Staff only.", ephemeral=True)
@@ -141,10 +165,24 @@ class StaffView(StatefulLayoutView):
         return True
 ```
 
+[`is_way_out()`](../../api/views.md#is_way_out) is true for Back, Exit, and an
+[ephemeral panel's Continue](ephemeral.md#auto-refresh-for-long-lived-ephemerals) on a screen only that person can use,
+so someone who loses the role can still leave it. `required_permissions` does this for you. Back and Continue run
+`on_load()`, so check there what someone who lost the role should no longer read.
+
 The `isinstance` check keeps a direct message, whose user has no roles, from raising. A role check also refuses
 the server owner and administrators who lack the role, whom `required_permissions` admits. Where a user installed
 the bot rather than the server, the bot cannot see the server's roles, so `get_role()` finds none: prefer
 `required_permissions` there, which reads what Discord resolved.
+
+The check also runs when a modal the view opened is submitted, so someone who lost their role while typing is
+refused. One that counts clicks or limits how often someone may click should let a submission through without
+counting it, or the answer they typed is lost:
+
+```python
+if interaction.type is discord.InteractionType.modal_submit:
+    return await super().interaction_check(interaction)
+```
 
 ### A Screen for the Bot's Developer { #a-screen-for-the-bots-developer }
 
@@ -176,12 +214,14 @@ A test clicks it offline with [`click()`](../../api/testing.md#click), passing `
 
 ### A Check That Waits { #a-check-that-waits }
 
-The click's 3-second limit is already running when `interaction_check()` runs: the library sets its
-acknowledgement going before the checks. A check that waits on something, such as a role lookup that
-misses the cache, a database read, or a first `is_owner()` with no `owner_id`, spends that time, and past [`auto_defer_delay`](../../api/views.md#shared-class-attributes) (2.5 seconds) the
-library acknowledges the click while the check waits. Reply through [`self.respond()`](../../api/views.md#respond), which sends a
-follow-up once the click is acknowledged, where `interaction.response.send_message()` raises
-`InteractionResponded`. See [Responding to Clicks](responding.md).
+The click's 3-second limit is already running when `interaction_check()` runs. A check that awaits something spends that
+time: a role lookup that misses the cache, a database read, or a first `is_owner()` with no `owner_id`. Past
+[`auto_defer_delay`](../../api/views.md#shared-class-attributes) (2.5 seconds), the library acknowledges the click while
+the check waits.
+
+Refuse through [`self.respond()`](../../api/views.md#respond), which sends a followup once the click is acknowledged.
+`interaction.response.send_message()` would raise `InteractionResponded` there. See [Responding to
+Clicks](responding.md).
 
 ## Participants { #participants }
 
@@ -210,10 +250,6 @@ class LobbyView(StatefulLayoutView):
     participant_limit = 8
     participant_limit_message = "This lobby is full."
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
-
     def build_ui(self):
         self.clear_items()
         players = ", ".join(f"<@{uid}>" for uid in sorted(self.participants)) or "nobody yet"
@@ -240,7 +276,10 @@ class LobbyView(StatefulLayoutView):
 
 1. Anyone may click Join. Start keeps its own check.
 2. [`register_participant()`](../../api/views.md#register_participant) comes with every view. It returns `False`
-   when the lobby is full or the player is in another game, and the library has already told them.
+   when the lobby is full, and the library has already told them. With an
+   [`instance_limit`](instances.md) on the class, it also refuses a player already in another lobby.
+
+![Animation: the page's lobby, with participant_limit = 8. Kael, the host, has the first of eight places. Mira clicks Join: register_participant() gives Mira a place, and the panel lists Mira. Six more join, and all eight places are taken. Pike clicks Join: the call returns False, the panel does not change, and a reply only Pike sees says "This lobby is full."](../../assets/guide/views/access/lobby.svg)
 
 [`register_participant()`](../../api/views.md#register_participant) returns `True` for the owner without adding them, since the owner is counted
 already. Pass `interaction=` so a refusal goes to the person joining. Without it, a full view sends nothing,

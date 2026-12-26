@@ -93,7 +93,8 @@ Raises ([Exception Classes](errors.md#exception-classes)):
   cannot open
 - `PersistenceConfigError` when a pending schema migration needs a backend that declares neither `OPEN_ROWS` nor
   `RAW_SQL`
-- `PersistenceSchemaError` when the stored schema is newer than the library or a step has no migrator
+- `PersistenceSchemaError` when the stored schema is newer than the library, a step has no migrator, or a custom
+  backend does not keep a row per `(slot_name, slot_key)`
 - `PersistenceRehydrateError` when a saved row cannot be read back
 
 ---
@@ -117,7 +118,8 @@ needs `RELATIONAL` and `SCHEMA_META`.
 <a id="applicationpersistencebackend-slots"></a>
 
 The saved slots of `state["application"]`. `slots` maps a slot name to its [`SlotPolicy`](#slotpolicy), and a slot
-with none uses `SlotPolicy()`, which saves nothing.
+with none uses `SlotPolicy()`, which saves nothing. A slot holding a dict is stored as a row per entry, and a change
+writes only the entries it changed ([Several Processes](../guide/persistence/backends.md#cross-process-invalidation)).
 
 `backend=None` turns the namespace off. The backend needs `RELATIONAL` and `SCHEMA_META`, and `TTL_INDEX` when a
 saved slot has `ttl_days`. Raises `TypeError` for a `slots` that is not a dict, a key that is not a str, or a
@@ -240,8 +242,8 @@ explains each.
 
 A schema migration skips its change on an `OPEN_ROWS` backend, where a new column alters nothing, and runs it
 through raw SQL on a `RAW_SQL` one. When a migration is pending, a backend declaring neither raises
-`PersistenceConfigError` during [`initialize()`](#initialize). A backend with nothing to migrate is never asked
-for either.
+`PersistenceConfigError` during [`initialize()`](#initialize), except for the slots table, which asks only that a row
+is kept per `(slot_name, slot_key)`. A backend with nothing to migrate is never asked for either flag.
 
 ### `Transaction` { #transaction }
 
@@ -262,7 +264,8 @@ raises. Its raw-SQL calls go through the backend inside the block.
 | `PostgresBackend` | `pip install "pycascadeui[postgres]"` | All but `OPEN_ROWS` | `"numeric"` (`$1`) |
 
 `placeholder_style` names how a raw-SQL statement marks its parameters, after PEP 249. The two SQL backends import
-from `cascadeui` only when their driver is installed.
+from `cascadeui` only when their driver is installed: without it the import raises `ImportError` with the `pip
+install` line above.
 
 ### `InMemoryBackend()` { #inmemorybackend }
 
@@ -281,7 +284,7 @@ covers it.
   share one database apart ([The Tables](../guide/persistence/backends.md#the-tables-a-sql-backend-creates))
 
 Raises `TypeError` for a `table_prefix` that is not a str, and `ValueError` for one with anything but lower-case
-letters, digits, and underscores.
+letters, digits, and underscores, or one starting with a digit.
 
 ### `PostgresBackend(dsn, *, pool_kwargs=None, table_prefix="", listener_dsn=None)` { #postgresbackend }
 
@@ -325,8 +328,8 @@ statement mode does.
 #### `set_invalidation_callback(callback)` { #set_invalidation_callback }
 
 Calls `callback(namespace, key)` for each write's notification, this process's own included: `namespace` is the
-table and `key` the row's key, or `""` for the whole table (a key too long for a notification, or the expiry
-sweep). It may be a plain `def` or an `async def`.
+table and `key` the row's key (for a saved slot its name, once for each entry a write took), or `""` for the whole
+table (a key too long for a notification, or the expiry sweep). It may be a plain `def` or an `async def`.
 
 An error it raises is logged at ERROR naming it, and an `async def` still running when the backend closes is
 cancelled. `None` clears it. [Several Processes](../guide/persistence/backends.md#cross-process-invalidation)
@@ -457,7 +460,7 @@ still waiting for it go too.
 - `older_than_days` (int or float): every slot whose expiry passed more than this many days ago, `0` for every
   expired slot
 
-Returns the number of rows deleted, and dispatches `APPLICATION_SLOTS_PRUNED` when a slot was removed. Passing
+Returns the number of slots deleted, and dispatches `APPLICATION_SLOTS_PRUNED` when a slot was removed. Passing
 neither returns `0`. Before anything is deleted, raises:
 
 - `ValueError` when both are given
@@ -492,10 +495,12 @@ matches ([Cleaning Up Your Own Records](../guide/persistence/maintenance.md#clea
 `TypeError` for a `persistence_keys` that is a str or bytes, or holds a key that is not a str.
 
 A restore and the unreachable sweep both delete through this method, so an override sees every prune the library
-makes. While their call runs, a `super()` call naming only keys the override was given carries their `source` and,
-when it passes none, their `reason`, whether made once per key, retried, or through `asyncio.gather`. Any other call
-(another key, one still running after their call returns, or one a `REGISTRY_PRUNED` hook makes) reports
-`source="prune_registry"`.
+makes. What an override's `super()` calls report:
+
+- **A call for keys the override was given,** made before it returns, reports the restore's or sweep's `source`, and
+  its `reason` when the call passes none. It may be made once per key, retried, or through `asyncio.gather`.
+- **Any other call** (another key, one still running after the override returns, or one from a `REGISTRY_PRUNED` hook)
+  reports `source="prune_registry"`.
 
 Those `super()` calls delete a row only while it names the message the pass checked, so a panel posted again
 meanwhile keeps its row. A key the override removed some other way, or another prune or process deleted while the
@@ -539,10 +544,10 @@ Returns the empty lists when the registry has no backend. Raises:
 - `RuntimeError` without `bot=`
 
 It never runs beside a [`reattach()`](#reattach) pass: whichever starts second waits. Called from a hook that runs
-inside either one, such as a `REGISTRY_PRUNED` hook, it raises `RuntimeError` instead of waiting on itself. Start
-it on a task of its own from there, and do not await that task in the hook, which would wait for a walk that cannot
-end until the hook returns (a warning is logged after a minute).
-`PersistenceMiddleware(prune_unreachable_after_days=N)` runs it once the gateway is ready, then daily.
+inside either one, such as a `REGISTRY_PRUNED` hook, it raises `RuntimeError` instead of waiting on itself. From a hook,
+start it on a task of its own and do not await that task: the sweep cannot end until the hook returns, so the two would
+wait on each other (a warning is logged after a minute). `PersistenceMiddleware(prune_unreachable_after_days=N)` runs it
+once the gateway is ready, then daily.
 
 #### `register_slot_policy(name, policy)` { #register_slot_policy }
 
@@ -568,8 +573,8 @@ The slot's policy, or `SlotPolicy()` when it has none.
 
 <a id="register_hookname-callback"></a>
 
-Calls `callback` around each write. `"on_flush"` is called with `(namespace, upsert_count, delete_count)` after a
-write succeeds, and `"on_error"` with `(namespace, exc)` when one raises, its rows already queued for another try.
+Calls `callback` around each write. `"on_flush"` is called with `(namespace, upsert_count, delete_count)`, the rows
+written and deleted, after a write succeeds, and `"on_error"` with `(namespace, exc)` when one raises, its rows already queued for another try.
 
 `namespace` is `"registry"` or `"application"`. Either may be a plain `def` or an `async def`, and runs while its
 namespace's writes wait, so a slow one holds back the next write.

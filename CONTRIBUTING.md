@@ -40,11 +40,10 @@ through the code, and where the tests for each part are.
 
 ## Design Philosophy
 
-CascadeUI provides building blocks, not opinions. The library ships a small
-set of pre-built patterns (menus, tabs, wizards, forms, pagination,
-leaderboards) because those patterns solve structural problems
-that every Discord UI eventually hits. Each one exists because the alternative
-is every user reimplementing the same state machine independently.
+CascadeUI provides building blocks and leaves the bot's own decisions to the bot. The library ships a
+small set of pre-built patterns (menus, tabs, wizards, forms, pagination, leaderboards) because those
+patterns solve structural problems that every Discord UI eventually hits. Each one exists because the
+alternative is every user reimplementing the same state machine independently.
 
 **The bar for inclusion:** a pattern must solve a *structural* problem, not
 an *application* problem. A `TabLayoutView` solves the structural problem
@@ -105,20 +104,28 @@ keeps the old name working and warns first:
 
 - Call `warn_deprecated(message)` from `cascadeui/utils/deprecation.py`. It
   issues a `DeprecationWarning` that points at the caller's line rather than
-  at library code, and `REMOVED_IN` names the release that removes the old
-  name, so the message reads the same in every deprecation.
-- For a renamed method, assign `old = renamed_from("new")` in the class that
-  defines it and add the pair to `_RENAMED_METHODS` in
+  at library code. End the message with `removal_note(since)`, which words
+  the window from the release that first warns, so the message reads the
+  same in every deprecation.
+- For a renamed method, assign `old = renamed_from("new", since="X.Y.0")` in
+  the class that defines it and add the pair to `_RENAMED_METHODS` in
   `cascadeui/views/base.py`, which routes a subclass override of the old
-  name through the new one. At removal the pair moves to `_REMOVED_METHODS`,
-  which refuses a class that still defines the old name.
+  name through the new one. A renamed class attribute takes
+  `old = renamed_attribute("new", since="X.Y.0")`, and a renamed keyword
+  argument goes through `take_renamed_keyword(owner, new, new_value, old,
+  old_value, since=)`, which warns for the old name and raises `TypeError`
+  when both are passed. At removal a method pair
+  moves to `_REMOVED_METHODS`, which refuses a class that still defines the
+  old name.
 - Add a test that the old name still works and warns, and one that the new
   name does not warn.
+- Add the old name to the table in the stability policy's Deprecations
+  section with the release that first warns; a test compares the two.
 - List the change under `### Deprecated` in `CHANGELOG.md`, naming the
-  replacement and the removal release.
+  replacement.
 
-A PR that changes a public name without this path, or removes one before the
-next major, will be asked to add it.
+A PR that changes a public name without this path, or removes one before its
+window has passed, will be asked to add it.
 
 ## Branch Strategy
 
@@ -161,9 +168,8 @@ task, or record before creating it.
 
 ### Development Bot Scaffold
 
-A minimal bot for iterating on CascadeUI locally. It logs at DEBUG, so
-interaction-routing issues surface in the console, and installs
-`PersistenceMiddleware` with the in-memory backend, so you can exercise
+A minimal bot for iterating on CascadeUI locally. It logs at DEBUG, so interaction-routing issues show in
+the console, and installs `PersistenceMiddleware` with the in-memory backend, so you can exercise
 persistent views without committing a SQLite file:
 
 ```python
@@ -196,14 +202,10 @@ class DevBot(commands.Bot):
 DevBot().run("YOUR_BOT_TOKEN")
 ```
 
-`DevToolsCog` registers the `/cascadeui` hybrid command group. The owner-only
-`/cascadeui inspect` subcommand opens the visual state Inspector, which
-surfaces the active view registry, session members, dispatch history, and
-live aggregates (total views, state size, application keys) computed via
-`@computed`. The other subcommands cover text-level inspection, registry
-introspection, and diagnostics over the same data. The group's help output
-lists them all, and derives that listing from the registered commands rather
-than a hand-kept copy.
+`DevToolsCog` registers the `/cascadeui` hybrid command group. The owner-only `/cascadeui inspect`
+subcommand opens the inspector, a panel showing the open views, sessions, dispatch history, and totals
+(views, state size, application keys). The other subcommands show the same data as text, along with the
+registries and diagnostics. The group's help output lists them all.
 
 Swap `InMemoryBackend` for `SQLiteBackend("cascadeui.db")` when you need
 persistence to survive restarts.
@@ -211,9 +213,9 @@ persistence to survive restarts.
 Pass `trace=True` to `setup_logging()` only when diagnosing a specific
 interaction-routing problem (a button click that never reaches its
 callback, a persistent view that is not re-attaching on restart). The
-tracer wraps discord.py's `ViewStore` and logs every dispatch attempt,
-which is noisy enough to drown normal debug output. Leave it off for
-general development.
+tracer wraps discord.py's `ViewStore` and logs each click it finds no
+control for, and at `DEBUG` every rebuild, which is noisy enough to drown
+normal debug output. Leave it off for general development.
 
 ## Running Tests
 

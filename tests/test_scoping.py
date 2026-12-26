@@ -8,11 +8,12 @@ from helpers import RenderableLayoutView
 from helpers import make_interaction as _make_interaction
 from helpers import real_member
 
-from cascadeui import StateStore
+from cascadeui import StateStore, card
 from cascadeui.setup import setup_middleware
 from cascadeui.state.actions import ActionCreators
 from cascadeui.state.singleton import get_store
 from cascadeui.state.slots import read_slot
+from cascadeui.testing import StubInteraction
 from cascadeui.views.layout import StatefulLayoutView
 
 # // ========================================( Store-level round-trip )======================================== // #
@@ -736,6 +737,35 @@ class TestNamedScopedStateAccessors:
 class TestScopedStateFor:
     """``scoped_state_for`` lets hub views read slices from scopes other than their own."""
 
+    @pytest.mark.parametrize("scope", ["user", "guild", "user_guild", "global"])
+    async def test_a_selector_follows_the_views_own_scope(self, scope):
+        """Named in the selector as well, the scope was changed in one place and not the
+        other, and the panel stopped at its first count with nothing logged."""
+
+        class Counter(StatefulLayoutView):
+            state_scope = scope
+            scoped_slot = "counts"
+            subscribed_actions = {"SCOPED_UPDATE"}
+
+            def state_selector(self, state):
+                return self.scoped_state_from(state).get("count", 0)
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(card(f"{self.scoped_state.get('count', 0)}"))
+
+        view = Counter(interaction=StubInteraction(user_id=5))
+        await view.send()
+        for _ in range(3):
+            await view.dispatch_scoped(lambda now: {"count": now.get("count", 0) + 1})
+        [shown] = [i.content for i in view.walk_children() if hasattr(i, "content")]
+        assert shown == "3"
+        assert view.scoped_state_from({"application": {}}) == {}
+
+    async def test_without_a_scope_it_reads_nothing(self):
+        view = StatefulLayoutView(interaction=StubInteraction(user_id=6))
+        assert view.scoped_state_from(get_store().state) == {}
+
     async def test_auto_resolves_identifiers_from_view(self):
         store = get_store()
         await store.dispatch(
@@ -922,6 +952,8 @@ class _DispatchStubView:
     _resolve_scoped_identifiers = _StatefulMixin._resolve_scoped_identifiers
     _resolve_scope_target = _StatefulMixin._resolve_scope_target
     scoped_state = _StatefulMixin.scoped_state
+    scoped_state_from = _StatefulMixin.scoped_state_from
+    _scoped_entry = _StatefulMixin._scoped_entry
 
 
 class TestDispatchScopedOverrides:

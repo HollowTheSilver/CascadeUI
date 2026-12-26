@@ -85,12 +85,34 @@ def _posted(channel_id, guild_id, content, kwargs: dict, ephemeral) -> "StubMess
     return posted
 
 
+def _person(user_id: int) -> discord.User:
+    """A ``discord.User`` with a name and a mention, built with no connection."""
+    return discord.User(
+        state=None,
+        data={
+            "id": str(user_id),
+            "username": f"user{user_id}",
+            "discriminator": "0",
+            "global_name": None,
+            "avatar": None,
+        },
+    )
+
+
 def _unknown_message() -> discord.NotFound:
     """The error Discord returns for a message that does not exist."""
     return discord.NotFound(_MissingMessage(), {"code": 10008, "message": "Unknown Message"})
 
 
 # // ========================================( Classes )======================================== // #
+
+
+class _Channel(discord.Object):
+    """A channel by its id, with the mention a callback writes into its text."""
+
+    @property
+    def mention(self) -> str:
+        return f"<#{self.id}>"
 
 
 class _MissingMessage:
@@ -106,7 +128,8 @@ class StubMessage(discord.Message):
     A ``discord.Message``, so code that checks for one accepts it, built with
     no connection. ``edits`` collects the keywords of each edit, by whatever
     route it reached the message: its own ``edit()``, or an interaction's
-    ``response.edit_message()`` or ``edit_original_response()`` that edits it.
+    ``response.edit_message()``, ``edit_original_response()``, or
+    ``followup.edit_message()`` that edits it.
     ``content``, ``embeds``, and ``components`` show what the message holds
     now, ``components`` as discord.py builds them from the view sent or
     edited in. It keeps no uploads: ``attachments`` stays empty.
@@ -130,7 +153,7 @@ class StubMessage(discord.Message):
         self, channel_id: Optional[int] = None, guild_id: Optional[int] = 2, *, ephemeral=False
     ) -> None:
         self.id = next(_MESSAGE_IDS)
-        self.channel = None if channel_id is None else discord.Object(id=channel_id)
+        self.channel = None if channel_id is None else _Channel(id=channel_id)
         self.guild = None if guild_id is None else discord.Object(id=guild_id)
         self.flags = discord.MessageFlags(ephemeral=bool(ephemeral))
         self.content = ""
@@ -400,6 +423,21 @@ class StubFollowup:
         # discord.py returns the message only when asked to wait for it.
         return posted if kwargs.get("wait") else None
 
+    async def edit_message(self, message_id: int, **kwargs) -> StubMessage:
+        """Edit the message the interaction came from, or its original response, by id.
+
+        Any other id raises ``discord.NotFound`` (code 10008).
+        """
+        _refuse_as_discord_does(discord.Webhook.edit_message, message_id, **kwargs)
+        interaction = self._interaction
+        for message in (interaction.message, interaction._replied):
+            if isinstance(message, StubMessage) and message.id == message_id:
+                kwargs = _given(kwargs)
+                message._apply(kwargs)
+                interaction.edits.append(kwargs)
+                return message
+        raise _unknown_message()
+
 
 class StubInteraction:
     """An interaction that records instead of sending.
@@ -438,7 +476,9 @@ class StubInteraction:
     (``interaction.client.is_owner()``). ``type`` is a modal submission and
     ``message`` is ``None`` unless given, the shape of a modal opened from a
     slash command; give a component ``type`` and a view's message to stand
-    in for a click on it. ``channel_id`` is the given message's channel id.
+    in for a click on it. ``channel`` and ``channel_id`` are the given
+    message's. ``user`` is a ``discord.User``, so code that mentions or
+    names the person runs as it does live.
     With no reply and no ``message``, the original response is unknown, as
     Discord reports it.
 
@@ -464,6 +504,7 @@ class StubInteraction:
         permissions: Optional[discord.Permissions] = None,
         client=None,
         app_permissions: Optional[discord.Permissions] = None,
+        channel_id: Optional[int] = None,
     ) -> None:
         if not isinstance(type, discord.InteractionType):
             raise TypeError(
@@ -493,11 +534,21 @@ class StubInteraction:
         self.id = next(_INTERACTION_IDS)
         self.response = StubResponse(self)
         self.followup = StubFollowup(self)
-        self.user = discord.Object(id=user_id)
+        self.user = _person(user_id)
         self.guild_id = guild_id
         self.guild = guild
-        channel_found = getattr(getattr(message, "channel", None), "id", None)
+        self.channel = getattr(message, "channel", None)
+        channel_found = getattr(self.channel, "id", None)
         self.channel_id = channel_found if isinstance(channel_found, int) else None
+        if channel_id is not None:
+            if self.channel_id not in (None, channel_id):
+                raise ValueError(
+                    f"StubInteraction message is in channel {self.channel_id} but channel_id is "
+                    f"{channel_id!r}: a click comes from its message's channel. Leave channel_id= out."
+                )
+            if self.channel is None:
+                self.channel = _Channel(channel_id)
+            self.channel_id = channel_id
         self.client = client
         self.command = None
         self.type = type
@@ -636,9 +687,9 @@ class StubContext:
         channel_id: Optional[int] = None,
         bot: Optional[discord.Client] = None,
     ) -> None:
-        self.author = discord.Object(id=user_id)
+        self.author = _person(user_id)
         self.guild = None if guild_id is None else discord.Object(id=guild_id)
-        self.channel = None if channel_id is None else discord.Object(id=channel_id)
+        self.channel = None if channel_id is None else _Channel(id=channel_id)
         self.bot = bot
         self.interaction = None
         self.replies: list = []
@@ -714,6 +765,7 @@ def stub_interaction(
     permissions: Optional[discord.Permissions] = None,
     client=None,
     app_permissions: Optional[discord.Permissions] = None,
+    channel_id: Optional[int] = None,
 ) -> StubInteraction:
     """Return a :class:`StubInteraction` for driving a seam offline.
 
@@ -738,13 +790,16 @@ def stub_interaction(
     every permission, as Discord sends an administrator's.
     ``app_permissions`` is the bot's own (``interaction.app_permissions``);
     left out, every permission. ``client`` is the bot the interaction
-    carries (``interaction.client``); left out, ``None``.
+    carries (``interaction.client``); left out, ``None``. ``channel_id`` is
+    where it was made: a view sent through it is posted there, and its clicks
+    carry that channel; left out, the ``message``'s, else none.
 
     Raises:
         TypeError: ``type`` is not a ``discord.InteractionType``,
             ``permissions`` or ``app_permissions`` is not a
             ``discord.Permissions``, or ``client`` is not a ``discord.Client``.
-        ValueError: ``guild`` has an id other than ``guild_id``.
+        ValueError: ``guild`` has an id other than ``guild_id``, or ``message``
+            is in a channel other than ``channel_id``.
     """
     return StubInteraction(
         user_id=user_id,
@@ -755,6 +810,7 @@ def stub_interaction(
         permissions=permissions,
         client=client,
         app_permissions=app_permissions,
+        channel_id=channel_id,
     )
 
 
@@ -867,19 +923,22 @@ def _control_for(helper: str, view, control):
 
 
 def _button_of(item):
-    """The button a click on ``item`` presses: a dynamic button's own, or the item itself."""
+    """The button a click on ``item`` lands on: a dynamic button's own, or the item itself."""
     return item.item if isinstance(item, discord.ui.DynamicItem) else item
 
 
-def _click_interaction(
-    view, item, user_id, permissions, client, data, app_permissions
-) -> StubInteraction:
-    """The interaction Discord sends for a click on ``item``, carrying the client that received it."""
+def _press_on(view, user_id, permissions, client, app_permissions) -> StubInteraction:
+    """The interaction of a click on ``view``'s message, carrying the client that received it."""
     if user_id is None:
         user_id = 1 if view.user_id is None else view.user_id
+    # The server the view's own interaction carries, as Discord sends it on every click.
+    guild = getattr(view.interaction, "guild", None)
+    if getattr(guild, "id", None) != view.guild_id:
+        guild = None
     interaction = StubInteraction(
         user_id=user_id,
         guild_id=view.guild_id,
+        guild=guild,
         type=discord.InteractionType.component,
         message=view._message,
         permissions=permissions,
@@ -890,6 +949,14 @@ def _click_interaction(
         # The view's own client, unchecked: a test may have handed the view a
         # stand-in, and only a client= the caller passes is checked.
         interaction.client = view._given_client()
+    return interaction
+
+
+def _click_interaction(
+    view, item, user_id, permissions, client, data, app_permissions
+) -> StubInteraction:
+    """The interaction Discord sends for a click on ``item``."""
+    interaction = _press_on(view, user_id, permissions, client, app_permissions)
     interaction.data = {"custom_id": _button_of(item).custom_id, **data}
     return interaction
 
@@ -1615,7 +1682,7 @@ def _cache_channel(state, guild: discord.Guild, value, payload: dict) -> None:
     guild._add_channel(cls(state=state, guild=guild, data=data))
 
 
-async def pushed(parent, view_or_class, *, rebuild=None, **kwargs):
+async def pushed(parent, view_or_class, *, rebuild=None, permissions=None, **kwargs):
     """Push ``view_or_class`` from the sent view ``parent`` and return the view it shows.
 
     The push is the real one, made from a click by ``parent``'s owner on
@@ -1629,12 +1696,18 @@ async def pushed(parent, view_or_class, *, rebuild=None, **kwargs):
         assert detail.message is hub.message
 
     ``view_or_class`` and ``rebuild`` are what ``push()`` takes, and
-    ``kwargs`` go to the new view's constructor. The call returns once the
-    push and the store's notifications to other views have finished.
+    ``kwargs`` go to the new view's constructor. ``permissions`` is what the
+    person pushing holds, as :func:`click` takes it: a screen with
+    ``required_permissions`` opens only for someone who holds them. The
+    click comes from ``parent``'s server, through its client. The call
+    returns once the push and the store's notifications to other views have
+    finished.
 
     Raises:
-        TypeError: ``parent`` is not a CascadeUI view.
-        RuntimeError: ``parent`` has no message, or as ``push()`` raises.
+        TypeError: ``parent`` is not a CascadeUI view, or ``permissions`` is
+            not what :func:`stub_interaction` takes.
+        RuntimeError: ``parent`` has no message, the person lacks a
+            permission the new view requires, or as ``push()`` raises.
     """
     from .views.base import _StatefulMixin
 
@@ -1645,14 +1718,31 @@ async def pushed(parent, view_or_class, *, rebuild=None, **kwargs):
             "pushed() needs a parent on a message, as a push edits the message it shows. "
             "Send the parent first, or give it one with view.message = stub_message()."
         )
-    interaction = StubInteraction(
-        user_id=1 if parent.user_id is None else parent.user_id,
-        guild_id=parent.guild_id,
-        type=discord.InteractionType.component,
-        message=parent._message,
-    )
+    if permissions is not None and isinstance(view_or_class, type):
+        from .utils.hooks import _read_signature
+
+        for base in view_or_class.__mro__:
+            init = vars(base).get("__init__")
+            if init is not None and "permissions" in _read_signature(init).parameters:
+                raise TypeError(
+                    f"pushed(permissions=) is what the person pushing holds, and "
+                    f"{view_or_class.__name__} takes a keyword of that name too.\n"
+                    f"  Fix: build the view yourself and push it, as in "
+                    f"pushed(parent, {view_or_class.__name__}(permissions=...))."
+                )
+    interaction = _press_on(parent, None, permissions, None, None)
     view = await parent.push(view_or_class, interaction, rebuild=rebuild, **kwargs)
     await parent.state_store._flush_notifications()
+    if view._denied:
+        # push() hands the screen back unopened, and every check a test makes on it
+        # would read a screen Discord never showed.
+        needed = ", ".join(name for name, held in view.required_permissions if held)
+        raise RuntimeError(
+            f"pushed() did not open {type(view).__name__}: it requires {needed}, and the "
+            f"person pushing it does not hold that.\n"
+            f"  Fix: pass permissions=discord.Permissions(...) holding it. To test the "
+            f"refusal itself, click() the button that pushes."
+        )
     return view
 
 
@@ -1737,8 +1827,11 @@ async def build_as_restored(
         view = await build_as_restored(TicketPanel, "tickets", bot=stub_client())
         view.validate()   # the tree a restarted panel routes clicks to
 
-    The panel is not registered and has no message. ``on_restore()``, which a
-    restart runs once the bot is ready, is not run; call it to test a redraw.
+    The panel is not registered and has no message. Set ``view.message`` to a
+    :func:`stub_message` to click or pick on it as people do before its first
+    redraw, when the message still shows the run before. ``on_restore()``,
+    which a restart runs once the bot is ready, is not run; call it to test a
+    redraw.
 
     Raises:
         TypeError: ``view_class`` is not a persistent view class.

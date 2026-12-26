@@ -1,6 +1,6 @@
 # Conventions
 
-Three rules hold across the library, so a behavior learned in one place works the same way in the next.
+A few rules hold across the library, so a behavior learned in one place works the same way in the next.
 
 ## The Three-Tier Precedence Model { #the-three-tier-precedence-model }
 
@@ -69,7 +69,7 @@ one raises `TypeError` where you hand it to the library, naming the place and th
 - **Selectors:** [`state_selector`](../api/views.md#state_selector), a subscriber's `selector=`, and `@computed` (its selector and its
   function).
 - **What a draw reads:** a V2 paginator's page function, a wizard step's `condition`,
-  `step_indicator_label`, [`Collapsible`](../api/components.md#collapsible)'s `reveal` and `summary`, a function given as
+  `step_indicator_label`, [`Collapsible`](../api/components.md#collapsible)'s `reveal` and `summary`, [`get_theme()`](../api/views.md#get_theme), a function given as
   [`choice_row(selected=)`](../api/components.md#choice_row), [`get_files()`](../api/views.md#get_files), the leaderboard's `format_rank`, `format_name`, `format_stats`,
   and `format_accessory`, and the roles panel's `format_category_title`, `format_category_hint`,
   `format_button_label`, `format_button_style`, and `format_button_emoji`.
@@ -107,6 +107,30 @@ key_value([("Wins", 12), ("Losses", 3)])  # the same lines
 The builders draw one entry per pair, so a label read from data can repeat. A theme's style, a tab's name,
 or a role button's label must mean one thing, where a dict would keep only the last. Anything else, text included, raises
 `TypeError` naming the builder and the argument.
+
+## Controls That Hand You a Value { #controls-that-hand-you-a-value }
+
+A control that holds a value names its callback after its event, and passes the value as the second argument:
+
+| Control | Keyword | Callback |
+|---|---|---|
+| [`toggle_button()`](../api/components.md#toggle_button), [`toggle_section()`](../api/components.md#toggle_section) | `on_toggle` | `(interaction, active)` |
+| [`cycle_button()`](../api/components.md#cycle_button) | `on_change` | `(interaction, value)` |
+| [`choice_row()`](../api/components.md#choice_row), [`ToggleGroup`](../api/components.md#togglegroup) | `on_select` | `(interaction, value)` |
+
+A callback that cannot take the value is refused when the control is built, since the value lives on the control
+and would otherwise be lost. `toggle_section()` alone also takes `(interaction)`: its host passes `active=` in and
+keeps the state itself.
+
+## Names to Keep Apart { #names-to-keep-apart }
+
+A few names share a word and mean different things:
+
+| Name | What it is | Not to be confused with |
+|---|---|---|
+| [`replace()`](../api/views.md#replace) | swaps the panel for another view, sent anew | `replace_policy`: what an instance limit does to the older panel's message |
+| [`exit(delete_message=)`](../api/views.md#exit) | whether closing deletes the message | the `*_message` attributes, which hold text sent to a person |
+| [`on_message_gone()`](../api/views.md#on_message_gone) | runs when an edit finds the message already deleted | [`on_message_delete()`](../api/views.md#on_message_delete), which runs after it, and for every other deletion, and closes the view |
 
 ## Extension Strategies { #extension-strategies }
 

@@ -5,7 +5,7 @@ which views share it, and where it goes next. This page lists each setting under
 and a link to the page that covers it. The settings that tie a view to the store follow the five, in a table of
 their own.
 
-![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Settings and is refused: who can click, Pillar 1, owner_only. Kael clicks Settings, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](../assets/learn/pillars/life.svg)
+![Diagram: one panel's life and the question each moment asks. Kael's /hub sends the panel: how many can be open, Pillar 2, instance_limit. Mira clicks Open and is refused: who can click, Pillar 1, owner_only. Kael clicks Open, and push() shows the Settings screen on the same message: where does it go next, Pillar 5, push() and pop(). The hub and the Settings screen share one session: which views share it, Pillar 4, shared_data. Three minutes pass with no click, and the panel closes: how long does it live, Pillar 3, timeout.](../assets/learn/pillars/life.svg)
 
 ## Why Pillars? { #why-pillars }
 
@@ -33,7 +33,8 @@ itself. To change one for a single view, call [`set_class_attribute()`](views/cl
 | Hook | What it does |
 |---|---|
 | [`on_unauthorized(interaction)`](views/access.md#changing-the-refusal) | Answers a refused click your own way |
-| [`interaction_check(interaction)`](views/access.md#your-own-rule) | Adds a rule of your own. Call `super()` to keep the built-in checks |
+| [`on_missing_permissions(interaction, missing)`](../api/views.md#on_missing_permissions) | Answers someone who lacks `required_permissions` your own way |
+| [`interaction_check(interaction)`](views/access.md#your-own-rule) | Adds a rule of your own. Call `super()` to keep the built-in checks, and ask [`is_way_out()`](../api/views.md#is_way_out) before refusing, so a person can leave their own screen |
 
 ## Pillar 2: Instance Constraints { #pillar-2-instance-constraints }
 
@@ -78,7 +79,8 @@ clicks, timing out, closing.
 |---|---|---|
 | [`timeout`](views/lifecycle.md#timeout) | `180` | Seconds after its last click or edit before the view closes. `None` never times out |
 | [`exit_policy`](views/lifecycle.md#closing-a-view) | `"disable"` | What [`exit()`](../api/views.md#exit) does to the message: `"disable"` freezes the panel, `"delete"` deletes it |
-| [`session_ended_message`](components/modals.md#when-the-view-closes-first) | `"This session has ended."` | The reply when a modal, a `with_confirmation` Yes, or a Continue arrives after the view closed. `None` sends nothing |
+| [`timeout_policy`](views/lifecycle.md#when-the-timeout-ends) | `"disable"` | What a timeout does to the message: `"disable"` freezes the panel, `"delete"` deletes it |
+| [`session_ended_message`](components/modals.md#when-the-view-closes-first) | `"This session has ended."` | The reply when a modal, a `with_confirmation` Yes, or a Continue arrives after the view closed. With the default, a modal whose callback ran says "This panel had already closed when you sent your answer." `None` sends nothing |
 
 | Hook or method | What it does |
 |---|---|
@@ -86,6 +88,7 @@ clicks, timing out, closing.
 | [`on_pre_send(interaction)`](views/building.md#when-nothing-is-sent) | Runs as [`send()`](../api/views.md#send) starts. Returning `False` sends nothing |
 | [`on_timeout()`](views/lifecycle.md#when-the-timeout-ends) | Runs when the timeout ends. By default it freezes the panel and closes the view |
 | [`exit(delete_message=None)`](views/lifecycle.md#closing-a-view) | Closes the view. The argument wins over `exit_policy` |
+| [`on_closed(reason)`](views/lifecycle.md#on-closed) | Runs once after the view closes, however it closed. For cleanup |
 | [`on_message_delete()`](views/lifecycle.md#message-deletion) | Runs when the view's message is deleted. By default it closes the view |
 | [`on_message_gone()`](views/lifecycle.md#message-deletion) | Runs when an edit finds the message gone, before the view closes |
 | [`on_session_ended(interaction)`](components/modals.md#when-the-view-closes-first) | Answers a modal, or a `with_confirmation` Yes, that arrives after the view closed |
@@ -94,7 +97,7 @@ clicks, timing out, closing.
 
 | Setting | Default | What it does |
 |---|---|---|
-| [`error_message`](views/lifecycle.md#when-a-callback-raises) | `"An unexpected error occurred while processing your interaction."` | The text of the reply a person gets when a callback raises |
+| [`error_message`](views/lifecycle.md#when-a-callback-raises) | `"That didn't work because of an error in the bot."` | The text of the reply a person gets when a callback raises |
 
 | Hook | What it does |
 |---|---|
@@ -105,7 +108,7 @@ clicks, timing out, closing.
 | Setting | Default | What it does |
 |---|---|---|
 | [`auto_defer`](views/responding.md#changing-the-defaults) | `True` | Acknowledges a click the callback left unanswered |
-| [`auto_defer_delay`](views/responding.md#changing-the-defaults) | `2.5` | Seconds a callback may run before its click is acknowledged, under `3.0` |
+| [`auto_defer_delay`](views/responding.md#changing-the-defaults) | `2.5` | Seconds after a click before it is acknowledged, under `3.0` |
 | [`serialize_interactions`](views/responding.md#changing-the-defaults) | `True` | Runs clicks on one view one at a time |
 | [`ack_first`](views/responding.md#changing-the-defaults) | `False` | Acknowledges every click before the access check and the callback |
 | [`allowed_mentions`](views/building.md#mention-rules) | `None` | Mention rules for the send and every edit. `None` uses the bot's own |
@@ -117,17 +120,17 @@ clicks, timing out, closing.
 
 | Setting | Default | What it does |
 |---|---|---|
-| [`auto_refresh_ephemeral`](views/ephemeral.md#turning-it-on-or-off) | `None` | Shows a Continue button on an ephemeral panel left unused for 13.5 minutes. `None` decides from `timeout` |
-| [`refresh_warning_seconds`](views/ephemeral.md#changing-the-button) | `90` | How many seconds before the limit the button appears, or a view without it times out |
-| [`refresh_button_label`](views/ephemeral.md#changing-the-button) | `"Continue Session"` | The button's label |
-| [`refresh_button_emoji`](views/ephemeral.md#changing-the-button) | `"🔄"` | The button's emoji |
-| [`refresh_button_style`](views/ephemeral.md#changing-the-button) | `ButtonStyle.primary` | The button's style |
-| [`reopen_failure_message`](views/ephemeral.md#changing-the-button) | `"Could not refresh this view. Try again, or reopen it from the original command."` | The reply when the panel does not come back at a Continue |
+| [`auto_continue_button`](views/ephemeral.md#turning-it-on-or-off) | `None` | Shows a Continue button on an ephemeral panel left unused for 13.5 minutes. `None` decides from `timeout` |
+| [`continue_warning_seconds`](views/ephemeral.md#changing-the-button) | `90` | How many seconds before the limit the button appears, or a view without it times out |
+| [`continue_button_label`](views/ephemeral.md#changing-the-button) | `"Continue Session"` | The button's label |
+| [`continue_button_emoji`](views/ephemeral.md#changing-the-button) | `"🔄"` | The button's emoji |
+| [`continue_button_style`](views/ephemeral.md#changing-the-button) | `ButtonStyle.primary` | The button's style |
+| [`continue_failure_message`](views/ephemeral.md#changing-the-button) | `"Could not continue this session. Try again, or reopen it from the original command."` | The reply when the panel does not come back at a Continue |
 
 | Hook | What it does |
 |---|---|
-| [`build_refresh_button()`](views/ephemeral.md#changing-the-button) | Builds the Continue button |
-| [`on_reopen_failure(interaction, error=None)`](views/ephemeral.md#handling-refresh-failures-on_reopen_failure) | Answers a Continue that did not bring the panel back |
+| [`build_continue_button()`](views/ephemeral.md#changing-the-button) | Builds the Continue button |
+| [`on_continue_failure(interaction, error=None)`](views/ephemeral.md#handling-refresh-failures-on_reopen_failure) | Answers a Continue that did not bring the panel back |
 
 ### Undo { #undoredo }
 
@@ -166,8 +169,8 @@ to another closes with it.
 
 ## Pillar 5: Navigation { #pillar-5-navigation }
 
-**Where does it go next?** `push()` shows another screen on the same message, [`pop()`](../api/views.md#pop) builds the one before
-again, and [`replace()`](../api/views.md#replace) swaps the panel for a new message, with no way back.
+**Where does it go next?** `push()` adds a screen to the panel's stack, [`pop()`](../api/views.md#pop) rebuilds the previous one, and
+[`replace()`](../api/views.md#replace) swaps the panel for a new message, with no way back.
 
 <a id="view-local-nav-stack"></a>
 <a id="navigation-vs-attachment"></a>
@@ -180,7 +183,7 @@ again, and [`replace()`](../api/views.md#replace) swaps the panel for a new mess
 | Property or method | What it does |
 |---|---|
 | [`push(view_or_class, interaction=None, *, rebuild=None, **kwargs)`](views/navigation.md#navigation-stack) | Shows another screen on the same message |
-| [`pop(interaction=None, *, rebuild=None, result=...)`](views/navigation.md#navigation-stack) | Builds the screen before this one again, handing `result` to its `on_return()` |
+| [`pop(interaction=None, *, rebuild=None, result=...)`](views/navigation.md#navigation-stack) | Rebuilds the previous screen, handing `result` to its `on_return()` |
 | [`replace(view_or_class, interaction=None, **kwargs)`](views/navigation.md#push-vs-replace) | Closes this view and sends a new one, with no way back |
 | [`nav_depth`](views/navigation.md#navigation-stack) | How many screens sit below this one, `0` on a view that was sent |
 | [`current_view`](views/navigation.md#one-view-owns-the-message) | The view now on the panel: this one, or the screen it handed the panel to |
@@ -199,13 +202,13 @@ The store's state tree is drawn on [How CascadeUI Thinks](../learn/how-it-thinks
 |---|---|---|
 | [`state_scope`](state/scoped.md#setup) | `None` | Whose entry [`self.scoped_state`](../api/views.md#shared-properties) reads and [`dispatch_scoped()`](../api/views.md#dispatch_scoped) writes: `"user"`, `"guild"`, `"user_guild"`, or `"global"` |
 | [`scoped_slot`](state/scoped.md#named-scoped-slots) | `None` | Keeps the view's scoped entries in a slot of their own. `None` uses `"scoped"` |
-| [`subscribed_actions`](state/subscribers-slots.md#subscribers) | `frozenset()` | The action types the view hears. `None` hears every action |
+| [`subscribed_actions`](state/subscribers-slots.md#subscribers) | `frozenset()` | The action types the view subscribes to. `None` subscribes to every action |
 | [`persistent_slots`](state/subscribers-slots.md#persistent-slots) | `()` | The slots saved across a restart, with persistence set up |
 
 | Hook | What it does |
 |---|---|
 | [`state_selector(state)`](state/subscribers-slots.md#selectors) | The part of the state the view redraws for |
-| [`on_state_changed(state)`](views/building.md#redrawing-when-state-changes) | Runs for an action the view hears and its selector lets through. By default [`redraw()`](../api/views.md#redraw): [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh) |
+| [`on_state_changed(state)`](views/building.md#redrawing-when-state-changes) | Runs for an action the view subscribes to and its selector lets through. By default [`redraw()`](../api/views.md#redraw): [`build_ui()`](../api/views.md#build_ui), then [`refresh()`](../api/views.md#refresh) |
 | [`seed_initial_state(state)`](state/subscribers-slots.md#application-slots) | Writes the view's starting state, once, during its send |
 
 ## Combining Pillars { #pillar-orthogonality }
@@ -217,7 +220,7 @@ Since each setting answers one question, a panel is described by the few it reli
 | A private panel, one per person | 1, 2 | `owner_only = True`, `instance_limit = 1` |
 | A board for two players | 1, 2 | `allowed_users = {p1, p2}`, `participant_limit = 2`, `auto_register_participants = True` |
 | A settings menu with screens of its own | 2, 5 | `instance_limit = 1`, `push()` and `pop()` |
-| A confirmation that cleans up after itself | 1, 3 | `owner_only = True`, `timeout = 60`, `exit_policy = "delete"` |
+| A confirmation that cleans up after itself | 1, 3 | `owner_only = True`, `timeout = 60`, `exit_policy = "delete"`, `timeout_policy = "delete"` |
 | One status board for the whole bot | 2, 3 | `instance_limit = 1`, `instance_scope = "global"`, `timeout = None` |
 
 ## Next { #whats-next }

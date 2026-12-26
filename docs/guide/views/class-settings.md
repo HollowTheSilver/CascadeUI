@@ -4,6 +4,9 @@ A view's behavior is set by class attributes, such as `instance_limit` or `exit_
 [The Five Pillars](../five-pillars.md) lists them all. This page covers the checks they get when the class is
 defined, and changing one for a single view.
 
+Times are in seconds (`timeout`, `auto_defer_delay`, `edit_timeout`), except where the name ends in `_ms`:
+`refresh_cooldown_ms` is in milliseconds.
+
 ## Mistakes Caught Early { #mistakes-caught-early }
 
 A view's class attributes are checked when the class is defined, so a typo fails when the module is
@@ -19,7 +22,7 @@ class LobbyView(StatefulLayoutView):
 
 A value of the wrong type raises `TypeError`, and a bool counts as the wrong type where a number is expected
 (`instance_limit = True`). A value of the right type that is out of range or not one of the options raises
-`ValueError`. The message names the class, the attribute, the value, and what it accepts, and
+`ValueError`. The message names the class, the attribute, what it got, and what it accepts, and
 [Errors](../../api/errors.md) lists every case.
 
 Discord IDs are converted instead of refused. `user_id`, `guild_id`, `allowed_users`,
@@ -63,8 +66,8 @@ It raises `ValueError` for a name the class does not have, for methods and prope
 library reads from the class itself, such as [`session_continuity`](../../api/views.md#shared-class-attributes). Set
 those on the class.
 
-The change stays with the panel through `pop()`, which builds the view again, and an ephemeral panel's Continue
-button, which brings back the view itself. A restart does not keep it, since a restored panel is rebuilt from its constructor
+The change stays with the panel through `pop()`, which rebuilds the view, and an ephemeral panel's Continue button,
+which brings back the view itself. A restart does not keep it, since a restored panel is rebuilt from its constructor
 arguments alone. To keep a setting across restarts, take it as an argument and set it in `__init__`:
 
 ```python
@@ -79,7 +82,7 @@ class LobbyView(PersistentLayoutView):
 
 ## Related { #related }
 
-- [The Five Pillars](../five-pillars.md): every class attribute, grouped by what it governs
-- [Building and Sending](building.md): `build_ui()`, `on_load()`, `send()`, and `redraw()`
-- [Errors](../../api/errors.md): every refusal, with its message
-- [API: `set_class_attribute()`](../../api/views.md#set_class_attributename-value)
+- [The Five Pillars](../five-pillars.md): every class attribute, grouped by what it governs.
+- [Building and Sending](building.md): `build_ui()`, `on_load()`, `send()`, and `redraw()`.
+- [Errors](../../api/errors.md): every refusal, with its message.
+- [`set_class_attribute()`](../../api/views.md#set_class_attributename-value): which names it takes, and what it refuses.

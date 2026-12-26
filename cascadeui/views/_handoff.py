@@ -11,28 +11,36 @@ from discord import Interaction
 
 from ..components.base import StatefulButton
 from ..state.store import _CURRENT_INTERACTION
+from ..utils.deprecation import renamed_from
 from ..utils.hooks import await_maybe
 from ..utils.responses import (
+    _MESSAGE_UPDATES,
     ACK_DEADLINE_SECONDS,
-    DISCORD_CALL_ERRORS,
+    _reply_privately,
     _token_expiry,
-    describe_discord_error,
 )
 from ..utils.tasks import _destroyed, _reset_var
-from ._common import _MESSAGE_UPDATES, RenderOutcome, _class_path, _view_class_registry
+from ._common import (
+    _ANSWER_HANDLED,
+    _CLOSED_BEFORE_ANSWER,
+    _SESSION_ENDED,
+    RenderOutcome,
+    _class_path,
+    _view_class_registry,
+)
 
 logger = logging.getLogger(__name__)
 
 # Wait before re-attempting an arming edit that never reached Discord. Short
 # because the webhook token dies ~90 seconds after the handoff arms, and the
-# view has no other way to put the refresh button on screen once armed.
+# view has no other way to put the Continue button on screen once armed.
 _ARMING_RETRY_SECONDS = 5.0
 
 # Added to a click's acknowledgement window, so the answer's request can come
 # back before the deadline timer decides without it.
 _ANSWER_GRACE_SECONDS = 1.0
 
-# The Continue button's custom_id names its view class, so a press that reaches
+# The Continue button's custom_id names its view class, so a click that reaches
 # no view (the bot restarted, or the view closed when no token reached its
 # message) is still answered (StateStore._answer_orphaned_continue).
 _CONTINUE_ID_PREFIX = "cascadeui_continue:"
@@ -165,7 +173,7 @@ class _HandoffMixin:
         interaction = _CURRENT_INTERACTION.get()
         if not self._acts_on_message(interaction) or not self._reached_by_token():
             return
-        if time.monotonic() < self._token_expires - self.refresh_warning_seconds:
+        if time.monotonic() < self._token_expires - self.continue_warning_seconds:
             return
         await self.safe_defer(interaction)
         self._adopt_handle(interaction)
@@ -219,7 +227,7 @@ class _HandoffMixin:
     def _refresh_handoff(self) -> Optional[bool]:
         """Effective refresh-handoff policy for this view.
 
-        ``auto_refresh_ephemeral`` is the author's declaration and the
+        ``auto_continue_button`` is the author's declaration and the
         library never assigns to it; an explicit ``True``/``False``
         (including a ``set_class_attribute`` pin applied after send)
         always wins. ``None`` falls through to
@@ -228,37 +236,39 @@ class _HandoffMixin:
         the immediate source on push/pop. ``None`` from this property
         means nothing has resolved the policy yet.
         """
-        declared = self.auto_refresh_ephemeral
+        declared = self.auto_continue_button
         if declared is not None:
             return declared
         return self._refresh_handoff_resolved
 
-    def build_refresh_button(self) -> StatefulButton:
+    def build_continue_button(self) -> StatefulButton:
         """Build the Continue button shown when an ephemeral session is about to expire.
 
-        Override to customize beyond the ``refresh_button_*`` class
+        Override to customize beyond the ``continue_button_*`` class
         attributes (row placement, a custom ``custom_id``). Start from
-        ``super().build_refresh_button()`` or keep the callback: the button
-        must still call the handoff, since pressing it is what resumes the
+        ``super().build_continue_button()`` or keep the callback: the button
+        must still call the handoff, since clicking it is what resumes the
         panel. May be sync or async. Return
         the button itself, not a row: a V2 view wraps it in one. A button
         that cannot be built or placed is logged, and the panel stays as it
         was instead of arming.
 
         A button with no ``custom_id`` of its own gets one naming the view's
-        class, so a press after the view is gone (a restart) is still
+        class, so a click after the view is gone (a restart) is still
         answered with ``session_ended_message``. A ``custom_id`` given here
-        is kept, and such a press is left to the bot.
+        is kept, and such a click is left to the bot.
         """
         return StatefulButton(
-            label=self.refresh_button_label,
-            style=self.refresh_button_style,
-            emoji=self.refresh_button_emoji,
-            callback=self._reopen_ephemeral,
+            label=self.continue_button_label,
+            style=self.continue_button_style,
+            emoji=self.continue_button_emoji,
+            callback=self._resume_on_continue,
         )
 
-    def _install_refresh_button(self, button: StatefulButton) -> None:
-        """Install the refresh button into the cleared view.
+    build_refresh_button = renamed_from("build_continue_button", since="4.3.0")
+
+    def _install_continue_button(self, button: StatefulButton) -> None:
+        """Install the Continue button into the cleared view.
 
         V1 adds it directly; the V2 mixin overrides this to wrap it in an ActionRow.
         """
@@ -271,19 +281,19 @@ class _HandoffMixin:
         the Continue button describes the message it leaves. :meth:`_rearm`
         undoes this when the send fails.
         """
-        if not self._refresh_armed:
+        if not self._continue_armed:
             return
         self._put_children(self._armed_from)
         for item in self._armed_disabled:
             item.disabled = False
-        self._refresh_armed = False
+        self._continue_armed = False
 
     def _rearm(self) -> None:
         """Put the armed panel back after a send that did not go out."""
         self._put_children(self._armed_children)
         for item in self._armed_disabled:
             item.disabled = True
-        self._refresh_armed = True
+        self._continue_armed = True
 
     def _acts_before_token_ends(self) -> bool:
         """Whether the view has something to do shortly before its newest token expires.
@@ -296,8 +306,8 @@ class _HandoffMixin:
         """
         return self._refresh_handoff is not False or bool(self.timeout)
 
-    def _schedule_ephemeral_refresh(self) -> None:
-        """Wait for ``_ephemeral_arm_deadline``, ``refresh_warning_seconds`` before the newest token ends.
+    def _schedule_continue_button(self) -> None:
+        """Wait for ``_ephemeral_arm_deadline``, ``continue_warning_seconds`` before the newest token ends.
 
         An ephemeral message is reached only through an interaction token,
         each good for 15 minutes (900 s): the send's, then each later click
@@ -338,10 +348,23 @@ class _HandoffMixin:
         self._adopt_answered_clicks()
         if self._token_deadline_current(deadline) and self._wait_for_answer(deadline):
             return
-        if self._handoff_still_owed(deadline):
+        if self._nothing_to_continue() and self._handoff_still_owed(deadline):
+            # Closes with no edit, so the card stays readable where a Continue
+            # button would take its place.
+            if not self._stand_down_while_away():
+                self._dispatch_timeout()
+        elif self._handoff_still_owed(deadline):
             self.task_manager.create_task(self.id, self._arm_at_deadline(deadline))
         elif self._token_deadline_current(deadline):
             self._time_out_before_token_ends()
+
+    def _nothing_to_continue(self) -> bool:
+        """Whether the panel is a finished card, which a Continue button would only cover.
+
+        ``DisplayLayoutView`` answers for a card with no controls. Any
+        other view may still redraw from the store, which needs a new token.
+        """
+        return False
 
     def _wait_for_answer(self, deadline: float) -> bool:
         """Put the deadline's decision off while a click in flight can still answer; True when put off."""
@@ -358,7 +381,7 @@ class _HandoffMixin:
 
         No edit reaches an ephemeral message once its tokens have expired, so
         a timeout then would leave its controls on screen answering nothing.
-        Timed out ``refresh_warning_seconds`` before the newest token ends,
+        Timed out ``continue_warning_seconds`` before the newest token ends,
         the freeze still lands. A view whose timeout comes sooner is left to
         it.
         """
@@ -375,20 +398,20 @@ class _HandoffMixin:
         Called when a click's token is adopted. An armed view keeps its
         Continue button, and a send still running stamps its own deadline.
         """
-        if not self._ephemeral or self._refresh_armed or self.is_finished():
+        if not self._ephemeral or self._continue_armed or self.is_finished():
             return
         if self._ephemeral_arm_deadline is None:
             return
-        self._ephemeral_arm_deadline = self._token_expires - self.refresh_warning_seconds
-        self._schedule_ephemeral_refresh()
+        self._ephemeral_arm_deadline = self._token_expires - self.continue_warning_seconds
+        self._schedule_continue_button()
 
     async def _arm_at_deadline(self, deadline: float) -> None:
-        async with self._within_reload_turn("the refresh handoff"):
+        async with self._within_reload_turn("arming the Continue button"):
             # Checked again with the turn held: a send of this instance, or a
             # push or pop from it, can start while the arming waits for it.
             if self._stand_down_while_away() or not self._handoff_still_owed(deadline):
                 return
-            await self._arm_refresh_button()
+            await self._arm_continue_button()
 
     def _stand_down_while_away(self) -> bool:
         """Leave the arming to a rollback while a push or pop from this view is in flight.
@@ -404,7 +427,7 @@ class _HandoffMixin:
 
     def _token_deadline_current(self, deadline: float) -> bool:
         """Whether the timer that waited for ``deadline`` still describes this view."""
-        if self.is_finished() or self._refresh_armed or not self._message:
+        if self.is_finished() or self._continue_armed or not self._message:
             return False
         if not self._ephemeral:
             # A same-instance public re-send flips this; arming would put the
@@ -421,8 +444,8 @@ class _HandoffMixin:
         # send can re-derive it against a shorter timeout.
         return self._token_deadline_current(deadline) and self._refresh_handoff is not False
 
-    async def _arm_refresh_button(self) -> None:
-        """Replace the view's components with the refresh button.
+    async def _arm_continue_button(self) -> None:
+        """Replace the view's components with the Continue button.
 
         A V1 message keeps its embed, which the arming edit does not touch.
 
@@ -431,7 +454,7 @@ class _HandoffMixin:
         their client times it out, as happens to a view with the handoff off.
 
         If Discord rejects the button's emoji (error 50035), retries once
-        without the emoji so a bad user-supplied ``refresh_button_emoji``
+        without the emoji so a bad user-supplied ``continue_button_emoji``
         does not silently break the handoff.
 
         Runs under the view's reload turn. A reload or load already running
@@ -440,36 +463,39 @@ class _HandoffMixin:
         rebuilds the tree over the button, and the armed flag then drops
         every notification that could put it back.
         """
-        async with self._within_reload_turn("the refresh handoff"):
-            await self._arm_refresh_button_in_turn()
+        async with self._within_reload_turn("arming the Continue button"):
+            await self._arm_continue_button_in_turn()
 
-    def _warn_refresh_button_failed(self) -> None:
-        logger.warning(
-            f"build_refresh_button() failed in {type(self).__name__}; "
-            f"the ephemeral refresh handoff is not armed",
+    def _warn_continue_button_failed(self) -> None:
+        logger.error(
+            f"build_continue_button() failed in {type(self).__name__}; "
+            f"the Continue button is not armed",
             exc_info=True,
         )
 
-    async def _arm_refresh_button_in_turn(self) -> None:
-        """Body of :meth:`_arm_refresh_button`, run under the reload turn."""
-        if self._refresh_armed:
+    async def _arm_continue_button_in_turn(self) -> None:
+        """Body of :meth:`_arm_continue_button`, run under the reload turn."""
+        if self._continue_armed:
             return
         deadline = self._ephemeral_arm_deadline
         try:
-            button = await await_maybe(self.build_refresh_button())
+            button = await await_maybe(self.build_continue_button())
         except Exception:
-            self._warn_refresh_button_failed()
+            self._warn_continue_button_failed()
             return
-        # Only an id naming the class lets a press be answered once the view
+        # Only an id naming the class lets a click be answered once the view
         # is gone. An id the button was given is left as it is.
         if isinstance(button, discord.ui.Button) and not button._provided_custom_id:
             button.custom_id = _continue_id(type(self))
+        # The one control an armed panel shows, so a refusal of its only person
+        # would leave them nothing to click (_AccessMixin.is_way_out).
+        button._cascadeui_way_out = True
         # An edit already on its way would land over the button, and an armed
         # view renders nothing that could put it back. The wait gives up at half
         # the token's remaining life and arms anyway, so a stuck edit cannot
         # keep the button off until the token is gone.
         now = time.monotonic()
-        expires = (now if deadline is None else deadline) + self.refresh_warning_seconds
+        expires = (now if deadline is None else deadline) + self.continue_warning_seconds
         await self._wait_for_own_edits(
             "Arming the Continue button on",
             timeout=max(0.0, (expires - now) / 2),
@@ -502,21 +528,21 @@ class _HandoffMixin:
         self._disable_items(self, changed=disabled)
         try:
             self.clear_items()
-            self._install_refresh_button(button)
+            self._install_continue_button(button)
             self._check_placement()
         except Exception:
             for item in disabled:
                 item.disabled = False
             self._put_children(previous)
-            self._warn_refresh_button_failed()
+            self._warn_continue_button_failed()
             return
         self._armed_disabled = disabled
         self._armed_from = previous
         self._armed_children = list(self.children)
-        self._refresh_armed = True
+        self._continue_armed = True
         try:
             # The cooldown is cleared: an armed view has no background renders
-            # left to pace, and the token expires refresh_warning_seconds from
+            # left to pace, and the token expires continue_warning_seconds from
             # here. The rate-limit window is not. A 429 queues this edit for the
             # boundary, and that deferred render ships the tree as it is, button
             # included.
@@ -532,8 +558,8 @@ class _HandoffMixin:
         except discord.HTTPException as e:
             if e.code == 50035 and "emoji" in str(e).lower():
                 logger.warning(
-                    f"Refresh button emoji rejected by Discord "
-                    f"({self.refresh_button_emoji!r}); retrying without emoji"
+                    f"Continue button emoji rejected by Discord "
+                    f"({self.continue_button_emoji!r}); retrying without emoji"
                 )
                 try:
                     # The button on screen is the one Discord refused, so it
@@ -541,17 +567,17 @@ class _HandoffMixin:
                     button.emoji = None
                     await self.refresh()
                 except Exception as retry_err:
-                    logger.warning(f"Refresh button retry failed: {retry_err}")
+                    logger.warning(f"Continue button retry failed: {retry_err}")
             elif e.status >= 500:
                 self._retry_arming(e)
             else:
                 # By the T+810s arming point the webhook token is at or near
                 # the 900s cliff, so an arming-edit failure is the expected
                 # terminal state of an ephemeral view, not an error. DEBUG.
-                logger.debug(f"Could not arm ephemeral refresh button: {e}")
+                logger.debug(f"Could not arm the Continue button: {e}")
         except Exception:
             logger.warning(
-                f"Could not arm the ephemeral refresh button in {type(self).__name__}",
+                f"Could not arm the Continue button in {type(self).__name__}",
                 exc_info=True,
             )
 
@@ -568,7 +594,7 @@ class _HandoffMixin:
 
     # // ==================( Continue )================== // #
 
-    async def _reopen_ephemeral(self, interaction: Interaction) -> None:
+    async def _resume_on_continue(self, interaction: Interaction) -> None:
         """Resume the panel under the Continue click: the Continue button's callback.
 
         The same view takes its panel back on the same message. The panel the
@@ -579,12 +605,12 @@ class _HandoffMixin:
 
         When the resume does not land (``on_load()`` or the render raises, or
         no token still reaches the message), the Continue button stays and
-        :meth:`on_reopen_failure` runs. A raise after the render landed is the
+        :meth:`on_continue_failure` runs. A raise after the render landed is the
         callback's own error and reaches :meth:`on_error`, since the panel
         resumed. A click that arrives after the panel resumed comes from a
         screen still showing the button, and is answered with the panel.
         """
-        if not self._refresh_armed:
+        if not self._continue_armed:
             self._log_dropped_click(
                 (interaction.data or {}).get("custom_id"), "the panel has already resumed"
             )
@@ -597,7 +623,7 @@ class _HandoffMixin:
                     await self._redraw_for_click(interaction)
                 except Exception:
                     logger.warning(
-                        f"Could not answer a Continue press on {type(self).__name__} with "
+                        f"Could not answer a Continue click on {type(self).__name__} with "
                         f"its panel",
                         exc_info=True,
                     )
@@ -630,8 +656,8 @@ class _HandoffMixin:
         name = type(self).__name__
         if error is None:
             logger.warning(
-                f"Continue on {name} reached no token that still edits its message; "
-                f"the Continue button stays."
+                f"Continue on {name} could not resume its panel: no interaction token still "
+                f"edits its message. The Continue button stays."
             )
         else:
             logger.error(
@@ -640,9 +666,14 @@ class _HandoffMixin:
                 exc_info=error,
             )
         self._rearm()
-        await self._call_hook_safe(self.on_reopen_failure, interaction, error)
+        await self._answer_with_hook(
+            self.on_continue_failure,
+            interaction,
+            error,
+            item=next((c for c in self.walk_children() if isinstance(c, discord.ui.Button)), None),
+        )
 
-    async def on_reopen_failure(
+    async def on_continue_failure(
         self, interaction: Interaction, error: Exception | None = None
     ) -> None:
         """Called when the Continue button cannot resume the panel.
@@ -652,19 +683,21 @@ class _HandoffMixin:
         reaches the message. The Continue button stays on screen, so the
         person can click it again. A raise after the redraw reached the
         message goes to ``on_error()``. The default replies privately with
-        ``reopen_failure_message``, or sends nothing when it is ``None``.
+        ``continue_failure_message``, or sends nothing when it is ``None``.
         Override for a localized reply or logging. May be ``async def`` or
-        plain ``def``; a raise is logged.
+        plain ``def``; a raise goes to :meth:`on_error`, whose reply the
+        person gets instead.
         """
-        if self.reopen_failure_message is None:
-            return
-        try:
-            await self.respond(interaction, self.reopen_failure_message, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send the Continue failure reply in {type(self).__name__}: "
-                f"{describe_discord_error(e)}"
-            )
+        await _reply_privately(
+            interaction,
+            self.continue_failure_message,
+            what="Continue failure reply",
+            owner=type(self).__name__,
+            send=self.respond,
+            log=logger,
+        )
+
+    on_reopen_failure = renamed_from("on_continue_failure", since="4.3.0")
 
     async def on_session_ended(self, interaction: Interaction) -> None:
         """Called when a user reaches this view's session after it ended.
@@ -672,21 +705,25 @@ class _HandoffMixin:
         That is a modal submitted after the view closed, or a Yes on a
         ``with_confirmation`` prompt opened from it. The default sends
         ``session_ended_message`` as an ephemeral, or nothing when it is
-        ``None``. Override for a localized reply, an embed, or logging. May
-        be ``async def`` or plain ``def``; a raise is logged, and the
-        interaction is still acknowledged.
+        ``None``. While the class keeps that message's default, a modal whose
+        callback ran tells the user "This panel had already closed when you
+        sent your answer." instead. Override for a localized reply, an embed,
+        or logging. May be ``async def`` or plain ``def``; a raise goes to
+        :meth:`on_error`, whose reply the person gets instead.
 
         A Continue button clicked after its view is gone runs no hook, since
         no view is left to run it on: the button turns grey, and
         ``session_ended_message`` goes out only while the class keeps this
         default.
         """
-        if self.session_ended_message is None:
-            return
-        try:
-            await self.respond(interaction, self.session_ended_message, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not tell the user {type(self).__name__} had closed: "
-                f"{describe_discord_error(e)}"
-            )
+        message = self.session_ended_message
+        if message == _SESSION_ENDED and _ANSWER_HANDLED.get():
+            message = _CLOSED_BEFORE_ANSWER
+        await _reply_privately(
+            interaction,
+            message,
+            what="session ended reply",
+            owner=type(self).__name__,
+            send=self.respond,
+            log=logger,
+        )

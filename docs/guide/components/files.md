@@ -150,10 +150,12 @@ no longer shows one.
 
 ![A panel naming four screenshots. refresh(attachments=[shot_2]) leaves the message holding shot_2.png alone, so shot_1, shot_3, and shot_4 have no file and the edit is refused. Passing all four keeps the panel whole](../../assets/guide/components/files/list.svg)
 
-A panel that pages through images returns every page's file from `get_files()`. The first send uploads them
-all and the pages not shown wait on the message, so a page turn uploads nothing. A message holds ten files,
-so past ten the pages that did not fit go up when they are shown. Without the hook, the first
-`send(files=[...])` can upload every page at once too.
+A panel that pages through images returns every page's file from `get_files()`. The first send uploads them all and
+the pages not shown wait on the message, so a page turn uploads nothing. A message holds ten files, so past ten the
+pages that did not fit go up when they are shown, each such turn uploading up to ten files again.
+
+For a long album, return the file of the page shown alone. Without the hook, the first `send(files=[...])` can upload
+every page at once too.
 
 ![Animation: a three-page photo album whose get_files() returns every page's photo. send() uploads week_42.png, week_43.png, and week_44.png, and each page turn uploads nothing](../../assets/guide/components/files/album.svg)
 
@@ -229,7 +231,6 @@ edit after a restart, since it cannot tell which ones its message already holds.
 
 - [Layout Builders](layout-builders.md#images-and-files): `gallery()`, `image_section()`, and
   `file_attachment()`.
-- [Ephemeral Views](../views/ephemeral.md#auto-refresh-for-long-lived-ephemerals): the Continue button.
 - [Panels That Survive Restarts](../persistence/panels.md): restoring a panel after a restart.
 - [`get_files()`](../../api/views.md#get_files) and
   [`fetch_as_file()`](../../api/utilities.md#fetch_as_file):

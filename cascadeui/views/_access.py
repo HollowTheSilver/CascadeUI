@@ -15,6 +15,7 @@ from ..utils.responses import (
     DISCORD_CALL_ERRORS,
     _answered_too_late,
     _collect_replies,
+    _reply_privately,
     describe_discord_error,
 )
 from ._common import _view_class_registry
@@ -35,7 +36,7 @@ _ROOT_LIMIT_UNKNOWN = object()
 _user_id_lock_out_warned: set = set()
 
 # Class names already warned about a "guild" limit on a view sent outside a server.
-_guild_limit_unkeyed_warned: set = set()
+_limit_unkeyed_warned: set = set()
 
 
 # // ========================================( Mixin )======================================== // #
@@ -74,7 +75,9 @@ class _AccessMixin:
 
         A click that passes must also hold ``required_permissions`` when it is
         set, read from ``interaction.permissions`` on every click, so someone
-        who loses a permission cannot keep using a panel they opened.
+        who loses a permission cannot keep using a panel they opened. The
+        library's Back, Exit, and Continue still work for the only person a
+        view is for, so they can leave it.
 
         When ``allowed_users`` is set, it overrides ``owner_only`` completely.
         Set it in ``__init__`` for dynamic allowlists::
@@ -87,7 +90,8 @@ class _AccessMixin:
 
         Override this for custom access control (e.g. role-based checks),
         calling ``await super().interaction_check(interaction)`` to preserve
-        the built-in checks.
+        the built-in checks. A rule of your own that asks :meth:`is_way_out`
+        before it refuses lets a person leave a screen only they can use.
         """
         if self.allowed_users is not None:
             allowed = interaction.user.id in self.allowed_users
@@ -101,7 +105,11 @@ class _AccessMixin:
             )
             return False
         required = self.required_permissions
-        if required is not None and not _holds_permissions(interaction, required):
+        if (
+            required is not None
+            and not _holds_permissions(interaction, required)
+            and not self._is_way_out(interaction)
+        ):
             missing = _missing_permissions(interaction, required)
             await self._answer_access_refusal(
                 "on_missing_permissions",
@@ -111,6 +119,56 @@ class _AccessMixin:
             )
             return False
         return True
+
+    def _only_for(self, interaction: Interaction) -> bool:
+        """Whether nobody but the person behind ``interaction`` could use this view."""
+        if self._ephemeral:
+            return True
+        if self.allowed_users is not None:
+            return self.allowed_users == {interaction.user.id}
+        return self.owner_only and self.user_id == interaction.user.id
+
+    def is_way_out(self, interaction: Interaction) -> bool:
+        """Whether this is a click on the library's Back, Exit, or Continue by the only person the view is for.
+
+        Refused too, it would leave them on a screen where nothing works until
+        it times out (a panel showing its Continue button shows nothing else), so ``required_permissions`` lets it through, and an
+        ``interaction_check()`` of your own can ask the same. ``False`` on a
+        screen others use, where closing it is for those the rule admits.
+        """
+        return self._is_way_out(interaction)
+
+    def _is_way_out(self, interaction: Interaction) -> bool:
+        """What :meth:`is_way_out` answers, for the library's own check.
+
+        Apart from the public name, so a subclass's own ``is_way_out()`` that
+        means something else never decides who ``required_permissions`` admits.
+        """
+        data = getattr(interaction, "data", None)
+        clicked = data.get("custom_id") if isinstance(data, dict) else None
+        if clicked is None or not self._only_for(interaction):
+            return False
+        return any(
+            getattr(item, "_cascadeui_way_out", False) is True and item.custom_id == clicked
+            for item in self.walk_children()
+        )
+
+    def _missing_for_its_only_user(self, interaction) -> Optional[discord.Permissions]:
+        """The permissions missing, when this view is only for someone who lacks them, else None.
+
+        Read before a push shows it. A view others may use (a card for staff) is
+        theirs to act on. A class with an ``interaction_check()`` of its own
+        decides for itself who gets in, so it is judged on the click.
+        """
+        required = self.required_permissions
+        if required is None or not isinstance(
+            getattr(interaction, "permissions", None), discord.Permissions
+        ):
+            return None
+        own = getattr(self.interaction_check, "__func__", None) is _AccessMixin.interaction_check
+        if not own or _holds_permissions(interaction, required) or not self._only_for(interaction):
+            return None
+        return _missing_permissions(interaction, required)
 
     async def _answer_access_refusal(self, hook_name, message_name, hook, args) -> None:
         """Run a refusal hook; send its default when it answered too late through the response."""
@@ -147,14 +205,14 @@ class _AccessMixin:
         customizes the response shown to the user. With ``unauthorized_message``
         set to ``None`` it sends nothing, and the click is still acknowledged.
         """
-        if self.unauthorized_message is None:
-            return
-        try:
-            await self.respond(interaction, self.unauthorized_message, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send unauthorized response in {self.__class__.__name__}: {describe_discord_error(e)}"
-            )
+        await _reply_privately(
+            interaction,
+            self.unauthorized_message,
+            what="unauthorized reply",
+            owner=type(self).__name__,
+            send=self.respond,
+            log=logger,
+        )
 
     async def on_missing_permissions(
         self, interaction: Interaction, missing: discord.Permissions
@@ -170,13 +228,14 @@ class _AccessMixin:
         if self.missing_permissions_message is None:
             return
         text = self.missing_permissions_message.format(permissions=_permission_phrase(missing))
-        try:
-            await self.respond(interaction, text, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send missing-permissions response in {type(self).__name__}: "
-                f"{describe_discord_error(e)}"
-            )
+        await _reply_privately(
+            interaction,
+            text,
+            what="missing-permissions reply",
+            owner=type(self).__name__,
+            send=self.respond,
+            log=logger,
+        )
 
     def _warn_if_locked_out(self) -> None:
         """Warn once per class when a non-user ``user_id`` locks out its author.
@@ -252,14 +311,26 @@ class _AccessMixin:
     def _warn_guild_limit_unkeyed(self) -> None:
         """Warn once per class that a ``"guild"`` limit cannot count a view outside a server."""
         cls_name = type(self).__qualname__
-        if cls_name in _guild_limit_unkeyed_warned:
+        if cls_name in _limit_unkeyed_warned:
             return
-        _guild_limit_unkeyed_warned.add(cls_name)
+        _limit_unkeyed_warned.add(cls_name)
         logger.warning(
             f"{cls_name} was sent outside a server (a DM), where its instance_limit with "
             f"instance_scope='guild' counts nothing: there is no server to count it in. "
             f"Mark the command guild-only (@commands.guild_only()), or use "
             f"instance_scope='user_guild' to count each person's DMs as one place."
+        )
+
+    def _warn_ownerless_limit(self, scope: str) -> None:
+        """Warn once per class that a limit counted per person has no person to count for."""
+        cls_name = type(self).__qualname__
+        if cls_name in _limit_unkeyed_warned:
+            return
+        _limit_unkeyed_warned.add(cls_name)
+        logger.warning(
+            f"{cls_name} was sent with no owner (context=channel, or user_id=None), where its "
+            f"instance_limit with instance_scope={scope!r} counts nothing: it counts each "
+            f"person's panels. Pass user_id=, or use instance_scope='guild' or 'global'."
         )
 
     # // ==================( Instance Limits )================== // #
@@ -355,6 +426,8 @@ class _AccessMixin:
         if scope_key is None:
             if scope == "guild" and not self.guild_id:
                 self._warn_guild_limit_unkeyed()
+            elif scope != "guild":
+                self._warn_ownerless_limit(scope)
             return
 
         view_type = self._instance_root_class or type(self)._class_session_key()
@@ -405,7 +478,9 @@ class _AccessMixin:
         # closes it as exit() does. One whose push or pop lands meanwhile has
         # handed its place on, and the view that took it is exited instead.
         for old_view in to_replace:
-            await old_view._exit_or_successor(lambda view: view.replace_policy == "delete")
+            await old_view._exit_or_successor(
+                lambda view: view.replace_policy == "delete", reason="replaced"
+            )
 
     @classmethod
     def check_instance_available(
@@ -441,7 +516,7 @@ class _AccessMixin:
                 singleton if not provided.
 
         Returns:
-            ``True`` if an instance slot is available (or no limit is set).
+            ``True`` if another instance fits the limit (or no limit is set).
         """
         # A chain is indexed under its root, with the root's scope and limit,
         # so a check for the chain reads them from the root.
@@ -497,11 +572,13 @@ class _AccessMixin:
         ``register_participant``. With ``participant_limit_message`` set to
         ``None`` it sends nothing.
         """
-        if interaction is None or self.participant_limit_message is None:
+        if interaction is None:
             return
-        try:
-            await self.respond(interaction, self.participant_limit_message, ephemeral=True)
-        except DISCORD_CALL_ERRORS as e:
-            logger.debug(
-                f"Could not send participant limit response in {self.__class__.__name__}: {describe_discord_error(e)}"
-            )
+        await _reply_privately(
+            interaction,
+            self.participant_limit_message,
+            what="participant limit reply",
+            owner=type(self).__name__,
+            send=self.respond,
+            log=logger,
+        )

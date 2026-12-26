@@ -16,8 +16,8 @@ from ..utils.hooks import _read_signature, await_maybe
 from ..utils.identity import _holds
 from ..utils.responses import (
     DISCORD_CALL_ERRORS,
+    _original_is_clicked,
     _refused_as_malformed,
-    _reply_on_its_way,
     _rewind_files,
     describe_discord_error,
 )
@@ -25,11 +25,11 @@ from ..utils.tasks import _destroyed, _in_teardown_scope, _is_own_task
 from ._common import (
     _ACTING_INTERACTION_TYPES,
     _MESSAGE_FREEZE,
-    _MESSAGE_UPDATES,
     _NO_OWNER,
     _class_path,
     _view_class_registry,
 )
+from ._screen import _ScreenStatus
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +95,17 @@ def _refuse_narrow_init(view_class: type, method: str) -> None:
         )
 
 
+def _refuse_no_screen(screen, method: str) -> None:
+    """Refuse a destination that is neither a CascadeUI view nor a class of one."""
+    if issubclass(screen if isinstance(screen, type) else type(screen), _NavigationMixin):
+        return
+    given = screen.__name__ if isinstance(screen, type) else type(screen).__name__
+    raise TypeError(
+        f"{method} takes a CascadeUI view class or instance, got {given}."
+        f"\n  Fix: pass a StatefulLayoutView or StatefulView, or a pattern built on one."
+    )
+
+
 # Classes already warned, on Python 3.10, that a pop's rebuild of them failed.
 _pop_rebuild_warned: set = set()
 
@@ -114,6 +125,21 @@ def _explain_pop_rebuild(view_cls: type, error: Exception) -> None:
         f"picked with get_nav_state()."
     )
     _explain(error, text, warned=_pop_rebuild_warned, key=_class_path(view_cls), log=logger)
+
+
+async def _step_history(view, method: str, stack: str, action: str) -> None:
+    """Take one step back (``undo``) or forward (``redo``) on the view's history."""
+    view._require_undo_middleware(method)
+    handed = view._successor is not None
+    # A batch still collecting this view's steps adds its step at its exit.
+    await view.state_store._wait_for_undo_batches(view.id)
+    if not handed and view._successor is not None:
+        # The panel moved on during the wait, taking the history with it.
+        return await getattr(view._last_successor(), method)()
+    # Nothing to step through: no action is dispatched.
+    if not view.state_store.state.get("views", {}).get(view.id, {}).get(stack):
+        return
+    await view.dispatch(action, {"view_id": view.id, "session_id": view.session_id})
 
 
 # // ========================================( Mixin )======================================== // #
@@ -192,13 +218,12 @@ class _NavigationMixin:
         is_instance = not isinstance(view_or_class, type)
         if is_instance:
             if kwargs:
+                method = "push()" if action_type == "NAVIGATION_PUSH" else "replace()"
                 raise TypeError(
-                    f"_navigate_to received a pre-constructed view instance "
-                    f"({type(view_or_class).__name__}) but also extra kwargs "
-                    f"{sorted(kwargs)}. Pre-constructed instances are already "
-                    f"initialized; extra kwargs cannot be applied. Pass the "
-                    f"class plus kwargs, or construct the instance with all "
-                    f"required kwargs upfront."
+                    f"{method} was given a {type(view_or_class).__name__} instance and the "
+                    f"keywords {', '.join(sorted(kwargs))}, which only a constructor takes.\n"
+                    f"  Fix: pass the class with those keywords, or build the instance "
+                    f"with them."
                 )
             new_view = view_or_class
             view_class = type(new_view)
@@ -212,7 +237,7 @@ class _NavigationMixin:
                 raise RuntimeError(
                     f"{method} was given a {view_class.__name__} instance that has "
                     f"already been sent, pushed, or closed. A view instance goes on one "
-                    f"message once. Fix: construct a new instance, or pass the class."
+                    f"message once.\n  Fix: construct a new instance, or pass the class."
                 )
             new_view._adopt_running_loop()
         else:
@@ -367,7 +392,7 @@ class _NavigationMixin:
                         "kwargs": self._init_kwargs if self._init_kwargs else {},
                         # Chosen after construction, so the kwargs cannot carry it.
                         # Never serialized, so live objects are fine here.
-                        "view_state": self._capture_nav_state(),
+                        "view_state": await self._capture_nav_state(),
                         # pop() restores the policy this view had: inheritance
                         # flows down a chain, never back up it.
                         "refresh_handoff_resolved": self._refresh_handoff_resolved,
@@ -445,6 +470,7 @@ class _NavigationMixin:
                 # is registered; push() and pop() settle it in _navigate_in_place.
                 if not defer_teardown:
                     self._carry_identity_changes_to(new_view, copied)
+                    self._close_reason = "replaced"
                     await self.exit()
             except GeneratorExit:
                 raise
@@ -482,6 +508,11 @@ class _NavigationMixin:
         ``PaginatedLayoutView.from_data`` and ``from_cursor``, where
         the construction step happens before the navigation call.
 
+        Returns the new view. One that could not be shown comes back closed and
+        this view keeps the message: the edit failed, or only the person behind
+        ``interaction`` could use the new view and they lack its
+        ``required_permissions``, which they are told.
+
         Args:
             view_or_class: A StatefulView subclass to construct, or a
                 pre-constructed instance to use directly.
@@ -510,6 +541,7 @@ class _NavigationMixin:
                 new view's ``on_return()``, ``on_load()``, or a rebuild hook, or from inside this
                 view's own ``send()``, which has not finished with its message.
         """
+        _refuse_no_screen(view_or_class, "push()")
         await self._wait_to_navigate("push()")
         self._refuse_navigation("push()")
 
@@ -530,7 +562,7 @@ class _NavigationMixin:
                 **kwargs,
             )
 
-        def prepare(new_view):
+        async def prepare(new_view):
             new_view._add_auto_back_button()
 
         return await self._navigate_in_place(
@@ -565,6 +597,9 @@ class _NavigationMixin:
                 new view's ``on_return()``, ``on_load()``, or a rebuild hook, or from inside this
                 view's own ``send()``, which has not finished with its message.
         """
+        if self._denied:
+            # on_missing_permissions() sending the person back: they never left.
+            return None
         await self._wait_to_navigate("pop()")
         self._refuse_navigation("pop()")
 
@@ -603,14 +638,14 @@ class _NavigationMixin:
                 **saved_kwargs,
             )
 
-        def prepare(new_view):
+        async def prepare(new_view):
             # The navigation trimmed one entry; a return further back trims
             # to the entry it rebuilt.
             new_view._nav_stack = list(self._nav_stack[:depth])
             new_view._apply_class_overrides(entry.get("class_overrides") or {})
             # What the parent selected since it was constructed. Before the
             # edit, so on_load and a rebuild hook read the restored value.
-            new_view._apply_nav_state(entry.get("view_state") or {})
+            await new_view._apply_nav_state(entry.get("view_state") or {})
             new_view._sent_fields = dict(entry.get("sent_fields") or {})
             # Reconstruction resets the resolution and a pop never inherits, so
             # without this a derived engagement would be lost to the token cliff.
@@ -672,7 +707,7 @@ class _NavigationMixin:
             # older render would arrive last and cover the new view.
             await self._wait_for_own_edits()
             new_view = await build()
-            prepare(new_view)
+            await prepare(new_view)
             outcome = await self._apply_navigation_edit(new_view, interaction, rebuild)
         except GeneratorExit:
             raise
@@ -690,6 +725,7 @@ class _NavigationMixin:
             # Read before the destroy below awaits: a navigation queued behind
             # this one can run meanwhile and record a refusal of its own.
             refused, self._nav_refused = self._nav_refused, None
+            denied, self._nav_denied = self._nav_denied, None
             if outcome == _NAV_LANDED:
                 self._commit_navigation(new_view, inherit_handoff)
                 loser = self
@@ -700,6 +736,15 @@ class _NavigationMixin:
                 await self._destroy_settled(loser, discarded=loser is not self)
         if refused is not None:
             raise refused
+        if denied is not None:
+            # The screen's own words, once this view is back on the message.
+            new_view._denied = True
+            await new_view._answer_access_refusal(
+                "on_missing_permissions",
+                "missing_permissions_message",
+                new_view.on_missing_permissions,
+                (interaction, denied),
+            )
         return new_view
 
     async def _apply_navigation_edit(self, new_view, interaction, rebuild) -> str:
@@ -842,6 +887,13 @@ class _NavigationMixin:
         # its first send would draw it.
         await new_view._draw_if_empty()
 
+        # After every hook that may set who the screen is for. A pop is let
+        # through: refused, it would strand the person on the screen above.
+        if interaction is not None and len(new_view._nav_stack) > len(self._nav_stack):
+            self._nav_denied = new_view._missing_for_its_only_user(interaction)
+            if self._nav_denied is not None:
+                return _NAV_FAILED
+
         # The pre-flight check a send and a refresh run, on the finished tree,
         # after stabilizing ids and resolving theme accents as the send does.
         new_view._stabilize_custom_ids()
@@ -927,10 +979,12 @@ class _NavigationMixin:
                 )
 
             try:
-                new_view._last_tree_digest = await self._ack_bounded(
+                shipped = await self._ack_bounded(
                     new_view._edit_and_digest(edit_response, dict(direct_kwargs), target_id)
                 )
-                new_view._has_rendered = True
+                new_view._note_edit(
+                    _ScreenStatus.LANDED, new_view._render_seq, digest=shipped, message_id=target_id
+                )
                 resource = getattr(responded.get("response"), "resource", None)
                 await self._adopt_clicked_message(
                     new_view,
@@ -978,15 +1032,14 @@ class _NavigationMixin:
         async def edit_original(**kw):
             sent["message"] = await current_interaction.edit_original_response(view=new_view, **kw)
 
-        answered = current_interaction.response.type
-        if answered in _MESSAGE_UPDATES or (
-            answered is None and not _reply_on_its_way(current_interaction)
-        ):
+        if _original_is_clicked(current_interaction):
             try:
-                new_view._last_tree_digest = await self._bounded(
+                shipped = await self._bounded(
                     new_view._edit_and_digest(edit_original, dict(direct_kwargs), target_id)
                 )
-                new_view._has_rendered = True
+                new_view._note_edit(
+                    _ScreenStatus.LANDED, new_view._render_seq, digest=shipped, message_id=target_id
+                )
                 # A carried message is the parent's plain Message, which edits
                 # through the channel with no expiry; the edit's response is
                 # bound to the interaction token, so it is kept only for an
@@ -1171,7 +1224,7 @@ class _NavigationMixin:
             raise RuntimeError(
                 f"{method} on {type(self).__name__} was called inside its own send(): "
                 f"from its on_pre_send(), on_load(), seed_initial_state(), or a hook the "
-                f"send ran. The send has not finished with the view's message. Fix: "
+                f"send ran. The send has not finished with the view's message.\n  Fix: "
                 f"navigate once send() has returned."
             )
         watchdog = asyncio.get_running_loop().call_later(
@@ -1198,7 +1251,7 @@ class _NavigationMixin:
             f"{method} on {type(self).__name__} was called inside the push() or pop() "
             f"{role}, by the new view's on_return(), on_load(), or a rebuild= or "
             f"nav_rebuild hook. "
-            f"That navigation has not yet decided which view owns the message. Fix: "
+            f"That navigation has not yet decided which view owns the message.\n  Fix: "
             f"decide before calling push() or pop(), or act on the view it returns "
             f"once it has returned."
         )
@@ -1352,7 +1405,7 @@ class _NavigationMixin:
         """
         return self._last_successor()
 
-    async def _exit_or_successor(self, delete_message=None) -> bool:
+    async def _exit_or_successor(self, delete_message=None, *, reason=None) -> bool:
         """Exit this view, or the view it handed its panel to.
 
         For library cleanup of a view it collected before awaiting: an
@@ -1362,7 +1415,8 @@ class _NavigationMixin:
         after the push) refers to the view that handed its message on. A
         navigation the exit waits out can land, so the view that took over is
         exited in turn. ``delete_message`` may be a callable that picks the
-        value for each view exited. Returns whether a view exited.
+        value for each view exited, and ``reason`` is what its ``on_closed()``
+        is told. Returns whether a view exited.
         """
         view = self
         while True:
@@ -1374,6 +1428,8 @@ class _NavigationMixin:
             # later calls from user code still warn. A count, since two library
             # cleanups can exit the view at once.
             view._library_exits += 1
+            if reason is not None:
+                view._close_reason = reason
             try:
                 await view.exit(delete_message=choice)
             finally:
@@ -1395,7 +1451,7 @@ class _NavigationMixin:
             raise RuntimeError(
                 f"{name}.{method} was called on the view a failed push() or pop() "
                 f"returned. The navigation rolled back, so the panel is still on the "
-                f"view it started from. Fix: navigate from that view."
+                f"view it started from.\n  Fix: navigate from that view."
             )
         if self._successor is None:
             return
@@ -1420,7 +1476,7 @@ class _NavigationMixin:
             f"{name}.{method} was called on a view that already handed its panel on "
             f"(a push() or pop() from it, or a restart "
             f"that restored the panel). "
-            f"The panel belongs to the view current_view gives. Fix: {fix}{concurrent}"
+            f"The panel belongs to the view current_view gives.\n  Fix: {fix}{concurrent}"
         )
 
     def _refuse_navigation(self, method: str) -> None:
@@ -1431,7 +1487,7 @@ class _NavigationMixin:
                 f"{type(self).__name__}.{method} was called on a view that has closed "
                 f"(exit(), a timeout, or stop()) or is closing in an exit() or replace() "
                 f"still running. Navigating would bring its message back to life under a "
-                f"new view. Fix: navigate before closing it, or send a new view."
+                f"new view.\n  Fix: navigate before closing it, or send a new view."
             )
 
     def _commit_navigation(self, new_view, inherit_handoff: bool) -> None:
@@ -1498,10 +1554,10 @@ class _NavigationMixin:
                 new_view._refresh_handoff_resolved = handoff
         if (
             new_view._ephemeral_arm_deadline is not None
-            and not new_view._refresh_armed
+            and not new_view._continue_armed
             and not new_view.is_finished()
         ):
-            new_view._schedule_ephemeral_refresh()
+            new_view._schedule_continue_button()
 
     def _roll_back_navigation(self, new_view, *, reclaim: bool) -> None:
         """Discard ``new_view`` and return this view to the message it kept.
@@ -1553,8 +1609,8 @@ class _NavigationMixin:
         # scheduled again waits only the time left.
         arm = self._arm_after_rollback
         self._arm_after_rollback = False
-        if arm and self._ephemeral_arm_deadline is not None and not self._refresh_armed:
-            self._schedule_ephemeral_refresh()
+        if arm and self._ephemeral_arm_deadline is not None and not self._continue_armed:
+            self._schedule_continue_button()
 
     def _owe_redraw(self) -> None:
         """Owe the redraw a failed navigation leaves, numbered as that navigation began.
@@ -1562,7 +1618,7 @@ class _NavigationMixin:
         Recorded now, at the rollback, because a navigation queued behind
         this one begins before the redraw runs and moves ``_nav_began_at``.
         """
-        self._last_tree_digest = None
+        self._screen.stale("a navigation was rolled back")
         self._reclaim_pending = True
         self._reclaim_began = self._nav_began_at
 
@@ -1627,7 +1683,7 @@ class _NavigationMixin:
         ``nav_rebuild`` names (the content ``pop()`` restores a V1 view with)
         then ships with its tree, since those renders can leave the message
         carrying the discarded view's embed. An armed view skips them and
-        ships its tree as it stands, the refresh button, which is put back
+        ships its tree as it stands, the Continue button, which is put back
         after ``nav_rebuild`` in case the hook rebuilt the tree. A hook that
         raises leaves the tree as it was before the hook, which still ships.
 
@@ -1642,7 +1698,7 @@ class _NavigationMixin:
         again once the view is live. A teardown that leaves the message as it
         is, or deletes it, runs neither.
         """
-        armed = self._refresh_armed
+        armed = self._continue_armed
         rendered = False
         if render and not armed:
             # Without a missed render, a deferred state render is a turn's to
@@ -1716,7 +1772,7 @@ class _NavigationMixin:
         )
 
     async def _clear_on_empty_back(self, interaction) -> None:
-        """Acknowledge a Back press that has nowhere to go.
+        """Acknowledge a Back click that has nowhere to go.
 
         Called by the back-button callback when :meth:`pop` returns ``None``
         (empty stack), with the interaction still unacked. The panel is left
@@ -1725,11 +1781,11 @@ class _NavigationMixin:
         state shipped, most plausibly on a persistent view restored after a
         restart with a Back button its rebuilt stack no longer justifies.
         Tearing the panel down there would destroy a working message on a
-        press that asked for nothing.
+        click that asked for nothing.
 
         The interaction still has to be answered or the click reports as
         failed, so the response slot is consumed with a no-op deferred
-        update. Override to close the panel on a Back press instead, though
+        update. Override to close the panel on a Back click instead, though
         ``exit`` and the Exit button are the surfaces built for that.
         """
         try:
@@ -1813,7 +1869,7 @@ class _NavigationMixin:
         The button renders disabled while the stack is empty, resolved at
         each render seam rather than here: a pushed view is constructed
         before ``_navigate_to`` assigns its stack, so reading it at build
-        time would disable a button that works. A press that still reaches
+        time would disable a button that works. A click that still reaches
         an empty stack (a persistent view restored after a restart, whose
         message shows the pre-restart render) is acknowledged without
         modifying the message. Close a panel with :meth:`exit` or an Exit
@@ -1850,6 +1906,7 @@ class _NavigationMixin:
         # The stack is not readable here: a pushed view is constructed before
         # ``_navigate_to`` assigns it.
         button._cascadeui_back_button = True
+        button._cascadeui_way_out = True
         return button
 
     def _sync_back_buttons(self) -> None:
@@ -1873,7 +1930,7 @@ class _NavigationMixin:
         afterwards, so a pushed view that composes its tree in ``__init__``
         would read an empty stack and disable a button that works.
         """
-        if not self._closed() and not self._refresh_armed:
+        if not self._closed() and not self._continue_armed:
             self._restore_navigation_artifacts()
         for item in self.walk_children():
             if getattr(item, "_cascadeui_back_button", False):
@@ -2009,7 +2066,7 @@ class _NavigationMixin:
         """
         return
 
-    def _capture_nav_state(self) -> dict:
+    async def _capture_nav_state(self) -> dict:
         """Run ``get_nav_state``, degrading to an empty mapping on failure.
 
         A broken override costs the restore, never the navigation: the user
@@ -2017,9 +2074,9 @@ class _NavigationMixin:
         constructor's defaults rather than on an error.
         """
         try:
-            state = self.get_nav_state()
+            state = await await_maybe(self.get_nav_state())
         except Exception as exc:
-            logger.warning(f"get_nav_state raised in {type(self).__name__}: {exc}")
+            logger.error(f"get_nav_state raised in {type(self).__name__}: {exc}", exc_info=exc)
             return {}
         if state is None:
             return {}
@@ -2031,7 +2088,7 @@ class _NavigationMixin:
             return {}
         return state
 
-    def _apply_nav_state(self, state: dict) -> None:
+    async def _apply_nav_state(self, state: dict) -> None:
         """Run ``restore_nav_state``, swallowing a raising override.
 
         Same containment as :meth:`_capture_nav_state`: a failed restore
@@ -2041,9 +2098,9 @@ class _NavigationMixin:
         if not state:
             return
         try:
-            self.restore_nav_state(state)
+            await await_maybe(self.restore_nav_state(state))
         except Exception as exc:
-            logger.warning(f"restore_nav_state raised in {type(self).__name__}: {exc}")
+            logger.error(f"restore_nav_state raised in {type(self).__name__}: {exc}", exc_info=exc)
 
     # // ==================( Undo/Redo )================== // #
 
@@ -2084,20 +2141,7 @@ class _NavigationMixin:
         Raises:
             RuntimeError: ``UndoMiddleware`` is not installed.
         """
-        self._require_undo_middleware("undo")
-        handed = self._successor is not None
-        # A batch still collecting this view's steps adds its step at its exit.
-        await self.state_store._wait_for_undo_batches(self.id)
-        if not handed and self._successor is not None:
-            # The panel moved on during the wait, taking the history with it.
-            return await self._last_successor().undo()
-        # Pre-check: don't dispatch if stack is empty (avoids a no-op dispatch)
-        views = self.state_store.state.get("views", {})
-        view = views.get(self.id, {})
-        if not view.get("undo_stack"):
-            return
-
-        await self.dispatch("UNDO", {"view_id": self.id, "session_id": self.session_id})
+        await _step_history(self, "undo", "undo_stack", "UNDO")
 
     async def redo(self):
         """Redo the last undone state change for this view.
@@ -2109,18 +2153,7 @@ class _NavigationMixin:
         Raises:
             RuntimeError: ``UndoMiddleware`` is not installed.
         """
-        self._require_undo_middleware("redo")
-        handed = self._successor is not None
-        await self.state_store._wait_for_undo_batches(self.id)
-        if not handed and self._successor is not None:
-            return await self._last_successor().redo()
-        # Pre-check: don't dispatch if stack is empty
-        views = self.state_store.state.get("views", {})
-        view = views.get(self.id, {})
-        if not view.get("redo_stack"):
-            return
-
-        await self.dispatch("REDO", {"view_id": self.id, "session_id": self.session_id})
+        await _step_history(self, "redo", "redo_stack", "REDO")
 
     async def _carry_undo_stacks_to(self, new_view) -> None:
         """Move this view's undo/redo timeline onto a successor.
@@ -2229,6 +2262,7 @@ class _NavigationMixin:
         which is how an ``on_timeout()`` override swaps the panel for a new
         message.
         """
+        _refuse_no_screen(view_or_class, "replace()")
         await self._deliver_queued_renders("replace()")
         # Run beside a push in flight, its teardown and its failure path would
         # take the navigation's own state apart.

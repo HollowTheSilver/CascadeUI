@@ -12,7 +12,14 @@ that makes a site legitimate, and an exception is judged against that rule.
 """
 
 import ast
+import importlib
+import inspect
 import pathlib
+import pkgutil
+import sys
+import types
+
+import pytest
 
 LIBRARY = pathlib.Path(__file__).resolve().parent.parent / "cascadeui"
 
@@ -178,15 +185,50 @@ def _transport_handlers_missing_the_timeout():
     return offenders
 
 
+def _client_error_checks_outside_a_timeout():
+    """``isinstance(e, aiohttp.ClientError)`` where ``e`` may be any failed connection.
+
+    Beside a ``TimeoutError`` check, or inside a clause that catches one, it asks
+    which kind of timeout ``e`` is. Anywhere else it means "the connection
+    failed", which a bare ``ConnectionError`` is too.
+    """
+    offenders = []
+
+    def visit(node, path, about_timeouts):
+        if isinstance(node, ast.ExceptHandler):
+            about_timeouts = bool(_tails(node) & _TIMEOUT_TAILS)
+        elif isinstance(node, ast.BoolOp):
+            about_timeouts = about_timeouts or any(
+                _tail(ast.unparse(call.args[1])) in _TIMEOUT_TAILS
+                for call in node.values
+                if isinstance(call, ast.Call) and len(call.args) == 2
+            )
+        elif (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "isinstance"
+            and _tail(ast.unparse(node.args[1])) == "ClientError"
+            and not about_timeouts
+        ):
+            offenders.append(f"{_rel(path)}:{node.lineno}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, path, about_timeouts)
+
+    for path in _python_sources():
+        visit(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)), path, False)
+    return offenders
+
+
 class TestDiscordCallErrorsIsTheOnlyCatchTuple:
-    """A Discord call fails in four sibling ways, not one.
+    """A Discord call fails in five sibling ways, not one.
 
     ``RateLimited`` is a sibling of ``HTTPException`` rather than a
     subclass. ``aiohttp.ClientError`` is a third sibling carrying no HTTP
     status at all: a request that never reached Discord raises from the
     transport. aiohttp's total timeout is a fourth, a plain
     ``asyncio.TimeoutError`` that is not a ``ClientError``, and discord.py sets
-    no timeout of its own, so aiohttp's 300 s default applies. Each has
+    no timeout of its own, so aiohttp's 300 s default applies. A socket error
+    that reaches discord.py unwrapped is a fifth: its request raises a plain
+    ``ConnectionError`` as it came. Each has
     escaped a handler that named only the others, so the shared tuple
     exists to be the one place the set is written down.
 
@@ -221,10 +263,46 @@ class TestDiscordCallErrorsIsTheOnlyCatchTuple:
         assert discord.RateLimited in DISCORD_CALL_ERRORS
         assert aiohttp.ClientError in DISCORD_CALL_ERRORS
         assert asyncio.TimeoutError in DISCORD_CALL_ERRORS
+        assert ConnectionError in DISCORD_CALL_ERRORS
         # None subclasses another, which is why naming one is never enough.
         assert not issubclass(discord.RateLimited, discord.HTTPException)
         assert not issubclass(aiohttp.ClientError, discord.HTTPException)
         assert not issubclass(asyncio.TimeoutError, aiohttp.ClientError)
+        assert not issubclass(ConnectionError, (aiohttp.ClientError, asyncio.TimeoutError))
+
+    @pytest.mark.parametrize(
+        "error", [ConnectionResetError, BrokenPipeError, ConnectionAbortedError]
+    )
+    async def test_a_socket_error_discord_py_raises_as_it_came_is_caught(self, error):
+        """Through discord.py's own request, with a session whose connection fails."""
+        import asyncio
+
+        from discord.http import HTTPClient, Route
+
+        from cascadeui import DISCORD_CALL_ERRORS
+
+        class Session:
+            def request(self, *args, **kwargs):
+                raise error("the connection failed")
+
+        http = HTTPClient(asyncio.get_running_loop())
+        http._HTTPClient__session = Session()
+        http._global_over = asyncio.Event()
+        http._global_over.set()
+
+        with pytest.raises(error) as raised:
+            await http.request(Route("GET", "/users/@me"))
+        assert isinstance(raised.value, DISCORD_CALL_ERRORS)
+
+    def test_a_failed_connection_is_judged_by_both_its_types(self):
+        """A check for ``aiohttp.ClientError`` alone sends a bare reset down another branch.
+
+        ``refresh()`` raised it as a refusal, over a panel that was fine. Use
+        ``_CONNECTION_ERRORS``.
+        """
+        offenders = _client_error_checks_outside_a_timeout()
+
+        assert not offenders, f"These judge a failed connection by ClientError alone: {offenders}"
 
     def test_a_transport_clause_also_catches_the_total_timeout(self):
         """``except aiohttp.ClientError`` alone lets the total timeout out.
@@ -490,13 +568,21 @@ class TestTheLibraryUsesNoDeprecatedName:
     or removal added there is covered here."""
 
     def test_no_library_module_reads_an_old_name(self):
+        from cascadeui.utils.deprecation import _RENAMED_ATTRIBUTES
         from cascadeui.views.base import _REMOVED_METHODS, _RENAMED_METHODS
 
         old_names = {old for old, *_ in (*_RENAMED_METHODS, *_REMOVED_METHODS)}
+        old_names |= {old for _, old, *_ in _RENAMED_ATTRIBUTES}
+        # PaginatedRegion keeps set_page() as its own name (it moves without
+        # drawing); the paginator view's old set_page() is read only in views/.
+        own_name = {"components/patterns/v2.py": {"set_page"}}
         offenders = [
             f"{_rel(path)}:{line}"
             for path in _python_sources()
-            for line in _old_name_uses(path.read_text(encoding="utf-8"), old_names)
+            for line in _old_name_uses(
+                path.read_text(encoding="utf-8"),
+                old_names - own_name.get(_rel(path).split("/", 1)[1], set()),
+            )
         ]
 
         assert not offenders, f"These use a deprecated method name: {offenders}"
@@ -513,6 +599,115 @@ class TestTheLibraryUsesNoDeprecatedName:
         )
 
         assert found == [5, 6]
+
+
+def _library_aliases() -> dict:
+    """Every ``renamed_from`` alias the library defines: old name to the release it was deprecated in."""
+    import inspect
+    import sys
+
+    import cascadeui  # noqa: F401  (loads every module that defines an alias)
+
+    found = {}
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("cascadeui"):
+            continue
+        for _, klass in inspect.getmembers(module, inspect.isclass):
+            for old, value in vars(klass).items():
+                since = getattr(value, "_cascadeui_since", None)
+                if since is not None:
+                    found.setdefault(old, set()).add(since)
+    return found
+
+
+def _shadowed_tests(source: str) -> list:
+    """Test functions a later definition of the same name replaces, in one class or at module level."""
+    tree = ast.parse(source)
+    scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    shadowed = []
+    for scope in scopes:
+        seen = set()
+        for node in scope.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test_"
+            ):
+                if node.name in seen:
+                    shadowed.append(f"{getattr(scope, 'name', '<module>')}.{node.name}")
+                seen.add(node.name)
+    return shadowed
+
+
+class TestNoTestIsShadowed:
+    """A second test of the same name replaces the first without a word, so
+    the first never runs and the suite stays green: a rename made two view
+    tests take names the region's tests in the same class already held."""
+
+    def test_no_test_file_defines_a_test_name_twice(self):
+        found = {
+            path.name: names
+            for path in sorted(pathlib.Path(__file__).parent.glob("test_*.py"))
+            if (names := _shadowed_tests(path.read_text(encoding="utf-8")))
+        }
+
+        assert not found, f"These tests are replaced by a later one of the same name: {found}"
+
+    def test_the_check_finds_a_repeat_in_a_class_and_at_module_level(self):
+        found = _shadowed_tests(
+            "class T:\n"
+            "    def test_a(self): pass\n"
+            "    async def test_a(self): pass\n"
+            "    def helper(self): pass\n"
+            "    def helper(self): pass\n"
+            "def test_b(): pass\n"
+            "def test_b(): pass\n"
+        )
+
+        assert sorted(found) == ["<module>.test_b", "T.test_a"]
+
+
+class TestEveryDeprecationNamesItsWindow:
+    """A deprecated name is removed at a minor release once two minor releases
+    and six months have passed since the release that first warned, so each
+    one carries that release, its warning says when it can go, and the
+    stability page lists it with the same release."""
+
+    def test_an_aliases_warning_names_its_release_and_the_earliest_removal(self):
+        from cascadeui import StatefulView
+
+        view = StatefulView()
+        with pytest.warns(DeprecationWarning) as seen:
+            view._freeze_components()
+
+        assert str(seen[0].message) == (
+            "_freeze_components() is deprecated since 4.0.0; it can be removed in a minor "
+            "release from 4.2.0 on, once 6 months have passed since 4.0.0: call "
+            "freeze_components() instead."
+        )
+
+    def test_the_window_counts_two_minor_releases_from_the_one_that_warned(self):
+        from cascadeui.utils.deprecation import removal_note
+
+        assert "from 4.4.0 on" in removal_note("4.2.0")
+        assert "from 5.2.0 on" in removal_note("5.0.0")
+
+    def test_the_stability_page_lists_every_alias_with_its_release(self):
+        import re
+
+        aliases = _library_aliases()
+        page = (LIBRARY.parent / "docs" / "stability.md").read_text(encoding="utf-8")
+        # A table row: | `old()` or `old` ... | `new` | release |
+        rows = dict(
+            re.findall(r"^\| `(\w+)(?:\(\))?`[^|]*\|[^|]*\| *(\d+\.\d+\.\d+) *\|", page, re.M)
+        )
+
+        assert aliases, "no alias was found; the walk reads nothing"
+        assert all(len(releases) == 1 for releases in aliases.values()), aliases
+        wrong = {
+            old: (releases, rows.get(old))
+            for old, releases in aliases.items()
+            if rows.get(old) not in releases
+        }
+        assert not wrong, f"stability.md disagrees with the library on: {wrong}"
 
 
 # // ========================================( Identity )======================================== // #
@@ -1126,3 +1321,207 @@ class TestPropertiesKeepTheirValuesApartFromSubclassData:
         )
 
         assert found == [("View", "owner"), ("View", "guild")]
+
+
+# // ========================================( The screen record )======================================== // #
+
+
+_OLD_SCREEN_NAMES = {"_last_tree_digest", "_has_rendered", "_reattach_baseline_digest"}
+
+
+def _screen_bypasses(source: str) -> list:
+    """Lines that use an old name for what a view's screen shows, or assign a record field directly."""
+    from cascadeui.views._screen import _Screen
+
+    fields = set(_Screen.__slots__)
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in _OLD_SCREEN_NAMES:
+            found.add(node.lineno)
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            for part in ast.walk(target):
+                if (
+                    isinstance(part, ast.Attribute)
+                    and part.attr in fields
+                    and isinstance(part.value, ast.Attribute)
+                    and part.value.attr == "_screen"
+                ):
+                    found.add(part.lineno)
+    return sorted(found)
+
+
+class TestTheScreenRecordIsTheOnlyWayIn:
+    """What a view believes its message shows lives in one record, written through
+    ``_note_edit`` and the record's own methods. A field set from outside skips
+    the rule that a digest is held only for a landed edit. The tests are read too:
+    an assignment to a name the view no longer has creates a plain attribute
+    nothing reads, and the test passes without setting anything up."""
+
+    def test_the_library_and_tests_use_the_record_through_its_methods(self):
+        tests = sorted(pathlib.Path(__file__).resolve().parent.rglob("*.py"))
+        offenders = [
+            f"{_rel(path)}:{line}"
+            for path in [*_python_sources(), *tests]
+            for line in _screen_bypasses(path.read_text(encoding="utf-8"))
+        ]
+
+        assert not offenders, (
+            "These bypass the screen record. Read view._screen (shows(), confirmed, "
+            f"rendered, restored) and write through _note_edit() or its methods: {offenders}"
+        )
+
+    def test_the_check_finds_each_bypass(self):
+        found = _screen_bypasses(
+            "view._last_tree_digest = None\n"
+            "if self._has_rendered: pass\n"
+            "x = v._reattach_baseline_digest\n"
+            "view._screen.digest = 5\n"
+            "view._screen.status, y = a, b\n"
+            "view._screen.number += 1\n"
+            "view._screen.stale('r')\n"
+            "self.digest = 5\n"
+            "view._screen = _Screen()\n"
+            "def _has_rendered(self): pass\n"
+            "y = view._screen.digest\n"
+        )
+
+        assert found == [1, 2, 3, 4, 5, 6]
+
+
+def _state_changed_definitions(source: str) -> list:
+    """The classes in ``source`` that define ``on_state_changed``."""
+    return [
+        node.name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.ClassDef)
+        and any(
+            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and item.name == "on_state_changed"
+            for item in node.body
+        )
+    ]
+
+
+class TestOnlyTheBaseDefinesOnStateChanged:
+    """``on_state_changed()`` is the user's hook; a library class draws through ``redraw()``.
+
+    ``_run_state_changed`` reads "``on_state_changed`` is the base's" as "no override", and
+    times only an override against the click's budget. A library pattern that defines it is
+    timed and warned about as if the user had, and the five copies that did repeated the base
+    body word for word.
+    """
+
+    _ALLOWED = {("cascadeui/views/_loading.py", "_LoadingMixin")}
+
+    def test_no_library_class_but_the_base_defines_it(self):
+        offenders = [
+            f"{_rel(path)}: {cls}"
+            for path in _python_sources()
+            for cls in _state_changed_definitions(path.read_text(encoding="utf-8"))
+            if (_rel(path), cls) not in self._ALLOWED
+        ]
+
+        assert not offenders, (
+            "These library classes define on_state_changed(); override redraw() instead, which "
+            f"the base on_state_changed() runs: {offenders}"
+        )
+
+    def test_the_check_finds_sync_and_async_definitions(self):
+        found = _state_changed_definitions(
+            "class A:\n"
+            "    async def on_state_changed(self, state): pass\n"
+            "class B:\n"
+            "    def on_state_changed(self, state): pass\n"
+            "class C:\n"
+            "    async def redraw(self): pass\n"
+        )
+
+        assert found == ["A", "B"]
+
+
+# // ========================================( Annotations )======================================== // #
+
+
+class TestEveryAnnotationNameExists:
+    """Python 3.14 reads an annotation only when asked, and older ones as the ``def`` runs.
+
+    A name used in one and never imported passes every test on 3.14 and
+    stops ``import cascadeui`` on 3.10 to 3.13. That shipped once.
+    """
+
+    @staticmethod
+    def _undefined(module) -> list:
+        """The annotated functions and classes of ``module`` naming something it does not have."""
+        found, pending = [], [module]
+        seen = set()
+        while pending:
+            for value in list(vars(pending.pop()).values()):
+                value = getattr(value, "__func__", getattr(value, "fget", None) or value)
+                if (
+                    not isinstance(value, (type, types.FunctionType))
+                    or value.__module__ != module.__name__
+                    or value in seen
+                ):
+                    continue
+                seen.add(value)
+                if isinstance(value, type):
+                    pending.append(value)
+                try:
+                    inspect.get_annotations(value)
+                except NameError as error:
+                    found.append(f"{value.__qualname__}: {error}")
+        return found
+
+    def test_in_every_module(self):
+        import cascadeui
+
+        names = [m.name for m in pkgutil.walk_packages(cascadeui.__path__, "cascadeui.")]
+        assert len(names) > 80
+        undefined = {}
+        for name in names:
+            try:
+                module = importlib.import_module(name)
+            except ModuleNotFoundError as error:
+                assert error.name in (
+                    "asyncpg",
+                    "aiosqlite",
+                ), "only a backend's driver may be missing"
+                continue
+            undefined[name] = self._undefined(module)
+        assert {name: found for name, found in undefined.items() if found} == {}
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="the def itself raises before 3.14")
+    def test_the_check_sees_a_missing_name(self):
+        module = types.ModuleType("probe")
+        exec(
+            "class Holder:\n"
+            "    async def method(self, hook: Callable): ...\n"
+            "    @staticmethod\n"
+            "    def fixed() -> Optional: ...\n",
+            vars(module),
+        )
+        assert [line.split(":")[0] for line in self._undefined(module)] == [
+            "Holder.method",
+            "Holder.fixed",
+        ]
+
+
+class TestAWarnOnceWarningIsUnspentInEveryTest:
+    """The library gives some warnings once per class or process. Left spent by one
+    test, such a warning was missing from the next, so a test asserting a quiet log
+    passed or failed by which tests ran before it on its worker."""
+
+    @pytest.mark.parametrize("run", ["first", "second"])
+    async def test_the_same_class_is_warned_about_in_both(self, run, caplog):
+        from cascadeui import StatefulView
+        from cascadeui.testing import stub_interaction
+
+        StatefulView(interaction=stub_interaction())._warn_if_never_sent()
+
+        assert "was never sent through its own send()" in caplog.text

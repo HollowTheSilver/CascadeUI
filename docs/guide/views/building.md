@@ -8,11 +8,11 @@ apply to every message a view sends.
 
 Discord has two message layouts, and CascadeUI has a view class for each:
 
-- **[`StatefulLayoutView`](../../api/views.md#statefullayoutview)** builds the whole message from
-  components. Text, images, and controls sit together in cards, each with its own accent color. Use it for
-  new views.
-- **[`StatefulView`](../../api/views.md#statefulview)** is the classic layout: embeds and text on top, rows of
-  buttons and selects underneath.
+- **[`StatefulLayoutView`](../../api/views.md#statefullayoutview)** builds the whole message from components (Discord's
+  Components V2, so the docs call it a V2 view). Text, images, and controls sit together in cards, each with its own
+  accent color. Use it for new views.
+- **[`StatefulView`](../../api/views.md#statefulview)** is the classic layout, called V1 in the docs: embeds and text on
+  top, rows of buttons and selects underneath.
 
 Both get every CascadeUI feature, from state and navigation to instance limits. They differ in how the
 message is made:
@@ -35,10 +35,9 @@ Prebuilt views for menus, forms, wizards, tabs, pages, and leaderboards are on t
 [`await self.redraw()`](../../api/views.md#redraw) runs `build_ui()` again and shows the result. A
 `StatefulView`'s `build_ui()` returns the message's content, and the send reads it.
 
-A `StatefulLayoutView` that nothing has drawn yet is drawn from its `build_ui()` when it is sent, so the call in
-`__init__` below is optional: it draws the view sooner, which a test may want. A view that loads its data in
-`on_load()` calls `build_ui()` at the end of it: the send draws only a view that is still empty, so a panel
-`__init__` drew goes out as `__init__` left it.
+The send runs `build_ui()` for the first message, after `on_load()` has loaded the view's data, so `__init__` only
+sets values. Calling `build_ui()` in `__init__` draws the view sooner, which a test may want. The send draws only
+a view that is still empty, so a panel `__init__` drew goes out as it was then, before the data loads.
 
 === "StatefulLayoutView"
 
@@ -52,7 +51,6 @@ A `StatefulLayoutView` that nothing has drawn yet is drawn from its `build_ui()`
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.count = 0
-            self.build_ui()
 
         def build_ui(self):
             self.clear_items()
@@ -98,12 +96,12 @@ What `build_ui()` does depends on the class:
   as [`button_row()`](../../api/components.md#button_rowbuttons-stylesecondary-emojinone-custom_idnone-allow_double_clickfalse)
   and [`action_section()`](../components/layout-builders.md#a-button) place buttons
   for you. [Layout Rules and Limits](../components/layout-rules.md) lists what goes where.
-- **`StatefulView`**: it returns a dict of `embed=`, `embeds=`, or `content=`. `send()` posts it, and
-  what you pass to `send()` takes the place of the field it names. `redraw()` and a state change send it with
-  the edit, and a [`push()`](../../api/views.md#push) or [`pop()`](../../api/views.md#pop) onto the view edits with it unless the view names a
+- **`StatefulView`**: it returns a dict of `embed=`, `embeds=`, or `content=`. `send()` posts it, and what you pass to
+  `send()` takes the place of the field it names. `redraw()` and a state change send it with the edit. So does a
+  [`push()`](../../api/views.md#push) or [`pop()`](../../api/views.md#pop) that shows the view, unless the view sets
   [`nav_rebuild`](navigation.md#the-rebuild-callback).
 
-`build_ui()` is a plain method, so `__init__` can call it. Data you have to await is loaded in `on_load()`.
+`build_ui()` draws from what the view already holds. Data you have to await is loaded in `on_load()`.
 
 ## Loading Data { #loading-data }
 
@@ -120,7 +118,6 @@ class ProfileView(StatefulLayoutView):
 
     async def on_load(self):
         self.profile = await self.db.fetch_profile(self.user_id)
-        self.build_ui()
 
     def build_ui(self):
         self.clear_items()
@@ -134,18 +131,18 @@ class ProfileView(StatefulLayoutView):
 ```
 
 1. A keyword of your own. See the warning below for the names the library reserves.
-2. [`reload()`](../../api/views.md#reload) comes with every view: it runs `on_load()` again and sends the panel as `on_load()` left it. That is why this `on_load()` ends with `self.build_ui()`: without it, `reload()` loads the new data and shows the old panel.
+2. [`reload()`](../../api/views.md#reload) comes with every view: it runs `on_load()` again and then [`redraw()`](../../api/views.md#redraw), so `build_ui()` draws what the load fetched.
 
 `on_load()` runs at these points:
 
 - **Before the first send.** The panel goes out once the data is in.
 - **On a view pushed or popped to.** The screen loads before the message changes to show it, so a Back button
   shows fresh data. See [Navigation](navigation.md).
-- **[`reload()`](../../api/views.md#reload)** runs `on_load()` and then `refresh()`. Use it for a Refresh
-  button, or after a click changed data `on_load()` fetches. A change to the view's own attributes needs only
-  `redraw()`. The library calls it too, with no arguments (a
-  persistent leaderboard's restore does), so give a Refresh button's callback another name: a `reload` that
-  takes the click raises `TypeError` there.
+- **[`reload()`](../../api/views.md#reload)** runs `on_load()` and then `redraw()`. Use it for a Refresh button, or
+  after a click changed data `on_load()` fetches. A change to the view's own attributes needs only `redraw()`.
+      - The redraw shows only what `build_ui()` draws, so an item `on_load()` adds on its own is gone after a reload.
+      - Do not name a Refresh button's callback `reload`. The library calls `reload()` with no arguments (a persistent
+        leaderboard's restore does), and one that takes the click raises `TypeError` there.
 - **[`load()`](../../api/views.md#await-load)** runs `on_load()` without redrawing, for a view whose data
   another view reads.
 
@@ -156,6 +153,9 @@ results and the last to run shows the freshest data. A state change that arrives
 the load finishes. The library's own loading outside `on_load()` takes the same turns: a leaderboard's
 rebuild, a tab or wizard step, and a [`from_cursor()`](../../api/patterns.md#from_cursor) page. An [`on_state_changed()`](../../api/views.md#on_state_changed) override that fetches data
 itself does not, so fetch in `on_load()`.
+
+So the rule for a plain view is: fetch in `on_load()`, draw in `build_ui()`. The patterns are the exception: they draw
+in `on_load()` too.
 
 ![A time line of the ProfileView above, with a database call that takes 1 second. send() runs on_load() first and posts the panel at 1.0 s showing Level 4. Kael clicks Refresh at 1.5 s, and the panel is edited at 2.5 s to Level 5. A timer's reload() at 1.7 s waits for that load, then loads, and the panel is edited at 3.5 s to Level 6](../../assets/guide/views/building/loading.svg)
 
@@ -241,19 +241,19 @@ happens in four cases:
    [How Many Can Exist](instances.md).
 3. **A participant was already taken.** With `auto_register_participants = True`, someone in
    [`allowed_users`](../../api/views.md#shared-class-attributes) was already in another instance of the view.
-4. **The view closed while it was being sent.** An `exit()` from its own `on_load()`, from another task, or
-   from a newer instance replacing it closed it, or [`stop()`](../../api/views.md#stop) stopped it. Before the view finished loading,
-   nothing is posted. After that, the message is posted and then closed the way the close asked: frozen or
-   deleted.
+4. **The view closed while it was being sent.** Something called `exit()` on it (its own `on_load()`, another task, or a
+   newer instance replacing it), or [`stop()`](../../api/views.md#stop) stopped it. Before the view finished loading,
+   nothing is posted, and the person sees a failed command unless your code replied. After that, the message is posted
+   and then closed the way the close asked: frozen or deleted.
 
-In every case the library cleans up after itself: no entry in the store, no instance slot taken, and no live
-message. A view already live on a message, sent again and refused, stays live on its old message. So check
-the result before doing anything that assumes the panel is up:
+In every case the library cleans up after itself: no entry in the store, no place taken in its instance limit, and no
+live message. A view already live on a message, sent again and refused, stays live on its old message. So check the
+result before doing anything that assumes the panel is up:
 
 ```python
 view = ProfileView(interaction=interaction, db=bot.db)
 if await view.send() is None:
-    return  # the person was already told why
+    return  # refused, and the refusing hook replied
 view.start_countdown()
 ```
 
@@ -282,6 +282,10 @@ async def send(self, **kwargs):
 
 After the view changes, call [`redraw()`](../../api/views.md#redraw), which runs `build_ui()` again and edits the
 message to match. It works at any time, from a click's callback or from code of your own, such as a timer.
+[`refresh()`](../../api/views.md#refresh) does less of that work, and [`reload()`](../../api/views.md#reload) does
+more:
+
+![Animation: a panel reads Level 4, Not pinned, though the view is pinned by now and the database says level 5. Three steps lead to the message: on_load() fetches, build_ui() makes the components, and the edit sends them. refresh() joins at the edit: the components have not changed, so nothing is sent. redraw() joins at build_ui(), and the panel reads Pinned. reload() starts at on_load(), and the panel reads Level 5.](../../assets/guide/views/building/calls.svg)
 
 Start a timer in `on_load()` with [`create_task()`](../../api/views.md#create_task), which ties the task to the
 view: `exit()`, a timeout, and a push or pop away cancel it. `on_load()` runs again on `reload()` and an ephemeral
@@ -324,7 +328,10 @@ class ScoreView(StatefulLayoutView):
         self.add_item(card(f"Score: **{score}**"))
 ```
 
-![Code dispatches SCORE_CHANGED with no click. The view lists it in subscribed_actions, so build_ui() runs and one edit changes the panel from Score 0 to Score 7. Code then dispatches THEME_CHANGED, which the view does not list: nothing runs and no edit is sent](../../assets/guide/views/building/redraw.svg)
+The score gets there through a reducer, the function that writes an action's change to the store. See
+[A Counter Every Panel Shares](../state/store.md#a-counter-every-panel-shares) for one from start to finish.
+
+![Code dispatches SCORE_CHANGED with no click. The view subscribes to it, so build_ui() runs and one edit changes the panel from Score 0 to Score 7. Code then dispatches THEME_CHANGED, which the view does not subscribe to: nothing runs and no edit is sent](../../assets/guide/views/building/redraw.svg)
 
 `subscribed_actions` is empty by default, so a view redraws for no action until you list one, except an undo or
 redo of its own. Every action it lists redraws it, so list only the actions that change what it shows.
@@ -360,7 +367,10 @@ the edit that disables the panel when it closes. The default, `None`, uses the b
 
 To notify for one message, such as announcing a winner, pass `allowed_mentions=` to `send()` or
 `refresh()`. [`LeaderboardLayoutView`](../../api/patterns.md#leaderboardlayoutview) sets `AllowedMentions.none()`, since a ranking that notified its top ten
-on every update is rarely wanted.
+on every update is rarely wanted, and so does [`FormLayoutView`](../../api/patterns.md#formlayoutview), whose card
+shows what people typed. Set the same on any panel that shows text people typed: a typed `@everyone` would
+otherwise notify through the bot's own rules. Pass that text through `discord.utils.escape_markdown()` as well, so a
+`*` or `_` in it shows as typed instead of changing how the line looks.
 
 ## One-Off Cards { #one-off-cards }
 
@@ -374,10 +384,28 @@ stats = card("## Session Stats", key_value({"Games": 5, "Wins": 3}))
 await DisplayLayoutView(interaction=interaction, container=stats).send(ephemeral=True)
 ```
 
+`container` also takes text, which it shows in a card, or a list, such as a mention above a card. To post outside a
+command, pass `context=` the channel or the person (`context=member` sends a direct message). To show something
+else later, assign it and redraw:
+
+```python
+progress = DisplayLayoutView(interaction=interaction, container="Working...")
+await progress.send()
+progress.container = card("## Done", "The report is ready.")
+await progress.redraw()
+```
+
 Buttons inside the card work as they do on any view, with one default changed from `StatefulLayoutView`:
 [`owner_only`](../../api/views.md#shared-class-attributes) is `False`, so anyone can click them. A card with nothing to click
 needs no cleanup: when it times out, the library closes the view without editing the message, since there is
-nothing to disable.
+nothing to disable. With `timeout=None` it closes 15 minutes after its last edit.
+
+A closed card stays on screen and can still be redrawn, but a button added after that is disabled. When the last
+card has buttons, give the view a `timeout` longer than the work, such as `timeout=3600`.
+
+For log entries and other messages the bot never changes, a plain `discord.ui.LayoutView(timeout=None)` filled with
+the same builders works too, and [dynamic buttons](../persistence/dynamic-buttons.md) keep working on it after a
+restart. The library's checks before a send do not run for one.
 
 ## Related
 

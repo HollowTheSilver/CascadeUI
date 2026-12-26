@@ -35,7 +35,7 @@ It sends nothing to Discord. `fetch_channel()` returns a channel from its cache,
 can see, and raises `discord.NotFound` for any other. Every other request raises `RuntimeError` naming the route.
 A plain client that never logged in fails inside discord.py instead, with an `AttributeError` that names nothing.
 
-## `stub_interaction(user_id=1, guild_id=2, *, type=InteractionType.modal_submit, message=None, guild=None, permissions=None, client=None, app_permissions=None)` { #stub_interaction }
+## `stub_interaction(user_id=1, guild_id=2, *, type=InteractionType.modal_submit, message=None, guild=None, permissions=None, client=None, app_permissions=None, channel_id=None)` { #stub_interaction }
 
 Returns a new [`StubInteraction`](#stubinteraction): what [`Modal.submit()`](components.md#submit) takes, and an
 interaction a view can be built with.
@@ -84,11 +84,11 @@ discord.py method it stands for, so a call discord.py refuses before sending rai
 | Attribute | Value |
 |---|---|
 | `id` | A different number on each one, as a real interaction's |
-| `user` | A `discord.Object` with the `user_id` given |
-| `guild_id`, `guild` | The ones given. `guild` is `None` when left out: there is no guild cache offline |
+| `user` | A `discord.User` with the `user_id` given, so a callback can mention or name the person: `user7`, `<@7>` |
+| `guild_id`, `guild` | The ones given. `guild` is `None` when left out: there is no guild cache offline. A `click()` carries the one the view's own interaction has |
 | `type` | The one given, by default `discord.InteractionType.modal_submit` |
 | `message` | The one given, by default `None`, the shape of a modal opened from a slash command |
-| `channel_id` | The given message's channel id, else `None` |
+| `channel`, `channel_id` | The `channel_id` given, else the message's: a channel with an `id` and a `mention`, and its id. `None` without either. A view sent with one gives it to its clicks |
 | `client` | The one given, by default `None`. Give the bot a check reads, such as `interaction.client.is_owner()` |
 | `permissions` | The one given, by default none (`discord.Permissions.none()`), as in a DM. Every permission with `administrator=True` |
 | `app_permissions` | The bot's own: the one given, by default every permission (`discord.Permissions.all()`), so a check on the bot's permissions passes until a test sets them |
@@ -107,7 +107,7 @@ What it records:
 |---|---|
 | `replies` | The text of each message sent through `response.send_message()` or `followup.send()`, and `""` for one with no text (an embed alone) |
 | `sends` | The keywords of each of those messages, with `content` as passed (`None` when absent), as in `interaction.sends[0]["files"]` |
-| `edits` | The keywords of each edit, through `response.edit_message()` or `edit_original_response()` |
+| `edits` | The keywords of each edit, through `response.edit_message()`, `edit_original_response()`, or `followup.edit_message()` |
 | `defers` | The keywords of each `response.defer()`, `thinking` always present |
 | `modals` | Each modal sent through `response.send_modal()` |
 | `deferred` | `True` once `response.defer()` answered it |
@@ -174,7 +174,7 @@ A `discord.Message`, built with no connection, that records each edit instead of
 | `flags` | `discord.MessageFlags`: `ephemeral` as posted, and `components_v2` once a layout view is sent or edited in |
 | `content`, `embeds`, `components` | What the message holds now. `components` are the ones discord.py builds from the view sent or edited in |
 | `attachments` | Empty: it keeps no uploads |
-| `edits` | The keywords of each edit, by whatever route it reached the message: its own `edit()`, or an interaction's `response.edit_message()` or `edit_original_response()` |
+| `edits` | The keywords of each edit, by whatever route it reached the message: its own `edit()`, or an interaction's `response.edit_message()`, `edit_original_response()`, or `followup.edit_message()` |
 | `deleted` | `True` once `delete()` deleted it, or an interaction deleted it as its original response |
 | `refused_edits` | The keywords of each edit refused because the message was deleted, by any of the routes `edits` lists. A test reads it to confirm a render tried to reach the deleted message |
 
@@ -204,7 +204,7 @@ What the library reads off a `commands.Context`, recording what it sends:
 
 | Attribute | Value |
 |---|---|
-| `author` | A `discord.Object` with the `user_id` given |
+| `author` | A `discord.User` with the `user_id` given |
 | `guild`, `channel` | A `discord.Object` with the id given, or `None` |
 | `bot` | The `bot` given, the client a view sent through it uses |
 | `interaction` | `None`, as for a command typed with a prefix |
@@ -224,6 +224,8 @@ explains the order.
 - `store` (StateStore): the store whose notifications to wait for, by default the library's
 
 ```python
+from cascadeui.testing import flush_notifications
+
 await panel.dispatch("SCORE_ADDED", {"points": 3})
 await flush_notifications()
 
@@ -307,6 +309,8 @@ Picks `values` from a select, as [`click()`](#click) clicks a button. `control` 
 to the value the option was built with, as it does on Discord. `[]` is a pick cleared.
 
 ```python
+from cascadeui.testing import pick
+
 await pick(view, "size", ["large"])
 
 assert view.size == "large"
@@ -359,12 +363,13 @@ sent from a screen drawn with other options or bounds carries them. A pick Disco
 
 Otherwise it raises as `click()` does.
 
-## `pushed(parent, view_or_class, *, rebuild=None, **kwargs)` *(async)* { #pushed }
+## `pushed(parent, view_or_class, *, rebuild=None, permissions=None, **kwargs)` *(async)* { #pushed }
 
 Pushes `view_or_class` from the sent view `parent` and returns the view it shows. The push is the real one, made
 from a click by `parent`'s owner on `parent`'s message, so the new view has the navigation stack, the session, and the
 Back button production gives it, and its `on_load()` runs. `view_or_class` and `rebuild` are what
-[`push()`](views.md#push) takes, and `kwargs` go to the new view's constructor.
+[`push()`](views.md#push) takes, `permissions` is what the person pushing holds, as [`click()`](#click) takes it, and
+`kwargs` go to the new view's constructor. The click comes from `parent`'s server and client.
 
 ```python
 from cascadeui.testing import pushed
@@ -374,14 +379,21 @@ detail = await pushed(hub, DetailView, item_id=7)
 assert detail.item_id == 7
 ```
 
-It returns once the push and the store's notifications to other views have finished. Raises `TypeError` when
-`parent` is not a CascadeUI view, `RuntimeError` when it has no message, and otherwise as `push()` raises.
+It returns once the push and the store's notifications to other views have finished. Raises what `push()` raises, and:
+
+- `TypeError` when `parent` is not a CascadeUI view, or `permissions` is not a `discord.Permissions`
+- `TypeError` when `permissions` is passed for a view whose constructor takes a keyword of that name. Build the view and
+  push the instance
+- `RuntimeError` when `parent` has no message, or the new view requires a permission the person lacks
 
 A screen whose `on_load()` reads a database loads here too, since a push runs it and a screen without its data is
 one Discord never shows. For a test of the screen's frame alone, such as its Back button, stand in for what
 `on_load()` reads: patch the function it calls, or pass a stub through the constructor's keywords.
 
 ```python
+from unittest.mock import AsyncMock
+
+
 async def test_history_has_a_way_back(monkeypatch):
     monkeypatch.setattr(history, "load_matches", AsyncMock(return_value=[]))
 
@@ -430,8 +442,10 @@ view = await build_as_restored(TicketPanel, "tickets", bot=stub_client())
 view.validate()   # the tree a restarted panel routes clicks to
 ```
 
-The panel is not registered and has no message. `on_restore()`, which a restart runs once the bot is ready, is not
-run. Call it to test a redraw.
+The panel is not registered and has no message. Set `view.message = stub_message()` to click or pick on it as people
+do before its first redraw, while the message still shows what the last run drew: a pick of an option only that run
+offered reaches the callback, as at a restart. `on_restore()`, which a restart runs once the bot is ready, is not run.
+Call it to test a redraw.
 
 Raises `TypeError` when `view_class` is not a persistent view class, and `ValueError` when a control's custom_id
 would not survive a restart.

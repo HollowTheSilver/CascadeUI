@@ -32,12 +32,12 @@ inventory = [  # (4)!
     {"name": "Oak Shield", "emoji": "🛡️", "value": 80},
     {"name": "Healing Potion", "emoji": "🧪", "value": 25},
     {"name": "Rope", "emoji": "🪢", "value": 5},
-    {"name": "Lantern", "emoji": "🏮", "value": 15},
+    {"name": "Compass", "emoji": "🧭", "value": 15},
     {"name": "Silver Ring", "emoji": "💍", "value": 200},
     {"name": "Map of the Coast", "emoji": "🗺️", "value": 40},
     {"name": "Torch", "emoji": "🔥", "value": 3},
     {"name": "Dragon Scale", "emoji": "🐉", "value": 900},
-    {"name": "Old Key", "emoji": "🗝️", "value": 1},
+    {"name": "Golden Key", "emoji": "🔑", "value": 1},
 ]
 
 
@@ -77,12 +77,16 @@ view = PaginatedLayoutView(
 )
 ```
 
-A page is text (shown as a [`card()`](../components/layout-builders.md#cards) in the theme's accent color),
-a component, a list or tuple of components (text among them shows as a `TextDisplay`), or a function taking
-no arguments that returns one of those. A function, plain and not `async`, runs each time its page
-is drawn, so it shows what it reads at that moment. The view checks its pages when
-it is built, so a page of another kind (a dict, a number, a generator) raises `TypeError` there, naming its place
-in `pages`. A page function that returns `None` raises when its page is drawn.
+A page is text (shown as a [`card()`](../components/layout-builders.md#cards) in the theme's accent color), a
+component, a list or tuple of components (text among them shows as a `TextDisplay`), or a function taking no arguments
+that returns one of those. A function, plain and not `async`, runs each time its page is drawn, so it shows what it
+reads at that moment.
+
+The view checks its pages when it is built, so a page of another kind (a dict, a number, a generator) raises
+`TypeError` there, naming its place in `pages`. So do `pages` set in the class body, which the view does not read:
+pass them to `super().__init__()`. A page function that returns `None` raises when its page is drawn. In a
+`PaginatedLayoutView`, `None` in `pages` itself marks a page you have not loaded yet: it shows "Loading..." until your
+code puts the page there and redraws.
 
 ## From a List { #from_data-classmethod }
 
@@ -146,45 +150,53 @@ number past either end lands on the first or last page. Text that is not a numbe
 Quick repeated clicks on an arrow each turn a page. A double-click on the other buttons counts once. A turn whose
 edit does not reach Discord puts the view back on the page the person still sees.
 
-[`set_page(n)`](../../api/patterns.md#set_page) turns to a page from code. `n` counts from 0, and a number past either end lands on the first or
+[`show_page(n)`](../../api/patterns.md#show_page) turns to a page from code. `n` counts from 0, and a number past either end lands on the first or
 last page:
 
 ```python
 async def show_last(self, interaction):
-    await self.set_page(len(self.pages) - 1)
+    await self.show_page(self.page_count - 1)
 ```
 
 `n` must be a whole number (a `bool` or float raises `TypeError`). `current_page` reads the page shown, and
-assigning it moves the view without redrawing, so use `set_page()`. A state change the view receives (see
-[Redrawing When State Changes](../views/building.md#redrawing-when-state-changes)) draws the current page again,
+assigning it moves the view without redrawing, so use `show_page()`. A state change the view receives (see
+[Redrawing When State Changes](../views/building.md#redrawing-when-state-changes)) redraws the current page,
 and a view that opens another screen with [`push()`](../../api/views.md#push) comes back on the same page.
 
 | Name | What it is |
 |---|---|
 | `pages` | The pages, in order. |
 | `current_page` | The page shown, counting from 0. |
-| `set_page(n, *, notify=True)` | Turns to page `n` and draws it. |
+| `page_count` | How many pages there are. |
+| `show_page(n, *, notify=True)` | Turns to page `n` and draws it. Its old name, `set_page()`, is deprecated. |
 | `refresh_data(items)` | Pages a new list (`from_data()` views). |
 | `refresh_pages(*, new_total=None)` | Fetches again (`from_cursor()` views). |
 
 ## When the Page Changes { #on_page_changedpage }
 
 [`on_page_changed(page)`](../../api/patterns.md#on_page_changed) runs on each turn, after `current_page` moves and before the page is drawn. `page`
-counts from 0. Use it to count views or to start loading what comes next:
+counts from 0. Use it to load what the page shows, or to count views:
 
 ```python
 async def on_page_changed(self, page):
-    await self.dispatch("PAGE_VIEWED", {"page": page})
+    await self.db.count_view(self.user_id, page)
 ```
 
-The default does nothing. It cannot stop the turn: an exception it raises is logged and the page turns.
-`set_page(n, notify=False)` leaves it out, for a turn the person did not ask for. An override that cannot take
-`page` raises `TypeError` when its class is defined.
+The default does nothing. When it raises, such as a load that failed, the view stays on the page it showed, the
+person gets [`on_error()`](../../api/views.md#on_error)'s reply, and it runs once more with that page, so what it loaded
+matches the screen. It also runs when a shorter list from
+`refresh_data()`, `refresh_pages()`, or a redraw moves the view off its page. It does not run for the page a view
+opens on or comes back to with `pop()`: load that one in [`on_load()`](../../api/views.md#on_load), from `current_page`.
+
+`show_page(n, notify=False)` leaves it out, for a turn the person did not ask for. An error it raises reaches the code
+that called `show_page()`, so catch it in a background loop, which a raised error would stop. An override that cannot
+take `page` raises `TypeError` when its class is defined.
 
 ??? warning "It runs before the page is drawn"
     It reports the turn the person asked for. If the edit never lands, the view goes back to the page still on
-    screen and the hook is not called again, so an override that counts turns has counted one the person never
-    saw. Read [`refresh_degraded`](../../api/views.md#refresh_degraded) after the turn if that matters (see
+    screen and the hook runs again with that page, so what it loaded matches the screen. If that run raises too, the
+    person is told, and the next click loads the page's data before it uses it. An override that counts
+    turns counts both (see
     [A Request That Never Reaches Discord](../known-limitations.md#transport-failures-degrade-quietly)).
 
 ## Customizing { #customization_4 }
@@ -236,11 +248,17 @@ from cascadeui import StatefulButton
 
 
 def build_extra_items(self):
-    self.add_item(ActionRow(StatefulButton(label="Refresh", callback=self.on_refresh)))
+    self.add_item(
+        ActionRow(StatefulButton(label="Refresh", callback=self.on_refresh, custom_id="refresh"))
+    )
 
 async def on_refresh(self, interaction):
     await self.refresh_data(await self.db.inventory(self.user_id))
 ```
+
+Refresh does the same thing on every page, so it has a `custom_id` of its own and answers a click made as the page
+turns. Leave the `custom_id` out on a button that acts on the page shown, such as Lock: a click made on the page
+before is then dropped. See [When the Page Turns](../components/layout-rules.md#when-the-page-turns).
 
 A page with no room beside its buttons and these controls raises `ValueError` naming the page when the pages
 are given, so the view is refused before anyone turns to it.
@@ -285,13 +303,14 @@ those three (`contnet`), which raises. A page of another kind raises `TypeError`
 page.
 
 A page turn shows exactly the new page: it clears what the last page put on the message and the new one does not.
-Text passed to [`send()`](../../api/views.md#send) shows above the first page and comes back on any page that sets no text of its own. For
+Text passed to [`send()`](../../api/views.md#send) shows above a first page that is an embed, and in place of the first page's
+own text until the person turns back to it. It shows again on every page that sets no text. For
 pages of another type, override [`page_kwargs(page)`](../../api/patterns.md#page_kwargs) to return the message keywords for a page.
 
 The buttons sit on row 0 and the Exit button on row 4. Give your own controls `row=1` or later: without a row,
 discord.py puts each in the first row with room, which is the buttons' row below `jump_threshold`. A V1 view
 shows its arrows even on one page, greyed, where a V2 view of one page shows none. With no pages it says
-"No pages." and the indicator reads `Page 0/0`.
+"No pages.", below any text `send()` was given, and the indicator reads `Page 0/0`.
 
 A [`PaginatedLayoutView`](../../api/patterns.md#paginatedlayoutview) draws its page in [`on_load()`](../../api/views.md#on_load), and for `from_cursor()` that is where the page is fetched.
 An override of `on_load()` need not call `super()`: the page is drawn after it returns.

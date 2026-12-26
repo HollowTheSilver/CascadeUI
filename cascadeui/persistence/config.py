@@ -47,9 +47,9 @@ class SlotPolicy:
     Attributes
     ----------
     ttl_days
-        Rows whose ``expires_at`` is older than ``now - ttl_days`` are
-        pruned on auto-prune cycles. ``None`` means no TTL (slot persists
-        indefinitely).
+        How many days a slot is kept after it was last written. The daily
+        prune deletes one whose time has passed. ``None`` (the default)
+        keeps it for good.
     persistent
         When ``True``, the slot joins the slots :class:`PersistenceMiddleware`
         saves. ``False`` (the default) adds nothing: the slot is still saved
@@ -75,12 +75,13 @@ class SlotPolicy:
                 raise ValueError(f"SlotPolicy.ttl_days must be positive, got {self.ttl_days}")
         if not isinstance(self.persistent, bool):
             raise TypeError(
-                f"SlotPolicy.persistent must be bool, " f"got {type(self.persistent).__name__}"
+                f"SlotPolicy.persistent must be bool, got {type(self.persistent).__name__}"
             )
         if not self.persistent and self.ttl_days is not None:
             raise ValueError(
-                "SlotPolicy cannot set ttl_days without persistent=True -- "
-                "in-memory slots never reach the backend."
+                "SlotPolicy cannot set ttl_days without persistent=True: an in-memory "
+                "slot has no stored row to expire.\n"
+                "  Fix: add persistent=True, or leave ttl_days out."
             )
 
 
@@ -116,8 +117,8 @@ class RegistryPersistence:
 
     Holds ``PersistentView`` re-attachment rows so views survive a bot
     restart. Relational by nature (one row per ``persistence_key``) and has
-    no TTL -- rows live until the view unregisters or the user prunes
-    them explicitly.
+    no TTL. A row goes when its view unregisters, when a restore finds its
+    message deleted, or when a prune takes it.
 
     Attributes
     ----------
@@ -149,12 +150,9 @@ class ApplicationPersistence:
 
     When any slot declares ``ttl_days``, :class:`PersistenceManager`
     starts a daily background sweeper during initialization that deletes
-    rows whose ``expires_at`` has passed. No cadence
-    configuration is exposed: TTLs are expressed in days, sub-day
-    resolution is meaningless, and asking the user to also schedule a
-    prune task is friction the library can absorb. Explicit prune
-    (:meth:`PersistenceManager.prune_application`) remains available
-    for devtools and one-off ops use.
+    rows whose ``expires_at`` has passed. The daily interval is fixed;
+    :meth:`PersistenceManager.prune_application` prunes at any other
+    time.
 
     Attributes
     ----------
@@ -175,12 +173,12 @@ class ApplicationPersistence:
         # the user-authored config, not a downstream capability mismatch.
         if not isinstance(self.slots, dict):
             raise TypeError(
-                f"ApplicationPersistence.slots must be a dict, " f"got {type(self.slots).__name__}"
+                f"ApplicationPersistence.slots must be a dict, got {type(self.slots).__name__}"
             )
         for name, policy in self.slots.items():
             if not isinstance(name, str):
                 raise TypeError(
-                    f"ApplicationPersistence.slots keys must be str, " f"got {type(name).__name__}"
+                    f"ApplicationPersistence.slots keys must be str, got {type(name).__name__}"
                 )
             if not isinstance(policy, SlotPolicy):
                 raise TypeError(

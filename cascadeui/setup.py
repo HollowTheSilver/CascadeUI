@@ -4,13 +4,9 @@
 with the global store. It treats every middleware uniformly: install
 into the dispatch chain (a repeat install takes the place of the
 matching one), then run the middleware's own ``initialize(store)``
-method when one is defined. Middlewares that need async startup (backend initialization,
-migrations, blocking rehydrate) own that work themselves -- the
-helper simply awaits each in declaration order.
-
-The helper is middleware-agnostic. It knows nothing about persistence,
-logging, or undo specifics; each middleware class encapsulates its own
-setup. This keeps the install graph linear and the surface uniform.
+method when one is defined, awaiting each in declaration order.
+Async startup (backend initialization, migrations, blocking rehydrate)
+is that method's work, so nothing here is specific to one middleware.
 
 Usage in ``setup_hook``::
 

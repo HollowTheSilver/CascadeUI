@@ -7,9 +7,10 @@ schedules per-namespace debounced flushes.
 Design contracts:
 
 - **Per-key accumulation.** The middleware tracks dirty rows by their
-  primary key (``persistence_key`` / ``slot_name``) so a concurrent burst on
-  the same row collapses into one upsert. Deletes are tracked alongside
-  and applied after upserts.
+  primary key (``persistence_key``, or a slot's name and entry) so a
+  concurrent burst on the same row collapses into one upsert. Deletes are
+  tracked alongside; a key whose new rows are in the same write keeps its
+  old ones until those have landed.
 - **Per-namespace windows with max-age ceiling.** Registry writes fire
   immediately; application writes debounce at 2s with a 10s ceiling.
   Steady traffic that never hits the idle window still flushes when
@@ -27,7 +28,7 @@ Design contracts:
   and schedule a retry with backoff capped at 60s. A write still running
   after 30 seconds fails the same way. After ``MAX_RETRIES`` consecutive
   failures the namespace logs CRITICAL and resets its counter; the rows
-  remain dirty so the next action retries.
+  stay in memory, and the next change to a saved slot or row writes them.
 - **Observability hooks.** The middleware fires ``on_flush`` and
   ``on_error`` on the manager so devtools or operator tooling can
   observe write cadence without scraping logs.
@@ -46,6 +47,14 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ...persistence._slot_rows import (
+    _base_text,
+    _entry_texts,
+    _has_row,
+    _rowless,
+    _SlotRecord,
+    _stored_key,
+)
 from ...persistence.manager import (
     _NON_PERSISTABLE_KWARGS,
     _validate_prune_unreachable_after_days,
@@ -54,6 +63,8 @@ from ...persistence.manager import (
 from ...persistence.protocols import PersistenceBackend
 from ...persistence.schema import (
     CURRENT_SCHEMA_VERSIONS,
+    SLOT_BASE_KEY,
+    SLOT_KEY_COLUMNS,
     TABLE_APPLICATION_SLOTS,
     TABLE_PERSISTENT_VIEWS,
 )
@@ -169,6 +180,17 @@ def _key_coercion_note(value: Any, root: str) -> Optional[str]:
     )
 
 
+def _top_level_keys(value: dict) -> dict:
+    """The first key of ``value`` that is no ``str``, with the key it is stored under if present.
+
+    Shaped for :func:`_key_coercion_note`, so a slot's own keys are described
+    as an entry's are.
+    """
+    key = next(k for k in value if not isinstance(k, str))
+    stored = _stored_key(key)
+    return {key: None, stored: None} if stored in value else {key: None}
+
+
 def _task_of_its_own(coro: Any) -> asyncio.Task:
     """Start ``coro`` on a task that copies none of the caller's context.
 
@@ -217,10 +239,13 @@ class _NamespaceState:
     backend: Optional[PersistenceBackend]
     interval: float
     max_age: float
-    dirty_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Rows to write, by their key: a persistence_key for the registry, a
+    # (slot_name, slot_key) pair for the application, where None deletes that
+    # one row. ``deleted_keys`` holds registry keys, or slots every row of
+    # which goes, deleted before the rows above are written.
+    dirty_rows: dict[Any, Optional[dict[str, Any]]] = field(default_factory=dict)
     deleted_keys: set[str] = field(default_factory=set)
     first_dirty_at: Optional[float] = None
-    last_action_at: float = 0.0
     task: Optional[asyncio.Task] = None
     # The flush past its wait and not yet holding ``write_lock``: it has not
     # taken its snapshot, so it writes every change routed before it does.
@@ -234,12 +259,13 @@ class _NamespaceState:
     # When the pending retry of a failed write runs. A change before then
     # waits for it rather than writing to a backend that just failed.
     retry_at: Optional[float] = None
-    # Slot values queued since the last write, checked for keys JSON stores
-    # as strings when that write takes them.
-    unchecked: dict[str, Any] = field(default_factory=dict)
-    # The stored form of each slot as last loaded or queued: the manager's own
+    # The value of each slot row queued since the last write, by the row's
+    # key, with where it sits in the slot, checked for keys JSON stores as
+    # strings when that write takes it.
+    unchecked: dict[tuple, tuple] = field(default_factory=dict)
+    # The rows of each slot as last loaded or queued: the manager's own
     # record, so the slots rehydrate loads count as already stored.
-    saved: dict[str, str] = field(default_factory=dict)
+    saved: dict[str, _SlotRecord] = field(default_factory=dict)
     # The expires_at of each slot with a TTL, also the manager's record, which
     # the expiry sweep reads to drop expired slots from memory.
     expiry: dict[str, int] = field(default_factory=dict)
@@ -383,6 +409,12 @@ class PersistenceMiddleware:
         # every pipeline kwarg, is ignored: set it on the manager instead.
         if manager is None:
             _validate_prune_unreachable_after_days(prune_unreachable_after_days, bot)
+        elif not hasattr(manager, "rehydrate"):
+            raise TypeError(
+                f"PersistenceMiddleware: manager must be a PersistenceManager, got "
+                f"{type(manager).__name__}.\n  Fix: pass a backend by name, as "
+                f"PersistenceMiddleware(backend=...)."
+            )
 
         _validate_restore_concurrency(restore_concurrency, "PersistenceMiddleware")
 
@@ -1087,8 +1119,10 @@ class PersistenceMiddleware:
             app = state_after.get("application") or {}
             held = state_before.held
             changed = {name for name in _PERSISTENT_SLOTS if name in app or name in held}
+            app_before = {}
         else:
             changed = self._changed_persistent_slots(state_before, state_after)
+            app_before = state_before.get("application") or {}
         if not changed:
             return []
 
@@ -1098,8 +1132,7 @@ class PersistenceMiddleware:
         for slot_name in changed:
             value = app_after.get(slot_name)
             if value is None:
-                ns.deleted_keys.add(slot_name)
-                ns.dirty_rows.pop(slot_name, None)
+                self._queue_slot_delete(ns, slot_name)
                 ns.saved.pop(slot_name, None)
                 ns.expiry.pop(slot_name, None)
                 queued.append(slot_name)
@@ -1111,35 +1144,19 @@ class PersistenceMiddleware:
                 # ``_build_registry_row``.
                 serialized = json.dumps(value)
             except (TypeError, ValueError, RecursionError) as exc:
-                logger.error(
-                    f"Application slot {slot_name!r} was not saved: {exc}. Store plain "
-                    f"values, e.g. a member's .id rather than the Member."
-                )
-                continue
+                value = self._without_unsavable(slot_name, value, ns.saved.get(slot_name), exc)
+                if value is None:
+                    continue
+                serialized = json.dumps(value)
             # A @cascade_reducer copies every slot, so most slots arrive here as
             # new objects holding what is already stored. Writing one again
             # would also push its ttl_days expiry back.
-            if ns.saved.get(slot_name) == serialized:
+            record = ns.saved.get(slot_name)
+            if record is not None and record.whole == serialized:
                 continue
-            ns.saved[slot_name] = serialized
-            ns.unchecked[slot_name] = value
-
-            policy = self._manager.get_slot_policy(slot_name)
-            expires_at: Optional[int] = None
-            if policy.ttl_days is not None:
-                expires_at = now + (policy.ttl_days * 86400)
-                ns.expiry[slot_name] = expires_at
-            else:
-                ns.expiry.pop(slot_name, None)
-
-            ns.dirty_rows[slot_name] = {
-                "slot_name": slot_name,
-                "payload": serialized,
-                "schema_version": CURRENT_SCHEMA_VERSIONS[TABLE_APPLICATION_SLOTS],
-                "updated_at": now,
-                "expires_at": expires_at,
-            }
-            ns.deleted_keys.discard(slot_name)
+            self._queue_slot_rows(
+                ns, slot_name, value, serialized, app_before.get(slot_name), record, now
+            )
             queued.append(slot_name)
 
         # Rows a failed write left behind go with this change's flush even when
@@ -1147,6 +1164,188 @@ class PersistenceMiddleware:
         if queued or ns.dirty_rows or ns.deleted_keys:
             self._schedule(ns)
         return queued
+
+    @staticmethod
+    def _without_unsavable(
+        slot_name: str, value: Any, record: Optional[_SlotRecord], exc: Exception
+    ) -> Optional[dict]:
+        """``value`` with each entry JSON cannot hold as it was last saved, or ``None`` to save nothing.
+
+        Entries are rows of their own, so one person's bad value costs that
+        entry alone. An entry never saved is left out. ``None`` answers a slot
+        that is no dict, and one with nothing to save.
+        """
+        advice = "Store plain values, e.g. a member's .id rather than the Member."
+        if not isinstance(value, dict):
+            logger.error(f"Application slot {slot_name!r} was not saved: {exc}. {advice}")
+            return None
+        known = (record.entries if record is not None else None) or {}
+        kept: dict = {}
+        for key, entry in value.items():
+            try:
+                json.dumps({key: entry})
+            except (TypeError, ValueError, RecursionError) as failure:
+                stored = known.get(key) if isinstance(key, str) else None
+                logger.error(
+                    f"Entry {key!r} of application slot {slot_name!r} was not saved: {failure}. "
+                    f"{'Its last saved value stays' if stored is not None else 'It has no row'}, "
+                    f"and the slot's other entries are saved. {advice}"
+                )
+                if stored is not None:
+                    kept[key] = json.loads(stored)
+            else:
+                kept[key] = entry
+        return kept or None
+
+    @staticmethod
+    def _queue_slot_delete(ns: _NamespaceState, slot_name: str) -> None:
+        """Queue the removal of every row of ``slot_name``, ahead of any row written after it."""
+        for row_key in [key for key in ns.dirty_rows if key[0] == slot_name]:
+            del ns.dirty_rows[row_key]
+            ns.unchecked.pop(row_key, None)
+        ns.unchecked.pop((slot_name, None), None)
+        ns.deleted_keys.add(slot_name)
+
+    def _queue_slot_rows(
+        self,
+        ns: _NamespaceState,
+        slot_name: str,
+        value: Any,
+        serialized: str,
+        before: Any,
+        record: Optional[_SlotRecord],
+        now: int,
+    ) -> None:
+        """Queue the rows of a changed slot that differ from ``record``, the rows last stored.
+
+        A dict is written as its base row and one row per key, so a change to
+        one person's entry writes that entry alone, and rows another process
+        wrote for other keys stay. A slot moving between a dict and any other
+        value, or one this process never stored that holds no dict, has every
+        row it had deleted first.
+        """
+        policy = self._manager.get_slot_policy(slot_name)
+        expires_at: Optional[int] = None
+        if policy.ttl_days is not None:
+            expires_at = now + (policy.ttl_days * 86400)
+            ns.expiry[slot_name] = expires_at
+        else:
+            ns.expiry.pop(slot_name, None)
+
+        known = record.entries if record is not None else None
+        if isinstance(value, dict):
+            entries = _entry_texts(value, serialized, before, known)
+            base = _base_text(entries)
+        else:
+            entries = None
+            base = serialized
+        rebuilt = entries is None if record is None else (entries is None) != (known is None)
+        if rebuilt:
+            self._queue_slot_delete(ns, slot_name)
+            known = None
+        # The slot's own keys, checked with its rows when the write takes them.
+        # A key that is no str differs from the key it is stored under.
+        if entries is not None and entries.keys() != value.keys():
+            ns.unchecked[(slot_name, None)] = (_top_level_keys(value), slot_name)
+        else:
+            ns.unchecked.pop((slot_name, None), None)
+        version = CURRENT_SCHEMA_VERSIONS[TABLE_APPLICATION_SLOTS]
+
+        def queue(key: str, payload: str, expiry: Optional[int], entry: Any, root: str) -> None:
+            ns.dirty_rows[(slot_name, key)] = {
+                "slot_name": slot_name,
+                "slot_key": key,
+                "payload": payload,
+                "schema_version": version,
+                "updated_at": now,
+                # The base row carries the slot's expiry, so it is written with
+                # every change of a slot that has one.
+                "expires_at": expiry,
+            }
+            ns.unchecked[(slot_name, key)] = (entry, root)
+
+        if rebuilt or record is None or record.base != base or expires_at is not None:
+            if entries is None:
+                queue(SLOT_BASE_KEY, base, expires_at, value, slot_name)
+            else:
+                held = {key: value[key] for key in _rowless(entries)}
+                queue(SLOT_BASE_KEY, base, expires_at, held, slot_name)
+        if entries is not None:
+            old = known or {}
+            originals = None
+            rowless = set(_rowless(entries))
+            for key, entry_text in entries.items():
+                if key in rowless or old.get(key) == entry_text:
+                    continue
+                if key in value:
+                    entry = value[key]
+                else:
+                    if originals is None:
+                        originals = {_stored_key(k): v for k, v in value.items()}
+                    entry = originals[key]
+                queue(key, entry_text, None, entry, f"{slot_name}[{key!r}]")
+            for key in old:
+                if key not in entries and _has_row(key):
+                    ns.dirty_rows[(slot_name, key)] = None
+                    ns.unchecked.pop((slot_name, key), None)
+        ns.saved[slot_name] = _SlotRecord(serialized, base, entries)
+
+    @staticmethod
+    def _partial_slots(ns: _NamespaceState, items: list, deletes: list) -> dict:
+        """The slots ``items`` writes only some rows of, each with the keys it writes."""
+        touched: dict = {}
+        for (slot_name, key), row in items:
+            written = touched.setdefault(slot_name, set())
+            if row is not None:
+                written.add(key)
+        partial = {}
+        for slot_name, written in touched.items():
+            record = ns.saved.get(slot_name)
+            if slot_name in deletes or record is None or record.entries is None:
+                continue
+            if len(written) <= len(record.entries) - len(_rowless(record.entries)):
+                partial[slot_name] = written
+        return partial
+
+    @staticmethod
+    def _rest_of_slot(ns: _NamespaceState, slot_name: str, written: set) -> list:
+        """The rows that put back a slot gone from storage, besides those being ``written``.
+
+        An expiry sweep, a prune, or another process removed the slot, or stored a
+        value with no entries, while this one held it with a change waiting. That
+        change is the later of the two, and alone it would be an entry of no slot,
+        so the slot goes back whole.
+        """
+        record = ns.saved.get(slot_name)
+        if record is None or record.entries is None:
+            return []
+        logger.info(
+            f"Application slot {slot_name!r} was removed or replaced in storage while a "
+            f"change to it waited, so it is stored again whole"
+        )
+        now = int(time.time())
+        common = {
+            "slot_name": slot_name,
+            "schema_version": CURRENT_SCHEMA_VERSIONS[TABLE_APPLICATION_SLOTS],
+            "updated_at": now,
+        }
+        rowless = set(_rowless(record.entries))
+        rows = [
+            {**common, "slot_key": key, "payload": text, "expires_at": None}
+            for key, text in record.entries.items()
+            if key not in written and key not in rowless
+        ]
+        if SLOT_BASE_KEY not in written:
+            rows.append(
+                {
+                    **common,
+                    "slot_key": SLOT_BASE_KEY,
+                    "payload": _base_text(record.entries),
+                    # A slot that expires writes its base row with every change.
+                    "expires_at": None,
+                }
+            )
+        return rows
 
     # // ========================================( Scheduler )======================================== // #
 
@@ -1158,7 +1357,6 @@ class PersistenceMiddleware:
         now = time.monotonic()
         if ns.first_dirty_at is None:
             ns.first_dirty_at = now
-        ns.last_action_at = now
 
         # Immediate flush: registry lifecycle events. Fire one task per
         # call without cancelling prior tasks so a burst of register +
@@ -1247,67 +1445,107 @@ class PersistenceMiddleware:
 
         # Snapshot under the write lock so retries or subsequent
         # scheduled flushes do not see half-drained state.
-        rows = list(ns.dirty_rows.values())
+        items = list(ns.dirty_rows.items())
         deletes = list(ns.deleted_keys)
         ns.dirty_rows.clear()
         ns.deleted_keys.clear()
         ns.first_dirty_at = None
+        rows = [row for _, row in items if row is not None]
+        removals = [key for key, row in items if row is None]
 
-        # Once per write, not per commit: the walk covers the whole slot, and one
-        # scoped slot holds every user's data. Before the first await, so a cancel
-        # cannot skip it, and only while the value still serializes to the written
-        # payload, since it can change in place into a cycle or an unencodable key.
+        # Once per write, not per commit: the walk covers each row written. Before
+        # the first await, so a cancel cannot skip it, and only while the value
+        # still serializes to the written payload, since it can change in place
+        # into a cycle or an unencodable key.
         unchecked, ns.unchecked = ns.unchecked, {}
-        payloads = {row["slot_name"]: row["payload"] for row in rows} if unchecked else {}
-        for slot_name, value in unchecked.items():
+        payloads = (
+            {key: row["payload"] for key, row in items if row is not None} if unchecked else {}
+        )
+        slots_written = {key[0] for key in payloads}
+        for row_key, (value, root) in unchecked.items():
             try:
-                written = json.dumps(value) == payloads.get(slot_name)
+                if row_key[1] is None:
+                    # A slot's own keys: checked when any of its rows is written.
+                    written = row_key[0] in slots_written
+                else:
+                    written = json.dumps(value) == payloads.get(row_key)
             except (TypeError, ValueError, RecursionError):
                 written = False
             if not written:
                 continue
-            note = _key_coercion_note(value, slot_name)
-            if note is not None and self._first_key_note(f"{slot_name}: {note}"):
-                # Still written: refusing would drop every other entry in the
-                # slot too, other users' included in a shared one.
+            note = _key_coercion_note(value, root)
+            if note is None:
+                continue
+            # Logged once per shape, not per entry: one scoped slot can hold the
+            # same mistake for every user.
+            slot_name = row_key[0]
+            shape = note if root == slot_name else _key_coercion_note(value, f"{slot_name}[...]")
+            if self._first_key_note(f"{slot_name}: {shape}"):
+                # Still written: refusing would drop the entry, whatever else
+                # it holds.
                 logger.error(f"Application slot {slot_name!r} {note}")
 
         table, key_columns, delete_column = self._namespace_tables(ns.name)
+        by_slot = ns.name == "application"
+        partial = self._partial_slots(ns, items, deletes) if by_slot else {}
 
         def requeue() -> None:
             """Return the snapshot to the buffers it was drained from.
 
-            Restores the single-buffer-per-key invariant the routing
-            helpers maintain (a key lives in ``dirty_rows`` OR
-            ``deleted_keys``, never both). A re-register or unregister
-            that arrived while the write was in flight may have claimed a
-            key for the opposite buffer, so each side skips a key the
-            other side now owns: the snapshot never resurrects a key in
-            the buffer it left, and the newer write survives the next
-            flush. That guard is what keeps a re-registered persistent
-            view reattaching after restart.
+            A newer change wins. For the registry, a key lives in
+            ``dirty_rows`` OR ``deleted_keys``, never both: a re-register or
+            unregister that arrived while the write was in flight may have
+            claimed a key for the opposite buffer, so each side skips a key
+            the other side now owns, and the newer write survives the next
+            flush. That guard is what keeps a re-registered persistent view
+            reattaching after restart. For the application, a slot deleted
+            since drops this snapshot's rows of it, and this snapshot's slot
+            deletes always return: the rows queued after one assume it ran,
+            and a flush runs deletes first.
             """
-            for row in rows:
-                key = row[key_columns[0]]
-                if key not in ns.deleted_keys:
+            for key, row in items:
+                if (key[0] if by_slot else key) not in ns.deleted_keys:
                     ns.dirty_rows.setdefault(key, row)
             for key in deletes:
-                if key not in ns.dirty_rows:
+                if by_slot or key not in ns.dirty_rows:
                     ns.deleted_keys.add(key)
 
         async def write() -> None:
-            if rows:
+            # A key whose new rows are in this write keeps its old ones until those
+            # have landed: a process killed between two calls would leave it with none.
+            rewritten = {key[0] for key, row in items if row is not None} if by_slot else set()
+            for key in deletes:
+                if key not in rewritten:
+                    await ns.backend.row_delete(table, {delete_column: key})
+            writing = rows
+            for name, written in partial.items():
+                base = {delete_column: name, SLOT_KEY_COLUMNS[1]: SLOT_BASE_KEY}
+                stored = await ns.backend.row_select(table, base)
+                if not (stored and stored[0]["payload"].lstrip().startswith("{")):
+                    writing = writing + self._rest_of_slot(ns, name, written)
+            if by_slot:
+                # The base row last: until it lands, entries over a plain value,
+                # or of no slot, are read as nothing.
+                writing = sorted(writing, key=lambda row: row[key_columns[1]] == SLOT_BASE_KEY)
+            if writing:
                 # Prefer the batched path (one round-trip) when the backend
                 # implements it; fall back to per-row upsert so a custom
                 # backend without row_upsert_many keeps working.
                 upsert_many = getattr(ns.backend, "row_upsert_many", None)
                 if upsert_many is not None:
-                    await upsert_many(table, rows, key_columns)
+                    await upsert_many(table, writing, key_columns)
                 else:
-                    for row in rows:
+                    for row in writing:
                         await ns.backend.row_upsert(table, row, key_columns)
-            for key in deletes:
-                await ns.backend.row_delete(table, {delete_column: key})
+            stale = list(removals)
+            for key in rewritten.intersection(deletes):
+                kept = {(row[delete_column], row[key_columns[1]]) for row in writing}
+                for row in await ns.backend.row_select(table, {delete_column: key}):
+                    old = (key, row[key_columns[1]])
+                    if old not in kept and old not in stale:
+                        stale.append(old)
+            for key in stale:
+                await ns.backend.row_delete(table, dict(zip(key_columns, key)))
 
         try:
             await _bounded_wait(write(), self._WRITE_TIMEOUT)
@@ -1362,7 +1600,7 @@ class PersistenceMiddleware:
         # A flush queued behind the failed one can land while the retry still
         # sleeps; changes after it no longer wait for that retry.
         ns.retry_at = None
-        await self._fire_hook("on_flush", ns.name, len(rows), len(deletes), ns=ns)
+        await self._fire_hook("on_flush", ns.name, len(rows), len(deletes) + len(removals), ns=ns)
 
     # // ========================================( Helpers )======================================== // #
 
@@ -1371,7 +1609,7 @@ class PersistenceMiddleware:
         if name == "registry":
             return TABLE_PERSISTENT_VIEWS, ["persistence_key"], "persistence_key"
         if name == "application":
-            return TABLE_APPLICATION_SLOTS, ["slot_name"], "slot_name"
+            return TABLE_APPLICATION_SLOTS, list(SLOT_KEY_COLUMNS), "slot_name"
         raise ValueError(f"unknown namespace: {name!r}")
 
     def _build_registry_row(self, payload: dict, view: Optional[Any]) -> Optional[dict[str, Any]]:
@@ -1429,10 +1667,10 @@ class PersistenceMiddleware:
                     bad.append(f"{key}={type(value).__name__}")
             offenders = ", ".join(bad) if bad else str(exc)
             logger.error(
-                f"Persistent view {persistence_key!r} was not saved -- its constructor "
-                f"kwargs are not JSON-serializable ({offenders}). Runtime dependencies "
-                f"(database pools, the bot, service clients) cannot survive the persistence "
-                f"round-trip; pass them through on_bind(bot) instead."
+                f"Persistent view {persistence_key!r} was not saved: its constructor "
+                f"kwargs are not JSON-serializable ({offenders}).\n"
+                f"  Fix: set runtime objects (a database pool, the bot, a service client) "
+                f"in on_bind(bot), which runs at every send and restore."
             )
             return None
         note = _key_coercion_note(init_kwargs, "kwargs")

@@ -13,17 +13,13 @@ Start from the counter you built. The count leaves `__init__` and moves into the
 ```python
 import discord
 
-from cascadeui import StatefulButton, StatefulLayoutView, StateStore, card
+from cascadeui import StatefulButton, StatefulLayoutView, card
 
 
 class CounterView(StatefulLayoutView):
     instance_limit = 1
     state_scope = "user"  # (1)!
     subscribed_actions = {"SCOPED_UPDATE"}  # (2)!
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
 
     def build_ui(self):
         count = self.scoped_state.get("count", 0)  # (3)!
@@ -46,17 +42,18 @@ class CounterView(StatefulLayoutView):
 
 1. Keeps one entry for each person, under the key `user:<user id>`. A person's counters in every server share it.
    [Choosing a Scope](../guide/state/scoped.md#setup) lists the other scopes.
-2. A write through [`dispatch_scoped()`](../api/views.md#dispatch_scoped) is a [`SCOPED_UPDATE`](../api/actions.md#scoped_update) action. A view hears only the action types it lists,
-   and the list starts empty: without this line the count is stored, but the panel never redraws.
+2. A write through [`dispatch_scoped()`](../api/views.md#dispatch_scoped) is a
+   [`SCOPED_UPDATE`](../api/actions.md#scoped_update) action. A view is subscribed only to the action types named here,
+   and to none by default: without this line the count is stored, but the panel never redraws.
 3. [`scoped_state`](../api/views.md#shared-properties) comes with every view: the person's entry, `{}` until their
    first click.
 4. The function receives the entry as the store holds it when the write runs, and returns the keys to change.
    [Values Computed From the Current One](../guide/state/scoped.md#computed-from-the-current-value) shows why a
    count is written this way.
 
-The callback no longer redraws the panel. The store takes the write and tells every view that listens, and a
-view's default [`on_state_changed()`](../api/views.md#on_state_changed) calls [`redraw()`](../api/views.md#redraw), as your callback did on Your First Panel. That edit answers the
-click, in one request, as before.
+The callback no longer redraws the panel. The store takes the write and notifies every subscribed view, and a view's
+default [`on_state_changed()`](../api/views.md#on_state_changed) calls [`redraw()`](../api/views.md#redraw), as your
+callback did on Your First Panel. That edit answers the click, in one request, as before.
 
 <a id="the-data-flow"></a>
 [How CascadeUI Thinks](how-it-thinks.md#data-flow) follows one click through each of those steps.
@@ -72,16 +69,16 @@ class CounterView(StatefulLayoutView):
     # ... instance_limit, state_scope, and subscribed_actions, as above
 
     def state_selector(self, state):  # (1)!
-        return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("count", 0)
+        return self.scoped_state_from(state).get("count", 0)
 ```
 
-1. [`StateStore.get_scoped_from()`](../api/store.md#get_scoped_from) reads an entry from the state it is given: here, the state the store hands the
+1. [`scoped_state_from()`](../api/views.md#scoped_state_from) reads the view's own entry from the state it is given: here, the state the store hands the
    selector.
 
-After each action the counter hears, the store calls [`state_selector()`](../api/views.md#state_selector) and compares the result with the last
-one. When the two match, the panel is left alone, and when the count changed, it redraws. The first action a panel
-hears after it is sent redraws it whatever the selector returns, and that redraw matches the screen, so no edit
-goes out. [Selectors](../guide/state/subscribers-slots.md#selectors) has the rules.
+After each action the counter gets, the store calls [`state_selector()`](../api/views.md#state_selector) and compares
+the result with the last one. When the two match, the panel is left alone, and when the count changed, it redraws. The
+first action a panel gets after it is sent redraws it whatever the selector returns, and that redraw matches the screen,
+so no edit goes out. [Selectors](../guide/state/subscribers-slots.md#selectors) has the rules.
 
 ## Show the Count on a Second Panel { #second-panel }
 
@@ -95,11 +92,7 @@ class ScoreView(StatefulLayoutView):
     subscribed_actions = {"SCOPED_UPDATE"}
 
     def state_selector(self, state):
-        return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("count", 0)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
+        return self.scoped_state_from(state).get("count", 0)
 
     def build_ui(self):
         count = self.scoped_state.get("count", 0)
@@ -141,7 +134,7 @@ shows both lines, and [Persistence](../guide/persistence/index.md) covers the se
 import discord
 from discord.ext import commands
 
-from cascadeui import StatefulButton, StatefulLayoutView, StateStore, card
+from cascadeui import StatefulButton, StatefulLayoutView, card
 
 bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
 
@@ -152,11 +145,7 @@ class CounterView(StatefulLayoutView):
     subscribed_actions = {"SCOPED_UPDATE"}
 
     def state_selector(self, state):
-        return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("count", 0)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
+        return self.scoped_state_from(state).get("count", 0)
 
     def build_ui(self):
         count = self.scoped_state.get("count", 0)
@@ -184,11 +173,7 @@ class ScoreView(StatefulLayoutView):
     subscribed_actions = {"SCOPED_UPDATE"}
 
     def state_selector(self, state):
-        return StateStore.get_scoped_from(state, "user", user_id=self.user_id).get("count", 0)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.build_ui()
+        return self.scoped_state_from(state).get("count", 0)
 
     def build_ui(self):
         count = self.scoped_state.get("count", 0)
@@ -218,4 +203,4 @@ bot.run("YOUR_BOT_TOKEN")
 
 [How CascadeUI Thinks](how-it-thinks.md) follows a click from the callback to the edit and maps the store's state
 tree. [Scoped State](../guide/state/scoped.md) covers the other scopes and reading another person's entry, and
-[Subscribers and Slots](../guide/state/subscribers-slots.md) covers views that listen for actions of your own.
+[Subscribers and Slots](../guide/state/subscribers-slots.md) covers views that subscribe to actions of your own.

@@ -39,7 +39,7 @@ At the next start, a restore compares each row's version with the class's:
 The restore leaves the row as it was saved, so the migrator runs at every start until the panel is posted again.
 Keep it registered while rows at the old version remain: without it, the next start skips them with a WARNING.
 
-![Diagram: the desk:22 row of the page's TicketDesk across the change to its arguments. Posted while version 1 took target_channel_id=, the row is saved at version 1 with {"target_channel_id": 900}. At the next start, with version 2 and no migrator registered, the panel is not restored: the row is skipped and kept, and a WARNING names the missing step, bot.cogs.tickets.TicketDesk v1 -> v2. Once rename_channel is registered, the next start turns {"target_channel_id": 900} into {"channel_id": 900} and TicketDesk(channel_id=900) is back on message 7001. The row on disk is unchanged, so rename_channel runs again at every start. Posted again, the row is saved at version 2 with {"channel_id": 900}, and the next start builds the panel from it with no migrator call.](../../assets/guide/persistence/maintenance/kwargs.svg)
+![Diagram: the desk:22 row as TicketDesk's argument is renamed. It is saved at version 1 with {"target_channel_id": 900}. At version 2 with no migrator, the next start skips the row and logs a WARNING naming the step. With rename_channel registered, every start builds TicketDesk(channel_id=900) and leaves the row as it was. Posted again, the row is saved at version 2 and needs no migrator.](../../assets/guide/persistence/maintenance/kwargs.svg)
 
 The first argument names the class as its rows do: `f"{module}.{qualname}"` when the panel was posted, or the
 class's [`session_class_key`](panels.md#class-identity-rows-resolve-by-the-name-they-recorded). A migrator
@@ -94,7 +94,7 @@ A restore keeps a row whose message it cannot fetch for any reason but a 404 (`u
 undone an hour later, and deleting the row would lose a live panel. The cost is a row for a channel the bot will
 never see again, fetched at every start for good.
 
-![Diagram: the desk:22 row's life when its channel stops answering. At the first start the fetch is refused with 403: the row is kept, listed unreachable, and stamped with the time of that failure. At the next start the fetch is refused again, and the stamp keeps the first failure's time. A month later, prune_unreachable(older_than_days=30) takes a second look, and the row ends one of three ways. The message answers and the panel is put back on it, the stamp cleared (recovered). The channel answers 404 and the row is deleted whatever its age (pruned and gone). Or the channel still answers 403 and the row, stamped more than 30 days ago, is deleted (pruned).](../../assets/guide/persistence/maintenance/unreachable.svg)
+![Diagram: the desk:22 row when its channel stops answering. A start's fetch gets a 403: the row is kept, listed unreachable, and stamped with the time, and later failures leave the stamp alone. A month later, prune_unreachable(older_than_days=30) looks again. An answer restores the panel, a 404 deletes the row, and another 403 deletes it, since its stamp is over 30 days old.](../../assets/guide/persistence/maintenance/unreachable.svg)
 
 The first failed fetch stamps the row with the time (`first_unreachable_at`), and a later failure leaves the stamp
 alone, so its age counts from the first one. A start whose fetch succeeds clears it, even when the panel's
@@ -165,11 +165,12 @@ get_store().on("REGISTRY_PRUNED", forget_desks)
 1. Your own lookup: with a message id it forgets the record only while it names that message, and with `None` it
    forgets the key's record whatever it names.
 
-Delete a record only while it names that message: a key posted again keeps its new message, and two prunes racing
-on one row can both report it. The ids in `messages` are strings. A `message_id` of `None` means the deleted row
-named no message. The library always writes one (both SQL backends require it), so only a row other code wrote to
-the in-memory or a custom backend lacks it, and its delete matched the key alone: the key's row is gone whatever
-message your record names, so the record goes too.
+Delete a record only while it names that message: a key posted again keeps its new message, and two prunes racing on
+one row can both report it. The ids in `messages` are strings.
+
+A `message_id` of `None` means the deleted row named no message. The library always writes one, so this happens only
+for a row other code wrote to the in-memory or a custom backend. That row was deleted by its key alone, so delete your
+record for the key too.
 
 A restore runs inside `setup_middleware()`, so a hook registered in a cog's `setup()` hears its deletions, and one
 registered in `on_ready` does not: the action is sent once. Code that starts later reads
@@ -182,13 +183,13 @@ whose panels may still be on screen.
 
 | Call | Removes | Dispatches |
 |---|---|---|
-| [`prune_application(slot="search")`](../../api/persistence.md#prune_application) | One slot, whatever its age: its row, a write waiting for it, and its value in the store | [`APPLICATION_SLOTS_PRUNED`](../../api/actions.md#application_slots_pruned) |
+| [`prune_application(slot="search")`](../../api/persistence.md#prune_application) | One slot, whatever its age: its rows, a write waiting for it, and its value in the store | [`APPLICATION_SLOTS_PRUNED`](../../api/actions.md#application_slots_pruned) |
 | `prune_application(older_than_days=7)` | The slots whose expiry passed more than 7 days ago (`0`: every expired slot), from the database and the store | `APPLICATION_SLOTS_PRUNED` |
 | `prune_registry(persistence_keys=["desk:22"])` | Those panels' rows, whatever holds the key ([Closing a Panel for Good](panels.md#retiring-a-registration)). With no keys, every row | `REGISTRY_PRUNED`, `reason="explicit"` (`"clear_all"` with no keys) |
 | `prune_unreachable(older_than_days=30)` | The rows out of reach past the cutoff, after a second look ([above](#rows-that-stay-unreachable)) | `REGISTRY_PRUNED` |
 
-All four are on [`get_store().persistence_manager`](../../api/store.md#get_store). The first three return the number of rows deleted, and each
-dispatches only when something was removed. `prune_application()` takes one of `slot=` and `older_than_days=`:
+All four are on [`get_store().persistence_manager`](../../api/store.md#get_store). `prune_application()` returns the number of slots deleted and
+`prune_registry()` the number of rows, and each dispatches only when something was removed. `prune_application()` takes one of `slot=` and `older_than_days=`:
 passing both raises `ValueError`, and passing neither returns `0`. Its `older_than_days` is checked as
 `prune_unreachable()`'s is ([above](#rows-that-stay-unreachable)), before anything is deleted.
 
@@ -242,7 +243,7 @@ A write that fails keeps its rows queued and tries again:
 | Failures in a row | What happens |
 |---|---|
 | 1 to 4 | An ERROR line with the count, [`on_error`](../../api/persistence.md#register_hook), and another try after 1, 2, 4, then 8 seconds |
-| 5 | An ERROR line, `on_error`, and a CRITICAL line. No more tries until the next action, which writes the waiting rows with its own |
+| 5 | An ERROR line, `on_error`, and a CRITICAL line. No more tries until saved data next changes, which writes the waiting rows with its own |
 | A success | `on_flush`, and the count starts again |
 
 A write still running after 30 seconds is cancelled and counts as a failure. A close tries one last write, and rows

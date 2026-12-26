@@ -4,7 +4,7 @@ A menu is a hub: one button per category, each opening its own screen on the sam
 screen leads here again. You list the categories, and the menu wires each button to
 [`push()`](../views/navigation.md#navigation-stack).
 
-![Kael clicks Appearance on the Settings menu: the Appearance screen opens on the same message with Back and Exit, and current_view reads AppearanceView. Kael clicks Back: the menu is built again and shows as it was. Kael clicks Notifications: the Notifications screen opens the same way](../../assets/guide/patterns/menu/open.svg)
+![Animation: the Settings menu, with the two views it can open beside it. Kael clicks Appearance: push() builds AppearanceView and its screen takes over the message, with Back and Exit. Back calls pop(), and the menu is rebuilt. Kael clicks Notifications, and NotificationsView opens the same way.](../../assets/guide/patterns/menu/open.svg)
 
 ```python
 from cascadeui import MenuLayoutView, StatefulLayoutView, card, divider
@@ -25,7 +25,7 @@ class NotificationsView(StatefulLayoutView):
 
 
 class SettingsMenu(MenuLayoutView):
-    auto_exit_button = False  # (4)!
+    auto_exit_button = False  # (3)!
 
     def __init__(self, **kwargs):
         super().__init__(
@@ -34,7 +34,7 @@ class SettingsMenu(MenuLayoutView):
                     "label": "Appearance",
                     "emoji": "\N{ARTIST PALETTE}",
                     "description": "Theme and accent colors",
-                    "view": AppearanceView,  # (3)!
+                    "view": AppearanceView,  # (4)!
                 },
                 {
                     "label": "Notifications",
@@ -60,8 +60,8 @@ class SettingsMenu(MenuLayoutView):
 1. The menu runs the screen's [`build_ui()`](../../api/views.md#build_ui) each time it opens the screen.
 2. [`make_nav_row()`](../../api/views.md#make_nav_row) comes with every V2 view: Back returns to the menu, and Exit
    closes the panel. A screen has no Back button unless it adds one.
-3. The class, not an instance: each click builds a new screen.
-4. Leaves out the Exit row the menu adds below its card, since this menu puts Exit inside the card.
+3. Leaves out the Exit row the menu adds below its card, since this menu puts Exit inside the card.
+4. The class, not an instance: each click builds a new screen.
 5. The card that holds the categories. This one puts the heading above them and Exit below a line, so the
    menu is one card. See [Hooks](#override-hooks) for the others.
 
@@ -108,15 +108,17 @@ A click first runs the screen's [`on_load()`](../views/building.md#loading-data)
   pattern (a form, a wizard, tabs, a paginated view, another menu), draws itself.
 - Otherwise a `StatefulLayoutView` with a `build_ui()` has it run, as in the example above. One without shows
   what its `__init__` or `on_load()` built.
-- Otherwise a `StatefulView` shows the embed its [`build_embed()`](../../api/patterns.md#menuview) returns. Without a `build_embed()`, it shows
+- Otherwise a `StatefulView` runs its `build_ui()`, when it has one, and shows the embed its
+  [`build_embed()`](../../api/patterns.md#menuview) returns. Without a `build_embed()`, it shows
   the content of the dict its `build_ui()` returns.
 
 A screen that reads a database loads in `on_load()`, which runs each time the screen opens, so every visit
 shows fresh data (see [Screens That Load From a Database](../views/navigation.md#navigating-database-backed-views)).
 
-A category's `rebuild` runs before that drawing step, after the screen's `on_load()`. A screen with a
-`nav_rebuild`, or a `StatefulView` with a `build_ui()`, still draws itself after it, and what the `rebuild` dict
-names wins, so one screen class can open differently from two categories:
+A category's `rebuild` runs after the screen's `on_load()` and lets one screen class open differently from two
+categories. What it draws on a `StatefulLayoutView` stays, and that screen's `build_ui()` does not run for this
+opening. A screen with a `nav_rebuild`, or a `StatefulView` with a `build_ui()`, still draws itself after it, and what
+the `rebuild` dict names wins:
 
 ```python
 {"label": "This Week", "view": StatsView, "rebuild": lambda v: v.show("week")},
@@ -134,8 +136,8 @@ for Back and Exit in one row, as above, or
 [`make_back_button()`](../../api/views.md#make_back_buttonlabelback-stylebuttonstylesecondary-emoji-custom_idnone-rownone)
 for Back alone, or set `auto_back_button = True` (see [Back Buttons](../views/navigation.md#auto-back-button)).
 
-Back runs [`pop()`](../../api/views.md#pop), which builds the menu again from the arguments it was built with, so a header that reads
-live data shows it fresh.
+Back runs [`pop()`](../../api/views.md#pop), which rebuilds the menu from the arguments it was built with, so a header
+that reads live data shows it fresh.
 
 A category's `view` can be another menu, for categories inside categories. Give the inner menu
 `auto_back_button = True` so it has a way back to the outer one.
@@ -161,7 +163,7 @@ what the screen reads:
 
 ```python
 async def on_category_selected(self, category, index, interaction):
-    await self.dispatch("MENU_OPENED", {"category": category["label"]})
+    await self.db.count_visit(self.user_id, category["label"])
 ```
 
 Return `False` to keep the menu on screen and open nothing. Reply through

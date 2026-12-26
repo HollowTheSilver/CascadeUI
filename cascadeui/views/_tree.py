@@ -7,9 +7,10 @@ import hashlib
 import inspect
 import io
 import logging
+from collections import OrderedDict
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 import discord
@@ -21,14 +22,19 @@ from discord.ui import Item, MediaGallery, Separator, TextDisplay, Thumbnail
 from discord.ui.select import BaseSelect
 
 from ..components.base import StatefulButton
-from ..components.types import MAX_MESSAGE_CHARACTERS
 from ..utils.deprecation import renamed_from
 from ..utils.guards import _ACTION_ROW_MAX_ITEMS, _CUSTOM_ID_MAX_CHARS
 from ..utils.hooks import await_maybe
 from ..utils.identity import _added, _drop, _holds
 from ..utils.responses import _rewound
-from ._common import _UNRESOLVED_REFERENCE_OUTCOME, _is_auto_exit, _no_room, _no_room_item
-from ._custom_ids import item_signature
+from ._common import (
+    _UNRESOLVED_REFERENCE_OUTCOME,
+    _is_auto_exit,
+    _no_room,
+    _no_room_item,
+    _running_task,
+)
+from ._custom_ids import _face_of, item_signature
 
 logger = logging.getLogger(__name__)
 
@@ -44,14 +50,6 @@ _UNLISTED = "have no file in this edit's attachments= list, which replaces the m
 
 
 # // ========================================( Functions )======================================== // #
-
-
-def _running_task() -> Optional[asyncio.Task]:
-    """The task running now, or ``None`` outside one (a build called with no loop running)."""
-    try:
-        return asyncio.current_task()
-    except RuntimeError:
-        return None
 
 
 def _reference_of(item: Any) -> Optional[str]:
@@ -227,6 +225,9 @@ class _TreeMixin:
 
     # The number of the newest tree sent to Discord (:meth:`_note_tree_sent`).
     _trees_sent: int = 0
+    # The page, tab, or step a pattern's tree was last drawn for, written as it is
+    # drawn: the cursor moves first, while the tree still shows the page left.
+    _drawn_at: int = 0
 
     # // ==================( Components )================== // #
 
@@ -382,6 +383,33 @@ class _TreeMixin:
             )
             raise _no_room(message, item) from error
 
+    def _snapshot_extras(
+        self, beside: str, fix: Optional[str] = None, exit_id: Optional[str] = None
+    ) -> list:
+        """Run ``build_extra_items()`` and add the auto Exit, keeping what they add.
+
+        The Exit is added under ``exit_id`` when one is given. The kept items
+        are put back after every rebuild of the pattern's own controls;
+        ``beside`` and ``fix`` word a refusal as for :meth:`_run_extras_hook`.
+        Returns the children as they stood before.
+        """
+        before = list(self.children)
+        self._run_extras_hook(beside, fix)
+        if exit_id is not None and self.auto_exit_button:
+            self._add_auto_exit_button(exit_id)
+        self._extra_items = _added(self.children, before)
+        return before
+
+    def _composite_changes(self, *, extras: bool = False) -> int:
+        """How many times a composite this view drew has changed what it shows.
+
+        ``extras`` counts the ones ``build_extra_items()`` drew, else the rest
+        (a page callable's, a leaderboard header's). A pattern keeps the count
+        it drew at beside what it kept, and draws again once they differ.
+        """
+        name = "_cascadeui_extras_changes" if extras else "_cascadeui_changes"
+        return self.__dict__.get(name, 0)
+
     def _run_extras_hook(self, beside: str, fix: Optional[str] = None) -> None:
         """Run ``build_extra_items()``, naming it when what it adds does not fit.
 
@@ -392,24 +420,32 @@ class _TreeMixin:
         from ..theming.context import theme_context
 
         self.__dict__["_cascadeui_drawing_extras"] = True
+        # Read before the hook: a change made while it runs draws it again.
+        drawn_at = self._composite_changes(extras=True)
         try:
             with (
-                theme_context(self._render_theme(), view=self),
+                theme_context(self._render_theme(), view=self, keeps=True),
                 self._extras_room(beside, fix=fix),
             ):
                 self.build_extra_items()
         finally:
             self.__dict__.pop("_cascadeui_drawing_extras", None)
+        self._extras_drawn_at = drawn_at
+
+    def _extras_changed(self) -> bool:
+        """Whether a composite ``build_extra_items()`` drew has changed since the hook ran."""
+        return self._composite_changes(extras=True) != self.__dict__.get("_extras_drawn_at", 0)
 
     def _add_extra_items(self, beside: str, fix: Optional[str] = None) -> None:
         """Put back the ``build_extra_items()`` items a rebuild cleared.
 
-        After a click on a composite the hook drew, the hook runs again in
-        their place: the items kept from ``__init__`` show the composite as it
-        was before the click. The auto Exit button the pattern adds after the
-        hook keeps its place behind what the hook adds.
+        Once a composite the hook drew has changed (a click on it, or
+        ``expand()`` from a callback), the hook runs again in their place: the
+        items kept from ``__init__`` show the composite as it was before. The
+        auto Exit button the pattern adds after the hook keeps its place
+        behind what the hook adds.
         """
-        if self.__dict__.pop("_cascadeui_redraw_extras", False):
+        if self._extras_changed():
             exits = [extra for extra in self._extra_items if _is_auto_exit(extra)]
             before = list(self.children)
             self._run_extras_hook(beside, fix)
@@ -633,6 +669,12 @@ class _TreeMixin:
         different target, so its id changes and the stale click is
         dropped instead of acting on the row that took its place.
 
+        The page drawn is part of what a click does (:meth:`_id_page`), since
+        a callback can read it: a button or select that looks the same on
+        every page gets an id for each, one object kept across pages
+        included. A first page counts for nothing, so a view that never turns
+        one has the ids it would have without this.
+
         Items with ``_provided_custom_id = True`` (user passed
         ``custom_id=`` explicitly) are skipped -- the escape hatch wins.
         The exception is an id a builder composed from a position
@@ -640,6 +682,7 @@ class _TreeMixin:
         outside a persistent view it is derived like an auto-generated one.
         """
         prefix = self.id[:8]
+        drawn = self._pages(drawn=True)
 
         # (item, content key, top-level index, walk position) for every
         # interactive item with a generated custom_id.
@@ -647,22 +690,32 @@ class _TreeMixin:
         # Ids already on the tree: a caller's own, and those an earlier pass
         # assigned before more items were added (in on_load, after build_ui).
         taken: set = set()
+        placed: list = []
         for container_idx, top in enumerate(self._children):
             if hasattr(top, "walk_children"):
                 inner = list(top.walk_children())
             else:
                 inner = [top]
             for pos, item in enumerate(inner):
-                if not self._derives_custom_id(item):
+                page = self._id_page(item, drawn)
+                # Settled here already, it is written again only once the page turns.
+                if (
+                    item._cascadeui_id_page == page
+                    if self._settled_id(item)
+                    else not self._derives_custom_id(item)
+                ):
                     if isinstance(item, (Button, BaseSelect)) and item._provided_custom_id:
                         taken.add(item.custom_id)
+                        if getattr(item, "_cascadeui_known_by_place", False) is True:
+                            placed.append(item)
                     continue
                 callback = getattr(item, "original_callback", None)
                 # A partial or any other callable object carries no
                 # __qualname__, and this runs inside every build_ui.
                 callback_name = getattr(callback, "__qualname__", None) or "none"
                 label = getattr(item, "label", "") or ""
-                content_key = f"{callback_name}#{self._custom_id_token(item)}:{label}"
+                content_key = f"{callback_name}#{self._custom_id_token(item, page)}:{label}"
+                item._cascadeui_id_page = page
                 entries.append((item, content_key, container_idx, pos))
 
         # Count content-key collisions. Unique keys get content-only ids;
@@ -684,7 +737,7 @@ class _TreeMixin:
             # Assigning sets discord.py's _provided_custom_id, so a persistent
             # view's missing-id check reads this mark instead. The ids anchor on
             # self.id: stable across rebuilds, not across a restart.
-            item._cascadeui_stabilized = True
+            item._cascadeui_stabilized = anchor
             if trace_on:
                 assigned.append(f"{type(item).__name__}({id(item):x})={item.custom_id}")
         if assigned:
@@ -692,6 +745,31 @@ class _TreeMixin:
                 f"[viewstore-trace] _stabilize_custom_ids view={self.id[:8]} "
                 f"cls={type(self).__name__} :: " + "; ".join(assigned)
             )
+        if self._persistent and placed:
+            self._note_placed(placed, drawn)
+
+    def _note_placed(self, buttons: list, drawn: frozenset) -> None:
+        """Record what each button known by its place does under the face it shows now.
+
+        A count in a label changes the face and not the button, while a page
+        can put another entry in its place (:meth:`_place_refusal`). Buttons
+        of one row that would do the same thing are told apart by their faces
+        alone, so theirs say nothing.
+        """
+        faces = self.__dict__.setdefault("_cascadeui_placed", OrderedDict())
+        does = [item_signature(button) for button in buttons]
+        for button, act in zip(buttons, does):
+            face = (button.custom_id, _face_of(button))
+            faces[face] = (act, drawn) if does.count(act) == 1 else None
+            faces.move_to_end(face)
+        while len(faces) > _CUSTOM_ID_TOKEN_HISTORY:
+            faces.popitem(last=False)
+
+    def _same_under(self, button, face: str) -> bool:
+        """Whether ``button`` did under ``face`` what it does under the one it shows now."""
+        faces = self.__dict__.get("_cascadeui_placed") or {}
+        now = faces.get((button.custom_id, _face_of(button)))
+        return now is not None and faces.get((button.custom_id, face)) == now
 
     def _derives_custom_id(self, item) -> bool:
         """Whether :meth:`_stabilize_custom_ids` writes ``item``'s custom_id.
@@ -712,18 +790,95 @@ class _TreeMixin:
             return False
         return getattr(item, "url", None) is None and getattr(item, "sku_id", None) is None
 
-    def _custom_id_token(self, item) -> int:
-        """The number standing for what a click on ``item`` would do.
+    @staticmethod
+    def _settled_id(item) -> bool:
+        """Whether ``item``'s custom_id is one :meth:`_stabilize_custom_ids` wrote, not set since."""
+        settled = getattr(item, "_cascadeui_stabilized", None)
+        return isinstance(settled, str) and settled == item.custom_id
 
-        Items with equal signatures (:func:`item_signature`) get the same
-        number, in this render and later ones, so an id survives a rebuild
-        exactly when the button would still do the same thing. A signature
+    def _page_held(self) -> int:
+        """The page, tab, or step a callback reads now, ahead of the tree while the next one loads."""
+        return self._drawn_at
+
+    def _pages(self, *, drawn: bool) -> frozenset:
+        """Each page past its first, the view's own and each region's: as ``drawn``, or as held now."""
+        pages = {None: self._drawn_at if drawn else self._page_held()}
+        for slot, composite in (self.__dict__.get("_cascadeui_composites") or {}).items():
+            if hasattr(composite, "_page_drawn"):
+                pages[slot] = composite._page_drawn if drawn else composite._page_held()
+        # V1 PaginationControls hold their page themselves, behind their buttons.
+        pagers: list = []
+        for child in self._children:
+            pager = getattr(child, "_cascadeui_controls", None)
+            if pager is not None and not _holds(pagers, pager):
+                pagers.append(pager)
+                pages["pager", len(pagers)] = pager.current_page
+        return frozenset((name, page) for name, page in pages.items() if page)
+
+    @staticmethod
+    def _id_page(item, drawn: frozenset) -> frozenset:
+        """The pages ``item``'s generated id counts: ``drawn``, or none where a click does the same on each.
+
+        That is a Back or Exit button; V1 ``PaginationControls``, whose Next
+        is clicked again before the last turn shows; and a control of a
+        builder that was given a ``custom_id``.
+        """
+        same = (
+            getattr(item, "_cascadeui_way_out", False) is True
+            or getattr(item, "_cascadeui_named", False) is True
+            or getattr(item, "_cascadeui_controls", None) is not None
+        )
+        return frozenset() if same else drawn
+
+    def _from_another_page(self, item, interaction) -> bool:
+        """Whether a click on ``item`` was made on another page than the one its callback would read.
+
+        The page moves before it is drawn, so this holds from the start of a
+        turn whose data is still loading. discord.py finds the control by the
+        id the person's screen carried, and one kept across pages is the same
+        object under a new id, so the id the click sent is compared as well.
+        """
+        if not self._settled_id(item):
+            return False
+        data = getattr(interaction, "data", None)
+        sent = data.get("custom_id") if isinstance(data, dict) else None
+        return (isinstance(sent, str) and sent != item.custom_id) or (
+            item._cascadeui_id_page != self._id_page(item, self._pages(drawn=False))
+        )
+
+    def _acts_on_page(self, item) -> frozenset:
+        """The pages a prompt opened from ``item`` is about, for :meth:`_page_replaced`."""
+        named = not self._persistent and item._provided_custom_id and not self._settled_id(item)
+        return frozenset() if named else self._id_page(item, self._pages(drawn=False))
+
+    def _page_replaced(self, item, page: frozenset) -> bool:
+        """Whether the view left ``page`` for one where the same control stands, acting on that one.
+
+        A control whose callback carries its entry is another control on the
+        next page, so its own answer still applies.
+        """
+        if self._acts_on_page(item) == page:
+            return False
+        label, does = getattr(item, "label", None), item_signature(item)
+        return any(
+            child is item
+            or (getattr(child, "label", None) == label and item_signature(child) == does)
+            for child in self.walk_children()
+            if isinstance(child, (Button, BaseSelect))
+        )
+
+    def _custom_id_token(self, item, page: frozenset = frozenset()) -> int:
+        """The number standing for what a click on ``item`` would do, drawn on ``page``.
+
+        Items with equal signatures (:func:`item_signature`) on one page get
+        the same number, in this render and later ones, so an id survives a
+        rebuild exactly when the button would still do the same thing. A signature
         seen for the first time takes the next unused number; numbers are
         never reused, so a button that returns after dropping out of the
         remembered history gets a new id rather than an old one.
         """
         tokens = self._custom_id_tokens
-        signature = item_signature(item)
+        signature = (item_signature(item), page)
         token = tokens.get(signature)
         if token is not None:
             tokens.move_to_end(signature)
@@ -781,8 +936,29 @@ class _TreeMixin:
         normalized only when a render ships, so a tree compared before that
         would otherwise differ from the same tree compared after.
         """
+        full, shown = self._tree_digests(ignore_disabled=ignore_disabled)
+        return shown if ignore_ids else full
+
+    def _tree_digests(
+        self,
+        *,
+        ignore_disabled: bool = False,
+        items: Optional[List[Any]] = None,
+        walk: Optional[Iterable[Any]] = None,
+    ) -> Tuple[int, int]:
+        """Digest the tree once, returning ``(full, shown)``; see :meth:`_compute_tree_digest`.
+
+        ``shown`` leaves component and custom ids out and ``full`` adds them,
+        so one walk answers both the render skip and the V2 mention rules.
+        Each walked item is appended to ``items`` when it is given, for a
+        caller that marks the items it is about to send. ``walk`` stands in
+        for the tree's own items; ``()`` digests a tree with none.
+        """
         parts: list = []
-        for item in self.walk_children():
+        ids: list = []
+        for item in self.walk_children() if walk is None else walk:
+            if items is not None:
+                items.append(item)
             if isinstance(item, DynamicItem):
                 # A dynamic button serializes as the item it wraps, which is
                 # where its label, style, and disabled state live.
@@ -791,9 +967,7 @@ class _TreeMixin:
             # walk rather than each per-type branch. Without it a rebuild that
             # renumbers nodes and changes nothing else hashes identically and
             # refresh() skips the edit, leaving Discord holding the old ids.
-            component_id = None if ignore_ids else getattr(item, "id", None)
-            if component_id is not None:
-                parts.append(("i", component_id))
+            ids.append(getattr(item, "id", None))
             # Typed branches come before the ``custom_id`` catch-all: which
             # classes carry one is discord.py's to change, and a display item
             # that gained one would otherwise be hashed as a button.
@@ -829,6 +1003,7 @@ class _TreeMixin:
                 parts.append(("s", getattr(item.spacing, "value", item.spacing), item.visible))
             # Buttons and selects: record the wire-visible attributes.
             elif hasattr(item, "custom_id"):
+                ids.append(getattr(item, "custom_id", None))
                 # A selection lives in opt.default, which set_selected()
                 # changes. Only string selects expose options.
                 options = getattr(item, "options", None)
@@ -867,7 +1042,6 @@ class _TreeMixin:
                 parts.append(
                     (
                         "i",
-                        None if ignore_ids else getattr(item, "custom_id", None),
                         getattr(item, "label", None),
                         # ButtonStyle is an IntEnum; its value is what ships.
                         getattr(getattr(item, "style", None), "value", None),
@@ -887,19 +1061,23 @@ class _TreeMixin:
                         channel_type_state,
                     )
                 )
-        return hash(tuple(parts))
+        shown = hash(tuple(parts))
+        return hash((shown, tuple(ids))), shown
 
-    def _shipped_digest(self) -> Optional[int]:
-        """Digest the tree an edit is about to serialize, or ``None`` if it raises.
+    def _shipped_digests(
+        self, items: Optional[List[Any]] = None
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Digest the tree an edit is about to serialize as ``(full, shown)``, or ``(None, None)``.
 
         Taken before the edit's await, so the baseline certifies what was
         sent rather than whatever the tree became while the request was in
         flight. A digest that raises (a user item's property read) must not
-        stop the edit, so it logs and returns ``None``, and the next refresh
-        ships unconditionally.
+        stop the edit, so it logs and returns ``(None, None)``, and the next
+        refresh ships unconditionally. ``items`` collects the walked items
+        for :meth:`_note_tree_sent`, complete only when a digest comes back.
         """
         try:
-            return self._compute_tree_digest()
+            return self._tree_digests(items=items)
         except Exception as e:
             logger.error(
                 f"{type(self).__name__} could not digest its component tree "
@@ -907,18 +1085,20 @@ class _TreeMixin:
                 f"baseline, so the next refresh ships unconditionally.",
                 exc_info=e,
             )
-            return None
+            return None, None
 
-    def _note_tree_sent(self) -> None:
+    def _note_tree_sent(self, items: Optional[List[Any]] = None) -> None:
         """Number the tree an edit or the send is about to serialize, and mark each item as on it.
 
         A control the newest tree sent leaves out is on no screen the view
         shows once that tree lands, while a control a build has only taken
         off the tree is still on the screen the click came from
-        (:meth:`_click_refusal`).
+        (:meth:`_click_refusal`). ``items`` is the tree's walk when the
+        caller has one (:meth:`_shipped_digests`); without it the tree is
+        walked here.
         """
         self._trees_sent += 1
-        for item in self.walk_children():
+        for item in self.walk_children() if items is None else items:
             item._cascadeui_sent_in = self._trees_sent
 
     def _sent_since(self, item) -> bool:
@@ -932,7 +1112,7 @@ class _TreeMixin:
     def _shown_digest(self) -> Optional[int]:
         """What the tree shows, ids left out, or ``None`` if it cannot be read.
 
-        For the V2 mention rules. :meth:`_shipped_digest` logs a tree that
+        For the V2 mention rules. :meth:`_shipped_digests` logs a tree that
         cannot be digested when the edit ships; read as ``None`` here, it
         compares as changed.
         """
@@ -1369,7 +1549,7 @@ class _TreeMixin:
         """
         return self._disable_items(self)
 
-    _freeze_components = renamed_from("freeze_components")
+    _freeze_components = renamed_from("freeze_components", since="4.0.0")
 
     @staticmethod
     def _disable_items(view, changed: Optional[list] = None) -> int:
@@ -1406,7 +1586,7 @@ class _TreeMixin:
         Its message then shows the render from before the restart, not the
         view's own tree.
         """
-        return not self._has_rendered and self._reattach_baseline_digest is not None
+        return self._screen.restored_unrendered
 
     def _shown_components(self) -> list:
         """The components the view's message shows, to freeze it from later."""
@@ -1432,7 +1612,8 @@ class _TreeMixin:
         component id uniqueness, select option values that do not repeat,
         select bounds a pick can satisfy, and buttons that show a label or an
         emoji, on every view; and, for V2 views, the structural placement
-        walk. Passing means the tree ships.
+        walk and the text of the whole message. Passing means the tree ships.
+        :func:`cascadeui.validate_view` runs them on a plain discord.py view.
 
         The point of a public entry is testing a view without a Discord
         connection. Compose the tree first, since a view built by a
@@ -1477,91 +1658,16 @@ class _TreeMixin:
         Discord: ``_send_pipeline`` (initial send), ``refresh`` (in-place
         edits), ``_apply_navigation_edit`` (push/pop edits), and
         ``_teardown_edit_target`` (the freeze edit, which logs and skips on a
-        refusal instead of raising). The uniqueness passes (custom_id,
-        component id, select option value) run for every view (V1 and V2)
-        because Discord rejects a repeat on either with HTTP 400, and so
-        do the select bounds pass, since a select no pick can satisfy is
-        unusable in either tree, and the button pass (a button with neither
-        a label nor an emoji is refused in either). The
-        structural placement walk is V2-only:
-        V1 views lack the ``validate_placement`` attribute so the
-        ``getattr`` default of ``False`` skips it, and the button and select
-        text caps it checks run on their own for every tree it skips. Both
-        imports are lazy to keep this module's import graph thin. The checks
-        fire often (one walk per edit) but load their module once.
+        refusal instead of raising). The checks themselves are
+        ``_placement.run_checks``, which a plain discord.py view reaches
+        through ``validate_view()``. A V1 view lacks the
+        ``validate_placement`` attribute, so the ``getattr`` default skips the
+        V2 walk. The import is lazy to keep this module's import graph thin:
+        the checks fire often (one walk per edit) but load their module once.
         """
-        from ._placement import (
-            validate_button_faces,
-            validate_select_bounds,
-            validate_text_caps,
-            validate_unique_custom_ids,
-            validate_unique_ids,
-            validate_unique_option_values,
-        )
+        from ._placement import run_checks
 
-        # The V2 walk goes first: its message for an overlong custom_id or
-        # option value names the component's path, which the ungated walks
-        # below cannot.
-        if getattr(self, "validate_placement", False):
-            from ._placement import validate_placement
-
-            validate_placement(self)
-        else:
-            validate_text_caps(self)
-        validate_unique_custom_ids(self)
-        # Ungated like the custom_id walk: ``id`` is legal on every component
-        # in either tree, so a V1 view can carry a duplicate just as a V2 one can.
-        validate_unique_ids(self)
-        validate_unique_option_values(self)
-        validate_select_bounds(self)
-        validate_button_faces(self)
-        self._warn_over_text_budget()
-
-    def _warn_over_text_budget(self) -> None:
-        """Report a V2 tree whose summed display text is over Discord's cap.
-
-        The per-node check the placement validator runs cannot see this:
-        no single node has to be over its own cap for the sum to cross the
-        message's. Nothing enforces the total either, so the tree ships
-        and the refusal arrives at send -- for a persistent panel, long
-        after the code that composed it ran.
-
-        A warning rather than a rejection. discord.py documents the cap
-        (Discord's component reference gives no number) and counts it
-        without raising, so the enforcing side is
-        unobserved from here; a raise would reject trees Discord takes.
-        Once per view, since the seams that call this run on every edit,
-        and re-armed once the tree drops back under, so a later excursion
-        is reported rather than swallowed by the first.
-
-        ``content_length`` sums ``TextDisplay`` content only, so silence
-        here is not proof a tree is under the cap: a screen carrying its
-        text in button labels and select placeholders reads as zero. The
-        warning catches the text-heavy shape and cannot see the
-        control-heavy one.
-        """
-        content_length = getattr(self, "content_length", None)
-        if content_length is None:
-            return
-        try:
-            total = content_length() if callable(content_length) else int(content_length)
-        except Exception:  # noqa: BLE001 -- a counter that raises is not a budget signal
-            return
-        if total <= MAX_MESSAGE_CHARACTERS:
-            # The total is measured before the latch is read, because the
-            # other order makes this reset unreachable and leaves the
-            # second excursion silent.
-            self._text_budget_warned = False
-            return
-        if self._text_budget_warned:
-            return
-        self._text_budget_warned = True
-        logger.warning(
-            f"{type(self).__name__} carries {total} display characters across its "
-            f"items, over Discord's {MAX_MESSAGE_CHARACTERS}-character message cap. "
-            f"Discord may refuse the send with no component named. Shorten the text, "
-            f"or move some of it to a second message."
-        )
+        run_checks(self, placement=getattr(self, "validate_placement", False))
 
     # // ==================( Exit Button )================== // #
 
@@ -1595,7 +1701,7 @@ class _TreeMixin:
         async def exit_callback(interaction):
             await self.exit(delete_message=delete_message)
 
-        return StatefulButton(
+        button = StatefulButton(
             label=label,
             style=style,
             row=row,
@@ -1603,6 +1709,9 @@ class _TreeMixin:
             custom_id=custom_id,
             callback=exit_callback,
         )
+        # Never refused to the one person a screen is for (_AccessMixin.is_way_out).
+        button._cascadeui_way_out = True
+        return button
 
     def add_exit_button(
         self,
@@ -1653,7 +1762,7 @@ class _TreeMixin:
             raise ValueError(
                 f"{type(self).__name__}.auto_exit_button puts an Exit button on row "
                 f"{row}, which has no room left."
-                f"\n  Fix: leave a slot free on row {row} in build_extra_items(), or set "
+                f"\n  Fix: leave room on row {row} in build_extra_items(), or set "
                 f"auto_exit_button = False and place one with make_exit_button(row=...)."
             ) from e
 
@@ -1671,7 +1780,7 @@ class _TreeMixin:
         raise ValueError(
             f"set_class_attribute('auto_exit_button', True) on {type(self).__name__} puts an "
             f"Exit button on row {row}, which has no room left."
-            f"\n  Fix: leave a slot free on row {row} in build_extra_items(), or place an "
+            f"\n  Fix: leave room on row {row} in build_extra_items(), or place an "
             f"Exit with make_exit_button(row=...) where there is room."
         )
 

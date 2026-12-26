@@ -333,7 +333,7 @@ class TestWhatAPageTakes:
         view._message = MagicMock(id=1)
         view._message.edit = AsyncMock()
 
-        await view.set_page(1)
+        await view.show_page(1)
 
         assert shown in _tree_text(view)
         view._message.edit.assert_called_once()
@@ -363,7 +363,7 @@ class TestWhatAPageTakes:
         view._message.edit = AsyncMock()
 
         with pytest.raises(TypeError, match=r"pages\[1\] returned None\."):
-            await view.set_page(1)
+            await view.show_page(1)
 
         assert view.current_page == 0, "the cursor stays on the page still shown"
 
@@ -419,7 +419,7 @@ class TestATextPageIsACard:
         view._message.edit = AsyncMock()
 
         assert [c.accent_colour for c in self._cards(view)] == [discord.Color.gold()]
-        await view.set_page(1)
+        await view.show_page(1)
 
         assert _tree_text(view).startswith("B")
         assert [c.accent_colour for c in self._cards(view)] == [discord.Color.gold()]
@@ -504,6 +504,98 @@ class TestEmptyingThePages:
         await view.on_state_changed(view.state_store.state)
 
         assert len(view.message.edits) == edits
+
+    async def test_the_empty_state_comes_back_after_other_text_replaced_it(self):
+        """The record that the message shows the empty state outlived an edit of
+        the caller's that replaced the text, so redraw() skipped the message."""
+        from cascadeui import PaginatedView, RenderOutcome
+        from cascadeui.testing import stub_interaction
+
+        view = PaginatedView(pages=[], interaction=stub_interaction())
+        await view.send()
+        await view.refresh(content="Loading...")
+
+        assert await view.redraw() == RenderOutcome.RENDERED
+        assert view.message.content == "No pages."
+        edits = len(view.message.edits)
+        await view.on_state_changed(view.state_store.state)
+        assert len(view.message.edits) == edits
+
+    async def test_the_text_send_was_given_shows_above_the_empty_state(self):
+        """A V1 view sent with text and no pages showed the text alone, and one
+        whose pages emptied later showed "No pages." alone: the same state drew
+        two messages, each missing one of the two."""
+        from cascadeui import PaginatedView, RenderOutcome
+        from cascadeui.testing import stub_interaction
+
+        view = PaginatedView(pages=[], interaction=stub_interaction())
+        await view.send(content="Header")
+        assert view.message.content == "Header\nNo pages."
+        edits = len(view.message.edits)
+        await view.on_state_changed(view.state_store.state)
+        assert len(view.message.edits) == edits
+
+        emptied = await PaginatedView.from_data(
+            [discord.Embed(title="P1")],
+            per_page=1,
+            formatter=lambda chunk: chunk[0],
+            interaction=stub_interaction(),
+        )
+        await emptied.send(content="Header")
+        assert await emptied.refresh_data([]) == RenderOutcome.RENDERED
+        assert emptied.message.content == "Header\nNo pages."
+
+        edits = len(emptied.message.edits)
+        await emptied.on_state_changed(emptied.state_store.state)
+        assert len(emptied.message.edits) == edits
+
+        await emptied.refresh_data([discord.Embed(title="P2")])
+        assert emptied.message.content == "Header"
+
+    async def test_popping_back_to_an_empty_view_shows_the_empty_state(self):
+        """A pop back to an empty V1 view named no text of its own, so the
+        message showed the header alone, with nothing saying it was empty."""
+        from cascadeui import PaginatedView, StatefulView
+        from cascadeui.testing import stub_interaction
+
+        view = PaginatedView(pages=[], interaction=stub_interaction())
+        await view.send(content="Header")
+        message = view.message
+        child = await view.push(
+            StatefulView, interaction=stub_interaction(), rebuild=lambda v: {"content": "Child"}
+        )
+        assert message.content == "Child"
+
+        await child.pop(interaction=stub_interaction())
+        assert message.content == "Header\nNo pages."
+
+    async def test_text_with_no_room_for_the_empty_state_shows_alone(self):
+        """Discord refuses content past 2000 characters, so text that leaves no
+        room for the empty state's line keeps the message to itself."""
+        from cascadeui import PaginatedView
+        from cascadeui.testing import stub_interaction
+
+        header = "h" * 1995
+        view = PaginatedView(pages=[], interaction=stub_interaction())
+        await view.send(content=header)
+        assert view.message.content == header
+
+    async def test_a_message_given_since_is_not_taken_for_the_empty_state(self):
+        """The view moved to another message, and a bare refresh landed its buttons
+        there: the record must not still say the text there is the empty state."""
+        from cascadeui import PaginatedView, RenderOutcome
+        from cascadeui.testing import stub_interaction, stub_message
+
+        view = PaginatedView(pages=[], interaction=stub_interaction())
+        await view.send()
+        other = stub_message()
+        other.content = "Something else"
+        assert other.id != view.message.id
+        view.message = other
+        await view.refresh()
+
+        assert await view.redraw() == RenderOutcome.RENDERED
+        assert other.content == "No pages."
 
 
 class TestArrowEmoji:

@@ -86,7 +86,9 @@ class TestAWizardButtonShowsItsEmojiAlone:
 
     def test_a_label_past_eighty_characters_is_refused_at_definition(self):
         """It reached Discord's limit only at the send, naming the button's path."""
-        with pytest.raises(ValueError, match=r"next_button_label is 81 characters, over the 80"):
+        with pytest.raises(
+            ValueError, match=r"next_button_label is 81 characters, over Discord's 80"
+        ):
             type("_Long", (WizardLayoutView,), {"next_button_label": "x" * 81})
 
     def test_a_label_past_eighty_characters_is_refused_per_instance(self):
@@ -2068,6 +2070,49 @@ class TestABuilderlessStepShowsWhatSendWasGiven:
         await view._next_btn.original_callback(self._click(view._next_btn))
         await view._back_btn.original_callback(self._click(view._back_btn))
 
+    async def test_a_wizard_popped_back_to_shows_the_embed_send_was_given(self):
+        """The embeds were kept on the wizard instead of on what navigation carries,
+        so the wizard pop() rebuilt had none and the message lost its embed."""
+        from cascadeui import StatefulView
+        from cascadeui.testing import stub_interaction
+
+        class Child(StatefulView):
+            owner_only = False
+
+            def build_ui(self):
+                return {"embed": discord.Embed(title="Child")}
+
+        async def name_step():
+            return discord.Embed(title="Your name")
+
+        wizard = WizardView(
+            interaction=stub_interaction(
+                user_id=1, guild_id=2, type=discord.InteractionType.application_command
+            ),
+            steps=[{"name": "Intro"}, {"name": "Name", "builder": name_step}],
+        )
+        await wizard.send(embed=discord.Embed(title="Welcome"))
+        child = await wizard.push(Child)
+        back = await child.pop()
+
+        assert [e.title for e in back._message.embeds] == ["Welcome"]
+
+    async def test_a_failed_send_again_keeps_the_embed_the_message_has(self):
+        """The wizard's own list of send records left out the base's, so a failed
+        re-send kept the embed it never posted as the one the message has."""
+        view, edits = await self._sent(embed=discord.Embed(title="Welcome"))
+        failing = _make_interaction()
+        failing.response.send_message.side_effect = discord.HTTPException(
+            MagicMock(status=500, reason="x"), "boom"
+        )
+        view.interaction = failing
+        with pytest.raises(discord.HTTPException):
+            await view.send(embed=discord.Embed(title="Never posted"))
+
+        await self._next_then_back(view)
+
+        assert [e.title for e in edits[-1]["embeds"]] == ["Welcome"]
+
     async def test_back_to_the_step_shows_the_embed_send_was_given(self):
         intro = discord.Embed(title="Welcome")
         view, edits = await self._sent(embed=intro)
@@ -2175,14 +2220,14 @@ class TestWizardRedraw:
 
     async def test_a_step_render_leaves_an_armed_view_on_its_refresh_button(self):
         """A background update that re-rendered the current step rebuilt the
-        tree over the refresh button, and an armed view drops every
+        tree over the Continue button, and an armed view drops every
         notification that could put it back."""
 
         async def step():
             return TextDisplay("content")
 
         class Wizard(WizardLayoutView):
-            auto_refresh_ephemeral = True
+            auto_continue_button = True
 
         view = Wizard(
             interaction=_make_interaction(),
@@ -2190,7 +2235,7 @@ class TestWizardRedraw:
             timeout=None,
         )
         await view.send(ephemeral=True)
-        await view._arm_refresh_button()
+        await view._arm_continue_button()
         armed_tree = [c.label for c in view.walk_children() if isinstance(c, discord.ui.Button)]
 
         await view.redraw()
@@ -2485,7 +2530,9 @@ class TestStepIndicatorLabelMustBeSynchronous:
 class TestAStepRenderThatOutlastsAClose:
     """A step render already building when its view closed shipped
     nothing after the close froze the half-built step. The finished step
-    goes out with the controls as the close left them."""
+    goes out with the controls as the close left them. The slow render
+    builds new content: one that rebuilt what the freeze showed would have
+    nothing to send."""
 
     @pytest.mark.parametrize("version", ["v1", "v2"])
     async def test_the_finished_step_ships_after_the_close(self, version):
@@ -2493,12 +2540,14 @@ class TestAStepRenderThatOutlastsAClose:
         slow = []
 
         async def step():
+            text = "Step"
             if slow:
                 building.set()
                 await release.wait()
+                text = "Finished step"
             if version == "v1":
-                return discord.Embed(title="Step")
-            return [Container(TextDisplay("Step body"))]
+                return discord.Embed(title=text)
+            return [Container(TextDisplay(text))]
 
         cls = WizardView if version == "v1" else WizardLayoutView
         view = cls(
@@ -2516,10 +2565,10 @@ class TestAStepRenderThatOutlastsAClose:
 
         assert len(shipped) == 1
         if version == "v1":
-            assert shipped[0]["embed"].title == "Step"
+            assert shipped[0]["embed"].title == "Finished step"
             assert shipped[0]["buttons"] == []  # an exit strips a V1 panel's controls
         else:
-            assert "Step body" in shipped[0]["texts"]
+            assert "Finished step" in shipped[0]["texts"]
             assert shipped[0]["buttons"] and all(shipped[0]["buttons"])
 
     async def test_a_v2_step_finishing_after_a_closing_card_does_not_build_under_it(self):
@@ -3295,6 +3344,49 @@ class TestAStepValidatorOfNone:
         assert view.current_step == 1
 
 
+class TestAStepValidatorReturningAValidationResult:
+    """A step validator may return what a field validator returns, a
+    ``ValidationResult``; it raised ``TypeError`` on the Next click."""
+
+    @staticmethod
+    def _wizard(result):
+        failed = []
+
+        class _Checked(WizardLayoutView):
+            async def on_validation_failed(self, step, error, interaction):
+                failed.append(error)
+
+        view = _Checked(
+            interaction=_make_interaction(),
+            steps=[{"name": "A", "validator": lambda: result}, {"name": "B"}],
+        )
+        view.refresh = AsyncMock()
+        return view, failed
+
+    async def _next(self, view):
+        click = _make_interaction()
+        click.data = {"custom_id": view._next_btn.custom_id}
+        await view._next_btn.callback(click)
+
+    async def test_a_failing_result_stops_the_step_with_its_message(self):
+        from cascadeui.validation import ValidationResult
+
+        view, failed = self._wizard(ValidationResult(False, "Pick a class first."))
+        await self._next(view)
+
+        assert view.current_step == 0
+        assert failed == ["Pick a class first."]
+
+    async def test_a_passing_result_moves_on(self):
+        from cascadeui.validation import ValidationResult
+
+        view, failed = self._wizard(ValidationResult(True))
+        await self._next(view)
+
+        assert view.current_step == 1
+        assert failed == []
+
+
 # // ========================================( Conditions read before the subclass is ready )======================================== // #
 
 
@@ -3339,11 +3431,286 @@ class TestAConditionReadingStateSetAfterInit:
         assert _condition_records(caplog) == []
         assert view._step_indicator.label == "Step 1/2"
 
-    async def test_a_condition_that_keeps_raising_warns_at_the_render(self, caplog):
+    async def test_a_condition_that_keeps_raising_is_an_error_at_the_render(self, caplog):
         caplog.set_level(logging.DEBUG, logger="cascadeui")
         view = _wizard_reading_mode(sets_mode=False)
         caplog.clear()
 
         await view.send()
 
-        assert "WARNING" in _condition_records(caplog)
+        assert "ERROR" in _condition_records(caplog)
+
+
+class TestARenderReadsEachConditionOnce:
+    """One render read every step condition for the label, then again for the
+    Back button, the Next or Finish button, and the last-step check: 13 reads
+    for five steps, 46 for twenty. A condition is read once per render, so the
+    nav row and the step count also agree with each other."""
+
+    @pytest.mark.parametrize("cls", [WizardLayoutView, WizardView], ids=["v2", "v1"])
+    async def test_a_redraw_reads_each_condition_once(self, cls):
+        from cascadeui.testing import stub_interaction
+
+        reads = []
+
+        def shown(view):
+            reads.append(1)
+            return True
+
+        def builder(index):
+            if cls is WizardView:
+                return lambda: discord.Embed(title=f"step {index}")
+            return lambda: f"step {index}"
+
+        steps = [{"name": f"s{i}", "builder": builder(i), "condition": shown} for i in range(5)]
+        view = cls(
+            steps=steps,
+            interaction=stub_interaction(type=discord.InteractionType.application_command),
+        )
+        await view.send()
+        reads.clear()
+
+        await view.redraw()
+
+        assert 0 < len(reads) <= len(steps)
+
+
+class TestShowStep:
+    """A wizard had no public move: a jump was the private pair
+    ``_current_step = n`` and ``redraw()``, which raised IndexError past the
+    last step and drew the last step under "Step 1/5" for -1."""
+
+    @staticmethod
+    def _wizard(kind, log, *, names=("A", "B", "C", "D"), hidden=False):
+        def builder_for(index, name):
+            async def build():
+                log.append(("build", index))
+                if kind == "v1":
+                    return discord.Embed(title=name)
+                return TextDisplay(name)
+
+            return build
+
+        def validator_for(index):
+            def validate():
+                log.append(("validate", index))
+                return False, "no"
+
+            return validate
+
+        steps = []
+        for index, name in enumerate(names):
+            step = {
+                "name": name,
+                "builder": builder_for(index, name),
+                "validator": validator_for(index),
+            }
+            if index == 2:
+                step["condition"] = lambda view: not view.hide
+            steps.append(step)
+
+        base = WizardView if kind == "v1" else WizardLayoutView
+
+        class Wiz(base):
+            hide = hidden
+
+            async def on_step_exited(self, step_index):
+                log.append(("exit", step_index, self.current_step))
+
+            async def on_step_entered(self, step_index):
+                log.append(("enter", step_index, self.current_step))
+
+        return Wiz(interaction=_make_interaction(), steps=steps)
+
+    @staticmethod
+    def _sent(view, *, edit=None):
+        message = MagicMock(id=1)
+        message.edit = edit or AsyncMock(return_value=message)
+        view._message = message
+        view._step_settled = True
+        return view
+
+    @staticmethod
+    def _built(log):
+        return [entry[1] for entry in log if entry[0] == "build"]
+
+    @pytest.fixture(params=["v1", "v2"])
+    def kind(self, request):
+        return request.param
+
+    async def test_a_jump_draws_the_step_named(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        assert await view.show_step(2) is RenderOutcome.RENDERED
+        assert view.current_step == 2
+        assert self._built(log)[-1] == 2
+        assert view._next_btn.custom_id == "wizard_next:2"
+
+    async def test_a_step_can_be_named(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        await view.show_step("D")
+
+        assert view.current_step == 3
+
+    async def test_the_hooks_run_in_a_clicks_order(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        await view.show_step(2)
+
+        assert [entry for entry in log if entry[0] != "build"] == [
+            ("exit", 0, 0),
+            ("enter", 2, 2),
+        ]
+
+    async def test_notify_false_calls_no_hook(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        await view.show_step(2, notify=False)
+
+        assert [entry for entry in log if entry[0] in ("exit", "enter")] == []
+        assert view.current_step == 2
+
+    async def test_the_step_on_screen_is_drawn_again_with_no_hook(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        assert await view.show_step(0) is RenderOutcome.RENDERED
+
+        assert self._built(log) == [0]
+        assert [entry for entry in log if entry[0] in ("exit", "enter")] == []
+
+    async def test_no_validator_runs(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        await view.show_step(3)
+        await view.show_step(1)
+
+        assert [entry for entry in log if entry[0] == "validate"] == []
+        assert view.current_step == 1
+
+    async def test_a_hidden_step_is_shown(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log, hidden=True))
+
+        await view.show_step(2)
+
+        assert view.current_step == 2
+        assert self._built(log)[-1] == 2
+
+    async def test_a_hidden_step_named_before_the_send_opens_the_wizard(self, kind):
+        log = []
+        view = self._wizard(kind, log, hidden=True)
+
+        assert await view.show_step(2) is RenderOutcome.NO_MESSAGE
+        await view.send()
+
+        assert view.current_step == 2
+        assert self._built(log)[-1] == 2
+
+    async def test_a_closed_wizard_moves_nothing(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+        view.stop()
+        view.state_store._unsubscribe(view.id)
+
+        assert await view.show_step(2) is RenderOutcome.CLOSED
+
+        assert view.current_step == 0
+        assert log == []
+
+    async def test_a_jump_whose_edit_never_lands_stays_on_the_step_shown(self, kind):
+        log = []
+        edit = AsyncMock(side_effect=aiohttp.ClientConnectionError("gone"))
+        view = self._sent(self._wizard(kind, log), edit=edit)
+
+        await view.show_step(2)
+
+        assert view.current_step == 0
+        assert view._next_btn.custom_id == "wizard_next:0"
+
+    @pytest.mark.parametrize(
+        "step, error, words",
+        [
+            (4, ValueError, "step 4 is out of range; this wizard has steps 0 to 3"),
+            (-1, ValueError, "step -1 is out of range"),
+            ("Z", ValueError, "no step is named 'Z'"),
+            (True, TypeError, "must be an int index or a step name, got bool"),
+            (1.0, TypeError, "got float"),
+        ],
+        ids=["past", "negative", "unknown", "bool", "float"],
+    )
+    async def test_a_step_it_cannot_name_is_refused_before_anything_moves(
+        self, kind, step, error, words
+    ):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        with pytest.raises(error, match=words):
+            await view.show_step(step)
+
+        assert view.current_step == 0
+        assert log == []
+
+    async def test_a_name_two_steps_share_is_refused(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log, names=("A", "B", "B", "D")))
+
+        with pytest.raises(ValueError, match=r"2 steps are named 'B' \(indexes \[1, 2\]\)"):
+            await view.show_step("B")
+
+        assert view.current_step == 0
+        assert log == []
+
+    async def test_a_click_drawn_for_the_step_left_is_dropped(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+        await view.show_step(2)
+        log.clear()
+
+        click = _make_interaction(message=view._message)
+        click.data = {"custom_id": "wizard_next:0"}
+        await view._next_clicked(click)
+
+        assert view.current_step == 2
+        assert log == []
+
+    async def test_a_jump_from_a_step_builder_is_refused(self, kind):
+        """Drawn inside the builder's own draw, the jump left the cursor on the
+        new step under the old step's buttons, so the next Next was dropped as
+        drawn for another step and the wizard could not move."""
+        log = []
+        view = self._sent(self._wizard(kind, log))
+        builder = view._steps[1]["builder"]
+
+        async def jumps():
+            await view.show_step(3)
+            return await builder()
+
+        view._steps[1]["builder"] = jumps
+
+        with pytest.raises(RuntimeError, match=r"show_step\(\) was called from a step's builder"):
+            await view.show_step(1)
+
+        assert view.current_step == 0
+        assert view._next_btn.custom_id == "wizard_next:0"
+
+    async def test_a_jump_from_on_step_entered_redirects(self, kind):
+        log = []
+        view = self._sent(self._wizard(kind, log))
+
+        async def on_step_entered(step_index):
+            if step_index == 1:
+                await view.show_step(3)
+
+        view.on_step_entered = on_step_entered
+
+        await view.show_step(1)
+
+        assert view.current_step == 3
+        assert view._next_btn.custom_id == "wizard_finish:3"
