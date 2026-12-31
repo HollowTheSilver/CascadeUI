@@ -216,6 +216,7 @@ _INTERNAL_NAMES = frozenset(
         "stub_context",
         "stub_interaction",
         "stub_message",
+        "visible_text",
         "normalize_mapping",
         "coerce_colour",
         "elapsed_since",

@@ -1165,10 +1165,12 @@ class TestBatchUndoIntegration:
         await _undo_mw.initialize(store)
 
         await self._register_view(store, "bv_anc", "batch_anc", user_id=11)
+        in_chain, nested_closed = asyncio.Event(), asyncio.Event()
 
         async def slow_middleware(action, state, next_fn):
             if action["type"] == "LATE_WRITE":
-                await asyncio.sleep(0.02)
+                in_chain.set()
+                await nested_closed.wait()
             return await next_fn(action, state)
 
         async def write(action, state):
@@ -1179,16 +1181,13 @@ class TestBatchUndoIntegration:
         store._add_middleware(slow_middleware)
         store._register_reducer("LATE_WRITE", write)
         try:
-
-            async def late():
-                await asyncio.sleep(0.005)
-                await store.dispatch("LATE_WRITE", {"v": 1}, source_id="bv_anc")
-
             async with store.batch():  # ancestor: dispatches nothing itself
                 async with store.batch():  # nested: closes under the suspended chain
-                    spawned = asyncio.create_task(late())
-                    await asyncio.sleep(0.01)
-                await spawned
+                    late = store.dispatch("LATE_WRITE", {"v": 1}, source_id="bv_anc")
+                    spawned = asyncio.create_task(late)
+                    await asyncio.wait_for(in_chain.wait(), 5)
+                nested_closed.set()
+                await asyncio.wait_for(spawned, 5)
         finally:
             store._remove_middleware(slow_middleware)
 

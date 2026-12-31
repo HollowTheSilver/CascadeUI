@@ -364,7 +364,6 @@ class DashboardView(TabLayoutView):
             on_cancel=self._on_cancel_reset,
             confirm_label="Reset",
             cancel_label="Keep",
-            confirm_emoji=None,
             cancel_emoji=None,
             # Confirm is green by default, which suits an answer that adds
             # something. Reset throws settings away, so it is red.

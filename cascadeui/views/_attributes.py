@@ -66,6 +66,7 @@ class _AttributesMixin:
         "owner_only",
         "auto_defer",
         "ack_first",
+        "ephemeral_replies",
         "serialize_interactions",
         "enable_undo",
         "auto_back_button",

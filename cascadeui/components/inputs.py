@@ -31,6 +31,7 @@ from ..utils.guards import (
 from ..utils.hooks import await_maybe, is_async_callable
 from ..utils.overrides import check_private_names
 from ..utils.responses import (
+    _FAILED_MODAL,
     DISCORD_CALL_ERRORS,
     _answer_pick,
     _answered_on_screen,
@@ -49,7 +50,7 @@ from ..utils.responses import (
     validate_ack_delay,
 )
 from ..utils.strings import slugify
-from ..utils.tasks import _destroyed
+from ..utils.tasks import _destroyed, _reset_var
 from ..validation import _check_validators, validate_fields
 from .base import StatefulComponent, require_value_callback
 
@@ -769,6 +770,16 @@ def _check_option_values(inner, key: str, value) -> None:
             )
 
 
+def _acked_by(backstop: Optional[asyncio.Task]) -> bool:
+    """Whether the acknowledgement timer ``backstop`` is what answered the submission."""
+    return (
+        backstop is not None
+        and backstop.done()
+        and not backstop.cancelled()
+        and backstop.result() is True
+    )
+
+
 class _DialogSteps:
     """The steps every modal the library opens takes when it is submitted.
 
@@ -849,29 +860,31 @@ class _DialogSteps:
         opener = None if self._opened_by is None else self._opened_by._last_successor()
         if opener is not None:
             opener._note_click_arrived(interaction)
+        replied: set = set()
         try:
             try:
-                try:
-                    refused = await self._opener_refuses(interaction)
-                except Exception as error:
-                    # As discord.py treats its own check raising: reported, nothing runs.
-                    await await_maybe(self.on_error(interaction, error))
-                    refused = True
-                if not refused:
-                    async with self._opener_turn(interaction):
-                        try:
-                            await self._load_opener()
-                        except Exception as error:
-                            await await_maybe(self.on_error(interaction, error))
-                        else:
-                            await dispatch()
+                with _collect_replies(replied):
+                    try:
+                        refused = await self._opener_refuses(interaction)
+                    except Exception as error:
+                        # As discord.py treats its own check raising: reported, nothing runs.
+                        await await_maybe(self.on_error(interaction, error))
+                        refused = True
+                    if not refused:
+                        async with self._opener_turn(interaction):
+                            try:
+                                await self._load_opener()
+                            except Exception as error:
+                                await await_maybe(self.on_error(interaction, error))
+                            else:
+                                await dispatch()
             except (discord.InteractionResponded, discord.HTTPException) as failure:
                 # Raised by on_error(): discord.py's dispatch catches everything
                 # else. An answer through interaction.response after this timer
                 # (or a defer earlier in the submission) acknowledged it would
                 # leave the person with nothing and an unreported task error.
                 late = isinstance(failure, discord.InteractionResponded) or failure.code == 40060
-                if not late or _answered_on_screen(interaction):
+                if not late or _answered_on_screen(interaction, replied):
                     raise
                 logger.warning(
                     f"on_error() of {type(self._shown_modal).__name__} answered through "
@@ -929,25 +942,117 @@ class _DialogSteps:
         opener = self._opener()
         if opener is None:
             return False
+        button = self._opened_by_button if opener is self._opened_by_button else None
+        if button is not None:
+            # A check that raises is this modal's error, as a view's is.
+            button._checking_submission = True
         try:
             allowed = await await_maybe(opener.interaction_check(interaction))
         finally:
             if _destroyed():
                 raise
+            if button is not None:
+                button._checking_submission = False
             # A dynamic button's check arms a click's acknowledgement timer for
             # its callback to take over; a submission has a timer of its own.
-            timer = (
-                getattr(opener, "_ack_timer", None) if opener is self._opened_by_button else None
-            )
+            timer = getattr(button, "_ack_timer", None)
             if timer is not None and not timer.done():
                 timer.cancel()
         return not allowed
+
+    def _has_own_error_message(self) -> bool:
+        return self.error_message != Modal.error_message
+
+    async def _hand_error_to_opener(self, interaction: Interaction, error: Exception) -> bool:
+        """Run the opener's ``on_error()``; ``False`` when no ``open_modal()`` opened this modal."""
+        opener = self._opener()
+        if opener is None:
+            return False
+        _explain_late_answer(
+            error,
+            interaction,
+            owner=f"{type(self._shown_modal).__name__} {self.title!r}",
+            delay=self.auto_defer_delay,
+            fix="answer through respond(), which sends a followup then",
+        )
+        view = None if opener is self._opened_by_button else opener
+        item = () if view is None else (self._first_input(),)
+        # The submission holds the turn of the view that opened the modal. Another
+        # screen on the panel has clicks of its own, which wait for its on_error().
+        turn = (
+            contextlib.nullcontext()
+            if view is None or view is self._opened_by
+            else view._dialog_turn(interaction, control=self._shown_modal)
+        )
+        asked: list = []
+        before = interaction.response.is_done(), _answered_on_screen(interaction)
+        failed = _FAILED_MODAL.set((interaction, self, asked))
+        # A redraw in on_error() answers the submission in one request, as it does a click.
+        acting = None if view is None else _CURRENT_INTERACTION.set(interaction)
+        try:
+            async with turn:
+                with _collect_replies() as replied:
+                    try:
+                        with self._owing_opener_pick(
+                            interaction, settled=False, found=self._opener_tree
+                        ):
+                            await opener._report_error(interaction, error, *item)
+                    except Exception:
+                        await self._answer_silent_error(interaction, before, replied, asked)
+                        raise
+                    # An on_error() that moved the panel to another screen has shown the person that.
+                    if view is None or view._last_successor() is view:
+                        await self._answer_silent_error(interaction, before, replied, asked)
+        finally:
+            if _destroyed():
+                raise
+            if acting is not None:
+                _reset_var(_CURRENT_INTERACTION, acting)
+            _reset_var(_FAILED_MODAL, failed)
+        return True
+
+    async def _answer_silent_error(
+        self, interaction: Interaction, before: tuple, replied, asked: list
+    ) -> None:
+        """Tell the person their submission failed when the opener's ``on_error()`` showed them nothing.
+
+        Discord closes a modal as it is submitted, so an acknowledgement alone
+        reads as if the answer were kept. ``asked`` holds an entry when the
+        default reply was already asked for: it had no words
+        (``error_message = None``) or could not be sent. A pick that opened
+        the modal is then still drawn back.
+
+        ``before`` is whether the submission was answered, and had shown
+        something, as ``on_error()`` was called: a reply the callback made
+        before it failed says nothing of the failure. A handler that deferred
+        the submission itself is taken to follow it up, as a callback is.
+        """
+        done, shown = before
+        if id(interaction) in replied or (not shown and _answered_on_screen(interaction)):
+            return
+        dispatched = _DISPATCH_BACKSTOP.get()
+        backstop = None if dispatched is None else dispatched[1]
+        if not done and interaction.response.is_done() and not _acked_by(backstop):
+            return
+        if not asked:
+            await self._reply_with_error(interaction)
+        owed = None if id(interaction) in replied else self._owed_pick(interaction)
+        if owed is not None:
+            opener, found = self._opened_by, self._opener_tree
+            await _answer_pick(
+                opener,
+                owed,
+                interaction,
+                opener._pick_baseline(interaction) if found is None else found[0],
+                opener._picked_by,
+                settled=False,
+            )
 
     async def _reply_with_error(self, interaction: Interaction) -> None:
         """Send ``error_message``, the opener's when this modal sets none of its own."""
         text = self.error_message
         opener = self._opener()
-        if opener is not None and text == Modal.error_message:
+        if opener is not None and not self._has_own_error_message():
             text = opener.error_message
         # A pick that opened the modal is drawn back first, as for a reply from the
         # callback, and only while the tree is as the callback found it.
@@ -1112,10 +1217,7 @@ class _DialogSteps:
             # The closed-view notice, unless the callback replied or deferred
             # the submission itself (the prelude to a raw followup, which
             # respond_safe does not see); a defer the backstop made does not count.
-            backstop_acked = (
-                backstop.done() and not backstop.cancelled() and backstop.result() is True
-            )
-            deferred_itself = interaction.response.is_done() and not backstop_acked
+            deferred_itself = interaction.response.is_done() and not _acked_by(backstop)
             if closed_before and id(interaction) not in replied and not deferred_itself:
                 await self._opened_by._answer_if_closed(
                     interaction, self._first_input(), handled=handled
@@ -1232,9 +1334,9 @@ class Modal(discord.ui.Modal, StatefulComponent, _DialogSteps):
     # Sent to a person whose submission reached a modal opened for someone
     # else; None acknowledges without a reply.
     stale_submission_message: Optional[str] = "This form is no longer open. Please open it again."
-    # The text of the default on_error()'s reply to a submission whose validator,
-    # check, or callback raised; None logs the error and sends nothing. Left as it
-    # is, the error_message of the view or dynamic button that opened it is used.
+    # The text of the default reply to a submission whose validator, check, or callback
+    # raised; None logs the error and sends nothing. Left as it is, the opener's
+    # error_message is used.
     error_message: Optional[str] = "That didn't work because of an error in the bot."
 
     def __init_subclass__(cls, **kwargs):
@@ -1565,14 +1667,20 @@ class Modal(discord.ui.Modal, StatefulComponent, _DialogSteps):
     async def on_error(self, interaction: Interaction, error: Exception, /) -> None:
         """Called when a validator, a check, or the callback of a submission raises.
 
-        The default logs the error with its traceback and replies with
-        ``error_message`` in an ephemeral embed, as a view's ``on_error()``
-        does for a click. A modal that leaves ``error_message`` as it is uses
-        that of the view or dynamic button that opened it, and ``None`` sends
-        nothing. Override for a reply or logging of your own, replying through
+        The default hands the error to the ``on_error()`` of the view or
+        dynamic button that opened this modal, or of the screen that view's
+        panel shows now. Unless that is overridden, the error is logged and the
+        person gets an ephemeral embed of this modal's ``error_message``, or of
+        the opener's when this modal sets none (``None`` sends nothing). An
+        override that shows the person nothing is followed by the same reply. A
+        modal no ``open_modal()`` opened logs the error and replies itself.
+
+        Override to answer for this modal alone, replying through
         ``self.respond(interaction, ...)``; the submission is acknowledged
         after it when the override sends nothing.
         """
+        if await self._hand_error_to_opener(interaction, error):
+            return
         _explain_late_answer(
             error,
             interaction,
@@ -1587,7 +1695,12 @@ class Modal(discord.ui.Modal, StatefulComponent, _DialogSteps):
         await self._reply_with_error(interaction)
 
     async def respond(
-        self, interaction: Interaction, content=None, *, ephemeral: bool = False, **kwargs
+        self,
+        interaction: Interaction,
+        content=None,
+        *,
+        ephemeral: Optional[bool] = None,
+        **kwargs,
     ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already acked.
 
@@ -1598,8 +1711,12 @@ class Modal(discord.ui.Modal, StatefulComponent, _DialogSteps):
         ``interaction.followup.send`` when the slot is already consumed. A
         ``Modal`` subclass overriding ``on_submit`` calls ``self.respond(...)``
         for replies; mirrors ``_StatefulMixin.respond``, returning the message
-        the reply posted, or None when Discord returned none.
+        the reply posted, or None when Discord returned none. With
+        ``ephemeral`` left out, the ``ephemeral_replies`` of the view or
+        dynamic button that opened this modal decides.
         """
+        if ephemeral is None:
+            ephemeral = getattr(self._opener(), "ephemeral_replies", False)
         return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
     async def on_submit(self, interaction: Interaction):
@@ -2030,7 +2147,10 @@ class _PlainDialog(_DialogSteps):
                 defer_task.cancel()
 
     async def on_error(self, interaction: Interaction, error: Exception, /) -> None:
-        """Run the modal's own ``on_error()``, and reply where discord.py's only logs."""
+        """Run the class's own ``on_error()``, or the opener's when the class defines none."""
+        own = getattr(self._own_error, "__func__", None) is not discord.ui.Modal.on_error
+        if not own and await self._hand_error_to_opener(interaction, error):
+            return
         _explain_late_answer(
             error,
             interaction,
@@ -2040,10 +2160,10 @@ class _PlainDialog(_DialogSteps):
             "send a followup then",
         )
         await await_maybe(self._own_error(interaction, error))
-        if getattr(self._own_error, "__func__", None) is discord.ui.Modal.on_error:
-            await self._reply_with_error(interaction)
-        else:
+        if own:
             self._left_unanswered = interaction
+        else:
+            await self._reply_with_error(interaction)
 
     async def _safe_post_submit_defer(self, interaction: Interaction) -> None:
         # An on_error() of the caller's that sent nothing: acknowledged, the modal

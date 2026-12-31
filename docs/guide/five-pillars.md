@@ -101,12 +101,13 @@ clicks, timing out, closing.
 
 | Hook | What it does |
 |---|---|
-| [`on_error(interaction, error, item)`](views/lifecycle.md#when-a-callback-raises) | Runs when a callback or a check raises. By default it logs the error and replies |
+| [`on_error(interaction, error, item)`](views/lifecycle.md#when-a-callback-raises) | Runs when a callback or a check raises, here or in a modal the view opened. By default it logs the error and replies |
 
 ### Answering and Drawing { #interaction-machinery }
 
 | Setting | Default | What it does |
 |---|---|---|
+| [`ephemeral_replies`](views/responding.md#replying-respond) | `False` | Makes `respond()` private when a call does not say |
 | [`auto_defer`](views/responding.md#changing-the-defaults) | `True` | Acknowledges a click the callback left unanswered |
 | [`auto_defer_delay`](views/responding.md#changing-the-defaults) | `2.5` | Seconds after a click before it is acknowledged, under `3.0` |
 | [`serialize_interactions`](views/responding.md#changing-the-defaults) | `True` | Runs clicks on one view one at a time |

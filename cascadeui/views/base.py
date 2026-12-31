@@ -791,6 +791,10 @@ class _StatefulMixin(
     # sends nothing. Override on_error for more.
     error_message: Optional[str] = "That didn't work because of an error in the bot."
 
+    # Subclass config: whether respond() replies privately by default, here and in
+    # the modals this view opens. ephemeral= in a call wins.
+    ephemeral_replies: bool = False
+
     # Subclass config: auto-defer safety net
     auto_defer: bool = True
     # Seconds before the timer acks an unanswered interaction, inside
@@ -1054,9 +1058,6 @@ class _StatefulMixin(
         self._rules_behind: Optional[tuple] = None
         # Set when refresh() swallowed a transport failure (refresh_degraded).
         self._refresh_degraded: bool = False
-        # Set when an edit was cut off at edit_timeout; read by
-        # restore_on_dropped_render beside refresh_degraded.
-        self._render_unconfirmed: bool = False
 
         # Whether state registration has been done
         self._registered = False

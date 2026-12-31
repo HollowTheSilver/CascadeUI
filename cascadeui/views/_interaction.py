@@ -29,6 +29,7 @@ from ..utils.responses import (
     _collect_replies,
     _collect_skipped_answers,
     _collect_stalled_renders,
+    _failed_modal,
     _note_dropped,
     _note_loading_shown,
     _owing_pick,
@@ -662,11 +663,7 @@ class _InteractionMixin:
                 # A click the control's own owner_only will refuse runs no user
                 # callback, so the library answers it, as it answers its own controls:
                 # the timer stays armed through a slow on_unauthorized().
-                library = _library_control(item) or (
-                    getattr(item, "_button_owner_only", False) is True
-                    and self.user_id is not None
-                    and interaction.user.id != self.user_id
-                )
+                library = _library_control(item) or self._owner_only_refuses(item, interaction)
                 if not interaction.response.is_done():
                     if not (self.auto_defer or library):
                         woke = [False]
@@ -831,6 +828,14 @@ class _InteractionMixin:
         current._refresh_state(interaction, interaction.data)  # type: ignore
         return current
 
+    def _owner_only_refuses(self, item: Item, interaction: Interaction) -> bool:
+        """Whether ``item``'s own ``owner_only`` refuses the person who clicked."""
+        return (
+            getattr(item, "_button_owner_only", False) is True
+            and self.user_id is not None
+            and interaction.user.id != self.user_id
+        )
+
     def _click_refusal(
         self,
         item: Item,
@@ -871,6 +876,20 @@ class _InteractionMixin:
             current = item
         if arrived_disabled or getattr(current, "disabled", False) is True:
             return "the control is disabled in the view's current render"
+        # Read on the control the view holds now: a click routed to an older render's
+        # button would find that one not picked yet, and run the pick a second time.
+        # One its owner_only refuses is left to the callback, which says so.
+        if getattr(current, "_cascadeui_picked", False) is True and not self._owner_only_refuses(
+            current, interaction
+        ):
+            return "it is the option already picked"
+        if (
+            current is not item
+            and isinstance(current, discord.ui.Select)
+            and getattr(current, "_cascadeui_repicks", None) is not None
+            and current._cascadeui_repicks(item.values)
+        ):
+            return "it is the option already picked"
         if repeated is not None and not self._arrived_after(
             (self._double_click_marks or {}).get(repeated, 0)
         ):
@@ -1828,7 +1847,7 @@ class _InteractionMixin:
         interaction: Interaction,
         content: Optional[str] = None,
         *,
-        ephemeral: bool = False,
+        ephemeral: Optional[bool] = None,
         **kwargs,
     ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already deferred.
@@ -1861,6 +1880,8 @@ class _InteractionMixin:
             Text content of the response.
         ephemeral:
             Whether the response is ephemeral (only visible to the user).
+            Left out, the view's ``ephemeral_replies`` decides, which is
+            ``False`` unless the class sets it.
         **kwargs:
             Additional keyword arguments forwarded to ``send_message``
             or ``followup.send`` (e.g. ``embed=``, ``view=``).
@@ -1878,6 +1899,8 @@ class _InteractionMixin:
                 f"Fix: await {name}(..., interaction=interaction).send(ephemeral=True)"
             )
 
+        if ephemeral is None:
+            ephemeral = self.ephemeral_replies
         return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
     async def open_modal(
@@ -2106,6 +2129,14 @@ class _InteractionMixin:
     async def on_error(self, interaction: Interaction, error: Exception, item: Item) -> None:
         """Called when a component callback, or a check before it, raises an exception.
 
+        Also called for a modal this view opened that has no ``on_error()`` of
+        its own, when a validator, a check, or its callback raises. ``item`` is
+        then the modal's first input, and a modal's own ``error_message``
+        still sets the words of the default reply. An override that shows the
+        person nothing for a modal gets that reply sent after it, since the
+        modal has closed as if its answer were kept; ``error_message = None``
+        sends none.
+
         Runs before the library acknowledges the click, as discord.py calls
         it, so an override may answer through ``interaction.response`` until
         the click's timer answers, ``auto_defer_delay`` after the click
@@ -2127,15 +2158,19 @@ class _InteractionMixin:
         # A reply through interaction.response after the library's acknowledgement
         # works in development and fails under load, so the log names the fix.
         fix = ""
-        if _answered_too_late(error, interaction):
+        modal = _failed_modal(interaction)
+        # A modal's error was explained as it was handed over, with the modal's own delay.
+        if modal is None and _answered_too_late(error, interaction):
             fix = (
                 f" The library had already acknowledged the click, as it does once a click "
                 f"has had no answer for auto_defer_delay ({self.auto_defer_delay}s) or at once "
                 f"under ack_first. Fix: reply through respond(), which sends a followup once "
                 f"the click is acknowledged."
             )
+        where = repr(item) if modal is None else f"the modal {modal.title!r}"
         logger.error(
-            f"Error in {item!r} of view {self.__class__.__name__}: {error}{fix}", exc_info=True
+            f"Error in {where} of view {self.__class__.__name__}: {error}{fix}",
+            exc_info=(type(error), error, error.__traceback__),
         )
         await self._send_error_reply(interaction)
 
@@ -2186,14 +2221,18 @@ class _InteractionMixin:
         except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
             if not _answered_too_late(failure, interaction, replied):
                 raise
+            modal = _failed_modal(interaction)
+            what = "click" if modal is None else "submission"
+            delay = (self if modal is None else modal).auto_defer_delay
+            early = "by ack_first, " if modal is None else ""
             logger.warning(
                 f"on_error() of {self.__class__.__name__} answered through "
-                f"interaction.response after the click was acknowledged "
+                f"interaction.response after the {what} was acknowledged "
                 f"({describe_discord_error(failure)}), so the default error reply was "
                 f"sent in its place. Reply through respond(), which sends a followup "
-                f"once the click is acknowledged: by its timer {self.auto_defer_delay}s "
-                f"after it arrives, by ack_first, or by a defer earlier in the click. "
-                f"The click's error:",
+                f"once the {what} is acknowledged: by its timer {delay}s "
+                f"after it arrives, {early}or by a defer earlier in the {what}. "
+                f"The {what}'s error:",
                 exc_info=(type(error), error, error.__traceback__),
             )
             await self._send_error_reply(interaction)

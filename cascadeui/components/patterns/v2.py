@@ -37,7 +37,9 @@ from discord.ui import (
     TextDisplay,
     Thumbnail,
 )
+from discord.utils import MISSING
 
+from ...theming.context import _builder_theme
 from ...utils.deprecation import _in_library, take_renamed_keyword
 from ...utils.guards import (
     _ACTION_ROW_MAX_ITEMS,
@@ -71,6 +73,7 @@ from ...utils.hooks import (
     is_async_callable,
 )
 from ...utils.overrides import check_private_names
+from ...utils.responses import trailing_ack
 from .._fields import _quoted
 from ..base import (
     StatefulButton,
@@ -78,6 +81,7 @@ from ..base import (
     _answer_buttons,
     _change_own_face,
     _check_button_styles,
+    _default_emoji,
     _describe_callback,
     _drop_refused_choice,
     _pager_buttons,
@@ -410,7 +414,8 @@ def card(
         color: Container accent colour. Accepts ``discord.Colour``
             or a raw int. When ``None`` and called inside a view's
             ``build_ui()``, the active theme's ``accent_colour`` is
-            used automatically.
+            used automatically. Outside a view it is the default
+            theme's, once the bot has set one.
         spoiler: Whether the container should be hidden behind a
             spoiler.
 
@@ -445,9 +450,7 @@ def card(
     color = coerce_colour(color, owner="card", param="color")
     theme_managed = color is None
     if theme_managed:
-        from ...theming.context import get_current_theme
-
-        theme = get_current_theme()
+        theme = _builder_theme()
         if theme:
             color = theme.get_style("accent_colour")
     items = [
@@ -741,12 +744,12 @@ def toggle_section(
 def image_section(
     text: str,
     *more_text: str,
-    url: MediaInput,
+    url: Optional[MediaInput],
     description: Optional[str] = None,
     spoiler: Optional[bool] = None,
     id: Optional[int] = None,
-) -> Section:
-    """Build a Section with a Thumbnail accessory.
+) -> Union[Section, TextDisplay]:
+    """Build a Section with a Thumbnail accessory, or its text alone when ``url`` is ``None``.
 
     Text on the left, image on the right. Useful for profile cards,
     server info panels, or any content with an associated icon.
@@ -767,14 +770,17 @@ def image_section(
             :class:`discord.UnfurledMediaItem`, or a
             :class:`discord.File` instance whose ``.uri`` is used.
             File-backed references require the same ``discord.File`` to
-            be passed via ``view.send(files=[...])``.
+            be passed via ``view.send(files=[...])``. ``None`` means there
+            is no picture (a server with no icon), and the lines come back
+            as one ``TextDisplay``.
         description: Optional alt text for the thumbnail (up to 1024 chars).
             ``None`` takes a ``discord.File``'s own description.
         spoiler: Whether the thumbnail is hidden behind a spoiler. ``None``
             takes a ``discord.File``'s own spoiler flag, else ``False``.
 
     Returns:
-        A ``Section`` with a ``Thumbnail`` accessory.
+        A ``Section`` with a ``Thumbnail`` accessory, or a ``TextDisplay``
+        when ``url`` is ``None``.
 
     Example::
 
@@ -783,6 +789,7 @@ def image_section(
             "Admin",
             url=member.display_avatar.url,
         )
+        image_section(f"## {guild.name}", url=guild.icon)  # icon may be None
     """
     # Discord rejects an empty text display and fails the whole message with
     # it; a Section with one text child still renders.
@@ -798,6 +805,9 @@ def image_section(
             f"  Fix: join lines with a newline, or move the rest into a component of "
             f"their own."
         )
+    if url is None:
+        # Discord refuses a Section without an accessory.
+        return _with_id(TextDisplay("\n".join(lines)), id, "image_section")
     description, spoiler = _file_extras(url, description, spoiler)
     kwargs = {
         "media": _coerce_media_ref(url, owner="image_section", param="url"),
@@ -877,8 +887,8 @@ def confirm_section(
     on_cancel: Callable,
     confirm_label: str = "Confirm",
     cancel_label: str = "Cancel",
-    confirm_emoji: EmojiInput = "\u2705",
-    cancel_emoji: EmojiInput = "\u274c",
+    confirm_emoji: EmojiInput = MISSING,
+    cancel_emoji: EmojiInput = MISSING,
     confirm_style: discord.ButtonStyle = discord.ButtonStyle.success,
     cancel_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
     custom_id: Optional[str] = None,
@@ -907,10 +917,11 @@ def confirm_section(
             ``ButtonStyle.danger`` when confirming is the destructive
             choice, or the button that deletes renders green.
         cancel_style: Cancel button style. Defaults to
-            ``ButtonStyle.secondary``. The default red cross does not show
-            on a ``ButtonStyle.danger`` button.
-        confirm_emoji: Confirm button emoji. Defaults to a green check.
-        cancel_emoji: Cancel button emoji. Defaults to a red cross.
+            ``ButtonStyle.secondary``.
+        confirm_emoji: Confirm button emoji. Defaults to a green check, or
+            to none when ``confirm_style`` is ``ButtonStyle.danger``.
+        cancel_emoji: Cancel button emoji. Defaults to a red cross, or to
+            none when ``cancel_style`` is ``ButtonStyle.danger``.
         custom_id: Base id for the two buttons, which become
             ``{custom_id}_confirm`` and ``{custom_id}_cancel``. Required
             inside a ``PersistentLayoutView``. In any other view, leave it out
@@ -952,7 +963,7 @@ def confirm_section(
             {
                 "label": confirm_label,
                 "style": confirm_style,
-                "emoji": confirm_emoji,
+                "emoji": _default_emoji(confirm_emoji, "\u2705", confirm_style),
                 "custom_id": _stamp_custom_id(custom_id, "confirm"),
             },
         ),
@@ -962,7 +973,7 @@ def confirm_section(
             {
                 "label": cancel_label,
                 "style": cancel_style,
-                "emoji": cancel_emoji,
+                "emoji": _default_emoji(cancel_emoji, "\u274c", cancel_style),
                 "custom_id": _stamp_custom_id(custom_id, "cancel"),
             },
         ),
@@ -1636,13 +1647,13 @@ def choice_row(
     """Build a "choose one" (or "choose any") control from a set of options.
 
     Collapses the hand-rolled segmented control (a row of buttons where
-    the active option is styled differently and disabled, each wired to set
+    the active option is styled differently, each wired to set
     its value) into one call, and switches to a dropdown automatically
     when the option count outgrows a button row.
 
-    The active option(s) render highlighted. In single-select the active
-    button is disabled by default (re-picking it is a no-op); set
-    ``allow_reselect=True`` to keep it clickable so a re-pick fires
+    The active option(s) render highlighted. In single-select, picking the
+    active one again does nothing by default; with
+    ``allow_reselect=True`` a re-pick fires
     ``on_select`` again, for a control whose callback has a side effect
     beyond selection (re-opening the active option's editor). In
     multi-select the buttons become toggles, so an active option can be
@@ -1694,10 +1705,9 @@ def choice_row(
             greyed out and non-interactive. Use it for a read-only,
             locked, or closed state where the selection still shows but
             cannot change.
-        allow_reselect: Single-select only. When ``True``, the active option
-            stays clickable and a re-pick fires ``on_select`` with the active
-            value again. Default ``False`` keeps the active option inert (a
-            re-pick is a no-op). Ignored in multi-select, where an active
+        allow_reselect: Single-select only. When ``True``, a second pick of
+            the active option fires ``on_select`` with its value again. By
+            default it does nothing. Ignored in multi-select, where an active
             option is a toggle that turns it off (see ``min_values``).
         button_threshold: Render as buttons when the option count is at or
             below this (default 5, Discord's per-row button cap); render as
@@ -1762,7 +1772,7 @@ def choice_row(
         raise ValueError(
             f"choice_row: {len(choices)} options, and Discord takes at most "
             f"{MAX_SELECT_OPTIONS} in one control.\n"
-            f"  Fix: page the choices, or split them across controls."
+            f"  Fix: page the choices with a PaginatedRegion, or split them across controls."
         )
     _require_int(
         button_threshold,
@@ -2009,14 +2019,12 @@ def _choice_button_row(
                 **button_kwargs,
             )
         else:
-            # The active option is disabled (re-picking is a no-op) unless the
-            # caller opts into allow_reselect; the whole control is disabled
-            # when the caller passes disabled=True.
             button = StatefulButton(
-                disabled=disabled or (is_active and not allow_reselect),
+                disabled=disabled,
                 callback=_make_single_choice_callback(choice.value, on_select),
                 **button_kwargs,
             )
+            button._cascadeui_picked = is_active and not allow_reselect
         buttons.append(_composed(button, choice, named=custom_id != _CHOICE_ID))
     return ActionRow(*buttons)
 
@@ -2067,6 +2075,12 @@ def _choice_select_row(
             return f"the pick holds {held}, fewer than the control's minimum of {least}"
         return None
 
+    def repicks(values: List[str]) -> bool:
+        """Whether a pick names only the option this select already shows, which changes nothing."""
+        if multi or allow_reselect or any(v not in by_suffix for v in values):
+            return False
+        return bool(values) and resolve(values)[0] in select._cascadeui_pick_state[0]
+
     async def callback(interaction: discord.Interaction, values: List[str]):
         # StatefulSelect's 2-param protocol passes the raw Discord string
         # values (each option's key or position), not the real choices.
@@ -2084,16 +2098,18 @@ def _choice_select_row(
         if multi:
             await await_maybe(on_select(interaction, resolved))
         else:
-            picked = resolved[0] if resolved else None
             # As in the button form, re-picking the active option does nothing
             # unless allow_reselect is set; the post-callback defer acks it.
             # Logged as a drop, so the click is not recorded as applied.
-            if not allow_reselect and picked in select._cascadeui_pick_state[0]:
+            if repicks(values):
                 note = getattr(select.view, "_log_dropped_click", None)
                 if note is not None:
                     note(select, "a re-pick of the active option", interaction)
+                else:
+                    # A plain discord.py view answers no click by itself.
+                    await trailing_ack(interaction, owner="choice_row", log=logger)
                 return
-            await await_maybe(on_select(interaction, picked))
+            await await_maybe(on_select(interaction, resolved[0] if resolved else None))
 
     select = StatefulSelect(
         options=options,
@@ -2106,6 +2122,7 @@ def _choice_select_row(
         callback=callback,
     )
     select._cascadeui_pick_refusal = pick_refusal
+    select._cascadeui_repicks = repicks
     # The selection shown and the minimum ride on the select, read at pick
     # time: in the callback's closure they would give the dropdown a new id
     # whenever the selection changed.
@@ -2230,7 +2247,8 @@ def stats_card(
         stats: Mapping of label to value for the key-value body.
         color: Container accent colour. When ``None`` and called inside
             a view's ``build_ui()``, the active theme's ``accent_colour``
-            is used automatically.
+            is used automatically. Outside a view it is the default
+            theme's, once the bot has set one.
         footer: Optional footer line rendered in Discord's subtext
             style (``-# {footer}``) below the stats.
         spoiler: Render the whole card blurred until clicked. Matches
@@ -2252,9 +2270,7 @@ def stats_card(
     color = coerce_colour(color, owner="stats_card", param="color")
     theme_managed = color is None
     if theme_managed:
-        from ...theming.context import get_current_theme
-
-        theme = get_current_theme()
+        theme = _builder_theme()
         if theme:
             color = theme.get_style("accent_colour")
     # A falsy title renders no heading rather than a bare "## ", matching
@@ -2450,14 +2466,12 @@ def _resolve_separator_large(large: Optional[bool]) -> bool:
     """Resolve a separator's spacing against the active theme.
 
     ``None`` (the default) reads the ambient theme's ``separator_spacing``
-    style (``"small"`` / ``"large"``, defaulting to small outside a theme
-    context); an explicit ``True`` / ``False`` always wins.
+    style (``"small"`` / ``"large"``, small when no theme applies); an
+    explicit ``True`` / ``False`` always wins.
     """
     if large is not None:
         return large
-    from ...theming.context import get_current_theme
-
-    theme = get_current_theme()
+    theme = _builder_theme()
     return bool(theme) and theme.get_style("separator_spacing") == "large"
 
 
@@ -2481,8 +2495,9 @@ def divider(large: Optional[bool] = None, id: Optional[int] = None) -> Separator
     Args:
         large: Use large spacing around the divider. ``None`` (default)
             follows the theme's ``separator_spacing`` style: the active
-            theme when built, the view's when the view renders it, small
-            outside both.
+            theme when built, and the view's when a view renders it.
+            Outside a view it is the default theme's once the bot has set
+            one, else small.
     """
     return _themed_separator(True, large, id, "divider")
 
@@ -2492,8 +2507,9 @@ def gap(large: Optional[bool] = None, id: Optional[int] = None) -> Separator:
 
     Args:
         large: Use large spacing. ``None`` (default) follows the theme's
-            ``separator_spacing`` style: the active theme when built, the
-            view's when the view renders it, small outside both.
+            ``separator_spacing`` style: the active theme when built, and
+            the view's when a view renders it. Outside a view it is the
+            default theme's once the bot has set one, else small.
     """
     return _themed_separator(False, large, id, "gap")
 
@@ -2509,6 +2525,7 @@ def tab_nav(
     active: Optional[str] = None,
     active_style: discord.ButtonStyle = discord.ButtonStyle.primary,
     inactive_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+    allow_reselect: bool = True,
     custom_id: Optional[str] = None,
     id: Optional[int] = None,
 ) -> ActionRow:
@@ -2533,6 +2550,9 @@ def tab_nav(
             named by their keys. Defaults to the first tab.
         active_style: Style for the active tab (default: primary).
         inactive_style: Style for inactive tabs (default: secondary).
+        allow_reselect: Whether a click on the active tab runs its
+            callback again. With ``False`` it does nothing, as
+            ``choice_row`` has it by default.
         custom_id: Base id for the row, suffixed per tab with its ``key``,
             else its position: ``{custom_id}_0``, ``{custom_id}_1``, and
             so on. Required inside a ``PersistentLayoutView``, where keyed
@@ -2554,8 +2574,8 @@ def tab_nav(
             ``key`` is empty.
         TypeError: A tab callback cannot be called with ``(interaction)``
             alone (these buttons pass no second value), an entry is not a
-            pair or a ``RowButton``, ``disabled`` is not a bool, a ``key`` is
-            not a string, or ``custom_id`` is not a str.
+            pair or a ``RowButton``, ``disabled`` or ``allow_reselect`` is not
+            a bool, a ``key`` is not a string, or ``custom_id`` is not a str.
 
     Example::
 
@@ -2569,6 +2589,7 @@ def tab_nav(
         )
     """
     _check_button_styles("tab_nav", active_style=active_style, inactive_style=inactive_style)
+    _require_bool("tab_nav", "allow_reselect", allow_reselect)
     # Normalized before anything measures or indexes it: len() cannot answer a
     # generator of pairs, and ``active`` has to match real labels, not pairs.
     entries = _normalize_row_buttons(tabs, "tab_nav", "tabs")
@@ -2609,7 +2630,7 @@ def tab_nav(
             )
         active_index = named[0]
 
-    return _with_id(
+    row = _with_id(
         ActionRow(
             *(
                 _composed(
@@ -2631,6 +2652,8 @@ def tab_nav(
         id,
         "tab_nav",
     )
+    row.children[active_index]._cascadeui_picked = not allow_reselect
+    return row
 
 
 # // ========================================( Pagination )======================================== // #

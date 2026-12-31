@@ -36,6 +36,7 @@ __all__ = [
     "stub_context",
     "stub_interaction",
     "stub_message",
+    "visible_text",
 ]
 
 _INTERACTION_IDS = itertools.count(1)
@@ -1680,6 +1681,37 @@ def _cache_channel(state, guild: discord.Guild, value, payload: dict) -> None:
     cls, _ = discord.channel._guild_channel_factory(payload["type"])
     data = {**_CHANNEL_DEFAULTS, **payload, "guild_id": str(guild.id)}
     guild._add_channel(cls(state=state, guild=guild, data=data))
+
+
+def visible_text(view) -> str:
+    """Return the text of a V2 screen: each ``TextDisplay``, joined by newlines.
+
+    Reads the view as it is now, cards and sections included, top to bottom.
+    The words on buttons, selects, and pictures are left out: :func:`click`
+    finds a button by its label::
+
+        from cascadeui.testing import click, visible_text
+
+        await click(view, "Save")
+        assert "Saved" in visible_text(view)
+
+    ``view`` is a ``LayoutView``, or one component of it, such as a card a
+    helper of yours returns.
+
+    Raises:
+        TypeError: ``view`` is neither. A V1 view holds no text: it is in the
+            embeds sent beside it.
+    """
+    if not isinstance(view, (discord.ui.LayoutView, discord.ui.Item)):
+        hint = (
+            "a V1 view's text is in its message's content and embeds"
+            if isinstance(view, BaseView)
+            else "pass a LayoutView, or a component of one"
+        )
+        raise TypeError(f"visible_text() reads a V2 view, got {type(view).__name__}: {hint}.")
+    walk = getattr(view, "walk_children", tuple)
+    parts = [view, *walk()]
+    return "\n".join(part.content for part in parts if isinstance(part, discord.ui.TextDisplay))
 
 
 async def pushed(parent, view_or_class, *, rebuild=None, permissions=None, **kwargs):

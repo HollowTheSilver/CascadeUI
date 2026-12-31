@@ -6,6 +6,7 @@ import functools
 import logging
 import math
 import re
+import time
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -440,6 +441,20 @@ class TestImageSection:
         with pytest.raises(ValueError, match="image_section: url is empty"):
             image_section("text", url=discord.UnfurledMediaItem(""))
 
+    def test_no_picture_gives_the_lines_as_text(self):
+        """A server with no icon has ``guild.icon`` None, and its card raised."""
+        result = image_section("**Guild**", "", "12 members", url=None, description="icon", id=7)
+
+        assert isinstance(result, TextDisplay)
+        assert (result.content, result.id) == ("**Guild**\n12 members", 7)
+
+    def test_the_text_rules_hold_without_a_picture(self):
+        """A call wrong with a picture is wrong without one, so the first try shows it."""
+        with pytest.raises(ValueError, match="image_section: 4 text lines"):
+            image_section("a", "b", "c", "d", url=None)
+        with pytest.raises(ValueError, match="image_section: at least one non-empty"):
+            image_section("", url=None)
+
 
 # // ========================================( Key Value )======================================== // #
 
@@ -778,6 +793,19 @@ class TestConfirmSection:
             (discord.ButtonStyle.success, "\N{WHITE HEAVY CHECK MARK}"),
             (discord.ButtonStyle.secondary, "\N{CROSS MARK}"),
         ]
+
+    def test_a_red_button_takes_no_default_emoji(self):
+        """A green check on a red Delete said the opposite of what it does."""
+        red = discord.ButtonStyle.danger
+
+        def faces(**given):
+            row = confirm_section("Sure?", on_confirm=_noop, on_cancel=_noop, **given)[1]
+            return [b.emoji and str(b.emoji) for b in row.children]
+
+        assert faces(confirm_style=red) == [None, "\N{CROSS MARK}"]
+        assert faces(cancel_style=red) == ["\N{WHITE HEAVY CHECK MARK}", None]
+        assert faces(confirm_style=red, confirm_emoji="\N{WASTEBASKET}")[0] == "\N{WASTEBASKET}"
+        assert faces(confirm_emoji=None, cancel_emoji=None) == [None, None]
 
     def test_custom_labels(self):
         result = confirm_section(
@@ -1966,6 +1994,17 @@ class TestTabNav:
 
         with pytest.raises(error, match=message):
             tab_nav([("A", _noop), RowButton("B", _noop, **entry)], custom_id="t")
+
+    def test_allow_reselect_disables_no_tab_and_is_a_bool(self):
+        from cascadeui import RowButton
+
+        tabs = [RowButton("A", _noop), RowButton("B", _noop), RowButton("C", _noop, disabled=True)]
+
+        for allow in (True, False):
+            row = tab_nav(tabs, active="B", allow_reselect=allow)
+            assert [b.disabled for b in row.children] == [False, False, True]
+        with pytest.raises(TypeError, match="^tab_nav: allow_reselect must be a bool, got str"):
+            tab_nav(tabs, allow_reselect="no")
 
 
 # // ========================================( Paginated Region )======================================== // #
@@ -3785,10 +3824,11 @@ class TestChoiceRowSingleButtons:
         assert isinstance(row, ActionRow)
         assert all(isinstance(b, StatefulButton) for b in row.children)
 
-    def test_active_is_highlighted_and_disabled(self):
+    def test_active_is_highlighted_and_not_faded(self):
+        """Discord fades a disabled button, so the picked option read as switched off."""
         row = choice_row({"A": 1, "B": 2, "C": 3}, selected=2, on_select=_noop_select)
         a, b, c = list(row.children)
-        assert b.style == discord.ButtonStyle.primary and b.disabled is True
+        assert b.style == discord.ButtonStyle.primary and b.disabled is False
         assert a.style == discord.ButtonStyle.secondary and a.disabled is False
         assert c.style == discord.ButtonStyle.secondary and c.disabled is False
 
@@ -3855,12 +3895,6 @@ class TestChoiceRowDisabled:
         row = choice_row(opts, on_select=_noop_select, disabled=True)
         select = list(row.children)[0]
         assert select.disabled is True
-
-    def test_default_not_disabled(self):
-        # Without disabled=, only the active single-select option is disabled.
-        row = choice_row({"A": 1, "B": 2}, selected=1, on_select=_noop_select)
-        a, b = list(row.children)
-        assert a.disabled is True and b.disabled is False
 
 
 class TestChoiceRowMultiButtons:
@@ -4893,28 +4927,206 @@ class TestChoiceRowMinimum:
         assert seen == []
 
 
-class TestChoiceRowReselect:
-    """allow_reselect keeps the active single-select option clickable.
+class TestThePickedOption:
+    """A second pick of ``choice_row()``'s active option, or of ``tab_nav()``'s open tab.
 
-    Default (allow_reselect=False): the active button is disabled and a
-    dropdown re-pick of the active value is a no-op, so re-picking never fires
-    on_select. allow_reselect=True keeps the active option live in both forms,
-    for a control whose callback has a side effect beyond selection.
+    With ``allow_reselect=False`` (``choice_row``'s default) it runs nothing,
+    as buttons or as a dropdown. ``allow_reselect=True`` runs the callback
+    again, for one with a side effect beyond selection.
     """
 
-    def test_default_active_button_disabled(self):
-        row = choice_row({"A": 1, "B": 2, "C": 3}, selected=2, on_select=_noop_select)
-        _, b, _ = list(row.children)
-        assert b.disabled is True
+    @staticmethod
+    def _panel(**attrs):
+        """A panel class with a choice row and a tab row, recording what ran."""
+        from cascadeui import with_cooldown
 
-    def test_allow_reselect_active_button_enabled(self):
-        row = choice_row(
-            {"A": 1, "B": 2, "C": 3}, selected=2, on_select=_noop_select, allow_reselect=True
-        )
-        a, b, c = list(row.children)
-        assert b.disabled is False  # active option stays clickable
-        assert a.disabled is False and c.disabled is False
-        assert b.style == discord.ButtonStyle.primary  # still highlighted
+        class Panel(StatefulLayoutView):
+            picked = 1
+            ran = ()
+            again = False
+
+            def build_ui(self):
+                self.clear_items()
+                self.choices = choice_row(
+                    {"Metal": 1, "Plain": 2},
+                    selected=self.picked,
+                    on_select=self.pick,
+                    allow_reselect=self.again,
+                )
+                self.tabs = tab_nav(
+                    {"Stats": self.stats, "Log": self.log},
+                    active="Stats",
+                    allow_reselect=self.again,
+                )
+                with_cooldown(self.tabs.children[0], seconds=60)
+                self.add_item(card(self.choices, self.tabs))
+
+            async def pick(self, interaction, value):
+                self.ran += (value,)
+                self.picked = value
+                await self.redraw()
+
+            async def stats(self, interaction):
+                self.ran += ("stats",)
+
+            async def log(self, interaction):
+                self.ran += ("log",)
+
+        for name, value in attrs.items():
+            setattr(Panel, name, value)
+        return Panel
+
+    @pytest.mark.parametrize(
+        "attrs", [{}, {"auto_defer": False}, {"serialize_interactions": False}], ids=str
+    )
+    async def test_a_click_on_the_open_one_runs_nothing_and_is_answered_once(self, attrs):
+        from cascadeui.testing import click, stub_interaction
+
+        view = self._panel(**attrs)(interaction=stub_interaction(user_id=1))
+        await view.send()
+
+        for label in ("Metal", "Stats", "Stats"):
+            answered = await click(view, label)
+            assert answered.response.is_done() and answered.sends == []
+        assert view.ran == ()
+
+        # Its id holds as the pick moves, so each click reaches the option it names.
+        ids = [b.custom_id for b in (*view.choices.children, *view.tabs.children)]
+        for label in ("Plain", "Plain", "Metal", "Log"):
+            await click(view, label)
+        assert view.ran == (2, 1, "log")
+        assert [b.custom_id for b in (*view.choices.children, *view.tabs.children)] == ids
+
+    async def test_allow_reselect_runs_the_open_one(self):
+        from cascadeui.testing import click, stub_interaction
+
+        view = self._panel(again=True)(interaction=stub_interaction(user_id=1))
+        await view.send()
+        await click(view, "Metal")
+        await click(view, "Stats")
+        assert view.ran == (1, "stats")
+
+    @pytest.mark.parametrize("label, ran", [("Plain", (2,)), ("Log", ("log",))])
+    async def test_two_people_picking_one_option_pick_it_once(self, label, ran):
+        """The second click was routed to the button of the older render, on which the
+        option was not picked yet, and ran the pick again."""
+        from cascadeui.testing import stub_interaction
+
+        class Panel(self._panel(owner_only=False)):
+            async def log(self, interaction):
+                await super().log(interaction)
+                self.clear_items()
+                row = tab_nav(
+                    {"Stats": self.stats, "Log": self.log}, active="Log", allow_reselect=False
+                )
+                self.add_item(row)
+                await self.refresh()
+
+        view = Panel(interaction=stub_interaction(user_id=1))
+        await view.send()
+        older = _labelled_button(view, label)
+        clicks = [stub_interaction(user_id=n, message=view.message) for n in (1, 2)]
+        for click in clicks:
+            click.data = {"custom_id": older.custom_id, "component_type": 2}
+            click.type = discord.InteractionType.component
+
+        await asyncio.gather(*(view._scheduled_task(older, click) for click in clicks))
+
+        assert view.ran == ran
+        assert all(click.response.is_done() for click in clicks)
+
+    async def test_two_people_picking_one_dropdown_option_pick_it_once(self):
+        from cascadeui.testing import stub_interaction
+
+        class Panel(StatefulLayoutView):
+            owner_only = False
+            picked, ran, again = 1, (), False
+
+            def build_ui(self):
+                self.clear_items()
+                options = {"A": 1, "B": 2}
+                self.row = choice_row(
+                    options,
+                    selected=self.picked,
+                    on_select=self.pick,
+                    button_threshold=0,
+                    allow_reselect=self.again,
+                )
+                self.add_item(self.row)
+
+            async def pick(self, interaction, value):
+                self.ran += (value,)
+                self.picked = value
+                await self.redraw()
+
+        for again, ran in ((False, (2,)), (True, (2, 2))):
+            view = type("Shown", (Panel,), {"again": again})(
+                interaction=stub_interaction(user_id=1)
+            )
+            await view.send()
+            select = view.row.children[0]
+            answered = [stub_interaction(user_id=n, message=view.message) for n in (1, 2)]
+            for click in answered:
+                values = [select.options[1].value]
+                click.data = {"custom_id": select.custom_id, "component_type": 3, "values": values}
+                click.type = discord.InteractionType.component
+            # Both picks were made on this render, however far the first gets before the second.
+            await asyncio.gather(*(view._scheduled_task(select, click) for click in answered))
+            assert view.ran == ran
+            assert all(click.response.is_done() for click in answered)
+
+    @pytest.mark.parametrize("serialized", [True, False])
+    async def test_without_auto_defer_the_open_tab_is_still_answered(self, serialized):
+        """The callback is the bot's, so the library's timer had stood down."""
+        from cascadeui.testing import click, stub_interaction
+
+        attrs = {"auto_defer": False, "serialize_interactions": serialized}
+        view = self._panel(**attrs)(interaction=stub_interaction(user_id=1))
+        await view.send()
+        view._ratelimit_not_before = time.monotonic() + 60
+        answered = await click(view, "Stats")
+        assert answered.response.is_done() and view.ran == ()
+
+    async def test_someone_the_open_tab_is_not_for_is_told_so(self):
+        from cascadeui import RowButton
+        from cascadeui.testing import click, stub_interaction
+
+        class Panel(StatefulLayoutView):
+            owner_only = False
+
+            def build_ui(self):
+                self.clear_items()
+                tabs = [RowButton("Staff", self.open, owner_only=True), RowButton("All", self.open)]
+                self.add_item(tab_nav(tabs, allow_reselect=False))
+
+            async def open(self, interaction):
+                raise AssertionError("the open tab ran")
+
+        view = Panel(interaction=stub_interaction(user_id=1))
+        await view.send()
+        refused = await click(view, "Staff", user_id=2)
+        assert [s["content"] for s in refused.sends] == [Panel.unauthorized_message]
+
+    async def test_a_plain_views_open_one_is_acknowledged(self):
+        """discord.py acknowledges nothing itself, so the person saw "This interaction failed"."""
+        picks = []
+
+        async def on_select(interaction, value):
+            picks.append(value)
+
+        for threshold in (5, 0):
+            view = discord.ui.LayoutView(timeout=None)
+            row = choice_row(
+                {"A": 1, "B": 2}, selected=1, on_select=on_select, button_threshold=threshold
+            )
+            view.add_item(row)
+            control = row.children[0]
+            interaction = make_interaction()
+            if threshold == 0:
+                control._values = [control.options[0].value]
+            await control.callback(interaction)
+            interaction.response.defer.assert_awaited_once()
+        assert picks == []
 
     def test_allow_reselect_still_honors_whole_control_disable(self):
         # disabled=True overrides allow_reselect: the whole control locks.
@@ -4926,25 +5138,6 @@ class TestChoiceRowReselect:
             disabled=True,
         )
         assert all(btn.disabled is True for btn in row.children)
-
-    async def test_allow_reselect_active_button_fires_with_active_value(self):
-        seen = {}
-
-        async def on_sel(interaction, value):
-            seen["v"] = value
-
-        row = choice_row(
-            {"A": "alpha", "B": "beta"}, selected="alpha", on_select=on_sel, allow_reselect=True
-        )
-        active_button = list(row.children)[0]
-        # For buttons the reselect contract IS the enabled state -- Discord only
-        # delivers clicks to an enabled component, and the callback has no
-        # internal active-value guard. Assert it stays clickable (this is what
-        # allow_reselect controls), then confirm the active button carries its
-        # own value through the closure.
-        assert active_button.disabled is False
-        await active_button.original_callback(make_interaction())
-        assert seen["v"] == "alpha"
 
     async def test_dropdown_repick_active_is_noop_by_default(self):
         seen = {"fired": False}

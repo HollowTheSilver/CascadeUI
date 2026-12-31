@@ -187,6 +187,9 @@ self.add_item(card(image_section(f"**{member.display_name}**", "Admin", url=memb
 are skipped, so an optional second line can be left blank. `description=` sets the image's alt text, up to
 1024 characters, and `spoiler=True` blurs it. Left out, both come from a `discord.File` passed as `url`.
 
+With `url=None` the lines show alone, so a server with no icon needs no `if`: `image_section(f"## {guild.name}",
+url=guild.icon)`.
+
 ### Both an Image and a Button { #both-an-image-and-a-button }
 
 A Section has one accessory, so a line of text cannot show both a thumbnail and its own button. Two layouts
@@ -196,7 +199,7 @@ come close:
   [`choice_row`](choice-controls.md#picking-one-option) under the list with
   options labeled to match. It turns into a dropdown on its own past its `button_threshold`, where it costs two
   components however many options it holds. The rows cost at least three each, so about a dozen fit in a message. Pass `allow_reselect=True` when picking a row does something rather than
-  marking it as the choice, or the last pick stays disabled.
+  marking it as the choice, or a second pick of the same row does nothing.
 - **Keep the button.** Use `action_section` for each row and show the images full width with [`gallery()`](../../api/components.md#gallery)
   above or below. The images no longer read as belonging to their rows, which is usually why the first
   layout wins.
@@ -233,7 +236,7 @@ before it finishes is dropped, whoever sent it.
 
 By default Confirm is green with a check and Cancel grey with a cross, which suits a prompt that adds
 something. In a prompt that destroys something, like this one, make Confirm red, so the button that deletes is
-not the green one:
+not the green one. A red button drops the check:
 
 ```python
 confirm_section(
@@ -244,7 +247,7 @@ confirm_section(
 )
 ```
 
-`confirm_label`, `cancel_label`, `confirm_emoji`, and `cancel_emoji` change the rest.
+`confirm_label`, `cancel_label`, `confirm_emoji`, and `cancel_emoji` change the rest, on a red button too.
 
 ## Status Messages { #status-messages }
 

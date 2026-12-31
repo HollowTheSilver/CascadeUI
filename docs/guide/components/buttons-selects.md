@@ -147,7 +147,7 @@ Dropdown(
 Discord refuses some selects outright, so these raise when the select is built rather than when the message
 is sent:
 
-- more than 25 options (`ValueError`)
+- more than 25 options (`ValueError`): [page them](choice-controls.md#more-than-25-options)
 - two options with the same value (`ValueError`)
 - a dict in a `StatefulSelect`'s options (`TypeError`: use `Dropdown`)
 

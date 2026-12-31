@@ -238,13 +238,9 @@ class ServerLeaderboard(LeaderboardLayoutView):
         }
         if self._mode:
             stats["Mode"] = self._mode
-        heading = (
-            image_section("## Overview", url=self._icon_url)
-            if self._icon_url
-            else TextDisplay("## Overview")
-        )
         return card(
-            heading,
+            # A server with no icon has no URL, and the heading shows alone.
+            image_section("## Overview", url=self._icon_url),
             divider(),
             key_value(stats),
             action_section(

@@ -20,8 +20,9 @@ from discord.ui import ActionRow, Button, Container, DynamicItem
 from discord.ui import File as UIFile
 from discord.ui import Item, MediaGallery, Separator, TextDisplay, Thumbnail
 from discord.ui.select import BaseSelect
+from discord.utils import MISSING
 
-from ..components.base import StatefulButton
+from ..components.base import StatefulButton, _default_emoji
 from ..utils.deprecation import renamed_from
 from ..utils.guards import _ACTION_ROW_MAX_ITEMS, _CUSTOM_ID_MAX_CHARS
 from ..utils.hooks import await_maybe
@@ -1098,6 +1099,7 @@ class _TreeMixin:
         walked here.
         """
         self._trees_sent += 1
+        self._note_own_render("_sent")
         for item in self.walk_children() if items is None else items:
             item._cascadeui_sent_in = self._trees_sent
 
@@ -1675,7 +1677,7 @@ class _TreeMixin:
         self,
         label="Exit",
         style=discord.ButtonStyle.secondary,
-        emoji="\u274c",
+        emoji=MISSING,
         delete_message=None,
         custom_id=None,
         row=None,
@@ -1694,9 +1696,13 @@ class _TreeMixin:
         components, ``"delete"`` removes the message. Pass an explicit
         ``True`` or ``False`` to override the policy for this button.
 
+        ``emoji`` defaults to a red cross, and to none with a
+        ``ButtonStyle.danger`` style, where the cross would not show.
+
         For ``PersistentView``/``PersistentLayoutView`` subclasses, pass
         ``custom_id`` so the button survives a restart.
         """
+        emoji = _default_emoji(emoji, "\u274c", style)
 
         async def exit_callback(interaction):
             await self.exit(delete_message=delete_message)
@@ -1718,7 +1724,7 @@ class _TreeMixin:
         label="Exit",
         style=discord.ButtonStyle.secondary,
         row=None,
-        emoji="\u274c",
+        emoji=MISSING,
         delete_message=None,
         custom_id=None,
     ):
@@ -1729,6 +1735,8 @@ class _TreeMixin:
         to the view's ``exit_policy``. For PersistentView subclasses,
         pass a custom_id (e.g. ``custom_id="exit"``).
         """
+        # Settled before the call, for a make_exit_button() of the subclass's own.
+        emoji = _default_emoji(emoji, "\u274c", style)
         button = self.make_exit_button(
             label=label,
             style=style,

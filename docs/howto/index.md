@@ -26,10 +26,9 @@ no bot and no connection. [`cascadeui.testing`](../api/testing.md) supplies the 
 [Your First Panel](../learn/first-panel.md)'s counter under pytest with pytest-asyncio:
 
 ```python
-import discord
 import pytest
 
-from cascadeui.testing import stub_interaction
+from cascadeui.testing import stub_interaction, visible_text
 
 from mybot.counter import CounterView  # (1)!
 
@@ -39,8 +38,7 @@ async def test_a_click_counts():
     view = CounterView(user_id=1, guild_id=2)  # (2)!
     await view.increment(stub_interaction())  # (3)!
 
-    texts = [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
-    assert texts == ["Count: **1**"]
+    assert visible_text(view) == "Count: **1**"
     view.validate()  # (4)!
     assert view.total_components == 4
 ```
@@ -52,9 +50,12 @@ async def test_a_click_counts():
    the checks [`send()`](../api/views.md#send) runs first.
 
 Calling the callback directly skips what the library does between a click and the callback: who may click, the
-dropped double-click, and the answer to Discord. [`click()`](../api/testing.md#click) and
-[`pick()`](../api/testing.md#pick) send a click on a sent view through all of it, by the control's `custom_id`, and
-raise the error a click causes, so a broken callback fails the test. [`pushed()`](../api/testing.md#pushed) reaches
+dropped double-click, and the answer to Discord.
+
+[`click()`](../api/testing.md#click) and
+[`pick()`](../api/testing.md#pick) send a click on a sent view through all of it, and raise the error a click causes,
+so a broken callback fails the test. `click()` finds a button by its label (`await click(view, "Save")`), and both take
+a `custom_id`. [`pushed()`](../api/testing.md#pushed) reaches
 a screen through the real `push()`. Three more stand-ins cover the rest:
 
 - A modal's validators run through [`modal.submit()`](../api/components.md#submit) with a

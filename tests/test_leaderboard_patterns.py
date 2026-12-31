@@ -2102,17 +2102,22 @@ class TestLeaderboardReload:
         """A notification can pass its checks in the instant a released turn
         has a waiter not yet running, then queue behind that waiter. The view
         exited while it waited, and the rebuild ran the board's hooks on it."""
+        from helpers import until
+
         calls = []
+        read = asyncio.Event()
+        read.set()
 
         class Board(LeaderboardLayoutView):
             async def get_entries(self):
                 calls.append("torn_down" if self._torn_down() else "live")
-                await asyncio.sleep(0.05)
+                await read.wait()
                 return [(1, {"score": 1}), (2, {"score": 2})]
 
         view = Board(interaction=_make_interaction())
         await view.send()
         calls.clear()
+        read.clear()
         release = asyncio.Event()
 
         async def holder():
@@ -2126,9 +2131,11 @@ class TestLeaderboardReload:
         waiting = asyncio.create_task(view.load())
         await asyncio.sleep(0)
         release.set()
-        await asyncio.sleep(0.02)  # the load holds the turn, inside get_entries
-        await view.exit()
-        await asyncio.wait_for(asyncio.gather(holding, waiting), timeout=2)
+        await until(lambda: calls)  # the load holds the turn, inside get_entries
+        exiting = asyncio.create_task(view.exit())
+        await until(view._torn_down)
+        read.set()
+        await asyncio.wait_for(asyncio.gather(holding, waiting, exiting), timeout=5)
         await asyncio.sleep(0.1)
 
         assert calls == ["live"]

@@ -297,7 +297,8 @@ Some failures happen where no caller is waiting to receive them, so the library 
 | Failure | What happens |
 |---|---|
 | A component callback raises | The view's [`on_error()`](views.md#on_error) runs: it logs the error with its traceback and answers the click with `error_message` |
-| A modal's validator or callback, or a dynamic button's `on_click()`, raises | Its own `on_error()` ([`Modal`](components.md#modal-on_error), [`DynamicPersistentButton`](components.md#dynamic-on_error)) does the same |
+| A dynamic button's `on_click()` raises | Its own [`on_error()`](components.md#dynamic-on_error) does the same |
+| A modal's validator, check, or callback raises | The `on_error()` of the view or dynamic button that opened it runs, or the [modal's own](components.md#modal-on_error) when it has one. A modal opened from a slash command with [`open_modal_safe()`](views.md#open_modal_safe) logs the error and replies itself |
 | A render from a state change raises (`on_state_changed()`, `build_ui()`, or the refresh it makes) | Logged with its traceback. `dispatch()` does not raise it |
 | A hook that runs for a move or an answer raises (`on_page_changed`, `on_tab_switched`, `on_step_entered`, `on_step_exited`, `on_toggle`, `on_field_changed`) | The page, tab, step, section, or answer goes back to what it was, the hook runs once more for what is kept (`on_step_exited` does not), and the error goes where a component callback's goes. From `show_page()`, `show_tab()`, or `show_step()`, it raises to the caller |
 | A hook that answers the person raises (`on_validation_failed`, `on_session_ended`, `on_continue_failure`) | The view's `on_error()` runs, so they get `error_message` instead |

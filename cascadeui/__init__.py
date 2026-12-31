@@ -203,7 +203,7 @@ if "PostgresBackend" in _persistence_all:
 # // ========================================( Script )======================================== // #
 
 
-__version__ = "4.3.0"
+__version__ = "4.4.0"
 
 # Export public API
 __all__ = [

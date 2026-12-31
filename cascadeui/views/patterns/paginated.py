@@ -546,8 +546,7 @@ class _BasePaginatedMixin:
     def _sync_shown(self) -> None:
         self._sync_nav_state()
 
-    def _put_cursor(self, name: str, position: int) -> None:
-        super()._put_cursor(name, position)
+    def _fit_cursor(self) -> None:
         if self.pages:
             self.current_page = max(0, min(self.current_page, len(self.pages) - 1))
 

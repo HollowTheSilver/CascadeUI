@@ -501,11 +501,10 @@ class TestConcurrentBatchesAreIndependent:
     async def test_a_spawned_task_joins_the_nearest_open_ancestor(self):
         store = get_store()
         seen = await self._watch(store)
-        spawned = None
+        inner_closed = asyncio.Event()
 
         async def child():
-            # Dispatches once the inner batch has closed and the outer has not.
-            await asyncio.sleep(0.03)
+            await inner_closed.wait()
             await store.dispatch("X", {"n": "child"}, source_id="outer")
 
         async with store.batch(source_id="outer"):
@@ -513,8 +512,8 @@ class TestConcurrentBatchesAreIndependent:
             async with store.batch():
                 spawned = asyncio.create_task(child())
                 await store.dispatch("X", {"n": "i"}, source_id="outer")
-            await asyncio.sleep(0.05)
-        await spawned
+            inner_closed.set()
+            await asyncio.wait_for(spawned, 5)
         await store._flush_notifications()
 
         # Not unbatched: the innermost entry is closed but an ancestor is open.
@@ -558,25 +557,24 @@ class TestConcurrentBatchesAreIndependent:
         """
         store = get_store()
         seen = await self._watch(store)
+        in_chain, batch_closed = asyncio.Event(), asyncio.Event()
 
         async def slow_middleware(action, state, next_fn):
             if action["type"] == "LATE":
-                await asyncio.sleep(0.02)
+                in_chain.set()
+                await batch_closed.wait()
             return await next_fn(action, state)
 
         store._add_middleware(slow_middleware)
 
-        async def late_dispatcher():
-            await asyncio.sleep(0.005)
-            await store.dispatch("LATE", {"n": "late"})
-
         try:
             async with store.batch(source_id="B"):
                 await store.dispatch("X", {"n": "early"}, source_id="B")
-                spawned = asyncio.create_task(late_dispatcher())
+                spawned = asyncio.create_task(store.dispatch("LATE", {"n": "late"}))
                 # The batch closes while LATE is still inside the chain.
-                await asyncio.sleep(0.01)
-            await spawned
+                await asyncio.wait_for(in_chain.wait(), 5)
+            batch_closed.set()
+            await asyncio.wait_for(spawned, 5)
             await store._flush_notifications()
         finally:
             store._remove_middleware(slow_middleware)

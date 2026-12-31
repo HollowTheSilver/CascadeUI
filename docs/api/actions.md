@@ -183,7 +183,8 @@ A click the library drops sends none:
 - a repeat on a toggle or confirm prompt
 - a second Submit, Finish, or Continue
 - a pick or toggle its control refuses
-- a single-select dropdown's re-pick of its active option
+- a second pick of a `choice_row()`'s picked option, unless the row sets `allow_reselect=True`
+- a click on the open tab of a `tab_nav(allow_reselect=False)`
 - a wizard Back or Next drawn for a step the wizard has left
 - a click on a control the view holds disabled
 

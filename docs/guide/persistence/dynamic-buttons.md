@@ -35,8 +35,9 @@ class CloseTicket(
 
 1. The template is a regular expression that must match the whole `custom_id`. Each named group in it becomes a
    keyword argument to `__init__`.
-2. `channel_id` comes in as an `int`: a group named `user_id`, `guild_id`, `channel_id`, `role_id`, or `message_id`
-   is read as a number, and any other group stays a `str`.
+2. `channel_id` comes in as an `int`. A group is read as a number when `__init__` annotates its parameter `int` or
+   `Optional[int]`, and always when it is named `user_id`, `guild_id`, `channel_id`, `role_id`, or `message_id`. The
+   rest come in as `str`.
 
 Add it to a view like any other button, inside an `ActionRow` on a V2 view. A click needs only the class, not the
 view: the button answers for as long as its message shows it enabled, and a view that closes or times out shows it
@@ -95,6 +96,7 @@ A start without `bot=` logs a WARNING naming the classes whose buttons will not 
 | No other class's template matches the id (the roles panel's buttons use `roles:`) | The build raises `ValueError` naming both classes |
 | Every named group is a keyword `__init__` takes, and every keyword it needs is a group | `TypeError` when the class is defined, unless it overrides `from_custom_id()` |
 | A group named after an id (`user_id`, `role_id`, ...) matches digits only | A click with letters there fails, and discord.py logs the `ValueError` |
+| Any other group annotated `int` matches digits only | Letters are passed as text, with one WARNING |
 | The `custom_id` is at most 100 characters | [`send()`](../../api/views.md#send) raises `ValueError` |
 | Every subclass names its own `template=` | `TypeError` when the class is defined |
 
@@ -104,24 +106,35 @@ respond in time" to the person who clicked.
 
 ## Building From the Id Yourself { #dynamicpersistentbutton-timer-cannot-cover-from_custom_id }
 
-The default `from_custom_id` calls the class with the named groups. Override it when the groups need more than that,
-such as a number that is not an id:
+The default `from_custom_id` calls the class with the named groups, as numbers or text. Override it when `__init__`
+takes something else, such as an enum member:
 
 ```python
-class Vote(
+from enum import Enum
+
+
+class Priority(Enum):
+    LOW = "low"
+    HIGH = "high"
+
+
+class SetPriority(
     DynamicPersistentButton,
-    template=r"poll:(?P<poll_id>[0-9]+):(?P<choice>[0-9]+)",
+    template=r"ticket:(?P<ticket>[0-9]+):(?P<priority>low|high)",
 ):
-    def __init__(self, *, poll_id: int, choice: int):
-        super().__init__(discord.ui.Button(label=f"Option {choice}", custom_id=f"poll:{poll_id}:{choice}"))
-        self.poll_id, self.choice = poll_id, choice
+    def __init__(self, *, ticket: int, priority: Priority):
+        super().__init__(
+            discord.ui.Button(label=priority.name.title(), custom_id=f"ticket:{ticket}:{priority.value}")
+        )
+        self.ticket, self.priority = ticket, priority
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match, /):
-        return cls(poll_id=int(match["poll_id"]), choice=int(match["choice"]))
+        return cls(ticket=int(match["ticket"]), priority=Priority(match["priority"]))
 
     async def on_click(self, interaction):
-        await self.respond(interaction, f"Voted for option {self.choice}.", ephemeral=True)
+        await save_priority(self.ticket, self.priority)
+        await self.respond(interaction, f"Ticket {self.ticket} is {self.priority.value} priority.", ephemeral=True)
 ```
 
 `item` is the button discord.py found on the message, and `match` is the template's match. `from_custom_id` runs

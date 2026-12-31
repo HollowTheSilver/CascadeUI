@@ -3,13 +3,14 @@
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import inspect
 import logging
 import time
 import weakref
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 import aiohttp
 import discord
@@ -28,7 +29,7 @@ from ..utils.responses import (
     _rewind_files,
     describe_discord_error,
 )
-from ..utils.tasks import _bounded_wait, _destroyed
+from ..utils.tasks import _bounded_wait, _destroyed, _reset_var
 from ._common import (
     _ACTING_INTERACTION_TYPES,
     _CONTENT_EDIT_FIELDS,
@@ -81,12 +82,29 @@ _HELD_RETRY_MAX_SECONDS = 300.0
 
 
 class _Restore:
-    """What a ``restore_on_dropped_render()`` block hands its body."""
+    """What a ``restore_on_dropped_render()`` block hands its body.
 
-    __slots__ = ("restored",)
+    Also the block's record of its own renders of ``_view``: whether the
+    latest was dropped, and whether one was sent or landed since the last
+    drop. The view's own ``refresh_degraded`` describes the latest render of
+    any task. ``_values`` holds what each named attribute goes back to, and
+    ``_drawn`` what the newest tree sent was drawn from. A page turn keeps
+    one too (:meth:`_RefreshMixin._drawing`).
+    """
 
-    def __init__(self):
+    __slots__ = ("restored", "_view", "_values", "_drawn", "_open", "_dropped", "_landed", "_sent")
+
+    def __init__(self, view: Any, values: Dict[str, Any]):
         self.restored = False
+        self._view, self._values = view, values
+        self._drawn: Dict[str, Any] = {}
+        self._open = True
+        self._dropped = self._landed = self._sent = False
+
+
+# The restore_on_dropped_render() blocks open in this task. A task started
+# inside a block copies them, so a render handed to gather() counts as the block's.
+_RESTORING: contextvars.ContextVar = contextvars.ContextVar("cascadeui_restoring", default=())
 
 
 class _RefreshMixin:
@@ -189,8 +207,7 @@ class _RefreshMixin:
         )
         answer_by = await self._wait_to_answer(answer_by)
         if not library_answer:
-            self._refresh_degraded = False
-            self._render_unconfirmed = False
+            self._forget_drop()
         self._render_seq += 1
         # Edits are ordered by when they were asked for, so a render made
         # later keeps the number of the one it stands for.
@@ -534,7 +551,7 @@ class _RefreshMixin:
                         f"Refresh skipped: ephemeral webhook token expired "
                         f"for {type(self).__name__}."
                     )
-                    self._render_unconfirmed = True
+                    self._note_own_render("_dropped")
                     return RenderOutcome.NO_MESSAGE
                 elif isinstance(e, _CONNECTION_ERRORS):
                     # Discord never answered and the state is
@@ -1336,6 +1353,7 @@ class _RefreshMixin:
         if not _answers_for(self):
             # The library's answer is not a render the caller made.
             self._refresh_degraded = True
+            self._note_own_render("_dropped")
 
     def _note_stalled_edit(
         self, seq: int, *, where: str, message_id: Any = None, generation: Optional[int] = None
@@ -1353,8 +1371,57 @@ class _RefreshMixin:
         self._note_edit(
             _ScreenStatus.UNCONFIRMED, seq, message_id=message_id, generation=generation
         )
-        if not _answers_for(self):
-            self._render_unconfirmed = True
+        self._note_own_render("_dropped")
+
+    def _forget_drop(self) -> None:
+        """Clear the previous render's drop marks as a new render begins."""
+        self._refresh_degraded = False
+        self._note_own_render("_dropped", False)
+
+    def _note_own_render(self, mark: str, value: bool = True) -> None:
+        """Record ``mark`` on the ``restore_on_dropped_render()`` blocks of this view the task carries.
+
+        The library's own answer to a click is left out, since no block asked
+        for it. A task that outlives its block still marks that block, but no
+        longer changes what the view's open blocks go back to.
+        """
+        for block in _RESTORING.get():
+            if block._view is not self or _answers_for(self):
+                continue
+            setattr(block, mark, value)
+            if mark == "_dropped" and value:
+                # What the view holds now is on no screen, whatever landed before.
+                block._sent = block._landed = False
+            elif mark == "_sent" and block._open:
+                block._drawn = {n: getattr(self, n) for n in block._values if hasattr(self, n)}
+            elif mark == "_landed" and block._open:
+                self._note_shown(block._drawn)
+
+    # The restore_on_dropped_render() blocks open on this view, in any task.
+    _restores_open: tuple = ()
+
+    def _note_shown(self, values: Dict[str, Any]) -> None:
+        """Make ``values``, now on the message, what each open block naming them goes back to.
+
+        Going back to the value held on entry would undo a page another person
+        turned to meanwhile, while that page is still on the screen.
+        """
+        for block in self._restores_open:
+            block._values.update({n: v for n, v in values.items() if n in block._values})
+
+    @contextlib.contextmanager
+    def _drawing(self, name: str):
+        """Tell the open blocks what ``name`` was drawn as, once a render made inside this lands."""
+        record = _Restore(self, {name: None})
+        inside = _RESTORING.set((*_RESTORING.get(), record))
+        try:
+            yield
+        finally:
+            record._open = False
+            _reset_var(_RESTORING, inside)
+
+    def _fit_cursor(self) -> None:
+        """Clamp a restored page cursor to the pages now held; only paginators have one."""
 
     @contextlib.contextmanager
     def restore_on_dropped_render(self, *attributes: str, rebuild: Optional[Callable] = None):
@@ -1411,6 +1478,15 @@ class _RefreshMixin:
         Read it rather than :attr:`refresh_degraded`, which stays ``False``
         for an edit cut off at ``edit_timeout``.
 
+        Only the block's own renders count, including any it hands to
+        ``asyncio.gather()`` or to a task of its own. A render another
+        task makes meanwhile neither keeps the write nor undoes it. When that
+        render showed a named attribute its own task had changed, the block
+        goes back to the value shown: a page turned to with ``show_page()``,
+        or an attribute the other task names in a block of its own. The
+        library cannot see any other write, so two tasks that change the same
+        attribute should each open a block naming it.
+
         A block that raises before any of its renders reached the message puts
         them back too, and the error goes on to its caller: a choice stored
         ahead of a ``reload()`` whose load failed would otherwise stay stored
@@ -1422,15 +1498,15 @@ class _RefreshMixin:
                 self.league = int(values[0])
                 await self.reload()
 
-        Nothing is restored once a render landed, whatever the block raises
-        after it, since the screen then shows the new values, nor when the
-        block is cancelled while an edit is out, which may have landed.
-        Entry clears what an earlier render left (:attr:`refresh_degraded`
-        among it), so the answer on exit describes a render this block made
-        rather than one already dropped before it.
+        Nothing is restored once the block's latest render has landed, whatever
+        the block raises after it, since the screen then shows the new values.
+        The same holds for a block cancelled while an edit of its own is out,
+        since that edit may have landed. When an earlier render landed and the
+        latest was dropped, the attributes go back to what the earlier one
+        showed. Entry clears :attr:`refresh_degraded`.
 
-        Binding matters when two views are involved: the manager reads the
-        flag of the view it is called on, so a caller deciding on one view
+        Binding matters when two views are involved: the manager follows the
+        renders of the view it is called on, so a caller deciding on one view
         while a sibling's render is the one that matters opens the block on
         whichever view performs the refresh.
         """
@@ -1453,37 +1529,36 @@ class _RefreshMixin:
                     f"{getattr(rebuild, '__qualname__', rebuild)} is async.\n  Fix: rebuild "
                     f"after the block instead, when the attribute is back to its old value."
                 )
-        snapshot = {name: getattr(self, name) for name in attributes}
-        # The flags are sticky until the next refresh clears them, so a drop
-        # from an earlier block (or from a refresh before this one) would answer
-        # for a render the body never made, and revert a write that was fine.
-        # Seen with a body whose refresh sits behind a conditional that did not run.
+        answer = _Restore(self, {name: getattr(self, name) for name in attributes})
         self._refresh_degraded = False
-        self._render_unconfirmed = False
-        answer = _Restore()
-        landed, sent = self._superseded_at["tree"], self._trees_sent
+        inside = _RESTORING.set((*_RESTORING.get(), answer))
+        self._restores_open = (*self._restores_open, answer)
 
         def put_back() -> None:
             answer.restored = True
-            for name, value in snapshot.items():
+            for name, value in answer._values.items():
                 setattr(self, name, value)
+            self._fit_cursor()
+            # A block opened while this write was in place would otherwise go back to it.
+            self._note_shown(answer._values)
 
         try:
             yield answer
         except GeneratorExit:
             raise
         except BaseException as error:
-            if isinstance(error, Exception):
-                unshown = self._superseded_at["tree"] == landed
-            else:
-                # Cancelled: an edit already out may land.
-                unshown = self._trees_sent == sent
-            if unshown:
+            # On a cancel, an edit the block already sent may still land.
+            shown = answer._landed if isinstance(error, Exception) else answer._sent
+            if not shown:
                 put_back()
                 if rebuild is not None:
                     self._rebuild_after(rebuild)
             raise
-        if not (self.refresh_degraded or self._render_unconfirmed):
+        finally:
+            answer._open = False
+            self._restores_open = tuple(b for b in self._restores_open if b is not answer)
+            _reset_var(_RESTORING, inside)
+        if not answer._dropped:
             return
         put_back()
         if rebuild is not None:

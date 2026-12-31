@@ -104,7 +104,8 @@ Returns the default theme, or `None` when none is set.
 Returns the theme of the view building now: inside `build_ui()`, `on_load()`, `on_state_changed()`, a wizard
 step's or a tab's builder, a paginator's formatter, and the leaderboard's page build. Returns `None` anywhere else, and inside a
 `from_data()` formatter of a class that overrides `get_theme()`, which runs before the view exists.
-`card()` and `stats_card()` read it for their accent and `divider()` and `gap()` for their spacing (see
+`card()` and `stats_card()` take their accent from it, and `divider()` and `gap()` their spacing. Outside a build they
+take the default theme's, once the bot has set one (see
 [How Cards Follow the Theme](../guide/theming.md#automatic-theme-propagation)).
 
 ---

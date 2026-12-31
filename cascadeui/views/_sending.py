@@ -958,6 +958,7 @@ class _SendingMixin:
         # keywords, which were fixed when it was called.
         start = self._send_start
         self._superseded_at = {part: max(mark, start) for part, mark in self._superseded_at.items()}
+        self._note_own_render("_landed")
         self._mention_rules = (send_kwargs.get("allowed_mentions"), posted_at, posted_shows)
 
         # -- Stage 6: message re-fetch for token-free editing --

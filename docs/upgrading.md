@@ -2,9 +2,23 @@
 
 <a id="upgrading-from-3x"></a>
 
-What to check when you move to a newer CascadeUI. If your bot saves data, back up its database before anything else:
-the first start on 4.3 changes how it is laid out. Coming from 3.x, work through [From 3.x to 4.0](#from-3x) first, then
-come back to [the 4.3 section](#to-4-3). The [Changelog](changelog.md) has every change in full.
+What to check when you move to a newer CascadeUI. Coming from before 4.3 with a bot that saves data, back up its
+database before anything else: the first start on 4.3 or later changes how it is laid out. From 3.x, work through
+[From 3.x to 4.0](#from-3x) first, then [the 4.3 section](#to-4-3), then [the 4.4 section](#to-4-4). The
+[Changelog](changelog.md) has every change in full.
+
+## From 4.3 to 4.4 { #to-4-4 }
+
+Look for these in your code. If none is there, you are done:
+
+| If your bot has | What is different | What to do |
+|---|---|---|
+| A [`DynamicPersistentButton`](guide/persistence/dynamic-buttons.md) whose `__init__` annotates a group `int`, other than the five id names (`user_id`, `guild_id`, `channel_id`, `role_id`, `message_id`) | It is a number on a click, as on the button you posted, where it was text | Use `str()` where the code treats it as text: a lookup in a dict loaded from JSON, a comparison with `"3"`, a text method. An `int()` of your own does no harm |
+| An [`on_error()`](guide/views/lifecycle.md#when-a-callback-raises) on a view or dynamic button that opens modals | It also runs when one of those modals fails. Before, the modal logged the error and replied itself. `item` is then the modal's first input. If it shows the person nothing, they still get the default reply | Nothing if it treats every error alike. Give a modal that should answer for itself its own `on_error()` |
+| Code or a test that finds the picked button of a [`choice_row()`](guide/components/choice-controls.md#picking-one-option) by `disabled` | The picked option is no longer disabled, which faded it. A click on it still does nothing | Read its `style` instead |
+| Cards, dividers, or gaps built outside a view in a bot that calls `set_default_theme()` | They take that theme's accent and spacing, where a card had no color and a separator was small | Nothing, or pass `color=` or `large=` |
+| An `ephemeral_replies` of your own on a view or dynamic button | The library reads it: `True` makes `respond()` private, and anything but a bool raises `TypeError` when the class is defined | Rename yours if it means something else |
+| A red Confirm, Cancel, or Exit button left with its default emoji | It shows its label alone | Nothing, or pass the emoji you want |
 
 ## From 4.0, 4.1 or 4.2 to 4.3 { #to-4-3 }
 

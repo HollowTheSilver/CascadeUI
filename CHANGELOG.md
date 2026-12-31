@@ -19,6 +19,50 @@ defines what is public and how a public name is retired.
 ---
 
 <!-- New release entries go below this line, where the docs site's copy starts: --8<-- [start:released] -->
+## [4.4.0] - 2026-12-31
+
+### Breaking
+
+- **A dynamic button's parameter annotated `int` or `Optional[int]` now arrives as a number on a click.** It used to
+  arrive as text, so wrap it in `str()` where your code needs text. See
+  [Upgrading to 4.4](https://hollowthesilver.github.io/CascadeUI/upgrading/#to-4-4).
+- **An error in a modal now runs the `on_error()` of the view or dynamic button that opened it with `open_modal()`**,
+  unless the modal has its own. Before, the modal logged the error and replied by itself. See
+  [Upgrading to 4.4](https://hollowthesilver.github.io/CascadeUI/upgrading/#to-4-4).
+- **`ephemeral_replies` is now a setting** on views and dynamic buttons. If a class of yours uses that name for
+  something else, rename it: anything but `True` or `False` is refused.
+
+### Added
+
+- **`ephemeral_replies = True`** on a view or dynamic button makes `respond()` private unless a call says otherwise. See
+  [Replying](https://hollowthesilver.github.io/CascadeUI/guide/views/responding/#replying-respond).
+- **`image_section(url=None)`** shows its text alone, for example when a server has no icon.
+- **`make_nav_row(back=None)`** shows Back only when there is a screen to go back to. See
+  [Leaving Back Out](https://hollowthesilver.github.io/CascadeUI/guide/views/navigation/#knowing-whether-back-belongs).
+- **`tab_nav(allow_reselect=False)`** makes a click on the open tab do nothing.
+- **`visible_text(view)`** in `cascadeui.testing` returns the text a person reads on a V2 screen.
+- The guide shows how to page a multi-select past 25 options. See
+  [More Than 25 Options](https://hollowthesilver.github.io/CascadeUI/guide/components/choice-controls/#more-than-25-options).
+
+### Changed
+
+- **The picked button of a `choice_row()` is no longer disabled, so it keeps its full color.** A click on it still does
+  nothing.
+- **A red Confirm, Cancel, or Exit button no longer gets a default emoji.** A red cross doesn't show on red, and a green
+  check sends the wrong message. An emoji you pass is still used.
+
+### Fixed
+
+- **When two people pick the same option from a `choice_row()` dropdown**, the callback now runs once. Picking the
+  current option again in a plain `discord.py` view no longer shows "This interaction failed".
+- **Cards, dividers, and gaps built outside a view now use the theme you gave `set_default_theme()`.** Before, a card
+  rebuilt by a background job lost its color.
+- **`restore_on_dropped_render()` no longer keeps a change nobody saw** when a timer redraws the view meanwhile, or when
+  the click is cancelled after its redraw was lost. The next click could then skip a confirmation. See
+  [Two-Click Controls in Your Own Code](https://hollowthesilver.github.io/CascadeUI/guide/known-limitations/#two-press-controls).
+
+---
+
 ## [4.3.0] - 2026-12-26
 
 ### Security

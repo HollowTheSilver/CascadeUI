@@ -156,7 +156,8 @@ class FleetPanel(StatefulLayoutView):
 
 A drop here is a request that never reached Discord, or an edit cut off at `edit_timeout`, after which the
 redraw may have landed and the cost is one more click. A stalled one-request edit is not a drop, since it is sent
-again. The snapshot holds each attribute's value, so a flag or a cursor fits, and a list edited in place does not.
+again. A redraw from elsewhere in your bot, such as a timer's, does not count for the block. The snapshot holds each
+attribute's value, so a flag or a cursor fits, and a list edited in place does not.
 
 A block that raises before its redraw lands puts the attributes back too, and the error goes on to `on_error()`. Use it
 for a choice that loads something, or the next click acts on a choice the screen never showed:

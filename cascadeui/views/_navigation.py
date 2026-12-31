@@ -168,9 +168,13 @@ class _NavigationMixin:
         Read it to decide whether a Back button belongs on the screen at
         all: the library disables one that has nowhere to go, but a screen
         reachable both by a push and by its own command usually wants it
-        absent on the root entry rather than present and greyed::
+        absent on the root entry rather than present and greyed. On a V1
+        view::
 
-            self.add_item(self.make_nav_row(back=bool(self.nav_depth)))
+            if self.nav_depth:
+                self.add_item(self.make_back_button())
+
+        A V2 view's ``make_nav_row(back=None)`` makes the same check itself.
 
         A view that builds its nav row in more than one branch reads this
         in each of them, rather than tracking a separate root flag its

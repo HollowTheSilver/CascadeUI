@@ -690,10 +690,30 @@ async def _reply_privately(
         (log or logger).debug(f"Could not send the {what} in {owner}: {describe_discord_error(e)}")
 
 
+# The interaction and the modal an opener's on_error() is answering for, with a list
+# that gains an entry once the default reply was asked for. Paired, since a task that
+# on_error() starts copies the context and may answer others.
+_FAILED_MODAL: ContextVar[Optional[tuple]] = ContextVar("cascadeui_failed_modal", default=None)
+
+
+def _failed_modal(interaction: discord.Interaction):
+    """The modal whose error the running ``on_error()`` was handed, or ``None`` for a click's."""
+    held = _FAILED_MODAL.get()
+    return held[1] if held is not None and held[0] is interaction else None
+
+
 async def _send_error_reply(
     interaction: discord.Interaction, text: Optional[str], *, owner: str, send=None, log=None
 ) -> None:
-    """Tell the person their click or submission failed, privately; ``None`` sends nothing."""
+    """Tell the person their click or submission failed, privately; ``None`` sends nothing.
+
+    A failed modal's own ``error_message`` is used in place of ``text``.
+    """
+    modal = _failed_modal(interaction)
+    if modal is not None:
+        _FAILED_MODAL.get()[2].append(text)
+        if modal._has_own_error_message():
+            text = modal.error_message
     await _reply_privately(
         interaction, text, what="error reply", owner=owner, send=send, log=log, as_error=True
     )

@@ -7,7 +7,7 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
-from helpers import whole_slot_rows
+from helpers import until, whole_slot_rows
 
 from cascadeui import get_store
 from cascadeui.persistence import InMemoryBackend
@@ -393,7 +393,7 @@ class TestAReducerThatAwaits:
         with caplog.at_level("WARNING", logger="cascadeui"):
             fast = asyncio.ensure_future(store.dispatch("SET_FAST", {}))
             try:
-                await asyncio.sleep(0.05)
+                await until(lambda: "'SET_FAST' has waited" in caplog.text)
             finally:
                 release.set()
                 await asyncio.wait_for(asyncio.gather(slow, fast), 2)
@@ -538,7 +538,7 @@ class TestAReducerThatAwaits:
         try:
             with caplog.at_level("WARNING", logger="cascadeui"):
                 release.set()
-                await asyncio.sleep(0.2)
+                await until(lambda: "'SET_FAST' has waited" in caplog.text)
             assert any(
                 "the reducer for 'SET_FAST' has waited" in r.getMessage()
                 for r in caplog.records

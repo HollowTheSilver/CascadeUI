@@ -162,17 +162,13 @@ class LobbyView(StatefulLayoutView):
             status = "\N{LARGE GREEN CIRCLE} Open"
             color = COLOR_OPEN
 
-        # The host avatar rides an image_section thumbnail; with no URL the
-        # header degrades to the same text as a plain card child.
+        # The host's avatar is an image_section thumbnail. With no avatar the
+        # url is None, and the header text shows by itself.
         header_text = (
             f"## \N{GAME DIE} Game Lobby\n"
             f"-# Hosted by {host_mention} \N{MIDDLE DOT} anyone can join"
         )
-        header = (
-            image_section(header_text, url=self._host_avatar_url)
-            if self._host_avatar_url
-            else header_text
-        )
+        header = image_section(header_text, url=self._host_avatar_url)
 
         # Filled places are numbered mention lines; open ones render as
         # subtext so the remaining capacity is visible at a glance. The

@@ -173,21 +173,24 @@ class _MovesMixin:
             return await draw()
         setattr(self, name, target)
         own = not _in_library(getattr(hook, "__module__", None) or "")
-        return await self._draw_move(
-            name,
-            previous,
-            lambda move: draw(),
-            now=lambda: getattr(self, name),
-            back=lambda position: self._put_cursor(name, position),
-            # Not redraw(), which on a leaderboard waits for a reload under way.
-            again=draw,
-            hook=hook if notify else None,
-            tell=hook if own else None,
-        )
+        with self._drawing(name):
+            return await self._draw_move(
+                name,
+                previous,
+                lambda move: draw(),
+                now=lambda: getattr(self, name),
+                back=lambda position: self._put_cursor(name, position),
+                # Not redraw(), which on a leaderboard waits for a reload under way.
+                again=draw,
+                hook=hook if notify else None,
+                tell=hook if own else None,
+            )
 
     def _put_cursor(self, name: str, position: int) -> None:
         """Put a move's cursor back; a paginator whose list shrank meanwhile has fewer pages."""
         setattr(self, name, position)
+        self._fit_cursor()
+        self._note_shown({name: getattr(self, name)})
 
     async def _draw_move(
         self,

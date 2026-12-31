@@ -267,8 +267,7 @@ class _LoadingMixin:
             return self._closed_outcome()
         # Inside the lock and ahead of the throttle gate, so the flag
         # describes this run even when it returns at the gate.
-        self._refresh_degraded = False
-        self._render_unconfirmed = False
+        self._forget_drop()
         # No acting waiver: the gate throttles the on_load fetch, and a
         # waiver would let a refresh button query the data source unbounded.
         if self._continue_armed:

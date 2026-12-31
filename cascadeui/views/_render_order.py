@@ -523,6 +523,7 @@ class _RenderOrderMixin:
             *(_CONTENT_EDIT_FIELDS[k] for k in kwargs if k in _CONTENT_EDIT_FIELDS),
         }:
             self._superseded_at[field] = max(self._superseded_at[field], seq)
+        self._note_own_render("_landed")
 
     def _set_since_navigation(self) -> set:
         """The message parts set by renders asked for after the owed redraw's navigation began.

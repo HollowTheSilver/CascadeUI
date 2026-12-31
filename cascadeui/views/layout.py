@@ -9,8 +9,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import discord
 from discord.ui import ActionRow, Container, Item, LayoutView, Section, Separator, TextDisplay
 from discord.ui.view import BaseView
+from discord.utils import MISSING
 
-from ..components.base import StatefulButton
+from ..components.base import StatefulButton, _default_emoji
 from ..components.types import MAX_MESSAGE_COMPONENTS, EmojiInput
 from ..utils.guards import _any_of, _as_frame_items, _is_blank
 from ._common import _extras_source, _no_room
@@ -372,14 +373,14 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
     def make_nav_row(
         self,
         *,
-        back: bool = True,
+        back: Optional[bool] = True,
         exit: bool = True,
         back_label: str = "Back",
         exit_label: str = "Exit",
         back_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
         back_emoji: EmojiInput = "◀",
         exit_style: discord.ButtonStyle = discord.ButtonStyle.secondary,
-        exit_emoji: EmojiInput = "❌",
+        exit_emoji: EmojiInput = MISSING,
         delete_message: Optional[bool] = None,
         back_custom_id: Optional[str] = None,
         exit_custom_id: Optional[str] = None,
@@ -389,7 +390,10 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         Builds the common pushed-sub-view footer (a Back button that pops
         the navigation stack next to an Exit button) in one call. Both
         buttons are on by default; set ``back=False`` or ``exit=False`` to
-        drop either. With :meth:`on_load` defined, Back re-reads the restored
+        drop either. ``back=None`` adds Back only when there is a screen to go
+        back to, for a view both pushed and opened by its own command. Build
+        that row in ``build_ui()``: a pushed view has no stack yet in its
+        ``__init__``. With :meth:`on_load` defined, Back re-reads the restored
         parent's data automatically, so no rebuild callback is needed.
 
         ``back_label`` / ``back_style`` / ``back_emoji`` (and the ``exit_``
@@ -400,6 +404,14 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         subclasses, pass ``back_custom_id`` / ``exit_custom_id`` so the
         buttons survive a restart.
         """
+        if back is None:
+            if not exit:
+                raise ValueError(
+                    "make_nav_row(back=None, exit=False) has no button on a screen with "
+                    "nothing to go back to, and Discord refuses an empty row.\n"
+                    "  Fix: when self.nav_depth is above 0, add make_nav_row(exit=False)."
+                )
+            back = bool(self.nav_depth)
         if not back and not exit:
             raise ValueError("make_nav_row() requires at least one of back= or exit=.")
         buttons = []
@@ -417,7 +429,7 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
                 self.make_exit_button(
                     label=exit_label,
                     style=exit_style,
-                    emoji=exit_emoji,
+                    emoji=_default_emoji(exit_emoji, "❌", exit_style),
                     delete_message=delete_message,
                     custom_id=exit_custom_id,
                 )
@@ -428,7 +440,7 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         self,
         label="Exit",
         style=discord.ButtonStyle.secondary,
-        emoji="\u274c",
+        emoji=MISSING,
         delete_message=None,
         custom_id=None,
     ):
@@ -443,6 +455,7 @@ class StatefulLayoutView(_StatefulMixin, LayoutView):
         a V1-style ``row=`` argument raises here rather than being
         accepted and ignored.
         """
+        emoji = _default_emoji(emoji, "\u274c", style)
         button = self.make_exit_button(
             label=label,
             style=style,

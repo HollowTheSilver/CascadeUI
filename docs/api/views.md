@@ -483,18 +483,25 @@ then cannot run on one click, and a click cannot act on a choice whose load fail
 - a request that never reached Discord
 - an edit that stalled past `edit_timeout`
 - a private panel no token reaches any more
-- a block that raised before a render landed [Two-Click Controls in Your Own
-  Code](../guide/known-limitations.md#two-press-controls) shows it.
+- a block that raised, or was cancelled, before a render of its own landed
+
+[Two-Click Controls in Your Own Code](../guide/known-limitations.md#two-press-controls) has a full example. Only the
+block's own renders count: a render from another task, such as a timer's `refresh()`, neither keeps the change nor
+undoes it. If someone else turned the page meanwhile, a block naming `current_page` goes back to the page now on the
+message. If two of your own tasks change the same attribute, open a block naming it in each, so the library sees both.
 
 - `attributes` (str): the names to snapshot on entry. A name rebound inside the block comes back, and a list edited
   in place does not
 - `rebuild`: a synchronous callable run after every restore, one for a raise included, to recompose the tree, which a V2
   view needs. Not rendered: the next render carries it
 
-Nothing is restored once a render landed, whatever the block raises after it. The block's error is raised either way.
-Entry clears `refresh_degraded`. The block's value has
-`restored`, `True` after the block when it put the attributes back: read it, not `refresh_degraded`, when there is more
-to undo, since an edit cut off at `edit_timeout` leaves that one `False`.
+Nothing is restored once the block's latest render has landed, whatever the block raises after it. If an earlier one
+landed and the latest did not, the attributes go back to what the earlier one showed. The block's error is raised
+either way.
+
+Entry clears `refresh_degraded`. The block's value has `restored`, `True` after the block when it put the attributes
+back: read it, not `refresh_degraded`, when there is more to undo, since an edit cut off at `edit_timeout` leaves that
+one `False`.
 
 A reply through `respond()` inside the block never counts as its render. With two views, open the block on the
 one whose `refresh()` the block waits on. Raises `TypeError` when `rebuild` is not callable or is async.
@@ -547,7 +554,7 @@ cause. `clear_items()` keeps the old items answering a click that arrives before
 
 ## Answering a Click { #answering-a-click }
 
-#### `respond(interaction, content=None, *, ephemeral=False, **kwargs)` *(async)* { #respond }
+#### `respond(interaction, content=None, *, ephemeral=None, **kwargs)` *(async)* { #respond }
 
 <a id="respondinteraction-contentnone-ephemeralfalse-kwargs"></a>
 
@@ -556,7 +563,8 @@ Replies to an interaction, as a followup when something already answered it, so 
 [Replying: respond()](../guide/views/responding.md#replying-respond) explains it.
 
 - `content` (str): the reply's text
-- `ephemeral` (bool): show the reply only to the person who clicked. After the library deferred a slash command
+- `ephemeral` (bool): show the reply only to the person who clicked. Left out, the view's
+  [`ephemeral_replies`](#shared-class-attributes) decides, public by default. After the library deferred a slash command
   publicly, it deletes that "thinking" message first, which the reply would otherwise replace in public (see
   [After the Answer](../guide/views/interactions.md#after-the-response))
 - `kwargs`: anything `send_message()` and `followup.send()` both take (`embed=`, `file=`, `view=`). A
@@ -589,7 +597,7 @@ in its code is answered with the view's `error_message`. Reply through `respond(
 acknowledgement.
 
 - `modal` (`discord.ui.Modal`): a modal that has not finished, a [`Modal`](components.md#modal) or your own
-  `discord.ui.Modal` class. Your class's own `on_error()` answers in place of the default
+  `discord.ui.Modal` class. An error in it runs this view's `on_error()`, or your class's own when it has one
 - `fallback_message` (str): the reply when the modal cannot open, by default
   `"Could not open the form. Please try again."`
 
@@ -725,7 +733,10 @@ through `interaction.response` that comes too late is replaced by the default re
 `respond()`.
 
 The default logs the error with its traceback and sends an ephemeral embed of `error_message`, or nothing when it is
-`None`. A confirmation prompt's answer and a go-to-page modal report here too, the modal with its text box as `item`.
+`None`. A confirmation prompt's answer reports here too, and so does a modal the view opened, with its first input as
+`item`, unless the modal has an [`on_error()`](components.md#modal-on_error) of its own. An override that shows the
+person nothing for a modal gets the default reply sent after it, unless `error_message` is `None`.
+
 The persistence layer's [`register_hook("on_error", ...)`](persistence.md#register_hookname-callback) is a different
 hook. [When a Callback Raises](../guide/views/lifecycle.md#when-a-callback-raises) explains it.
 
@@ -897,7 +908,7 @@ it is.
 Pass `custom_id` on a persistent view. Set `auto_back_button = True` instead for a Back button the library
 places. [Back Buttons](../guide/views/navigation.md#auto-back-button) explains it.
 
-#### `make_exit_button(label="Exit", style=ButtonStyle.secondary, emoji="❌", delete_message=None, custom_id=None, row=None)` { #make_exit_button }
+#### `make_exit_button(label="Exit", style=ButtonStyle.secondary, emoji=..., delete_message=None, custom_id=None, row=None)` { #make_exit_button }
 
 <a id="make_exit_buttonlabelexit-stylebuttonstylesecondary-emoji-delete_messagenone-custom_idnone-rownone"></a>
 
@@ -905,7 +916,10 @@ Returns a `StatefulButton` that runs `exit()`, not yet added to the view, for a 
 `delete_message=None` follows `exit_policy`, and `True` or `False` overrides it for this button. Pass `custom_id` on a
 persistent view.
 
-#### `add_exit_button(label="Exit", style=ButtonStyle.secondary, emoji="❌", delete_message=None, custom_id=None)` { #add_exit_button }
+The emoji is ❌ unless you pass another, or `None` for none. A red button (`style=ButtonStyle.danger`) has none by
+default, since a red cross does not show on it.
+
+#### `add_exit_button(label="Exit", style=ButtonStyle.secondary, emoji=..., delete_message=None, custom_id=None)` { #add_exit_button }
 
 <a id="add_exit_buttonlabelexit-stylebuttonstylesecondary-rownone-emoji-delete_messagenone-custom_idnone"></a>
 
@@ -1480,6 +1494,8 @@ single view.
   blocks the event loop. Costs the one-request edit, and leaves no first answer for `open_modal()`
 - `serialize_interactions` (bool, `True`): the view's clicks, and the modals it opened, run one at a time. Without it, a
   click on a disabled control, on an older render, or a double-click's second click is only acknowledged, with no redraw
+- `ephemeral_replies` (bool, `False`): whether [`respond()`](#respond), here and in the modals the view opens, replies
+  privately when the call gives no `ephemeral=`
 - `error_message` (str or `None`, `"That didn't work because of an error in the bot."`): the default
   `on_error()` embed's text
 
@@ -1584,13 +1600,14 @@ StatefulLayoutView(*, context=None, interaction=None, **kwargs)
 <a id="v2-specific-class-attributes"></a>
 <a id="v2-specific-methods"></a>
 
-#### `make_nav_row(*, back=True, exit=True, back_label="Back", exit_label="Exit", back_style=ButtonStyle.secondary, back_emoji="◀", exit_style=ButtonStyle.secondary, exit_emoji="❌", delete_message=None, back_custom_id=None, exit_custom_id=None)` { #make_nav_row }
+#### `make_nav_row(*, back=True, exit=True, back_label="Back", exit_label="Exit", back_style=ButtonStyle.secondary, back_emoji="◀", exit_style=ButtonStyle.secondary, exit_emoji=..., delete_message=None, back_custom_id=None, exit_custom_id=None)` { #make_nav_row }
 
 <a id="make_nav_row-backtrue-exittrue-back_labelback-exit_labelexit-back_stylesecondary-back_emoji-exit_stylesecondary-exit_emoji-delete_messagenone-back_custom_idnone-exit_custom_idnone"></a>
 
 Returns one `ActionRow` holding a Back button, an Exit button, or both, as [`make_back_button()`](#make_back_button)
-and [`make_exit_button()`](#make_exit_button) build them, with the `back_*` and `exit_*` keywords going to each. Raises
-`ValueError` when both `back` and `exit` are `False`.
+and [`make_exit_button()`](#make_exit_button) build them, with the `back_*` and `exit_*` keywords going to each.
+`back=None` adds Back only when there is a screen to go back to. Raises `ValueError` for `exit=False` with `back` set
+to `False` or `None`, on every screen.
 
 ```python
 def build_ui(self):

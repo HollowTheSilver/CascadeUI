@@ -66,10 +66,29 @@ def get_current_theme() -> Optional["Theme"]:
     (set automatically by the ``__init_subclass__`` wrapper). Outside
     a view context, returns ``None``.
 
-    Builder functions like ``card()`` and ``stats_card()`` call this
-    as a fallback when no explicit ``color=`` argument is passed.
+    ``card()`` and ``stats_card()`` take this theme's accent when no
+    ``color=`` is passed. Outside a view they take the default theme's, once
+    the bot has chosen one.
     """
     return _current_theme.get()
+
+
+def _builder_theme() -> Optional["Theme"]:
+    """The theme a builder takes its look from, or ``None`` for a plain one.
+
+    The view's while one builds. Outside a view, for a card a background job
+    puts in a message, it is the default theme once the bot set one of its
+    own; the built-in default would color every plain card of a bot that
+    never chose a theme.
+    """
+    theme = _current_theme.get()
+    if theme is not None:
+        return theme
+    from .core import get_default_theme
+    from .themes import default_theme
+
+    chosen = get_default_theme()
+    return None if chosen is default_theme else chosen
 
 
 @contextlib.contextmanager

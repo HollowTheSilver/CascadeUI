@@ -9189,7 +9189,10 @@ class TestNavigationTransaction:
         try:
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(source.push(_Sub, interaction=nav), 0.05)
-            await asyncio.sleep(0.3)
+            await until(
+                lambda: not any(isinstance(v, _Sub) for v in store._active_views.values())
+                and not any(r.get("class_name") == "_Sub" for r in store.state["views"].values())
+            )
         finally:
             store._remove_middleware(slow_removal)
 
@@ -9461,7 +9464,7 @@ class TestNavigationTransaction:
 
         with caplog.at_level(logging.WARNING, logger="cascadeui.views._navigation"):
             closing = asyncio.create_task(source.exit(delete_message=False))
-            await asyncio.sleep(0.05)
+            await until(lambda: "has waited" in caplog.text)
             gate.set()
             await push
             await closing
@@ -9497,7 +9500,7 @@ class TestNavigationTransaction:
             push = asyncio.create_task(
                 source.push(_Sub, interaction=_make_interaction(user_id=1, guild_id=100))
             )
-            await asyncio.sleep(0.05)
+            await until(lambda: "has waited" in caplog.text)
             released.set()
             await push
             await pending
