@@ -100,7 +100,7 @@ edits its own message. [How CascadeUI Thinks](learn/how-it-thinks.md#data-flow) 
 
 ## At Scale { #at-scale }
 
-![Animation: one Discord panel, then a wall of dozens. Events rain across it and nearly all pass by, because each panel gets only the actions it subscribes to. A burst of changes to one panel redraws it once, and the saves go into the database together. The wall parts into two processes sharing that database, and a change saved by one redraws a panel in the other.](assets/readme/scale.svg)
+![Animation: one Discord panel, then thousands as the view pulls back. Closer in again, events rain across them and nearly all pass by, because each panel gets only the actions it subscribes to. A burst of changes to one panel redraws it once, and the saves go into the database together. The wall parts into two processes sharing that database, and changes saved by each redraw panels in the other.](assets/readme/scale.svg)
 
 Thousands of panels can share one store. A view that is not subscribed to an action, or whose
 `state_selector()` returns the same value, costs a few microseconds and does not redraw. The rest redraw a
