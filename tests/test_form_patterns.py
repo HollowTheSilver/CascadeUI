@@ -5006,6 +5006,7 @@ class TestADialogWhoseHookFailed:
     @staticmethod
     async def _save(form, **values):
         modal = _build_form_modal(form, "Edit")
+        await form.open_modal(stub_interaction(message=form.message), modal)
         sent = stub_interaction(message=form.message)
         with contextlib.suppress(ConnectionError):
             await modal.submit(sent, values)

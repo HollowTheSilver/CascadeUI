@@ -4,7 +4,7 @@ These builders make the controls a settings panel is made of: a row of buttons, 
 from, an on/off button, a button that steps through values, and a row of tabs. Each returns a standard
 discord.py component, ready for [`add_item()`](../../api/views.md#add_item) or a card.
 
-![Animation: Kael picks Hard on the Match Settings panel, and one request draws Hard picked and greyed out. Kael clicks the red Casual toggle, and it turns itself into a green Ranked](../../assets/guide/components/choice-controls/match.svg)
+![Animation: Kael picks Hard on the Match Settings panel, and one request draws Hard picked. Kael clicks the red Casual toggle, and it turns itself into a green Ranked](../../assets/guide/components/choice-controls/match.svg)
 
 This panel lets someone pick a difficulty and switch ranked play on and off:
 
@@ -94,8 +94,8 @@ since Discord refuses one.
 ## Picking One Option { #picking-one-option }
 
 [`choice_row()`](../../api/components.md#choice_rowoptions-on_select-selectednone-multifalse-min_values0-disabledfalse-allow_reselectfalse-button_threshold5-active_styleprimary-inactive_stylesecondary-placeholdernone-custom_idchoice)
-draws a set of options that share one callback. The option matching `selected` is highlighted and greyed
-out, since picking it again would change nothing:
+draws a set of options that share one callback. The option matching `selected` is highlighted, and picking it again
+does nothing:
 
 ```python
 from cascadeui import choice_row
@@ -112,9 +112,9 @@ is: the builder turns values into the strings Discord needs and back. A callback
 interaction raises `TypeError` when the row is built.
 
 More than five options turn into a dropdown, up to 25 ([`MAX_SELECT_OPTIONS`](../../api/components.md#max_select_options), Discord's limit for a select).
-More than 25 raise `ValueError`:
+More than 25 raise `ValueError` ([More Than 25 Options](#more-than-25-options) pages them):
 
-![Three options drawn as buttons with Normal picked and greyed out, and six options drawn as a dropdown showing Round 3](../../assets/guide/components/choice-controls/threshold.svg)
+![Three options drawn as buttons with Normal picked, and six options drawn as a dropdown showing Round 3](../../assets/guide/components/choice-controls/threshold.svg)
 
 Pass [`Choice`](../../api/components.md#choice) entries when an option needs an emoji, a line of description
 under it in the dropdown (buttons have no room for one), or a [key](#ids-in-a-persistent-panel):
@@ -143,8 +143,8 @@ self.add_item(choice_row(
 view again, as `set_difficulty` does in the first example. Left undrawn, the buttons keep showing the old
 pick, and a dropdown goes back to it as soon as the pick is answered.
 
-To make a pick of the active option do something, reopening its editor say, pass `allow_reselect=True`: the
-active option stays clickable, and picking it calls `on_select` again, as buttons or as a dropdown.
+To make a second pick of the active option do something, such as reopening its editor, pass `allow_reselect=True`.
+That pick then calls `on_select` again, in either form.
 
 ## Picking Several { #picking-several }
 
@@ -167,6 +167,47 @@ choice_row(
 ```
 
 ![Animation: with Rounds 1 and 2 picked, Kael turns Round 2 off, and on_select is handed [1] while Round 1 greys out as the last one picked. Kael turns Round 3 on, and on_select is handed [1, 3] while Round 1 can be clicked again](../../assets/guide/components/choice-controls/rounds.svg)
+
+### More Than 25 Options { #more-than-25-options }
+
+Page the options with a [`PaginatedRegion`](composites.md#paging-one-section). The dropdown reports the picks of the
+page it shows, so take that page's options out of the selection and put the picks back in. The other pages' picks stay:
+
+```python
+from cascadeui import Choice, PaginatedRegion, StatefulLayoutView, card, choice_row
+
+
+class InviteMembers(StatefulLayoutView):
+    def __init__(self, *, members, **kwargs):
+        super().__init__(**kwargs)
+        self.picked = set()
+        self.pager = PaginatedRegion(items=members, per_page=25)
+
+    def build_ui(self):
+        self.clear_items()
+        self.add_item(card(
+            "## Invite Members",
+            f"{len(self.picked)} picked",
+            choice_row(
+                [Choice(member.display_name, member.id) for member in self.pager.page_items],  # (1)!
+                selected=self.picked,
+                multi=True,
+                on_select=self.pick,
+                button_threshold=0,  # (2)!
+            ),
+            *self.pager.controls(self),
+        ))
+
+    async def pick(self, interaction, values):
+        self.picked -= {member.id for member in self.pager.page_items}
+        self.picked |= set(values)
+        await self.redraw()
+```
+
+1. `Choice` entries, since two members can share a name and a dict would keep only one of them.
+2. A last page of five or fewer would draw as buttons. `0` keeps it a dropdown.
+
+### Quick Clicks { #quick-clicks }
 
 Toggles clicked in quick succession all count: a toggle that waited behind another reads the other options from the
 newest render of the row. When the view redraws from the store, that render can be held back while another task runs
@@ -263,7 +304,9 @@ self.add_item(tab_nav(
 ![Animation: a row of Overview, Members, and Settings tabs over the Overview card. Kael clicks Members and its callback draws the Members card under the row, then Settings does the same](../../assets/guide/components/choice-controls/tabs.svg)
 
 `tab_nav` draws the row and nothing else: the content below it is the view's own. Left out, `active` is the
-first tab.
+first tab. A click on the open tab runs its callback again, unless you pass `allow_reselect=False`.
+
+To get the tab as a value, with one callback for the whole row, use [`choice_row()`](#picking-one-option).
 
 Each callback takes the interaction alone. One that needs a second argument raises `TypeError` when the row
 is built. A row holds up to five tabs. For more, or for tabs whose content loads when they are opened, use

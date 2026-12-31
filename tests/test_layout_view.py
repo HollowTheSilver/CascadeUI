@@ -54,6 +54,7 @@ from cascadeui.views.layout import (
     count_characters,
     count_components,
 )
+from cascadeui.views.view import StatefulView
 
 
 class TestStatefulLayoutViewInit:
@@ -162,6 +163,44 @@ class TestMakeBackButton:
         assert view._auto_back_item in list(view.children)
 
 
+class TestARedExitTakesNoDefaultEmoji:
+    """The red cross cannot be seen on a red button."""
+
+    @pytest.mark.parametrize("base", [StatefulLayoutView, StatefulView])
+    def test_every_way_to_an_exit_button(self, base):
+        red = discord.ButtonStyle.danger
+        view = base(interaction=_make_interaction())
+
+        def emoji(button):
+            return button.emoji and str(button.emoji)
+
+        assert emoji(view.make_exit_button()) == "\N{CROSS MARK}"
+        assert emoji(view.make_exit_button(style=red)) is None
+        assert emoji(view.make_exit_button(style=red, emoji="\N{DOOR}")) == "\N{DOOR}"
+        view.add_exit_button(style=red)
+        [added] = [i for i in view.walk_children() if hasattr(i, "emoji")]
+        assert emoji(added) is None
+        if base is StatefulLayoutView:
+            row = view.make_nav_row(back=False, exit_style=red)
+            assert emoji(row.children[0]) is None
+            assert emoji(view.make_nav_row(back=False).children[0]) == "\N{CROSS MARK}"
+
+    @pytest.mark.parametrize("base", [StatefulLayoutView, StatefulView])
+    def test_an_override_is_handed_an_emoji_it_can_use(self, base):
+        handed = []
+
+        class Own(base):
+            def make_exit_button(self, label="Exit", emoji=None, **kwargs):
+                handed.append(emoji)
+                return super().make_exit_button(label=label, emoji=emoji, **kwargs)
+
+        view = Own(interaction=_make_interaction())
+        view.add_exit_button()
+        if base is StatefulLayoutView:
+            view.make_nav_row(back=False)
+        assert set(handed) == {"\N{CROSS MARK}"}
+
+
 class TestMakeNavRow:
     """``make_nav_row`` combines Back + Exit into one ActionRow (V2)."""
 
@@ -225,6 +264,37 @@ class TestMakeNavRow:
 
         with pytest.raises(ValueError, match="at least one"):
             view.make_nav_row(back=False, exit=False)
+
+    async def test_back_none_shows_back_only_where_there_is_somewhere_to_go(self):
+        """One class, sent by its own command and pushed from a hub."""
+        from cascadeui.testing import pushed, stub_interaction
+
+        class Settings(StatefulLayoutView):
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(self.make_nav_row(back=None))
+
+        def shown(view):
+            return [(b.label, b.disabled) for b in view.walk_children() if hasattr(b, "label")]
+
+        alone = Settings(interaction=stub_interaction(user_id=1))
+        await alone.send()
+        assert shown(alone) == [("Exit", False)]
+        await alone.redraw()
+        assert shown(alone) == [("Exit", False)]
+
+        screen = await pushed(alone, Settings)
+        assert shown(screen) == [("Back", False), ("Exit", False)]
+        await screen.redraw()
+        assert shown(screen) == [("Back", False), ("Exit", False)]
+
+    def test_back_none_alone_is_refused_on_every_screen(self):
+        """It would build an empty row on the first screen only, which a push never shows."""
+        view = StatefulLayoutView(interaction=_make_interaction())
+        for stack in ([], [object()]):
+            view._nav_stack = stack
+            with pytest.raises(ValueError, match=r"make_nav_row\(back=None, exit=False\) has no"):
+                view.make_nav_row(back=None, exit=False)
 
     def test_not_attached(self):
         interaction = _make_interaction()
@@ -3748,7 +3818,7 @@ class TestRenderSeamsHoldTheReloadTurn:
             holder = asyncio.create_task(view.load())
             await asyncio.sleep(0)
             waiter = asyncio.create_task(view.load())
-            await asyncio.sleep(0.15)
+            await until(lambda: "has waited" in caplog.text)
             gate.set()
             await asyncio.wait_for(asyncio.gather(holder, waiter), timeout=2)
 
@@ -3798,7 +3868,7 @@ class TestRenderSeamsHoldTheReloadTurn:
             with caplog.at_level(logging.WARNING):
                 await asyncio.wait_for(view.dispatch("JUMP"), 2)
                 reloading = asyncio.create_task(view.reload())
-                await asyncio.sleep(0.15)
+                await until(lambda: "has waited" in caplog.text or reloading.done())
                 assert not reloading.done(), "the reload did not wait for the page turn"
         finally:
             release.set()
@@ -3852,7 +3922,7 @@ class TestRenderSeamsHoldTheReloadTurn:
             with caplog.at_level(logging.WARNING):
                 render = asyncio.create_task(view.dispatch("JUMP"))
                 await asyncio.wait_for(building.wait(), 2)
-                await asyncio.sleep(0.15)
+                await until(lambda: "has waited" in caplog.text)
         finally:
             release.set()
         await asyncio.wait_for(render, 2)
@@ -17248,6 +17318,429 @@ class TestRestoreOnDroppedRender:
 
         assert (drop.restored, view.refresh_degraded) == (restored, degraded)
         assert view.confirming is not restored
+
+    @staticmethod
+    async def _beside(view, *, before=None):
+        """Another task's ``refresh()`` of the same view, started outside the block's."""
+        if before is not None:
+            view._message.edit = AsyncMock(side_effect=before)
+        view._screen.cover("a test's own edit", view._trees_sent)
+        await view.refresh(content="tick")
+
+    async def _with_another_task(self, view, body, other):
+        """Run ``other`` in a task of its own at the point ``body`` awaits it."""
+        go, done = asyncio.Event(), asyncio.Event()
+
+        async def beside():
+            await go.wait()
+            try:
+                await other()
+            finally:
+                done.set()
+
+        async def let_it_run():
+            go.set()
+            await done.wait()
+
+        task = asyncio.create_task(beside())
+        try:
+            await body(let_it_run)
+            await task
+        finally:
+            task.cancel()
+
+    async def test_another_tasks_render_does_not_count_as_shown(self):
+        """A ticker's edit landed while the block's load was waiting, and the load failed:
+        the choice stayed set though no screen showed it, and the next reload used it."""
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view)
+
+        async def body(let_it_run):
+            with pytest.raises(ConnectionError):
+                with view.restore_on_dropped_render("confirming") as drop:
+                    view.confirming = True
+                    await let_it_run()
+                    raise ConnectionError("database down")
+            assert drop.restored is True
+
+        await self._with_another_task(view, body, lambda: self._beside(view))
+        assert view.confirming is False
+
+    async def test_another_tasks_render_does_not_hide_a_drop(self):
+        """The arming edit never landed, then a ticker's did before the block ended and
+        cleared the mark: the next click ran the action on a button that looked unarmed."""
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view, error=aiohttp.ClientOSError(104, "reset"))
+
+        async def body(let_it_run):
+            with view.restore_on_dropped_render("confirming") as drop:
+                view.confirming = True
+                await view.refresh()
+                view._message.edit = AsyncMock()
+                await let_it_run()
+            assert drop.restored is True
+
+        await self._with_another_task(view, body, lambda: self._beside(view))
+        assert view.confirming is False
+
+    async def test_another_tasks_drop_does_not_undo_a_landed_render(self):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view)
+
+        async def body(let_it_run):
+            with view.restore_on_dropped_render("confirming") as drop:
+                view.confirming = True
+                await view.refresh()
+                await let_it_run()
+            assert drop.restored is False
+
+        lost = aiohttp.ClientOSError(104, "reset")
+        await self._with_another_task(view, body, lambda: self._beside(view, before=lost))
+        assert view.confirming is True
+
+    async def test_a_cancel_beside_another_tasks_edit_puts_it_back(self):
+        """Only an edit of the block's own can still land and show the write."""
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view)
+
+        async def body(let_it_run):
+            with pytest.raises(asyncio.CancelledError):
+                with view.restore_on_dropped_render("confirming"):
+                    view.confirming = True
+                    await let_it_run()
+                    raise asyncio.CancelledError
+
+        await self._with_another_task(view, body, lambda: self._beside(view))
+        assert view.confirming is False
+
+    @pytest.mark.parametrize("through", ["gather", "create_task"])
+    async def test_a_render_the_block_hands_to_a_task_is_its_own(self, through):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view)
+
+        with pytest.raises(RuntimeError):
+            with view.restore_on_dropped_render("confirming") as drop:
+                view.confirming = True
+                if through == "gather":
+                    await asyncio.gather(view.refresh(), asyncio.sleep(0))
+                else:
+                    await asyncio.create_task(view.refresh())
+                raise RuntimeError("the reply after it failed")
+
+        assert view.confirming is True and drop.restored is False
+
+    async def test_a_reload_put_off_after_a_drop_keeps_what_it_will_show(self):
+        """The reload draws the new values once its window ends, so restoring the old ones would lose them."""
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view, error=aiohttp.ClientOSError(104, "reset"))
+
+        with view.restore_on_dropped_render("confirming") as drop:
+            view.confirming = True
+            await view.refresh()
+            view._ratelimit_not_before = time.monotonic() + 60
+            await view.reload()
+
+        assert (view.confirming, drop.restored) == (True, False)
+        view.stop()
+
+    async def test_a_block_inside_another_leaves_the_outer_drop(self):
+        """Entering the inner block cleared the mark the outer one's redraw had left."""
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view, error=aiohttp.ClientOSError(104, "reset"))
+        view.selection = "before"
+
+        with view.restore_on_dropped_render("confirming"):
+            view.confirming = True
+            await view.refresh()
+            with view.restore_on_dropped_render("selection"):
+                view.selection = "after"
+
+        assert (view.confirming, view.selection) == (False, "after")
+
+    async def test_another_views_render_does_not_answer_for_this_one(self):
+        """The block follows the view it is opened on, whatever else it redraws."""
+        view, sibling = (
+            self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+            for _ in range(2)
+        )
+        self._wire(view)
+        self._wire(sibling)
+
+        with pytest.raises(ConnectionError):
+            with view.restore_on_dropped_render("confirming"):
+                view.confirming = True
+                await sibling.refresh()
+                raise ConnectionError("database down")
+
+        assert view.confirming is False
+
+    async def test_a_second_try_that_lands_keeps_the_write(self):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        message = self._wire(view, error=aiohttp.ClientOSError(104, "reset"))
+
+        with view.restore_on_dropped_render("confirming") as drop:
+            view.confirming = True
+            await view.refresh()
+            message.edit = AsyncMock()
+            await view.refresh()
+
+        assert (view.confirming, drop.restored) == (True, False)
+
+    async def test_a_panel_the_block_sends_counts_as_shown(self):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+
+        with pytest.raises(RuntimeError):
+            with view.restore_on_dropped_render("confirming"):
+                view.confirming = True
+                await view.send()
+                raise RuntimeError("the reply after it failed")
+
+        assert view.confirming is True
+
+    async def test_a_reply_in_the_block_does_not_count_as_its_render(self):
+        """respond() answers a dropdown's pick with the panel as it stands, which shows nothing new."""
+        from cascadeui.testing import pick, stub_interaction
+
+        class Leagues(StatefulLayoutView):
+            league = "a"
+
+            def build_ui(self):
+                self.clear_items()
+                options = [discord.SelectOption(label=n) for n in "ab"]
+                self.add_item(ActionRow(StatefulSelect(options=options, callback=self.choose)))
+
+            async def choose(self, interaction, values):
+                with self.restore_on_dropped_render("league") as self.drop:
+                    self.league = values[0]
+                    await self.respond(interaction, "Loading...", ephemeral=True)
+                    self.answered = interaction.response.type
+                    raise ConnectionError("database down")
+
+        view = Leagues(interaction=stub_interaction())
+        await view.send()
+        select = next(c for c in view.walk_children() if isinstance(c, discord.ui.Select))
+        await pick(view, select, ["b"], raise_errors=False)
+
+        assert view.answered is discord.InteractionResponseType.message_update
+        assert (view.league, view.drop.restored) == ("a", True)
+
+    async def test_a_private_panel_past_its_token_puts_it_back(self):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        response = MagicMock(status=401, reason="Unauthorized")
+        self._wire(view, error=discord.HTTPException(response, {"code": 50027, "message": "x"}))
+        view._ephemeral = True
+
+        with view.restore_on_dropped_render("confirming"):
+            view.confirming = True
+            await view.refresh()
+
+        assert view.confirming is False
+
+    async def test_two_blocks_at_once_each_answer_for_their_own_render(self):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view)
+        view.selection = "before"
+        lost = aiohttp.ClientOSError(104, "reset")
+
+        async def body(let_it_run):
+            with view.restore_on_dropped_render("confirming"):
+                view.confirming = True
+                await view.refresh()
+                await let_it_run()
+
+        async def other():
+            view._message.edit = AsyncMock(side_effect=lost)
+            with view.restore_on_dropped_render("selection"):
+                view.selection = "after"
+                await view.refresh(content="tick")
+
+        await self._with_another_task(view, body, other)
+        assert (view.confirming, view.selection) == (True, "before")
+
+    @staticmethod
+    def _lose_edits(view):
+        """Fail every edit before it reaches Discord, until the returned function is called."""
+
+        async def lost(*args, **kwargs):
+            raise aiohttp.ClientOSError(104, "reset")
+
+        view._message_edit = lambda: lost
+        return lambda: view.__dict__.pop("_message_edit")
+
+    class _Sorted(StatefulLayoutView):
+        sort = "old"
+
+        def build_ui(self):
+            self.clear_items()
+            self.add_item(TextDisplay(f"sort {self.sort}"))
+
+        async def set_sort(self, sort):
+            with self.restore_on_dropped_render("sort", rebuild=self.build_ui):
+                self.sort = sort
+                await self.redraw()
+
+    async def _sorted(self):
+        from cascadeui.testing import stub_interaction
+
+        view = self._Sorted(interaction=stub_interaction(user_id=1))
+        await view.send()
+        return view
+
+    async def _paged(self, layout, rows=6):
+        from cascadeui import PaginatedLayoutView, PaginatedView
+        from cascadeui.testing import stub_interaction
+
+        base = PaginatedLayoutView if layout else PaginatedView
+        view = await type("Paged", (base,), {"filter": "all"}).from_data(
+            items=list(range(rows)),
+            per_page=1,
+            formatter=lambda rows: [TextDisplay(f"{rows}")] if layout else f"{rows}",
+            interaction=stub_interaction(user_id=1),
+        )
+        await view.send()
+        return view
+
+    @pytest.mark.parametrize("layout", [True, False], ids=["V2", "V1"])
+    async def test_a_page_someone_else_turned_to_stays(self, layout):
+        """A filter's load failed after another viewer turned the page, and the page went
+        back too: the next click on Next opened the page already on screen."""
+        view = await self._paged(layout)
+
+        async def body(let_it_run):
+            with pytest.raises(ConnectionError):
+                with view.restore_on_dropped_render("filter", "current_page"):
+                    view.filter, view.current_page = "mine", 0
+                    await let_it_run()
+                    raise ConnectionError("database down")
+
+        await self._with_another_task(view, body, lambda: view.show_page(1))
+        assert (view.filter, view.current_page, view._drawn_at) == ("all", 1, 1)
+
+    @pytest.mark.parametrize("layout", [True, False], ids=["V2", "V1"])
+    async def test_a_page_the_list_no_longer_has_is_not_gone_back_to(self, layout):
+        view = await self._paged(layout)
+        await view.show_page(4)
+
+        async def body(let_it_run):
+            with pytest.raises(ConnectionError):
+                with view.restore_on_dropped_render("current_page"):
+                    await let_it_run()
+                    raise ConnectionError("database down")
+
+        await self._with_another_task(view, body, lambda: view.refresh_data([1, 2, 3]))
+        assert (view.current_page, view._drawn_at) == (2, 2)
+
+    async def test_what_another_block_showed_stays(self):
+        view = await self._sorted()
+
+        async def body(let_it_run):
+            with pytest.raises(ConnectionError):
+                with view.restore_on_dropped_render("sort", rebuild=view.build_ui):
+                    view.sort = "mine"
+                    await let_it_run()
+                    view.sort = "mine again"
+                    raise ConnectionError("database down")
+
+        await self._with_another_task(view, body, lambda: view.set_sort("theirs"))
+        assert view.sort == "theirs"
+        assert next(iter(view.walk_children())).content == "sort theirs"
+
+    async def test_a_second_redraw_dropped_goes_back_to_the_first(self):
+        """The person saw the first, so going back past it left the screen ahead of the view."""
+        view = await self._sorted()
+        with view.restore_on_dropped_render("sort", rebuild=view.build_ui):
+            view.sort = "first"
+            await view.redraw()
+            view.sort = "second"
+            restore = self._lose_edits(view)
+            await view.redraw()
+            restore()
+        assert view.sort == "first"
+
+    @pytest.mark.parametrize("ends_in", [asyncio.CancelledError, ConnectionError])
+    @pytest.mark.parametrize("reloads", [False, True], ids=["", "in a reload"])
+    @pytest.mark.parametrize("first, held", [(False, "old"), (True, "first")])
+    async def test_a_block_that_ends_after_its_redraw_was_lost(self, first, held, reloads, ends_in):
+        """A cancel read the lost edit as one that might still land, and kept the write; the
+        next click on a control that asks twice ran it."""
+        view = await self._sorted()
+
+        async def on_load():
+            raise ends_in
+
+        with pytest.raises(ends_in):
+            with view.restore_on_dropped_render("sort", rebuild=view.build_ui):
+                if first:
+                    view.sort = "first"
+                    await view.redraw()
+                view.sort = "lost"
+                self._lose_edits(view)
+                await view.redraw()
+                if reloads:
+                    view.on_load = on_load
+                    await view.reload()
+                raise ends_in
+        assert view.sort == held
+
+    @pytest.mark.parametrize("moved_by", ["block", "page turn"])
+    async def test_a_value_another_task_gave_up_is_not_gone_back_to(self, moved_by):
+        """The block opened while another task's edit was out, and that edit never landed."""
+        paged = moved_by == "page turn"
+        view = await (self._paged(True) if paged else self._sorted())
+        name, before = ("current_page", 0) if paged else ("sort", "old")
+        out, fail = asyncio.Event(), asyncio.Event()
+
+        async def held(*args, **kwargs):
+            out.set()
+            await fail.wait()
+            raise aiohttp.ClientOSError(104, "reset")
+
+        view._message_edit = lambda: held
+        theirs = asyncio.create_task(view.show_page(3) if paged else view.set_sort("theirs"))
+        try:
+            await asyncio.wait_for(out.wait(), 5)
+            with pytest.raises(ConnectionError):
+                with view.restore_on_dropped_render(name):
+                    fail.set()
+                    await asyncio.wait_for(asyncio.shield(theirs), 5)
+                    raise ConnectionError("database down")
+        finally:
+            theirs.cancel()
+        assert getattr(view, name) == before
+
+    async def test_a_task_that_outlived_its_block_does_not_speak_for_a_later_one(self):
+        """A ticker started inside an earlier block redrew without rebuilding while the control
+        was armed: the arming write read as shown, and one click ran the action."""
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view)
+        go, ticked = asyncio.Event(), asyncio.Event()
+
+        async def ticker():
+            await go.wait()
+            await view.refresh(content="tick")
+            ticked.set()
+
+        with view.restore_on_dropped_render("confirming"):
+            task = asyncio.create_task(ticker())
+        try:
+            with pytest.raises(ConnectionError):
+                with view.restore_on_dropped_render("confirming"):
+                    view.confirming = True
+                    go.set()
+                    await asyncio.wait_for(ticked.wait(), 5)
+                    raise ConnectionError("database down")
+        finally:
+            task.cancel()
+        assert view.confirming is False
+
+    async def test_an_attribute_deleted_in_the_block_comes_back(self):
+        view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)
+        self._wire(view, error=aiohttp.ClientOSError(104, "reset"))
+        view.selection = "before"
+        with view.restore_on_dropped_render("selection"):
+            del view.selection
+            await view.refresh()
+        assert view.selection == "before"
 
     async def test_an_earlier_stall_does_not_answer_for_this_block(self):
         view = self._ArmThenConfirm(interaction=_make_interaction(), user_id=1, guild_id=2)

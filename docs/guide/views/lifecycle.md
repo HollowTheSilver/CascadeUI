@@ -148,7 +148,7 @@ Each takes `delete_message=` to override the policy for that button. The first t
 `emoji=`, and `style=`:
 
 ```python
-self.add_exit_button(label="Close", emoji=None, style=discord.ButtonStyle.danger)
+self.add_exit_button(label="Close", style=discord.ButtonStyle.danger)
 ```
 
 On a persistent panel, give the button a `custom_id`, so it still works after a restart:
@@ -374,9 +374,42 @@ answer a click on a control with its own callback, as in discord.py. A click tha
 `on_error()` runs in the click's turn: with [`serialize_interactions`](../../api/views.md#shared-class-attributes) on, the default, the view's next click
 waits until it returns. Do slow work, such as a message to the bot owner, in a task. [Errors](../../api/errors.md) lists what the library raises and logs.
 
-A [modal](../components/modals.md) and a [dynamic button](../persistence/dynamic-buttons.md) answer the same way,
-through an `error_message` and an `on_error(interaction, error)` of their own. A modal that sets no
-`error_message` uses that of the panel that opened it.
+An error in a [modal](../components/modals.md) the view opened runs the view's `on_error()` too, with the modal's first
+input as `item`. A modal's own `error_message` still sets the default reply's words, and a modal with an
+`on_error(interaction, error)` of its own answers alone.
+
+If your override shows the person nothing after a modal fails, because it only logs, say, the library sends the default
+reply after it. Discord has already closed the modal, so silence would look like a save. No default reply is sent when
+the override acknowledges the submission itself, as with `safe_defer()`, since it is expected to reply later, or when
+`error_message` is `None`.
+
+A [dynamic button](../persistence/dynamic-buttons.md) has an `error_message` and an `on_error(interaction, error)` of
+its own, which cover the modals it opens.
+
+### Refusing From Deep in Your Code { #refusing-from-deep-in-your-code }
+
+A function several calls below a callback can stop the click and say why. Raise an error of your own there, and answer
+it in the `on_error()` of a base class your views share:
+
+```python
+class Refusal(Exception):
+    """Raised with the words to tell the person."""
+
+
+class BotView(StatefulLayoutView):
+    async def on_error(self, interaction, error, item):
+        if isinstance(error, Refusal):
+            await self.respond(interaction, str(error), ephemeral=True)
+        else:
+            await super().on_error(interaction, error, item)
+
+
+async def spend(member, coins):
+    if await balance(member) < coins:
+        raise Refusal(f"You need {coins} coins.")
+```
+
+`spend()` then works the same from a click and from a modal, with no check of what it returned.
 
 ## Related
 

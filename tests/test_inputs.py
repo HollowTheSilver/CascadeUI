@@ -42,6 +42,7 @@ from cascadeui.testing import StubMessage, click, pick, stub_interaction, stub_m
 from cascadeui.validation import ValidationResult, min_length, regex
 from cascadeui.views.layout import StatefulLayoutView
 from cascadeui.views.patterns.form import FormLayoutView, _build_form_modal
+from cascadeui.views.view import StatefulView
 
 # // ========================================( TextInput._slug )======================================== // #
 
@@ -7632,3 +7633,468 @@ class TestADialogMethodWrittenAsADef:
         await modal._scheduled_task(sent, payload, {})
 
         assert (ran, errors) == ([], [])
+
+
+class _OpensAModal:
+    """A sent panel whose Edit button opens a modal, and the submission that fails."""
+
+    @staticmethod
+    async def _fails(*args):
+        raise ConnectionError("the database is down")
+
+    @staticmethod
+    async def _shows_nothing(view, interaction, error, item):
+        pass
+
+    @staticmethod
+    async def _defers_and_fails(interaction, values):
+        await interaction.response.defer()
+        raise ConnectionError("the database is down")
+
+    def _modal(self, callback=None, **attrs):
+        cls = type("Rename", (Modal,), attrs)
+        return cls("Rename", [TextInput("Name", required=False)], callback or self._fails)
+
+    @staticmethod
+    def _panel(base=StatefulLayoutView, **attrs):
+        """The panel's class, which keeps what its ``on_error()`` was told in ``told``."""
+
+        class Panel(base):
+            error_message = "The panel could not save."
+            told = ()
+
+            def build_ui(self):
+                self.clear_items()
+                button = StatefulButton(label="Edit", callback=self.edit)
+                self.add_item(ActionRow(button) if self._is_layout() else button)
+
+            async def edit(self, interaction):
+                assert await self.open_modal(interaction, self.modal)
+
+        class Hears(Panel):
+            async def on_error(self, interaction, error, item):
+                type(self).told += ((type(error).__name__, type(item).__name__),)
+                await super().on_error(interaction, error, item)
+
+        for name, value in attrs.items():
+            setattr(Hears, name, value)
+        return Hears
+
+    async def _open(self, modal, **attrs):
+        """The panel, with ``modal`` opened from its button."""
+        view = self._panel(**attrs)(interaction=stub_interaction(user_id=1))
+        await view.send()
+        view.modal = modal
+        await click(view, "Edit")
+        return view
+
+    @staticmethod
+    async def _submit(modal, message=None):
+        sent = stub_interaction(user_id=1, message=message)
+        await modal._scheduled_task(sent, [], {})
+        return sent
+
+    @staticmethod
+    def _said(sent):
+        return [s["embed"].description if s.get("embed") else s.get("content") for s in sent.sends]
+
+    async def _told(self, modal, **attrs):
+        """What the person reads when ``modal``, opened from a panel with ``attrs``, fails."""
+        await self._open(modal, **attrs)
+        return self._said(await self._submit(modal))
+
+    @staticmethod
+    def _button(prefix, check=None, **attrs):
+        """A dynamic button's class, for tests that take the ``clean_dynamic`` fixture."""
+        from cascadeui import DynamicPersistentButton
+
+        class Rename(DynamicPersistentButton, template=rf"{prefix}:(?P<n>[0-9]+)"):
+            error_message = "The button could not save."
+
+            def __init__(self, *, n: int):
+                super().__init__(discord.ui.Button(label="R", custom_id=f"{prefix}:{n}"))
+
+            if check is not None:
+                interaction_check = check
+
+        for name, value in attrs.items():
+            setattr(Rename, name, value)
+        return Rename
+
+
+class TestAModalsErrorReachesItsOpener(_OpensAModal):
+    """A view's ``on_error()`` never heard of a modal it opened, so a bot reporting errors there missed them."""
+
+    @pytest.mark.parametrize("where", ["callback", "validator", "check", "plain", "V1"])
+    async def test_the_views_on_error_hears_every_failure(self, where, caplog):
+        if where == "plain":
+
+            class Rename(discord.ui.Modal, title="Rename"):
+                name = discord.ui.TextInput(label="Name", required=False)
+                on_submit = self._fails
+
+            modal = Rename()
+        elif where == "check":
+            modal = self._modal(interaction_check=staticmethod(self._fails))
+        elif where == "validator":
+            field = TextInput("Name", required=False, validators=[self._fails])
+            modal = Modal("Rename", [field], callback=AsyncMock())
+            modal._resolve_submit_keys()["Name"]._value = "Kael"  # an empty box runs no validator
+        else:
+            modal = self._modal()
+
+        view = await self._open(modal, base=StatefulView if where == "V1" else StatefulLayoutView)
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            sent = await self._submit(modal)
+
+        assert view.told == (("ConnectionError", "TextInput"),)
+        assert self._said(sent) == ["The panel could not save."]
+        [line] = [r.getMessage() for r in caplog.records if r.name.startswith("cascadeui")]
+        assert line == "Error in the modal 'Rename' of view Hears: the database is down"
+
+    async def test_a_modals_own_handler_answers_alone(self):
+        async def own(modal, interaction, error):
+            await interaction.response.send_message("Mine.", ephemeral=True)
+
+        class Plain(discord.ui.Modal, title="Plain"):
+            name = discord.ui.TextInput(label="Name", required=False)
+            on_submit = self._fails
+            on_error = own
+
+        for modal in (self._modal(on_error=own), Plain()):
+            view = await self._open(modal)
+            assert self._said(await self._submit(modal)) == ["Mine."]
+            assert view.told == ()
+
+    async def test_the_views_default_reply_uses_the_modals_own_error_message(self):
+        for words in ("The name was not saved.", None):
+            modal = self._modal(error_message=words)
+            view = await self._open(modal)
+            assert self._said(await self._submit(modal)) == ([words] if words else [])
+            assert len(view.told) == 1
+
+    async def test_another_click_answered_from_on_error_keeps_the_views_error_message(self):
+        """The modal's ``error_message`` is for its own submission; a task ``on_error()``
+        starts may answer another click."""
+        said = []
+
+        async def on_error(view, interaction, error, item):
+            async def other():
+                click_of_another = stub_interaction(user_id=1)
+                await StatefulLayoutView.on_error(view, click_of_another, error, item)
+                said.extend(self._said(click_of_another))
+
+            await asyncio.create_task(other())
+
+        await self._told(self._modal(error_message="The name was not saved."), on_error=on_error)
+        assert said == ["The panel could not save."]
+
+    @pytest.mark.parametrize("silent", [False, True])
+    async def test_the_screen_now_on_the_panel_answers(self, silent):
+        from cascadeui.testing import pushed
+
+        view = await self._open(modal := self._modal())
+        attrs = {"on_error": self._shows_nothing} if silent else {}
+        screen = await pushed(view, self._panel(error_message="The next screen's words.", **attrs))
+
+        assert self._said(await self._submit(modal)) == ["The next screen's words."]
+        assert (view.told, len(screen.told)) == ((), 0 if silent else 1)
+
+    @pytest.mark.parametrize("silent", [False, True])
+    async def test_a_dynamic_button_answers_for_its_modal(self, silent, clean_dynamic, caplog):
+        async def shows_nothing(button, interaction, error):
+            pass
+
+        attrs = {"on_error": shows_nothing} if silent else {}
+        button = self._button("rename4400", **attrs)(n=1)
+        await button.open_modal(stub_interaction(user_id=1), modal := self._modal())
+
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            assert self._said(await self._submit(modal)) == ["The button could not save."]
+        logged = "Error in the modal 'Rename' of Rename ('rename4400:1')" in caplog.text
+        assert logged is not silent
+
+    @pytest.mark.parametrize("offline", [False, True])
+    async def test_a_buttons_failing_check_is_the_modals_error(
+        self, offline, clean_dynamic, caplog
+    ):
+        async def check(button, interaction):
+            if button.down:
+                raise ConnectionError("down")
+            return True
+
+        button = self._button("check4400", check, down=False)(n=1)
+        modal = self._modal(error_message="The name was not saved.")
+        await button.open_modal(stub_interaction(user_id=1), modal)
+        button.down = True
+        with caplog.at_level(logging.ERROR, logger="cascadeui"):
+            if offline:
+                sent = stub_interaction(user_id=1)
+                with pytest.raises(ConnectionError):
+                    await modal.submit(sent, {})
+            else:
+                sent = await self._submit(modal)
+        assert self._said(sent) == ["The name was not saved."]
+        assert "Error in the modal 'Rename' of Rename" in caplog.text
+
+    @pytest.mark.parametrize("opener", ["view", "button"])
+    async def test_a_late_answer_is_replaced_and_explained_as_the_modals(
+        self, opener, clean_dynamic, caplog
+    ):
+        """An answer through ``interaction.response`` once the submission was acknowledged."""
+
+        async def late(self, interaction, error, item=None):
+            await interaction.response.send_message("late", ephemeral=True)
+
+        modal = self._modal(
+            self._defers_and_fails, error_message="The name was not saved.", auto_defer_delay=1.25
+        )
+        if opener == "view":
+            await self._open(modal, on_error=late)
+        else:
+            button = self._button("late4400", on_error=late)(n=1)
+            await button.open_modal(stub_interaction(user_id=1), modal)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            assert self._said(await self._submit(modal)) == ["The name was not saved."]
+        assert "after the submission was acknowledged" in caplog.text and "1.25s" in caplog.text
+        assert "2.5s" not in caplog.text and "ack_first" not in caplog.text
+
+    async def test_a_callbacks_late_answer_is_explained_with_the_modals_own_delay(self, caplog):
+        async def late(interaction, values):
+            await interaction.response.defer()
+            await interaction.response.send_message("late")
+
+        async def keeps(view, interaction, error, item):
+            view.kept = error
+            await StatefulLayoutView.on_error(view, interaction, error, item)
+
+        view = await self._open(modal := self._modal(late, auto_defer_delay=1.25), on_error=keeps)
+        with caplog.at_level(logging.WARNING, logger="cascadeui"):
+            await self._submit(modal)
+        said = " ".join([*getattr(view.kept, "__notes__", ()), caplog.text])
+        assert "auto_defer_delay (1.25s)" in said
+        assert "2.5s" not in said and "ack_first" not in said
+
+    async def test_the_next_screens_clicks_wait_for_its_on_error(self):
+        """The submission held only the turn of the screen the modal was opened from."""
+        from cascadeui.testing import pushed
+
+        events, handling, done = [], asyncio.Event(), asyncio.Event()
+
+        async def slow(view, interaction, error, item):
+            events.append("on_error starts")
+            handling.set()
+            await done.wait()
+            events.append("on_error ends")
+
+        class Next(self._panel(on_error=slow)):
+            async def edit(self, interaction):
+                events.append("click runs")
+
+        first = await self._open(modal := self._modal())
+        screen = await pushed(first, Next)
+        submission = asyncio.create_task(self._submit(modal))
+        await asyncio.wait_for(handling.wait(), 10)
+        second = asyncio.create_task(click(screen, "Edit"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        done.set()
+        await asyncio.gather(submission, second)
+        assert events == ["on_error starts", "on_error ends", "click runs"]
+
+
+class TestAnOpenersOnErrorThatShowsNothing(_OpensAModal):
+    """A modal closes as it is submitted, so a failure nobody mentions reads as a save."""
+
+    async def test_the_default_reply_is_sent_after_it(self):
+        class Plain(discord.ui.Modal, title="Rename"):
+            name = discord.ui.TextInput(label="Name", required=False)
+            on_submit = self._fails
+
+        own = self._modal(error_message="The name was not saved.")
+        for modal, words in (
+            (self._modal(), "The panel could not save."),
+            (Plain(), "The panel could not save."),
+            (own, "The name was not saved."),
+        ):
+            assert await self._told(modal, on_error=self._shows_nothing) == [words]
+
+    async def test_a_reply_made_before_the_failure_does_not_count(self):
+        async def replies_then_fails(interaction, values):
+            await interaction.response.send_message("Working on it...", ephemeral=True)
+            raise ConnectionError("down")
+
+        said = await self._told(self._modal(replies_then_fails), on_error=self._shows_nothing)
+        assert said == ["Working on it...", "The panel could not save."]
+
+    async def test_error_message_none_still_says_nothing(self):
+        for attrs in ({}, {"on_error": self._shows_nothing}):
+            assert await self._told(self._modal(), error_message=None, **attrs) == []
+
+    async def test_a_default_reply_that_could_not_be_sent_is_tried_once(self):
+        await self._open(modal := self._modal())
+        sent = stub_interaction(user_id=1)
+        refused = discord.HTTPException(MagicMock(status=500, reason="Down"), "down")
+        sent.response.send_message = AsyncMock(side_effect=refused)
+        await modal._scheduled_task(sent, [], {})
+        assert sent.response.send_message.await_count == 1
+
+    async def test_an_on_error_that_raises_gets_the_default_reply_and_still_raises(self):
+        async def broken(view, interaction, error, item):
+            raise KeyError("a bug in on_error()")
+
+        await self._open(modal := self._modal(), on_error=broken)
+        sent = stub_interaction(user_id=1)
+        with pytest.raises(KeyError):
+            await modal._scheduled_task(sent, [], {})
+        assert self._said(sent) == ["The panel could not save."]
+
+    async def test_a_redraw_of_a_closed_panel_is_no_answer(self):
+        async def redraws(view, interaction, error, item):
+            await view.refresh()
+
+        view = await self._open(modal := self._modal(), on_error=redraws)
+        await view.exit(delete_message=False)
+        assert "The panel could not save." in self._said(await self._submit(modal))
+
+    async def test_a_handler_that_redraws_has_answered(self):
+        async def redraws(view, interaction, error, item):
+            view.add_item(TextDisplay("Not saved."))
+            await view.refresh()
+
+        view = await self._open(modal := self._modal(), on_error=redraws)
+        sent = await self._submit(modal, view.message)
+        assert (sent.sends, len(sent.edits)) == ([], 1)
+
+    async def test_a_handler_that_defers_is_taken_to_follow_it_up(self):
+        async def defers(view, interaction, error, item):
+            await interaction.response.defer()
+            await interaction.followup.send("Not saved.", ephemeral=True)
+
+        assert await self._told(self._modal(), on_error=defers) == ["Not saved."]
+
+    async def test_a_handler_that_moves_the_panel_on_has_answered(self):
+        """Also once the submission was acknowledged, when the push edits the message itself."""
+        next_screen = self._panel()
+
+        async def moves_on(view, interaction, error, item):
+            await view.push(next_screen, interaction)
+
+        assert await self._told(self._modal(self._defers_and_fails), on_error=moves_on) == []
+
+    async def test_a_handler_that_replied_then_answered_raw_is_not_doubled(self):
+        """The submission was acknowledged, so the reply was a followup the check could not see."""
+
+        async def replies_twice(view, interaction, error, item):
+            await view.respond(interaction, "Not saved.", ephemeral=True)
+            await interaction.response.send_message("again", ephemeral=True)
+
+        await self._open(modal := self._modal(self._defers_and_fails), on_error=replies_twice)
+        sent = stub_interaction(user_id=1)
+        with pytest.raises(discord.InteractionResponded):
+            await modal._scheduled_task(sent, [], {})
+        assert self._said(sent) == ["Not saved."]
+
+    @pytest.mark.parametrize("words", ["Not saved.", None])
+    async def test_the_pick_that_opened_the_modal_is_drawn_back(self, words):
+        """The dropdown went on showing a pick nothing had kept."""
+
+        class Panel(StatefulLayoutView):
+            error_message = words
+            on_error = self._shows_nothing
+
+            def build_ui(self):
+                self.clear_items()
+                options = [discord.SelectOption(label=n) for n in ("Rename", "Leave")]
+                self.select = StatefulSelect(options=options, callback=self.chosen)
+                self.add_item(ActionRow(self.select))
+
+            async def chosen(self, interaction, values):
+                await self.open_modal(interaction, self.modal)
+
+        view = Panel(interaction=stub_interaction(user_id=1))
+        await view.send()
+        view.modal = modal = self._modal()
+        await pick(view, view.select, ["Rename"])
+        sent = await self._submit(modal, view.message)
+        assert len(sent.edits) == 1
+        assert self._said(sent) == ([words] if words else [])
+
+
+class TestEphemeralReplies:
+    """``ephemeral_replies = True``: a forgotten keyword posted a moderator's answer in the channel."""
+
+    @staticmethod
+    async def _reply(respond, **given):
+        interaction = stub_interaction(user_id=1)
+        await respond(interaction, "Done.", **given)
+        [sent] = interaction.sends
+        return sent["ephemeral"]
+
+    async def test_a_view_a_button_and_their_modals_follow_the_class(self, clean_dynamic):
+        from cascadeui import DynamicPersistentButton
+
+        for private in (False, True):
+            view = type("Desk", (StatefulLayoutView,), {"ephemeral_replies": private})(
+                interaction=stub_interaction(user_id=1)
+            )
+
+            class Button(DynamicPersistentButton, template=rf"private{private}:(?P<n>[0-9]+)"):
+                ephemeral_replies = private
+
+                def __init__(self, *, n: int):
+                    shown = discord.ui.Button(label="x", custom_id=f"private{private}:{n}")
+                    super().__init__(shown)
+
+            button = Button(n=1)
+            openers = [view, button]
+            for opener in openers:
+                modal = Modal("Edit", [TextInput("Name")])
+                await opener.open_modal(stub_interaction(user_id=1), modal)
+                for respond in (opener.respond, modal.respond):
+                    assert await self._reply(respond) is private
+                    assert await self._reply(respond, ephemeral=not private) is not private
+
+        assert await self._reply(Modal("Alone", [TextInput("Name")]).respond) is False
+
+    def test_a_value_that_is_no_bool_is_refused_when_the_class_is_defined(self, clean_dynamic):
+        from cascadeui import DynamicPersistentButton
+
+        with pytest.raises(TypeError, match="ephemeral_replies must be a bool"):
+            type("Desk", (StatefulLayoutView,), {"ephemeral_replies": "yes"})
+        with pytest.raises(TypeError, match="ephemeral_replies must be a bool"):
+
+            class Button(DynamicPersistentButton, template=r"privatebad:(?P<n>[0-9]+)"):
+                ephemeral_replies = "yes"
+
+                def __init__(self, *, n: int):
+                    super().__init__(discord.ui.Button(label="x", custom_id=f"privatebad:{n}"))
+
+
+class TestVisibleText:
+    def test_reads_a_screen_or_a_component_top_to_bottom(self):
+        from cascadeui import action_section, button_row, card, image_section
+        from cascadeui.testing import visible_text
+
+        async def noop(interaction):
+            pass
+
+        section = image_section("**Kael**", "Admin", url="https://example.com/a.png")
+        made = card("## Team", section, button_row({"Save": noop}))
+        view = StatefulLayoutView(interaction=stub_interaction())
+        view.add_item(made)
+        view.add_item(action_section("Leave the team", label="Leave", callback=noop))
+
+        assert visible_text(made) == "## Team\n**Kael**\nAdmin"
+        assert visible_text(view) == "## Team\n**Kael**\nAdmin\nLeave the team"
+        assert visible_text(TextDisplay("one line")) == "one line"
+        assert visible_text(StatefulLayoutView(interaction=stub_interaction())) == ""
+
+    def test_what_holds_no_text_of_its_own_is_refused_with_a_reason(self):
+        from cascadeui.testing import visible_text
+        from cascadeui.views.view import StatefulView
+
+        with pytest.raises(TypeError, match="a V1 view's text is in its message's content"):
+            visible_text(StatefulView(interaction=stub_interaction()))
+        with pytest.raises(TypeError, match="got list: pass a LayoutView"):
+            visible_text([TextDisplay("a")])

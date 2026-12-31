@@ -54,6 +54,16 @@ async def claim(self, interaction: discord.Interaction):
 acknowledged, so it works at any point in a callback. It takes the keywords `send_message()` takes, such as
 `embed=` and `file=`, and returns the message it posted. Keep that message to edit or delete the reply later.
 
+A reply is public unless the call says `ephemeral=True`, even on a panel only one person can see. On a view whose
+replies are all private, set it once:
+
+```python
+class StaffDesk(StatefulLayoutView):
+    ephemeral_replies = True
+```
+
+`respond()` in its callbacks, and in the modals it opens, is then private unless a call passes `ephemeral=False`.
+
 ## Opening a Modal: open_modal() { #opening-a-modal-open_modal }
 
 Open a modal with [`open_modal()`](../../api/views.md#open_modal), and handle the submission in the modal's

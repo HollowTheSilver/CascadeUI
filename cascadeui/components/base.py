@@ -8,7 +8,20 @@ import inspect
 import logging
 import math
 import time
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Union
+import types
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import discord
 from discord.utils import MISSING
@@ -48,6 +61,7 @@ from ..utils.responses import (
     _collect_stalled_renders,
     _edit_clicked,
     _explain_late_answer,
+    _failed_modal,
     _reply_privately,
     _send_error_reply,
     ack_backstop,
@@ -224,6 +238,17 @@ async def _change_own_face(item, interaction, now, show, new, call) -> None:
         raise
 
 
+def _default_emoji(emoji, default: str, style):
+    """``emoji`` as given, else ``default``, which a red button goes without.
+
+    A red cross does not show on red, and a green check says the opposite of
+    what the button does.
+    """
+    if emoji is not MISSING:
+        return emoji
+    return None if style is discord.ButtonStyle.danger else default
+
+
 async def _drop_refused_choice(component, view, interaction, reason: str) -> None:
     """Answer a ``choice_row`` pick or toggle its control refuses, applying nothing.
 
@@ -282,6 +307,12 @@ async def _refused_by_component(component, interaction) -> bool:
         # that sent nothing, whatever auto_defer says (_scheduled_task treats
         # this click as one the library answers).
         await await_maybe(refuse(interaction))
+        return True
+
+    # The picked option and the open tab are not drawn disabled, so Discord delivers
+    # their clicks. The mark is read here because one in the callback would change the id.
+    if getattr(component, "_cascadeui_picked", False) is True:
+        await _drop_refused_choice(component, view, interaction, "it is the option already picked")
         return True
 
     # A choice_row dropdown refuses a pick it cannot apply (one naming an
@@ -794,7 +825,8 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
                 raise ValueError(
                     f"{owner} has {len(options)} options, and Discord takes at most "
                     f"{MAX_SELECT_OPTIONS}.\n"
-                    f"  Fix: trim the list, or split the choices across selects."
+                    f"  Fix: trim the list, page it with a PaginatedRegion, or split the choices "
+                    f"across selects."
                 )
             # Discord 400s a select whose options share a value (50035, "the
             # specified option value is already used"), a rule its reference
@@ -883,7 +915,7 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
 _dynamic_button_classes: Dict[str, type] = {}
 
 
-# Regex capture-group names that auto-coerce to int. Matches the snowflake domain
+# Regex capture-group names read as int whatever __init__ annotates. Matches the snowflake domain
 # convention used elsewhere in the library (user_id, guild_id, etc.).
 _SNOWFLAKE_CAPTURES: FrozenSet[str] = frozenset(
     {
@@ -1028,6 +1060,84 @@ def _check_template_groups(cls: type) -> None:
     )
 
 
+# (class key, group) pairs already warned of holding text where __init__ says int.
+_not_a_number_warned: set = set()
+
+
+def _parameter_of(cls: type, name: str) -> tuple:
+    """The first ``__init__`` with a parameter ``name``, and that parameter, looking past ``**kwargs``."""
+    for klass in cls.__mro__:
+        if "__init__" not in vars(klass):
+            continue
+        init = inspect.unwrap(vars(klass)["__init__"])
+        try:
+            params = _read_signature(init).parameters
+        except (ValueError, TypeError):
+            break
+        param = params.get(name)
+        if param is not None and param.kind is not inspect.Parameter.VAR_KEYWORD:
+            return init, param
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            break
+    return None, None
+
+
+def _int_groups_of(cls: type) -> Dict[str, bool]:
+    """Each template group annotated ``int``, mapped to whether it is ``Optional``.
+
+    An annotation kept as text (``from __future__ import annotations``) is
+    read in the module ``__init__`` was written in. One that cannot be read,
+    a name imported under ``TYPE_CHECKING`` say, converts nothing. A group
+    taken through ``**kwargs`` is looked up on the class that receives them.
+    """
+    found = {}
+    for group in cls.__discord_ui_compiled_template__.groupindex:
+        init, param = _parameter_of(cls, group)
+        if param is None:
+            continue
+        annotation = param.annotation
+        if isinstance(annotation, str):
+            try:
+                annotation = eval(annotation, getattr(init, "__globals__", {}))
+            except Exception:
+                continue
+        optional = get_origin(annotation) in (Union, types.UnionType)
+        if optional:
+            members = [arg for arg in get_args(annotation) if arg is not type(None)]
+            annotation = members[0] if len(members) == 1 else None
+        if annotation is int:
+            found[group] = optional
+    return found
+
+
+def _read_int_groups(cls: type, captures: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn the captures ``cls`` takes as ``int`` into numbers, in place.
+
+    An empty capture is ``None`` for an ``Optional[int]``. Any other that is
+    no number stays text with one warning: a click on a button whose
+    annotation is wrong goes on working.
+    """
+    for group, optional in cls._cascadeui_int_groups.items():
+        value = captures[group]
+        if not isinstance(value, str):
+            continue
+        if optional and not value:
+            captures[group] = None
+            continue
+        try:
+            captures[group] = int(value)
+        except ValueError:
+            key = (_class_key(cls), group)
+            if key not in _not_a_number_warned:
+                _not_a_number_warned.add(key)
+                logger.warning(
+                    f"{cls.__name__}: __init__ takes {group!r} as an int, and the template "
+                    f"captured {value!r}, so it was passed as text. Annotate it as str, or "
+                    f"have the template capture a number ([0-9]+)."
+                )
+    return captures
+
+
 async def _any_click(self, interaction) -> bool:
     """A check that admits every click, for a button whose rule is its permissions alone."""
     return True
@@ -1077,6 +1187,8 @@ def _answering_refusal(check):
                     allowed = False
             decided = True
         except Exception as error:
+            if self.__dict__.get("_checking_submission"):
+                raise  # The modal's error, reported with the modal's words.
             # Answered as a raising on_click() is, and the click refused, with the
             # timer still armed while on_error() runs. discord.py silently drops
             # whatever a check raises, so an on_error() that fails is logged here.
@@ -1228,10 +1340,10 @@ class DynamicPersistentButton(
     ``PersistenceManager.reattach()`` runs, matching the recovery for
     late-imported persistent views.
 
-    Snowflake capture coercion is automatic for groups named
-    ``user_id``, ``guild_id``, ``channel_id``, ``role_id``, or
-    ``message_id``. The default :meth:`from_custom_id` converts those
-    to ``int`` before constructing the instance.
+    The default :meth:`from_custom_id` reads a group as an ``int`` when
+    ``__init__`` annotates its parameter ``int`` or ``Optional[int]``, and
+    always for one named ``user_id``, ``guild_id``, ``channel_id``,
+    ``role_id``, or ``message_id``. Any other group stays a ``str``.
 
     ``discord.py`` requires ``template=`` on every ``DynamicItem``
     subclass, so intermediate abstract bases in user code are not
@@ -1279,6 +1391,10 @@ class DynamicPersistentButton(
     # (see StatefulButton).
     allow_double_click: bool = False
 
+    # Whether respond() replies privately by default, here and in the modals this
+    # button opens. ephemeral= in a call wins.
+    ephemeral_replies: bool = False
+
     # The text of the default on_error()'s reply to a click whose on_click or
     # interaction_check raised; None logs the error and sends nothing.
     error_message: Optional[str] = "That didn't work because of an error in the bot."
@@ -1324,7 +1440,7 @@ class DynamicPersistentButton(
 
         Also validates ``auto_defer_delay`` (a positive number under Discord's
         3s ack deadline) at definition time, sharing the check ``Modal`` uses,
-        and ``allow_double_click`` (a bool). With the default
+        and ``allow_double_click`` and ``ephemeral_replies`` (bools). With the default
         :meth:`from_custom_id`, a template group ``__init__`` cannot take, or
         a required parameter of ``__init__`` no group supplies, raises
         ``TypeError``.
@@ -1332,11 +1448,11 @@ class DynamicPersistentButton(
         super().__init_subclass__(**kwargs)
         check_private_names(cls)
         validate_ack_delay(cls.__name__, "auto_defer_delay", cls.auto_defer_delay)
-        if not isinstance(cls.allow_double_click, bool):
-            raise TypeError(
-                f"{cls.__name__}.allow_double_click must be a bool, "
-                f"got {type(cls.allow_double_click).__name__}"
-            )
+        for name in ("allow_double_click", "ephemeral_replies"):
+            if not isinstance(getattr(cls, name), bool):
+                raise TypeError(
+                    f"{cls.__name__}.{name} must be a bool, got {type(getattr(cls, name)).__name__}"
+                )
         for name in ("error_message", "unauthorized_message"):
             _check_message_text(f"{cls.__name__}.{name}", getattr(cls, name))
         declared = _class_declarations(cls, DynamicPersistentButton)
@@ -1357,6 +1473,7 @@ class DynamicPersistentButton(
             is DynamicPersistentButton.from_custom_id.__func__
         ):
             _check_template_groups(cls)
+        cls._cascadeui_int_groups = _int_groups_of(cls)
         _checked_permissions(f"{cls.__name__}.required_permissions", cls.required_permissions)
         _check_format_template(
             f"{cls.__name__}.missing_permissions_message",
@@ -1381,19 +1498,20 @@ class DynamicPersistentButton(
     async def from_custom_id(cls, interaction, item, match, /):
         """Reconstruct this item from a matched ``custom_id``.
 
-        Default behavior: extract ``match.groupdict()``, coerce any
-        snowflake-named captures to ``int`` via
-        :func:`~cascadeui.utils.coercion.coerce_snowflake_match`, and
-        call ``cls(**captures)``. The subclass ``__init__`` receives
+        Default behavior: extract ``match.groupdict()``, convert to
+        ``int`` the captures named after a Discord id and those whose
+        ``__init__`` parameter is annotated ``int`` or ``Optional[int]``,
+        and call ``cls(**captures)``. The subclass ``__init__`` receives
         the captured values as keyword arguments and builds the
         underlying Button.
 
-        Override when the subclass needs custom extraction (non-
-        snowflake coercion, combined keys, lookup-based restoration).
+        Override when the subclass needs custom extraction (an enum
+        member, combined keys, lookup-based restoration).
         A button built here, by the default or an override, stands for
         one already posted, so its id is not checked again.
         """
         captures = coerce_snowflake_match(match.groupdict(), _SNOWFLAKE_CAPTURES)
+        captures = _read_int_groups(cls, captures)
         return _built_for_click(lambda: cls(**captures))
 
     async def _auto_defer_timer(self, interaction) -> None:
@@ -1479,7 +1597,7 @@ class DynamicPersistentButton(
         interaction,
         content: Optional[str] = None,
         *,
-        ephemeral: bool = False,
+        ephemeral: Optional[bool] = None,
         **kwargs,
     ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already acked.
@@ -1491,8 +1609,11 @@ class DynamicPersistentButton(
         ``interaction.followup.send`` when the slot is already consumed.
         The dynamic-item path has no view instance, so this mirrors
         ``_StatefulMixin.respond`` on the button itself, returning the message
-        the reply posted, or None when Discord returned none.
+        the reply posted, or None when Discord returned none. With
+        ``ephemeral`` left out, the class's ``ephemeral_replies`` decides.
         """
+        if ephemeral is None:
+            ephemeral = self.ephemeral_replies
         return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
     async def edit_message(
@@ -1584,12 +1705,15 @@ class DynamicPersistentButton(
         except (discord.InteractionResponded, *DISCORD_CALL_ERRORS) as failure:
             if not _answered_too_late(failure, interaction, replied):
                 raise
+            modal = _failed_modal(interaction)
+            what = "click" if modal is None else "submission"
+            delay = (self if modal is None else modal).auto_defer_delay
             logger.warning(
                 f"on_error() of {type(self).__name__} answered through interaction.response "
-                f"after the click was acknowledged ({describe_discord_error(failure)}), so the "
+                f"after the {what} was acknowledged ({describe_discord_error(failure)}), so the "
                 f"default error reply was sent in its place. Reply through respond(), which sends "
-                f"a followup once the click is acknowledged, {self.auto_defer_delay}s after it "
-                f"arrives. The click's error:",
+                f"a followup once the {what} is acknowledged, {delay}s after it "
+                f"arrives. The {what}'s error:",
                 exc_info=(type(error), error, error.__traceback__),
             )
             await _send_error_reply(
@@ -1599,6 +1723,10 @@ class DynamicPersistentButton(
     async def on_error(self, interaction, error: Exception) -> None:
         """Called when ``on_click()``, or the ``interaction_check`` before it, raises.
 
+        Also called for a modal the button opened that has no ``on_error()``
+        of its own. An override that shows the person nothing for a modal gets
+        the default reply sent after it.
+
         The default logs the error with its traceback and replies with
         ``error_message`` in an ephemeral embed, as a view's ``on_error()``
         does. ``error_message = None`` sends nothing. Override for a reply or
@@ -1606,15 +1734,19 @@ class DynamicPersistentButton(
         the click is acknowledged after it when the override sends nothing.
         """
         owner = type(self).__name__
-        _explain_late_answer(
-            error,
-            interaction,
-            owner=owner,
-            delay=self.auto_defer_delay,
-            fix="answer through respond() or edit_message(), which work either way",
-        )
+        modal = _failed_modal(interaction)
+        # A modal's error was explained as it was handed over, with the modal's own delay.
+        if modal is None:
+            _explain_late_answer(
+                error,
+                interaction,
+                owner=owner,
+                delay=self.auto_defer_delay,
+                fix="answer through respond() or edit_message(), which work either way",
+            )
+        where = "a click on" if modal is None else f"the modal {modal.title!r} of"
         logger.error(
-            f"Error in a click on {owner} ({self.custom_id!r}): {error}",
+            f"Error in {where} {owner} ({self.custom_id!r}): {error}",
             exc_info=(type(error), error, error.__traceback__),
         )
         await _send_error_reply(interaction, self.error_message, owner=owner, log=logger)

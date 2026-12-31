@@ -343,6 +343,7 @@ class CloseTicket(
 |---|---|---|
 | `auto_defer_delay` | `2.5` | Seconds after the click (as Discord timed it) before the library acknowledges a click `on_click` has not answered. A number above 0 and under 3.0, Discord's deadline |
 | `allow_double_click` | `False` | Run a person's second click while their first is still running and has shown them nothing. By default it is dropped, judged per person, button, and message |
+| `ephemeral_replies` | `False` | Whether `respond()`, here and in a modal the button opened, replies privately when the call gives no `ephemeral=` |
 | `unauthorized_message` | `"You cannot interact with this."` | The ephemeral reply the default `on_unauthorized()` sends to a click `interaction_check` refused. `None` acknowledges the click with no reply |
 | `error_message` | `"That didn't work because of an error in the bot."` | The text of the default `on_error()`'s ephemeral reply to a click whose code raised. `None` logs the error and acknowledges the click with no reply |
 | `required_permissions` | `None` | A `discord.Permissions` every click must hold, read from `interaction.permissions` on each click. A click `interaction_check` admits without them is refused, and answered by `on_missing_permissions()` |
@@ -394,7 +395,8 @@ acknowledged, and one that raises goes to `on_error()`.
 
 Runs when `on_click()`, or the `interaction_check` before it, raises; a check that raises refuses the click. The
 default logs the error with its traceback and replies with `error_message` in the private embed a
-[view's `on_error()`](views.md#on_error) sends. An override is handled as `on_unauthorized()` is, except that
+[view's `on_error()`](views.md#on_error) sends. It also runs for an error in a modal the button opened, unless that
+modal has an `on_error()` of its own. An override is handled as `on_unauthorized()` is, except that
 what it raises itself is logged: by discord.py after `on_click()`, by the library after a check.
 
 #### `on_click(interaction)` *(async, override)* { #on_click }
@@ -404,12 +406,13 @@ what it raises itself is logged: by discord.py after `on_click()`, by the librar
 Handles the click on the instance `from_custom_id` built. The default does nothing. `self.view` there is a copy of
 the message's components, not the panel's view.
 
-#### `respond(interaction, content=None, *, ephemeral=False, **kwargs)` *(async)* { #dynamic-respond }
+#### `respond(interaction, content=None, *, ephemeral=None, **kwargs)` *(async)* { #dynamic-respond }
 
 <a id="await-respondinteraction-contentnone-ephemeralfalse-kwargs"></a>
 
 Sends a reply, as a followup once the click is acknowledged, where a bare `interaction.response.send_message()`
 raises `InteractionResponded`. Takes what `send_message()` takes and returns the message it posted, or `None`.
+Without `ephemeral=`, the class's `ephemeral_replies` decides, public by default.
 
 #### `edit_message(interaction, *, content=..., embed=..., embeds=..., attachments=..., view=..., allowed_mentions=..., delete_after=None)` *(async)* { #dynamic-edit_message }
 
@@ -436,10 +439,12 @@ Opens `modal` and returns `True`. Once the click is acknowledged a modal can no 
 
 <a id="from_custom_idcls-interaction-item-match-cls-classmethod"></a>
 
-Builds the instance for a click by calling the class with the template's named groups: those named `user_id`,
-`guild_id`, `channel_id`, `role_id`, or `message_id` as `int`, the rest as `str`. `item` is the button discord.py
-found on the message and `match` the template's match. It runs before the library times the click, so keep it
-fast: an exception here is logged by discord.py and the click goes unanswered.
+Builds the instance for a click by calling the class with the template's named groups. A group is an `int` when
+`__init__` annotates its parameter `int` or `Optional[int]`, and always when it is named `user_id`, `guild_id`,
+`channel_id`, `role_id`, or `message_id`. The rest are `str`.
+
+`item` is the button discord.py found on the message and `match` the template's match. It runs before the library
+times the click, so keep it fast: an exception here is logged by discord.py and the click goes unanswered.
 
 ---
 
@@ -480,7 +485,7 @@ Raises `ValueError` for:
 | Class attribute | Default | Meaning |
 |---|---|---|
 | `auto_defer_delay` | `2.5` | Seconds after the submission (as Discord timed it) before the library acknowledges one nothing has answered, across the access check, the validators, and the callback. A number above 0 and under 3.0, checked when the class is defined: raise it on a subclass with a slow validator |
-| `error_message` | `"That didn't work because of an error in the bot."` | The text of the default `on_error()`'s ephemeral reply to a submission whose validator, check, or callback raised. A modal that leaves the default uses the `error_message` of the view or dynamic button that opened it. `None` logs the error and acknowledges the submission with no reply |
+| `error_message` | `"That didn't work because of an error in the bot."` | The text of the default ephemeral reply to a submission whose validator, check, or callback raised. A modal that leaves it as it is uses the `error_message` of the view or dynamic button that opened it. `None` logs the error and acknowledges the submission with no reply |
 | `stale_submission_message` | `"This form is no longer open. Please open it again."` | The ephemeral reply to a submission from someone the modal was not opened for. `None` acknowledges it with no reply |
 
 What a submission does:
@@ -507,11 +512,17 @@ interaction was already acknowledged, which `interaction.response.send_modal()` 
 
 #### `on_error(interaction, error)` *(async, override)* { #modal-on_error }
 
-Runs when a validator, a check, or the callback raises. The default logs the error with its traceback, as
-discord.py's does, and replies with `error_message`. Override it for another reply, through
-`self.respond(interaction, ...)`: an answer through `interaction.response` after the submission was
-acknowledged gets the default sent in its place, with a WARNING. [`submit()`](#submit) runs it too, and then raises
-the error to the test.
+Runs when a validator, a check, or the callback raises. The default hands the error to the `on_error()` of what opened
+the modal: the [view's](views.md#on_error), or that of the screen its panel shows now, or the
+[dynamic button's](#dynamic-on_error). When that one shows the person nothing, the default reply follows it, since the
+modal has closed as if its answer were kept.
+
+A modal opened another way, such as with [`open_modal_safe()`](views.md#open_modal_safe), logs the error with its
+traceback and replies with `error_message` itself.
+
+Override it to answer for this modal alone, through `self.respond(interaction, ...)`: an answer through
+`interaction.response` after the submission was acknowledged gets the default sent in its place, with a WARNING.
+[`submit()`](#submit) runs it too, and then raises the error to the test.
 
 #### `submit(interaction, values, *, raise_errors=True)` *(async)* { #submit }
 
@@ -599,11 +610,11 @@ class DeleteMessages(Modal):
 Runs the validators and the callback for a submission. An override calls `await super().on_submit(interaction)`
 and replies with `respond()`.
 
-#### `respond(interaction, content=None, *, ephemeral=False, **kwargs)` *(async)* { #modal-respond }
+#### `respond(interaction, content=None, *, ephemeral=None, **kwargs)` *(async)* { #modal-respond }
 
 Sends a reply, as a followup once the submission is acknowledged (by a slow validator's acknowledgement timer, for
 instance), where `interaction.response.send_message()` raises `InteractionResponded`. Returns the message it posted,
-or `None`.
+or `None`. Without `ephemeral=`, the `ephemeral_replies` of the view or dynamic button that opened the modal decides.
 
 #### `from_fields(title, fields, *, callback=None, values=None, timeout=None, view_id=None, custom_id=None)` *(classmethod)* { #from_fields }
 
@@ -710,7 +721,7 @@ A `Container` around `children`, a str becoming a `TextDisplay`. [Cards](../guid
 teaches it.
 
 - `color` (`discord.Colour` or int): the accent stripe, `0x5865F2` as good as `discord.Colour(0x5865F2)`. Left out,
-  the view's theme decides
+  the view's theme decides, or outside a view the default theme, once the bot has set one
 - `spoiler` (bool): hide the whole card behind a spoiler
 
 Raises `ValueError` for a `Container` among the children (Discord refuses a container inside a container, so
@@ -772,7 +783,8 @@ teaches it. Raises `ValueError` for another `level`.
 <a id="dividerlargenone"></a>
 
 A visible `Separator`. `large=True` gives large spacing and `False` small. Left out, the view's theme's
-`separator_spacing` decides, small outside a theme.
+`separator_spacing` decides. Outside a view the default theme's does, once the bot has set one, and it is small
+before that.
 
 ### `gap(large=None, id=None)` { #gap }
 
@@ -826,13 +838,13 @@ A `Section` with `text`, and up to two `more_text` lines, beside a `Thumbnail`. 
 since Discord's section holds three. [A Thumbnail](../guide/components/layout-builders.md#a-thumbnail) teaches it.
 
 - `url` (`MediaInput`): the image, a web address, a `discord.File`, or an object with a `.url` such as
-  `member.display_avatar`
+  `member.display_avatar`. `None`, as `guild.icon` can be, returns the lines as one `TextDisplay`
 - `description` (str): the thumbnail's alt text, up to `MAX_MEDIA_DESCRIPTION_CHARACTERS`
 - `spoiler` (bool): blur the thumbnail
 
 Left out, `description` and `spoiler` take a `discord.File`'s own, and a value given wins.
 
-### `confirm_section(text, *, on_confirm, on_cancel, confirm_label="Confirm", cancel_label="Cancel", confirm_emoji="✅", cancel_emoji="❌", confirm_style=ButtonStyle.success, cancel_style=ButtonStyle.secondary, custom_id=None)` { #confirm_section }
+### `confirm_section(text, *, on_confirm, on_cancel, confirm_label="Confirm", cancel_label="Cancel", confirm_emoji=..., cancel_emoji=..., confirm_style=ButtonStyle.success, cancel_style=ButtonStyle.secondary, custom_id=None)` { #confirm_section }
 
 <a id="confirm_sectiontext-on_confirm-on_cancel-confirm_labelconfirm-cancel_labelcancel-confirm_emoji-cancel_emoji-confirm_stylebuttonstylesuccess-cancel_stylebuttonstyledanger-custom_idnone"></a>
 
@@ -844,6 +856,8 @@ teaches it.
 
 The default styles suit a constructive prompt. A destructive one passes `confirm_style=ButtonStyle.danger`, or the
 button that deletes shows green.
+
+Confirm shows ✅ and Cancel ❌ unless you pass another emoji, or `None` for none. A red button has none by default.
 
 ```python
 from cascadeui import confirm_section
@@ -944,8 +958,8 @@ One `ActionRow` that picks one option, or several: a row of buttons, the picked 
   disable the picked options while the selection holds that many or fewer. A selection that starts below it can
   still grow to it. A single-select takes 0 or 1. Options sharing a value count, and reach `on_select`, as one
 - `disabled` (bool): grey the whole control out
-- `allow_reselect` (bool): keep a single-select's picked option clickable, so a re-pick calls `on_select` again.
-  By default a re-pick does nothing, and a multi-select ignores this
+- `allow_reselect` (bool): `True` makes a second pick of a single-select's picked option call `on_select` again. By
+  default that pick does nothing, though the option keeps its full color. A multi-select ignores this
 - `button_threshold` (int, 0 to 5): the most options drawn as buttons
 - `active_style`, `inactive_style` (`ButtonStyle`): the buttons' colors. A dropdown has no per-option style
 - `placeholder` (str): the dropdown's placeholder
@@ -1102,7 +1116,7 @@ from cascadeui import RowButton
 RowButton("Wins", self.show_wins, emoji="\N{MONEY BAG}", style=discord.ButtonStyle.success, key="wins")
 ```
 
-### `tab_nav(tabs, *, active=None, active_style=ButtonStyle.primary, inactive_style=ButtonStyle.secondary, custom_id=None, id=None)` { #tab_nav }
+### `tab_nav(tabs, *, active=None, active_style=ButtonStyle.primary, inactive_style=ButtonStyle.secondary, allow_reselect=True, custom_id=None, id=None)` { #tab_nav }
 
 <a id="tab_navtabs-activenone-active_styleprimary-inactive_stylesecondary-custom_idnone"></a>
 
@@ -1113,6 +1127,7 @@ teaches it.
   interaction alone
 - `active` (str): the tab drawn open, named by its key or its label. Left out, the first
 - `active_style`, `inactive_style` (`ButtonStyle`): the open tab's style and the rest's
+- `allow_reselect` (bool): `False` makes a click on the open tab do nothing. By default it runs the tab's callback again
 - `custom_id` (str): as on `button_row`
 
 Raises `ValueError` for:

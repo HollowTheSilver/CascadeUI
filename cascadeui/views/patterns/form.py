@@ -280,13 +280,6 @@ def _changed(old, new) -> bool:
     return old != new
 
 
-class _EditDialog(CascadeModal):
-    """The form's own modal, whose errors are the form's: it answers for a field as a pick does."""
-
-    async def on_error(self, interaction: Interaction, error: Exception) -> None:
-        await self._form._report_error(interaction, error, self._first_input())
-
-
 def _prefill_text(form, field: Dict[str, Any]) -> Optional[str]:
     """The text a modal field's edit modal opens on, or None for an empty box.
 
@@ -448,13 +441,12 @@ def _build_form_modal(
         for error in failed.values():
             raise error
 
-    modal = _EditDialog(
+    modal = CascadeModal(
         title=title,
         inputs=inputs,
         callback=on_modal_submit,
         view_id=form.id,
     )
-    modal._form = form
     # Carry the form's configured backstop onto the modal instance; the value is
     # validated on the form subclass via _ACK_DELAY_ATTRS before it lands here.
     modal.auto_defer_delay = form.text_edit_modal_auto_defer_delay

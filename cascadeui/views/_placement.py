@@ -1055,7 +1055,8 @@ def validate_select_bounds(view) -> None:
             raise ValueError(
                 f"Invalid select: {where} has {len(select.options)} options, and Discord "
                 f"takes at most {MAX_SELECT_OPTIONS}.\n"
-                f"  Fix: trim the list, or split the choices across selects."
+                f"  Fix: trim the list, page it with a PaginatedRegion, or split the choices "
+                f"across selects."
             )
         low, high = select.min_values, select.max_values
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in (low, high)):

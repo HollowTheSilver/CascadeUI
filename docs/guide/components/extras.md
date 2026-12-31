@@ -113,6 +113,10 @@ On a CascadeUI view the loading state and the restore are two edits of the messa
 is left to the callback, so `respond()` and [`open_modal()`](../../api/views.md#open_modal) work as they do without the wrapper. An edit the
 callback makes while it runs still shows the loading label, and the restore follows it.
 
+Only that button changes, so the others still look live. A click on one waits for the callback to finish, then runs on
+the panel as it is by that time, or does nothing if its button is gone. With `serialize_interactions = False` it runs
+at once.
+
 ![Animation: Kael uses /report and the Weekly Report card shows 1,204 orders this week over an Export button wrapped with with_loading_state(export, loading_label="Exporting..."). Kael clicks Export: the first edit shows Exporting..., disabled, before export() runs. export() does its work and respond() answers the click with a private reply, Exported 1,204 orders to orders.csv. When export() returns, a second edit puts Export back](../../assets/guide/components/extras/loading.svg)
 
 ### Stacking Wrappers { #stacking-wrappers }

@@ -51,8 +51,8 @@ things differ in a class of your own:
 
 - `interaction.response` is yours to use, so a redraw there is a second request, where one in a `Modal`'s callback
   answers the submission.
-- An `on_error()` of your own answers the person, and one that sends nothing leaves Discord to say something went
-  wrong.
+- An `on_error()` of your own answers the person in place of the panel's, and one that sends nothing leaves Discord to
+  say something went wrong.
 
 A modal takes one submission. Once someone submits it, discord.py stops listening for it, even when a validator refused
 the answer, so build a new [`Modal`](../../api/components.md#modal) each time you open one, as the example does. Opening

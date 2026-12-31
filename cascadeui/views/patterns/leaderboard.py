@@ -1151,14 +1151,7 @@ class _BaseLeaderboardMixin:
                 # page build the library drives.
                 if isinstance(avatar, str) and not avatar.strip():
                     avatar = None
-                if avatar:
-                    items.append(image_section(primary, secondary, url=avatar))
-                else:
-                    # A Section needs an accessory, so an entry with no
-                    # avatar stacks as a TextDisplay, dropping an empty half
-                    # as image_section does.
-                    stacked = "\n".join(part for part in (primary, secondary) if part)
-                    items.append(TextDisplay(stacked))
+                items.append(image_section(primary, secondary, url=avatar or None))
         else:
             lines = [
                 await await_maybe(self.format_entry(start + offset + 1, uid, stats))

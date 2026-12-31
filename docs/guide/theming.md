@@ -125,6 +125,10 @@ The theme reaches the builders at two points:
 | `card()`, `stats_card()` | `accent_colour` | `color=` is given |
 | `divider()`, `gap()` | `separator_spacing` | `large=` is given |
 
+These builders also work outside a view, such as in a background job that edits a message. There they take the default
+theme once your bot has set one with `set_default_theme()`, and are plain before that. They cannot see a panel's own
+theme, so to match one, pass its color as `color=` and its spacing as `large=`.
+
 A color or spacing given to the builder stays as given:
 
 ```python

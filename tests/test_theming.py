@@ -1128,3 +1128,76 @@ class TestARenderContextStaysWithItsRender:
         await asyncio.wait({task})
 
         assert seen == [("gone", None, None)]
+
+
+class TestABuilderOutsideAView:
+    """A card a background job builds takes the theme the bot chose, and none when it chose none."""
+
+    @staticmethod
+    def _built():
+        from cascadeui import card, divider, gap, stats_card
+
+        return (
+            card("x").accent_colour,
+            stats_card("t", {"a": 1}).accent_colour,
+            divider().spacing.name,
+            gap().spacing.name,
+        )
+
+    @staticmethod
+    def _built_ins():
+        from cascadeui.theming.themes import dark_theme, default_theme
+
+        register_theme(default_theme)
+        register_theme(dark_theme)
+        set_default_theme("default")
+
+    def test_a_bot_that_chose_no_theme_builds_plain_cards(self):
+        self._built_ins()
+        assert self._built() == (None, None, "small", "small")
+        set_default_theme("dark")
+        set_default_theme("default")
+        assert self._built() == (None, None, "small", "small")
+
+    @pytest.mark.parametrize("how", ["set", "register", "built in"])
+    def test_a_chosen_default_theme_reaches_every_builder(self, how):
+        """A background job that rebuilt posted panels' cards took their color off."""
+        from cascadeui.theming.themes import dark_theme
+
+        self._built_ins()
+        styles = {"accent_colour": discord.Colour(0xF1C40F), "separator_spacing": "large"}
+        if how == "set":
+            set_default_theme(Theme("gold", styles))
+        elif how == "register":
+            register_theme(Theme("default", styles))
+        else:
+            set_default_theme("dark")
+            accent = dark_theme.get_style("accent_colour")
+            assert self._built() == (accent, accent, "small", "small")
+            return
+        gold = discord.Colour(0xF1C40F)
+        assert self._built() == (gold, gold, "large", "large")
+        assert get_current_theme() is None
+
+    async def test_a_views_own_theme_still_decides_inside_it(self):
+        from helpers import make_interaction
+
+        from cascadeui import card
+
+        self._built_ins()
+        set_default_theme(Theme("gold", {"accent_colour": discord.Colour(0xF1C40F)}))
+        outside, green = card("made first"), card("mine", color=discord.Colour.green())
+
+        class Panel(StatefulLayoutView):
+            theme = Theme("night", {"accent_colour": discord.Colour(0x123456)})
+
+            def build_ui(self):
+                self.clear_items()
+                self.add_item(outside)
+                self.add_item(green)
+                self.add_item(card("made inside"))
+
+        view = Panel(interaction=make_interaction())
+        await view.send()
+        night = discord.Colour(0x123456)
+        assert [c.accent_colour for c in view.children] == [night, discord.Colour.green(), night]

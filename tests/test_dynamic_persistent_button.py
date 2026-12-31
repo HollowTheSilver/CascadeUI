@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import time
+from typing import Optional, Union
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -230,6 +231,133 @@ class TestFromCustomIdCoercion:
         assert isinstance(instance.category, str)
         assert instance.role_id == 42
         assert isinstance(instance.role_id, int)
+
+    @staticmethod
+    async def _clicked(posted):
+        """The button a click on ``posted`` runs on."""
+        match = posted.template.fullmatch(posted.custom_id)
+        return await type(posted).from_custom_id(MagicMock(), posted.item, match)
+
+    async def test_an_int_parameter_is_a_number_when_clicked_as_when_posted(self, clean_registry):
+        """A case number was 7 on the button posted and '7' on the one clicked."""
+
+        class Case(
+            DynamicPersistentButton,
+            template=r"case:(?P<number>[0-9]+):(?P<page>[0-9]+)?:(?P<code>[0-9]+):(?P<bare>[0-9]+):(?P<either>[0-9]+)",
+        ):
+            def __init__(
+                self,
+                *,
+                number: int,
+                page: Optional[int] = None,
+                code: str,
+                bare,
+                either: Union[int, str],
+            ):
+                shown = "" if page is None else page
+                super().__init__(
+                    discord.ui.Button(
+                        label="c", custom_id=f"case:{number}:{shown}:{code}:{bare}:{either}"
+                    )
+                )
+                self.held = (number, page, code, bare, either)
+
+        assert (
+            await self._clicked(Case(number=7, page=2, code="007", bare="1", either="3"))
+        ).held == (
+            7,
+            2,
+            "007",
+            "1",
+            "3",
+        )
+        assert (await self._clicked(Case(number=7, code="007", bare="1", either="3"))).held[
+            1
+        ] is None
+
+    async def test_an_empty_capture_is_none_for_an_optional_int(self, clean_registry):
+        """It was the text '', where the button posted held None."""
+
+        class Page(DynamicPersistentButton, template=r"page:(?P<n>[0-9]*)(?:/(?P<of>[0-9]+))?"):
+            def __init__(self, *, n: Optional[int] = None, of: int = None):
+                shown = f"page:{n or ''}" + (f"/{of}" if of else "")
+                super().__init__(discord.ui.Button(label="p", custom_id=shown))
+                self.held = (n, of)
+
+        for given in ({}, {"n": 3}, {"n": 3, "of": 8}):
+            posted = Page(**given)
+            assert (await self._clicked(posted)).held == posted.held
+
+    async def test_annotations_kept_as_text_are_read(self, clean_registry):
+        """``from __future__ import annotations`` leaves the text 'int', beside names nobody can read."""
+        source = """
+from __future__ import annotations
+import discord
+from cascadeui import DynamicPersistentButton
+
+class Poll(DynamicPersistentButton, template=r"poll:(?P<poll>[0-9]+):(?P<choice>[0-9]+):(?P<who>[0-9]+)"):
+    def __init__(self, *, poll: int, choice: int | None, who: OnlyWhenTypeChecking):
+        super().__init__(discord.ui.Button(label="p", custom_id=f"poll:{poll}:{choice}:{who}"))
+        self.held = (poll, choice, who)
+"""
+        module = {"__name__": "polls_cog"}
+        exec(source, module)
+
+        clicked = await self._clicked(module["Poll"](poll=7, choice=2, who=3))
+
+        assert clicked.held == (7, 2, "3")
+
+    async def test_a_wrong_int_annotation_keeps_the_text_and_warns_once(
+        self, clean_registry, caplog
+    ):
+        """A slug annotated ``int`` worked before, so its clicks go on working."""
+
+        class Tag(DynamicPersistentButton, template=r"tag:(?P<slug>[a-z]+)"):
+            def __init__(self, *, slug: int):
+                super().__init__(discord.ui.Button(label="t", custom_id=f"tag:{slug}"))
+                self.slug = slug
+
+        posted = Tag(slug="art")
+        with caplog.at_level("WARNING", logger="cascadeui"):
+            assert (await self._clicked(posted)).slug == "art"
+            assert (await self._clicked(posted)).slug == "art"
+
+        assert [r.getMessage() for r in caplog.records] == [
+            "Tag: __init__ takes 'slug' as an int, and the template captured 'art', so it was "
+            "passed as text. Annotate it as str, or have the template capture a number ([0-9]+)."
+        ]
+
+    async def test_a_subclass_reads_its_own_annotations_without_a_warning(
+        self, clean_registry, caplog
+    ):
+        class Base(DynamicPersistentButton, template=r"base:(?P<n>[0-9]+)"):
+            def __init__(self, *, n: int):
+                super().__init__(discord.ui.Button(label="b", custom_id=f"{self.prefix}:{n}"))
+                self.n = n
+
+            prefix = "base"
+
+        with caplog.at_level("WARNING", logger="cascadeui"):
+
+            class Inherits(Base, template=r"inherits:(?P<n>[0-9]+)"):
+                prefix = "inherits"
+
+            class Passes(Base, template=r"passes:(?P<n>[0-9]+)"):
+                prefix = "passes"
+
+                def __init__(self, **kwargs):
+                    super().__init__(**kwargs)
+
+            class Text(Base, template=r"text:(?P<n>[0-9]+)"):
+                prefix = "text"
+
+                def __init__(self, *, n: str):
+                    super().__init__(n=n)
+
+        assert (await self._clicked(Inherits(n=4))).n == 4
+        assert (await self._clicked(Passes(n=4))).n == 4
+        assert (await self._clicked(Text(n="4"))).n == "4"
+        assert caplog.records == []
 
 
 # // ========================================( callback / on_click )======================================== // #

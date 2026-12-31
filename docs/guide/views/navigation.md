@@ -277,8 +277,10 @@ nowhere to go back to:
 def build_ui(self):
     self.clear_items()
     self.add_item(card("## Settings"))
-    self.add_item(self.make_nav_row(back=bool(self.nav_depth)))
+    self.add_item(self.make_nav_row(back=None))
 ```
+
+Build the row in `build_ui()`, as here. A pushed view does not know what is below it until after its `__init__`.
 
 ## Pushing a View You Built { #pushing-pre-constructed-instances }
 

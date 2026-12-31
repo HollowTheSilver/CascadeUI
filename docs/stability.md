@@ -23,7 +23,7 @@ do.
 ## What Is Public { #what-is-public }
 
 **Names in `__all__`.** Every name listed in `cascadeui.__all__` is public,
-along with the fourteen names in `cascadeui.testing`. The subpackages
+along with the fifteen names in `cascadeui.testing`. The subpackages
 `cascadeui.components`, `cascadeui.persistence`, `cascadeui.state`,
 `cascadeui.theming`, `cascadeui.utils`, and `cascadeui.views` each re-export
 the public names defined inside them and keep doing so. The rest (the

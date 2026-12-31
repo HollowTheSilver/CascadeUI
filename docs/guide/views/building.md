@@ -398,7 +398,8 @@ await progress.redraw()
 Buttons inside the card work as they do on any view, with one default changed from `StatefulLayoutView`:
 [`owner_only`](../../api/views.md#shared-class-attributes) is `False`, so anyone can click them. A card with nothing to click
 needs no cleanup: when it times out, the library closes the view without editing the message, since there is
-nothing to disable. With `timeout=None` it closes 15 minutes after its last edit.
+nothing to disable. With `timeout=None` it closes 15 minutes after its last edit. To close one sooner and leave its
+message up, call `await view.exit(delete_message=False)`, not `stop()`, which leaves the view registered.
 
 A closed card stays on screen and can still be redrawn, but a button added after that is disabled. When the last
 card has buttons, give the view a `timeout` longer than the work, such as `timeout=3600`.
