@@ -168,6 +168,12 @@ the reducer for one action type:
 
 - It is called with `(action, state)`. `state` is a copy of the store's state, made for this call: change it
   and return it, and the store keeps what you return.
+- A slot is copied when the function first reads it, so an action costs what its reducer reads, not what the bot
+  holds. In a slot with thousands of entries,
+  [`access_slot(state, name, key)`](subscribers-slots.md#application-slots) copies the one entry (see
+  [One Entry of Many](#one-entry-of-many)).
+- An entry that belongs in two places goes in one, and the other holds its key. An object put in both becomes two
+  once a later action changes it in one of them.
 - It can be a plain `def` or an `async def`.
 - A reducer that returns anything but a dict, a forgotten `return` most often, is logged at ERROR naming the
   fix, and the store keeps the state it had.
@@ -178,6 +184,14 @@ the reducer for one action type:
 
 The decorator refuses what could never run: a function that cannot take `(action, state)` and an action type
 that is not a string raise `TypeError`, and `""` or a built-in action's name raise `ValueError`.
+
+### One Entry of Many { #one-entry-of-many }
+
+![Animation: a slot holds 30,000 people, a dot for every ten, and Kael has 4 points. access_slot() lights Kael's entry alone, and the points read 5 in under 1 millisecond. The same change made by reading the whole slot lights every dot, one band after another, before the points read 5, which takes over 100 milliseconds.](../../assets/guide/state/store/one-entry.svg)
+
+Every click waits while a reducer runs, so in a slot kept per person or per server, reach the entry with
+[`access_slot(state, name, key)`](subscribers-slots.md#application-slots). Small slots, such as a server's settings,
+read just as well by hand.
 
 ### One Reducer at a Time { #one-reducer-at-a-time }
 
@@ -213,7 +227,7 @@ which runs once the state is kept.
     another task. A write made in place on `store.state`, such as [`access_slot(store.state,
     ...)`](../../api/store.md#access_slot) in
     [`seed_initial_state()`](../../api/views.md#seed_initial_state), takes effect at once. A reducer
-    already running then replaces the state with its own result, and the write is lost.
+    already running then replaces each slot it read with its own copy, and a write to one of those is lost.
 
 ### Reading the State Later { #reading-the-state-later }
 

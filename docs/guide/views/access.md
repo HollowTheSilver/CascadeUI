@@ -221,7 +221,8 @@ the check waits.
 
 Refuse through [`self.respond()`](../../api/views.md#respond), which sends a followup once the click is acknowledged.
 `interaction.response.send_message()` would raise `InteractionResponded` there. See [Responding to
-Clicks](responding.md).
+Clicks](responding.md). On a view with a select, pass `refused=True` as well, so a pick the check turned down goes back
+(see [Keeping a Pick on Screen](../components/buttons-selects.md#keeping-a-pick-on-screen)).
 
 ## Participants { #participants }
 

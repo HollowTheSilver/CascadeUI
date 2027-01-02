@@ -212,7 +212,7 @@ At the next action it logs an error naming what changed, such as `application['s
 never the values. A slot added, replaced, or deleted whole (`store.state["application"]["score"] = 5`) is named too. A
 write made to a scoped entry that does not exist yet goes nowhere, so there is nothing to find.
 
-It about doubles what an action costs, so leave it off a live bot.
+It writes every slot out around each action, about 80 ms with 30,000 users, so leave it off a live bot.
 
 ## Custom Middleware Examples { #custom-middleware-examples }
 

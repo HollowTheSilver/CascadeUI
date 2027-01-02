@@ -734,8 +734,8 @@ class PersistenceManager:
             )
         self._slot_policies[name] = policy
         # The stored base row was written under the fallback policy: marking it
-        # lets the next action that copies the state (any @cascade_reducer)
-        # rewrite it with this one's expiry.
+        # lets the next action that can change a slot rewrite it with this
+        # one's expiry.
         if name in self._slot_payloads:
             self._slot_payloads[name] = self._slot_payloads[name].rewritten()
         if policy.persistent:
@@ -1299,8 +1299,8 @@ class PersistenceManager:
             if row.get("expires_at") is not None:
                 expiry[slot_name] = row["expires_at"]
             # A base row written under another TTL policy is recorded to be
-            # written again, so the next action that copies the state rewrites it
-            # with the current policy's expiry.
+            # written again, so the next action that can change a slot rewrites
+            # it with the current policy's expiry.
             if self._stored_under_current_policy(slot_name, row):
                 payloads[slot_name] = saved
             else:

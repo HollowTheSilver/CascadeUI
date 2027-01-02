@@ -1,6 +1,7 @@
 # // ========================================( Modules )======================================== // #
 
 
+import functools
 import hashlib
 import logging
 import time
@@ -16,8 +17,11 @@ from ..utils.hooks import await_maybe
 from ..utils.responses import (
     _MESSAGE_UPDATES,
     ACK_DEADLINE_SECONDS,
+    DISCORD_CALL_ERRORS,
     _reply_privately,
+    _rewind_files,
     _token_expiry,
+    describe_discord_error,
 )
 from ..utils.tasks import _destroyed, _reset_var
 from ._common import (
@@ -35,6 +39,11 @@ logger = logging.getLogger(__name__)
 # because the webhook token dies ~90 seconds after the handoff arms, and the
 # view has no other way to put the Continue button on screen once armed.
 _ARMING_RETRY_SECONDS = 5.0
+
+# How far apart two readings of one token's expiry can be. Each subtracts an age read on
+# the wall clock from the monotonic clock, which moves in steps of about 16 ms on Windows
+# before Python 3.13, so a click made right after its command could read as the older.
+_EXPIRY_NOISE_SECONDS = 0.05
 
 # Added to a click's acknowledgement window, so the answer's request can come
 # back before the deadline timer decides without it.
@@ -104,7 +113,7 @@ class _HandoffMixin:
         if interaction is self._handle:
             return
         expires = _token_expiry(interaction)
-        if expires < self._token_expires:
+        if expires < self._token_expires - _EXPIRY_NOISE_SECONDS:
             return
         self._handle, self._token_expires = interaction, expires
         self._token_renewed()
@@ -178,11 +187,65 @@ class _HandoffMixin:
         await self.safe_defer(interaction)
         self._adopt_handle(interaction)
 
-    def _message_edit(self):
-        """The call that edits the view's message, through the newest token that reaches it."""
+    def _message_edit(self, own=None):
+        """The call that edits the view's message.
+
+        A token-bound message is edited through the newest token that reaches
+        it. A channel message is edited through its channel, except for the
+        click being handled, once that click was answered with an update (the
+        timer's defer of a slow callback, or an edit before this one): its own
+        token then edits the message, and Discord's limits on a channel's
+        edits, which hold each one of an old message back for seconds, do not
+        count it. Not while another edit of this view is on its way (``own`` is
+        a render's), a close's freeze included: one held back in the channel
+        would land over the newer.
+        """
         self._adopt_answered_clicks()
         handle = self._live_handle()
-        return self._message.edit if handle is None else handle.edit_original_response
+        if handle is not None:
+            return handle.edit_original_response
+        click = self._click_reaching_message(own)
+        if click is None:
+            return self._message.edit
+        return functools.partial(self._edit_through_click, click, self._message)
+
+    def _click_reaching_message(self, own=None):
+        """The click to edit this view's channel message through (:meth:`_message_edit`), or ``None``."""
+        click = _CURRENT_INTERACTION.get()
+        if self._reached_by_token() or not self._acts_on_message(click):
+            return None
+        if getattr(click.response, "type", None) not in _MESSAGE_UPDATES:
+            return None
+        if any(edit is not own for edit in self._edits_pending):
+            return None
+        # A close makes its own edit with no ``own``.
+        if own is not None and self._close_edit_in_flight():
+            return None
+        # The expiry first: it reads the clock itself, so an ended token's reads as now.
+        return click if _token_expiry(click) > time.monotonic() else None
+
+    async def _edit_through_click(self, click, message, **kwargs):
+        """Edit ``message`` through ``click``, or through its channel when Discord refuses the token."""
+        try:
+            return await click.edit_original_response(**kwargs)
+        except DISCORD_CALL_ERRORS as error:
+            if not self._token_refused(error):
+                raise
+            _rewind_files(kwargs)
+            return await message.edit(**kwargs)
+
+    def _token_refused(self, error) -> bool:
+        """Whether Discord refused a click's token, so the edit goes through the channel instead."""
+        if not isinstance(error, discord.HTTPException):
+            return False
+        # 10008 is the message itself gone, which the channel would say too.
+        if error.status not in (401, 403, 404) or error.code == 10008:
+            return False
+        logger.debug(
+            f"{type(self).__name__} edits its message through the channel: Discord refused "
+            f"the click's token ({describe_discord_error(error)})"
+        )
+        return True
 
     def _message_delete(self):
         """The call that deletes the view's message, through the newest token that reaches it."""

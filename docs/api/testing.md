@@ -404,9 +404,9 @@ async def test_history_has_a_way_back(monkeypatch):
 
 ## `visible_text(view)` { #visible_text }
 
-Returns the text a person reads on a V2 screen: every `TextDisplay`, cards and sections included, from top to bottom
-with a newline between each. The words on buttons, selects, and pictures are left out, since
-[`click()`](#click) finds a button by its label:
+Returns the text a person reads on a V2 screen or in a modal: every `TextDisplay`, cards and sections included, from
+top to bottom with a newline between each. A modal's title, labels, and descriptions count as text. The words on
+buttons, selects, and pictures are left out, since [`click()`](#click) finds a button by its label:
 
 ```python
 from cascadeui.testing import click, visible_text
@@ -416,7 +416,7 @@ await click(view, "Save")
 assert "Saved" in visible_text(view)
 ```
 
-`view` is a view as it stands now, or one component, such as a card a helper of yours returns. Raises `TypeError` for
+`view` is a view as it stands now, a modal, or one component, such as a card a helper of yours returns. Raises `TypeError` for
 anything else. A V1 view is refused too: its text is in the embeds sent beside it.
 
 ## `cooldown_key(component)` { #cooldown_key }

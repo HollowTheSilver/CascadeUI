@@ -27,7 +27,15 @@ from .components.buttons import (
     SuccessButton,
     ToggleButton,
 )
-from .components.inputs import Checkbox, CheckboxGroup, FileUpload, Modal, RadioGroup, TextInput
+from .components.inputs import (
+    Checkbox,
+    CheckboxGroup,
+    FileUpload,
+    Modal,
+    RadioGroup,
+    SelectInput,
+    TextInput,
+)
 from .components.patterns import (
     Choice,
     Collapsible,
@@ -203,7 +211,7 @@ if "PostgresBackend" in _persistence_all:
 # // ========================================( Script )======================================== // #
 
 
-__version__ = "4.4.0"
+__version__ = "4.5.0"
 
 # Export public API
 __all__ = [
@@ -285,6 +293,7 @@ __all__ = [
     "Checkbox",
     "CheckboxGroup",
     "RadioGroup",
+    "SelectInput",
     "FileUpload",
     "Modal",
     # Component Wrappers

@@ -237,7 +237,7 @@ Views for the interfaces most bots need. Subclass one and fill in the parts that
 <tr>
 <td valign="top" align="center">
 <b><a href="https://hollowthesilver.github.io/CascadeUI/guide/patterns/form/">Form</a></b><br>
-<sub>Buttons, toggles, and modal fields, radio groups and checkboxes included, with validators on any field.</sub><br><br>
+<sub>Buttons, dropdowns, and modal fields, radio groups and checkboxes included, with validators on any field.</sub><br><br>
 <img src="https://raw.githubusercontent.com/HollowTheSilver/CascadeUI/main/assets/readme/form.svg" alt="A sign-up form in one card. Kael clicks Edit, and one modal opens with a text box for Name, a radio group for Role, and checkboxes for Interests. Kael types Ada, picks Coach, ticks Ranked and Events, and submits it; the card shows the three answers. Kael clicks Submit; the bot replies &quot;Welcome, Ada!&quot; and the form closes. A new form scrolls the finished one away." width="400">
 </td>
 <td valign="top" align="center">
@@ -317,6 +317,8 @@ class CounterView(StatefulLayoutView):
 ### Scalability
 
 Thousands of interfaces can share one store. An action passes by the interfaces that do not subscribe to it, and an interface whose `state_selector()` returns the same value does not redraw. The interfaces a change does reach redraw a few at a time, two per channel, at Discord's pace.
+
+An action copies only the data it reads. With 30,000 people stored, changing one person's entry through `access_slot()` takes under a millisecond.
 
 A bot split into processes by shard restores only the interfaces on its own shards. Processes sharing one database save a dict entry by entry, so none overwrites another's changes. On PostgreSQL, each process also reads what the others save into its own store.
 

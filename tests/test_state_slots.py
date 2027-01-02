@@ -68,7 +68,7 @@ class TestAccessSlotHelper:
         assert state["application"]["feature"]["k"] == {"written": True}
 
     def test_works_with_reducer_state_snapshot(self):
-        # Reducers receive a deep-copied state. The helper mutates that
+        # Reducers receive a copy of the state. The helper mutates that
         # snapshot freely, which is exactly the contract reducers need.
         snapshot = {"application": {"other": {"keep": "this"}}}
         access_slot(snapshot, "new_feature", 42, default_factory=lambda: {"x": 1})

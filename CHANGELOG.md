@@ -19,6 +19,63 @@ defines what is public and how a public name is retired.
 ---
 
 <!-- New release entries go below this line, where the docs site's copy starts: --8<-- [start:released] -->
+## [4.5.0] - 2027-01-01
+
+### Breaking
+
+- **`description` and `invalid_message` in a form's field dicts are now read.** If yours mean something else, rename them.
+  See [Upgrading to 4.5](https://hollowthesilver.github.io/CascadeUI/upgrading/#to-4-5).
+- **A dict or list kept in two slots becomes two when an action changes it in one.** Before, both changed until the bot
+  restarted. Keep the entry in one slot and its key in the other.
+- **A number or date field's `default` written as `1_000` or `20260131` now raises** when the form is built. Write it as a
+  person would type it.
+
+### Added
+
+- **`SelectInput`** puts a dropdown in a modal: your own options, or the server's roles, channels, or members. A single
+  pick arrives as itself, not in a list. See
+  [A Dropdown](https://hollowthesilver.github.io/CascadeUI/guide/components/modals/#dropdown).
+- **Form fields, and those of `Modal.from_fields()`, take `description` and `invalid_message`:** a line of help where the
+  field is answered, and your own words when a number or date does not fit. See
+  [Forms](https://hollowthesilver.github.io/CascadeUI/guide/patterns/form/).
+- **`respond(..., refused=True)`** turns down a dropdown pick. The dropdown goes back to what it showed, even after a slow
+  callback or check, and no warning is logged. See
+  [Keeping a Pick on Screen](https://hollowthesilver.github.io/CascadeUI/guide/components/buttons-selects/#keeping-a-pick-on-screen).
+- **`visible_text()` reads a modal**, its title, labels, and descriptions included.
+
+### Changed
+
+- **A `@cascade_reducer` action no longer copies the bot's whole state**, only the slots its reducer reads. With 30,000
+  users, changing one entry through `access_slot(state, name, key)` takes under 1 ms, where it took 150. See
+  [One Entry of Many](https://hollowthesilver.github.io/CascadeUI/guide/state/store/#one-entry-of-many).
+- **The first action after panels open shows its change before redrawing the rest.** With 5,000 open, the panel that
+  changed updates in under 0.1 seconds, where it took up to 1.7. See
+  [Selectors](https://hollowthesilver.github.io/CascadeUI/guide/state/subscribers-slots/#selectors).
+- **A redraw after a slow callback no longer waits on Discord's limit for old messages.** With a `StatefulButton` or
+  `StatefulSelect`, a panel posted weeks ago updates in under a second, where it took six. See
+  [Two Ways to Edit a Message](https://hollowthesilver.github.io/CascadeUI/guide/views/interactions/#two-ways-to-edit-a-message).
+- **A `state_selector()` also runs when the view is built and around each draw.** Keep it a plain lookup.
+- **`FormLayoutView` has a new look:** typed answers are quoted under their labels, a yes/no field is a Yes and a No button,
+  and Submit is green (on `FormView` too). A test that reads the card may need a change: see
+  [Upgrading to 4.5](https://hollowthesilver.github.io/CascadeUI/upgrading/#to-4-5).
+- **The database example's New Task modal** asks who the task is for, with a dropdown of members.
+
+### Fixed
+
+- **A panel with a `state_selector()` no longer keeps showing an old value** after its redraw raised or timed out, or after
+  a value changed and changed back. A later action redraws it.
+- **A button that refreshes its panel can open a modal right after a slow dropdown pick that only got a reply.** Before, the
+  person clicking was told to try again.
+- **Two people picking the same option of a form at once no longer clear the answer.** A typed list after a blank line shows
+  as typed, and a `FormView` label with a colon is no longer repeated in its answer.
+- **A number field no longer accepts `1_000`, or a date field `20260131`.** The person is asked again.
+- **In a bot that only uses `dispatch_scoped()`, a changed `ttl_days` now reaches slots already saved, and rows left by
+  failed writes are saved.** Before, both waited for an action with a custom reducer.
+- **`modal.submit()` gives a role, channel, or member select what Discord would.** An id arrives as the role, channel, or
+  member it names, not as a number, and a pre-filled pick left alone is no longer lost.
+
+---
+
 ## [4.4.0] - 2026-12-31
 
 ### Breaking
@@ -56,7 +113,7 @@ defines what is public and how a public name is retired.
 - **When two people pick the same option from a `choice_row()` dropdown**, the callback now runs once. Picking the
   current option again in a plain `discord.py` view no longer shows "This interaction failed".
 - **Cards, dividers, and gaps built outside a view now use the theme you gave `set_default_theme()`.** Before, a card
-  rebuilt by a background job lost its color.
+  rebuilt by a background job and sent in a plain `discord.ui.LayoutView` lost its color.
 - **`restore_on_dropped_render()` no longer keeps a change nobody saw** when a timer redraws the view meanwhile, or when
   the click is cancelled after its redraw was lost. The next click could then skip a confirmation. See
   [Two-Click Controls in Your Own Code](https://hollowthesilver.github.io/CascadeUI/guide/known-limitations/#two-press-controls).

@@ -223,19 +223,19 @@ Fields a person fills in, then Submit. [Form](../guide/patterns/form.md) teaches
 `fields` or `schema` set in the class body is not read, and raises `TypeError` when none was passed.
 
 A field dict takes the keys `FormField` names. The form is one card: the title, then each group of fields under
-its heading. A group's `text`, `integer`, `float`, and `date` fields show their answers beside an Edit button,
+its heading. A group's `text`, `integer`, `float`, and `date` fields quote their answers beside an Edit button,
 which opens a modal of that group's fields. Discord takes five inputs in a modal, so a group's sixth typed field
 raises `ValueError`.
 
 A `select` with five options or fewer, none with a `description`, is a row of buttons with the pick highlighted.
-A longer one and a `multi_select` are dropdowns, as is every select when the buttons would take more than a
-message's 40 components. A `boolean` is an On/Off toggle.
+A longer one and a `multi_select` are dropdowns. A `boolean` is a Yes and a No button. When the card would take more
+than a message's 40 components, every `boolean` is one On/Off button, and then every select a dropdown.
 
 An answer past 100 characters shows its start and an ellipsis, and `values` keeps it whole. Answers show their
 Markdown as typed, and the form's `allowed_mentions` ping no one, so a typed `@everyone` notifies nobody. Set your
 own to let the form notify.
 
-A form past 40 components even with dropdowns draws a denser card: each dropdown under its label (named in its
+A form past 40 components even then draws a denser card: each dropdown under its label (named in its
 group's answers instead when the labels do not fit), each `boolean` as one button showing its answer, three to
 a row, and each group's Edit button beside Submit.
 
@@ -319,7 +319,7 @@ returns, the form closes by its `exit_policy`, unless it set an error or already
 
 #### `on_field_changed(field_id, old, new)` *(async, override)* { #on_field_changed }
 
-Runs when a pick, a toggle (Yes or No on `FormView`), or the modal changes a field's answer, after `values` holds the new one and
+Runs when a pick, a Yes or No, or the modal changes a field's answer, after `values` holds the new one and
 before the form redraws, so a change it makes to `values` shows in that render. A submission that changes
 nothing does not call it. When it raises, the old answer goes back, the form shows it, the person gets
 [`on_error()`](views.md#on_error)'s reply, and it runs once more with `old` and `new` the other way round.
@@ -335,7 +335,7 @@ A field or button that does not fit raises `ValueError` at construction, naming 
 `set_class_attribute()` that would leave one, or a `build_extra_items()` item, without a row, before the setting
 lands. Its one Edit button opens every typed field, so a sixth in the form raises too.
 
-### `FormField(id, label, type="text", required=False, default=None, placeholder=None, min_length=None, max_length=None, min_value=None, max_value=None, options=None, max_values=None, validators=None, style=None, group=None, secret=False)` { #formfield }
+### `FormField(id, label, type="text", required=False, default=None, placeholder=None, min_length=None, max_length=None, min_value=None, max_value=None, options=None, max_values=None, validators=None, style=None, group=None, secret=False, description=None, invalid_message=None)` { #formfield }
 
 <a id="formfield-typed-schema"></a>
 
@@ -359,6 +359,9 @@ One field, as a dataclass ([Fields](../guide/patterns/form.md#field-definitions)
 - `secret` (bool): shows the answer as dots in the form and in the default Submit reply, and keeps it out of the
   error line under a refused one. The person still sees
   what they type: Discord's modal has no hidden input
+- `description` (str): a line of help, up to 100 characters, shown where the field is answered: in the modal or on the form
+- `invalid_message` (str): what the person reads when an `integer`, `float`, or `date` answer does not parse or is out of
+  range, in place of the library's words. On any other type it raises `ValueError`, since it would never show
 
 `to_dict()` returns the dict the form reads, keys whose value is `None` left out.
 

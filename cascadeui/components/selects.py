@@ -89,8 +89,46 @@ def _wrap_mentionable_defaults(
 # // ========================================( Classes )======================================== // #
 
 
-# The keys Dropdown reads from an option dict.
+# The keys read from an option dict.
 _OPTION_KEYS = ("label", "value", "description", "emoji", "default")
+
+
+def _as_select_options(owner: str, options) -> List[SelectOption]:
+    """``options`` as ``SelectOption`` objects, each given as one or as a dict.
+
+    Anything else, or a lone dict (which iterates its keys), would fail only
+    at render. ``owner`` names the control in every refusal.
+    """
+    if hasattr(options, "items"):
+        raise TypeError(
+            f"{owner} options must be a list of option dicts, not a single "
+            "mapping. Iterating a mapping yields its keys.\n"
+            "  Fix: wrap it in a list, e.g. options=[{'label': ..., 'value': ...}]."
+        )
+    processed = []
+    for index, opt in enumerate(options):
+        if isinstance(opt, dict):
+            # A key a letter off one read here ("valeu") would be dropped,
+            # and the label would stand in for the value.
+            _refuse_misspelled_keys(f"{owner} options[{index}]", opt, _OPTION_KEYS)
+            processed.append(
+                SelectOption(
+                    label=opt.get("label", "Option"),
+                    value=opt.get("value", opt.get("label", "Option")),
+                    description=opt.get("description"),
+                    emoji=opt.get("emoji"),
+                    default=opt.get("default", False),
+                )
+            )
+        elif isinstance(opt, SelectOption):
+            processed.append(opt)
+        else:
+            raise TypeError(
+                f"{owner} options[{index}] must be a dict or a SelectOption, "
+                f"got {type(opt).__name__}: {opt!r}\n"
+                f"  Fix: pass {{'label': ..., 'value': ...}} per option."
+            )
+    return processed
 
 
 class Dropdown(StatefulSelect):
@@ -103,40 +141,11 @@ class Dropdown(StatefulSelect):
         callback: Optional[Callable] = None,
         **kwargs,
     ):
-        # Dicts are converted and SelectOptions pass through; anything else,
-        # or a lone dict (which iterates its keys), would fail only at render.
-        if hasattr(options, "items"):
-            raise TypeError(
-                "Dropdown options must be a list of option dicts, not a single "
-                "mapping. Iterating a mapping yields its keys.\n"
-                "  Fix: wrap it in a list, e.g. options=[{'label': ..., 'value': ...}]."
-            )
-        processed_options = []
-        for index, opt in enumerate(options):
-            if isinstance(opt, dict):
-                # A key a letter off one read here ("valeu") would be dropped,
-                # and the label would stand in for the value.
-                _refuse_misspelled_keys(f"Dropdown options[{index}]", opt, _OPTION_KEYS)
-                processed_options.append(
-                    SelectOption(
-                        label=opt.get("label", "Option"),
-                        value=opt.get("value", opt.get("label", "Option")),
-                        description=opt.get("description"),
-                        emoji=opt.get("emoji"),
-                        default=opt.get("default", False),
-                    )
-                )
-            elif isinstance(opt, SelectOption):
-                processed_options.append(opt)
-            else:
-                raise TypeError(
-                    f"Dropdown options[{index}] must be a dict or a SelectOption, "
-                    f"got {type(opt).__name__}: {opt!r}\n"
-                    f"  Fix: pass {{'label': ..., 'value': ...}} per option."
-                )
-
         super().__init__(
-            options=processed_options, placeholder=placeholder, callback=callback, **kwargs
+            options=_as_select_options("Dropdown", options),
+            placeholder=placeholder,
+            callback=callback,
+            **kwargs,
         )
 
 

@@ -49,7 +49,7 @@ _BUILTIN_REDUCER_ACTIONS = frozenset(
 # These reducers never mutate their input, which nothing deep-copies first: a
 # no-op returns ``state`` itself, anything else a new dict that spreads only the
 # dicts and lists on the mutation path. Reducers registered with
-# ``@cascade_reducer`` still receive a deep copy they may mutate.
+# ``@cascade_reducer`` receive a copy they may mutate (``_working_copy.py``).
 
 
 async def reduce_view_created(action: Action, state: StateData) -> StateData:

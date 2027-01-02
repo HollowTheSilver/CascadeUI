@@ -5,7 +5,7 @@ Three tools cover slot ownership across the read/write split:
 ``access_slot(state, name, key)`` is the write/init helper. It walks
 ``state["application"][name][key]``, auto-vivifying with a default
 factory along the way. Use it inside reducers and inside
-``seed_initial_state`` where the snapshot is deep-copied or funneled
+``seed_initial_state`` where the state is a copy or the write is funneled
 through a batch, so in-place mutation is safe.
 
 ``read_slot(state, name, *path, default=None)`` is the pure-read
@@ -41,6 +41,7 @@ from typing import Any, Callable, Optional, Set
 
 from ..utils.guards import _UNSET, _called_too_soon, _require_callable
 from ..utils.hooks import can_accept_positional
+from ._working_copy import _WorkingCopy
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +88,10 @@ def access_slot(
     and it names no entry.
 
     The helper mutates ``state`` in place. Safe to call from reducers
-    (which receive a deep-copied state) and from ``seed_initial_state``
-    (where the surrounding batch absorbs the change). Calling on the live
+    (which receive a copy of the state) and from ``seed_initial_state``
+    (where the surrounding batch absorbs the change). In a reducer, passing
+    ``key`` copies that entry alone, where reading the slot copies all of
+    it, so it stays fast in a slot with thousands of entries. Calling on the live
     ``store.state`` outside a dispatch bypasses subscriber notification --
     do that only during the seed hook, which the library funnels into the
     send-pipeline batch.
@@ -134,7 +137,11 @@ def access_slot(
     if persistent:
         _PERSISTENT_SLOTS.add(name)
     app = state.setdefault("application", {})
-    slot = app.setdefault(name, {})
+    if key is not _UNSET and isinstance(app, _WorkingCopy) and name in app:
+        # A reducer's state: one entry is copied, not every one the slot holds.
+        slot = app.slot_for(name, key)
+    else:
+        slot = app.setdefault(name, {})
     if key is _UNSET:
         return slot
     if not isinstance(slot, MutableMapping):
@@ -186,7 +193,11 @@ def read_slot(
         The slot dict (when ``path`` is empty), the value at the walked
         path, or ``default`` when any intermediate is absent.
     """
-    node = state.get("application", {}).get(name, {})
+    app = state.get("application", {})
+    if path and isinstance(app, _WorkingCopy) and name in app:
+        node = app.slot_for(name, path[0])
+    else:
+        node = app.get(name, {})
     if not path:
         return node
     sentinel = object()

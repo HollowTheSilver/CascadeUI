@@ -2,6 +2,7 @@
 
 
 import asyncio
+import contextlib
 import contextvars
 from enum import Enum
 from typing import Dict, Optional
@@ -10,6 +11,7 @@ import discord
 
 from ..utils.guards import _checked_timeout  # noqa: F401
 from ..utils.hooks import await_maybe
+from ..utils.tasks import _reset_var
 
 # How far a close takes the view's message, in increasing order: a later
 # close owes only the part an earlier teardown left undone.
@@ -62,6 +64,26 @@ _CLOSED_BEFORE_ANSWER = "This panel had already closed when you sent your answer
 _ANSWER_HANDLED: contextvars.ContextVar = contextvars.ContextVar(
     "cascadeui_answer_handled", default=False
 )
+
+# The lists open around this code: each notes a view whenever an edit of it lands, made here
+# or in a task started here.
+_LANDINGS: contextvars.ContextVar = contextvars.ContextVar("cascadeui_landings", default=())
+
+
+@contextlib.contextmanager
+def _landings_noted():
+    """Yield a list of the views whose edits land from inside the block.
+
+    ``_last_landed`` tells of any task's edit, so a render that failed while a
+    click's own redraw landed beside it would read as one that had landed.
+    """
+    landed: list = []
+    token = _LANDINGS.set((*_LANDINGS.get(), landed))
+    try:
+        yield landed
+    finally:
+        _reset_var(_LANDINGS, token)
+
 
 # [view, number, task] of a render in progress that can outlast its view's close
 # (see _StatefulMixin._render_scope). A task started inside the render copies

@@ -376,6 +376,23 @@ class TestTheExamplesUnderTwoPeopleAndFailures:
         view.build_ui()
         assert self._texts(view) == before
 
+    @pytest.mark.parametrize("picked", [None, 7])
+    async def test_a_new_task_is_for_the_member_picked_or_for_anyone(self, picked):
+        module = load_example(EXAMPLES_DIR / "v2_db_navigation.py")
+        db = module._TaskRepo()
+        view = module.TaskListView(interaction=stub_interaction(), db=db)
+        await view.send()
+        opened = await click(view, "New")
+        answers = {"title": "Water the plants", "owner": picked}
+        submission = stub_interaction(message=view.message)
+        assert await opened.modals[0].submit(submission, answers)
+
+        task = await db.get_task(8)
+        assert task["title"] == "Water the plants"
+        assert (task["owner"] is None) is (picked is None)
+        who = "anyone" if picked is None else task["owner"]
+        assert any(f"-# For {who}, added by" in text for text in self._texts(view))
+
     async def test_two_people_who_mark_one_task_done_leave_it_done(self):
         module = load_example(EXAMPLES_DIR / "v2_db_navigation.py")
         db = module._TaskRepo()
@@ -565,7 +582,7 @@ class TestABattleshipMatch:
 
     @pytest.mark.parametrize("close", ["exit", "on_timeout"])
     async def test_a_closed_board_leaves_nothing_in_the_store(self, board, close):
-        """Every custom reducer copies the state, so old matches slowed the whole bot."""
+        """Old matches stayed in memory until the bot restarted."""
         matches = get_store().state["application"]["battleship"]
         assert len(matches) == 1
         await getattr(board, close)()

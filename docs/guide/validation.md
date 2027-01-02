@@ -69,6 +69,7 @@ What a validator receives:
 | [`TextInput`](../api/components.md#textinput), [`RadioGroup`](../api/components.md#radiogroup) | `str` |
 | [`Checkbox`](../api/components.md#checkbox) | `bool` |
 | `CheckboxGroup` | `list[str]` of the picked values |
+| [`SelectInput`](../api/components.md#selectinput) | the one pick, or a `list` of them when it takes several |
 | `FileUpload` | `list[discord.Attachment]` |
 | Form `text` and `select` | `str` |
 | Form `integer`, `float` | `int`, `float`, read before the validators run |

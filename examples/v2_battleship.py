@@ -285,8 +285,8 @@ def battleship_rematch_reducer(action, state):
 def battleship_closed_reducer(action, state):
     """Drop a match whose board has closed.
 
-    Every custom reducer is handed a copy of the whole state, so a match
-    left behind by each finished game would slow every action in the bot.
+    A match left behind by each finished game would stay in the bot's
+    memory until it restarts.
     """
     read_slot(state, "battleship", default={}).pop(action["payload"]["match_id"], None)
     return state

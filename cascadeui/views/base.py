@@ -593,6 +593,11 @@ def _capture_init_kwargs(cls) -> None:
             if outermost and hasattr(self, "_pending_init_kwargs"):
                 del self._pending_init_kwargs
                 raise TypeError(_never_set_up(type(self)))
+            if outermost:
+                # Unsure, since what the caller gives the view, now or before its
+                # send, can be older than the state.
+                self.state_store._note_selected(self.id, self._read_state_selection())
+                self.state_store._doubt_selected(self.id)
 
         _capturing_init._cascadeui_captures_kwargs = True
         cls.__init__ = _capturing_init
@@ -1357,8 +1362,9 @@ class _StatefulMixin(
         selector = self._build_selector()
 
         # Unlike subscribe(), no first selection is taken: a state_selector may
-        # read attributes the subclass sets after this returns, so the first
-        # matching action always renders (the digest skips an unchanged tree).
+        # read attributes the subclass sets after this returns. One is taken as
+        # the constructor ends, only to tell a view whose value changed from one
+        # redrawn just to be sure (the digest skips an unchanged tree).
         self.state_store._subscribe_view(
             self.id, self._handle_state_notification, self.subscribed_actions, selector
         )
@@ -1729,6 +1735,10 @@ class _StatefulMixin(
         """
         return self.state_store.batch(source_id=self.id)
 
+    def _hears_nothing(self) -> bool:
+        """Whether no action reaches the view, so its ``state_selector()`` is never called."""
+        return not (self.subscribed_actions is None or self.subscribed_actions or self.enable_undo)
+
     def _warn_if_hears_nothing(self) -> None:
         """Warn once per class when a ``state_selector`` can never be called.
 
@@ -1743,7 +1753,7 @@ class _StatefulMixin(
         """
         if type(self).state_selector is _StatefulMixin.state_selector:
             return
-        if self.subscribed_actions is None or self.subscribed_actions or self.enable_undo:
+        if not self._hears_nothing():
             return
         cls = type(self)
         if cls in _HEARS_NOTHING_WARNED:
@@ -1761,8 +1771,11 @@ class _StatefulMixin(
         """Extract the state slice this view cares about.
 
         Override this in subclasses to enable selector-based filtering.
-        The view will only receive on_state_changed() calls when the
-        return value of this method changes between dispatches.
+        ``on_state_changed()`` runs when the value returned here changed, for
+        the view's first action, and for the next one after the message may
+        show an older value, as when a redraw failed. This method also runs
+        when the view is built and around each draw, so keep it a lookup that
+        changes nothing.
 
         Args:
             state: The full application state dict.

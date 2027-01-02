@@ -614,7 +614,7 @@ class TestMiddlewareRoutesApplication:
 
 
 def _copying_reducer(action_type, change):
-    """Register ``change`` behind the real ``@cascade_reducer``, which copies the whole state."""
+    """Register ``change`` behind the real ``@cascade_reducer``, which copies the slots it reads."""
     if action_type not in get_store()._custom_reducers:
         cascade_reducer(action_type)(change)
 
@@ -624,14 +624,47 @@ def _touch_ui(action, state):
     return state
 
 
+def _read_every_slot(action, state):
+    """Each slot read is copied, so all of them are committed as new objects."""
+    state["application"]["ui"] = len(list(state["application"].values()))
+    return state
+
+
+async def _custom_action():
+    """An action of a bot's own that changes no saved slot."""
+    _copying_reducer("TOUCH_UI_UNRELATED", _touch_ui)
+    await get_store().dispatch("TOUCH_UI_UNRELATED", {"n": 1})
+
+
+async def _action_changing_nothing():
+    """An action whose reducer returns the state as it was, so nothing is committed."""
+    _copying_reducer("CHANGES_NOTHING", lambda action, state: state)
+    await get_store().dispatch("CHANGES_NOTHING", {})
+
+
+async def _scoped_write():
+    """A ``dispatch_scoped()`` write to a slot that is not saved."""
+    payload = {"scope": "user", "identifiers": {"user_id": 5}, "data": {"theme": "dark"}}
+    await get_store().dispatch("SCOPED_UPDATE", payload)
+
+
+# Each changes no saved slot; a write owed from before goes with any of them.
+_UNRELATED = [_custom_action, _action_changing_nothing, _scoped_write]
+
+
+def _read_prefs(action, state):
+    state["application"]["seen_theme"] = state["application"]["prefs"].get("theme")
+    return state
+
+
 def _bump_visits(action, state):
     state["application"]["visits"]["count"] += 1
     return state
 
 
 class TestUnchangedSlotsAreNotWrittenAgain:
-    """A ``@cascade_reducer`` copies every slot, and only slots whose stored
-    form changed are written. Before, any such action rewrote every
+    """A ``@cascade_reducer`` copies every slot it reads, and only slots whose
+    stored form changed are written. Before, any such action rewrote every
     persistent slot and pushed each ``ttl_days`` expiry back."""
 
     async def _middleware(self, backend=None, **kwargs):
@@ -662,8 +695,10 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         assert writes == [["stats", "visits"]]
         writes.clear()
 
-        _copying_reducer("TOUCH_UI_ONLY", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_ONLY", {"n": 1})
+        visits = get_store().state["application"]["visits"]
+        _copying_reducer("READ_SLOTS_ONLY", _read_every_slot)
+        await get_store().dispatch("READ_SLOTS_ONLY", {"n": 1})
+        assert get_store().state["application"]["visits"] is not visits
         assert not middleware._ns_application.dirty_rows
         await middleware._flush_all()
         assert writes == []
@@ -673,6 +708,60 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         await middleware._flush_all()
         assert writes == [["visits"]]
         assert json.loads((await self._stored(backend, "visits"))["payload"]) == {"count": 7}
+
+    @pytest.mark.parametrize("namespace", ["registry", "application"])
+    async def test_rows_with_no_flush_coming_go_with_the_next_action(self, namespace):
+        """A ``flush_all()`` given a timeout is cancelled while it waits for a
+        slow write, after it has cancelled the scheduled flush."""
+        middleware, _backend, _writes = await self._middleware()
+        ns = getattr(middleware, f"_ns_{namespace}")
+        ns.interval = ns.max_age = 60.0
+        row = {"persistence_key": "panel"} if namespace == "registry" else {"slot_name": "visits"}
+        ns.dirty_rows["left"] = row
+        middleware._schedule(ns)
+        async with ns.write_lock:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(middleware._flush_all(), 0.01)
+        assert ns.dirty_rows and (ns.task is None or ns.task.done())
+
+        await _scoped_write()
+        coming = ns.task
+        assert coming is not None and not coming.done()
+        await _custom_action()
+        assert ns.task is coming
+        ns.dirty_rows.clear()
+
+    async def test_an_owed_slot_json_refuses_is_reported_once(self, caplog):
+        """Not at every action until its value changes, when it is tried again."""
+        middleware, backend, _writes = await self._middleware()
+        _slots_module._PERSISTENT_SLOTS.add("last")
+        await _change_slot(middleware, "last", "kael")
+        await middleware._flush_all()
+        middleware._manager.register_slot_policy("last", SlotPolicy(persistent=True, ttl_days=7))
+        get_store().state["application"]["last"] = object()
+
+        for unrelated in _UNRELATED * 2:
+            await unrelated()
+        refused = [r for r in caplog.records if "'last' was not saved" in r.getMessage()]
+        assert len(refused) == 1
+        await _change_slot(middleware, "last", "mira")
+        await middleware._flush_all()
+        assert (await self._stored(backend, "last"))["expires_at"] is not None
+
+    async def test_an_unrelated_action_does_not_put_a_waiting_save_off(self):
+        """Each scheduling restarts the wait, so on a busy bot an action that
+        queued nothing would hold a save back until the longest wait allowed."""
+        middleware, _backend, _writes = await self._middleware()
+        ns = middleware._ns_application
+        ns.interval = ns.max_age = 60.0
+        _slots_module._PERSISTENT_SLOTS.add("visits")
+        await _change_slot(middleware, "visits", {"count": 6})
+        waiting = ns.task
+        for unrelated in _UNRELATED:
+            await unrelated()
+            assert ns.task is waiting
+        await _change_slot(middleware, "visits", {"count": 7})
+        assert ns.task is not waiting
 
     async def test_a_ttl_slot_keeps_its_expiry_through_unrelated_actions(self, monkeypatch):
         clock = [1_800_000_000.0]
@@ -691,8 +780,8 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         assert expires == int(clock[0]) + 7 * 86400
 
         clock[0] += 3 * 86400
-        _copying_reducer("TOUCH_UI_TTL", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_TTL", {"n": 1})
+        _copying_reducer("READ_SLOTS_TTL", _read_every_slot)
+        await get_store().dispatch("READ_SLOTS_TTL", {"n": 1})
         await middleware._flush_all()
         assert (await self._stored(backend, "cache"))["expires_at"] == expires
 
@@ -719,21 +808,22 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         assert writes == [["visits"], ["stats"]]
         writes.clear()
 
-        _copying_reducer("TOUCH_UI_BOOT", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_BOOT", {"n": 1})
+        _copying_reducer("READ_SLOTS_BOOT", _read_every_slot)
+        await get_store().dispatch("READ_SLOTS_BOOT", {"n": 1})
         await middleware._flush_all()
         assert writes == []
 
-    async def test_rows_a_failed_write_left_go_with_the_next_action(self):
-        """Retries that ran out leave their rows queued with no flush scheduled.
-        The next action took them along when every copied slot was queued; an
-        action that queues nothing has to as well."""
+    @pytest.mark.parametrize("unrelated", _UNRELATED)
+    async def test_rows_a_failed_write_left_go_with_the_next_action(self, unrelated):
+        """Retries that ran out leave their rows queued with no flush scheduled,
+        so an action that queues nothing of its own takes them along."""
         middleware, backend, writes = await self._middleware()
         ns = middleware._ns_application
         ns.interval = ns.max_age = 60.0
         _slots_module._PERSISTENT_SLOTS.add("prefs")
         await _change_slot(middleware, "prefs", {"theme": "dark"})
         ns.task.cancel()
+        await asyncio.wait([ns.task])
 
         real = backend.row_upsert_many
 
@@ -747,8 +837,7 @@ class TestUnchangedSlotsAreNotWrittenAgain:
         backend.row_upsert_many = real
 
         ns.interval = ns.max_age = 0.01
-        _copying_reducer("TOUCH_UI_RETRY", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_RETRY", {"n": 1})
+        await unrelated()
         await until(lambda: not ns.dirty_rows, timeout=2)
         await _drain(middleware)
         assert json.loads((await self._stored(backend, "prefs"))["payload"]) == {"theme": "dark"}
@@ -1291,6 +1380,8 @@ class TestPrunedSlotsLeaveTheRunningBot:
         entered, gate = asyncio.Event(), asyncio.Event()
 
         async def hold_the_turn(action, state):
+            # Read, so the slot is put back by a prune that does not wait.
+            assert state["application"]["prefs"] == {"theme": "light"}
             entered.set()
             await gate.wait()
             return state
@@ -1406,9 +1497,10 @@ class TestPrunedSlotsLeaveTheRunningBot:
         assert pruned == []
         assert get_store().state["application"]["cache"] == {"q": "dragons"}
 
+    @pytest.mark.parametrize("unrelated", _UNRELATED)
     @pytest.mark.parametrize("old_ttl, new_ttl", [(7, 30), (7, None), (None, 7)])
     async def test_a_row_written_under_another_ttl_takes_the_current_policy(
-        self, monkeypatch, old_ttl, new_ttl
+        self, monkeypatch, old_ttl, new_ttl, unrelated
     ):
         clock = [self._clock]
         monkeypatch.setattr("cascadeui.state.middleware.persistence.time.time", lambda: clock[0])
@@ -1438,14 +1530,14 @@ class TestPrunedSlotsLeaveTheRunningBot:
         _slots_module._PERSISTENT_SLOTS.add("cache")
 
         clock[0] += 86400
-        _copying_reducer("TOUCH_UI_POLICY", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_POLICY", {"n": 1})
+        await unrelated()
         await middleware._flush_all()
         expected = int(clock[0]) + new_ttl * 86400 if new_ttl else None
         assert (await self._stored(backend, "cache"))["expires_at"] == expected
 
+    @pytest.mark.parametrize("unrelated", _UNRELATED)
     async def test_a_policy_registered_at_runtime_reaches_the_row_at_the_next_action(
-        self, monkeypatch
+        self, monkeypatch, unrelated
     ):
         middleware, backend, clock = await self._middleware(monkeypatch, ttl=())
         _slots_module._PERSISTENT_SLOTS.add("cache")
@@ -1454,8 +1546,7 @@ class TestPrunedSlotsLeaveTheRunningBot:
         assert (await self._stored(backend, "cache"))["expires_at"] is None
 
         middleware._manager.register_slot_policy("cache", SlotPolicy(persistent=True, ttl_days=7))
-        _copying_reducer("TOUCH_UI_RUNTIME", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_RUNTIME", {"n": 1})
+        await unrelated()
         await middleware._flush_all()
         assert (await self._stored(backend, "cache"))["expires_at"] == int(clock[0]) + 7 * 86400
 
@@ -3728,7 +3819,7 @@ class TestPersistenceClosesWithTheBot:
             await _change_slot(middleware, "prefs", {"theme": "dark"})
 
         await _change_slot(middleware, "not_persistent", {"n": 1})
-        # A @cascade_reducer hands back a copy of every slot: a new object,
+        # A @cascade_reducer hands back a copy of a slot it read: a new object,
         # the same stored value.
         await _change_slot(middleware, "prefs", {"theme": "dark"})
         assert _warnings(caplog) == []
@@ -3793,7 +3884,7 @@ class TestPersistenceClosesWithTheBot:
 
     async def test_a_change_made_in_place_while_closed_is_reported_as_held(self, caplog):
         # Made in place, the change looks the same before and after the action
-        # that picks it up; the warning goes with what that action queued.
+        # that reads the slot; the warning goes with what that action queued.
         _slots_module._PERSISTENT_SLOTS.add("prefs")
         bot = _real_bot()
         middleware = PersistenceMiddleware(backend=InMemoryBackend(), bot=bot)
@@ -3802,8 +3893,8 @@ class TestPersistenceClosesWithTheBot:
             await _change_slot(middleware, "prefs", {"v": 1})
 
         access_slot(get_store().state, "prefs")["v"] = 3
-        _copying_reducer("TOUCH_UI_CLOSED", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_CLOSED", {"n": 1})
+        _copying_reducer("READ_PREFS_CLOSED", _read_prefs)
+        await get_store().dispatch("READ_PREFS_CLOSED", {"n": 1})
         assert "prefs" in _queued(middleware._ns_application)
         warned = _warnings(caplog)
         assert len(warned) == 1 and "'prefs'" in warned[0]
@@ -6839,10 +6930,10 @@ class TestSlotsAnotherProcessChanged:
         middleware, mgr, backend = await self._middleware("stats")
         await _other_process_writes(backend, "stats", {"kael": 4})
         await self._notified(mgr, "stats")
-        # A @cascade_reducer copies every slot, so the reloaded one arrives at
-        # the routing as a new object holding what is stored.
-        _copying_reducer("TOUCH_UI_ONLY", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_ONLY", {"n": 1})
+        # A @cascade_reducer copies each slot it reads, so the reloaded one arrives
+        # at the routing as a new object holding what is stored.
+        _copying_reducer("READ_SLOTS_ONLY", _read_every_slot)
+        await get_store().dispatch("READ_SLOTS_ONLY", {"n": 1})
         assert "stats" not in _queued(middleware._ns_application)
 
     @pytest.mark.parametrize(
@@ -6905,6 +6996,23 @@ class TestSlotsAnotherProcessChanged:
         await _until(lambda: mgr._reload_task is None)
         assert len(reads) == 2
 
+    @pytest.mark.parametrize("unrelated", _UNRELATED)
+    async def test_one_entry_another_process_wrote_owes_no_write(self, unrelated):
+        """Its record has no whole text to compare with, which is not a mark to
+        write the slot again: that would push a ``ttl_days`` expiry back."""
+        middleware, mgr, backend = await self._middleware("stats")
+        mgr.register_slot_policy("stats", SlotPolicy(persistent=True, ttl_days=7))
+        await _change_slot(middleware, "stats", {"kael": 3, "mira": 0})
+        await middleware._flush_all()
+        entry = next(row for row in slot_rows("stats", {"kael": 4}) if row["slot_key"] == "kael")
+        await backend.row_upsert(TABLE_APPLICATION_SLOTS, entry, ["slot_name", "slot_key"])
+        await self._notified(mgr, "stats", "kael")
+        assert get_store().state["application"]["stats"] == {"kael": 4, "mira": 0}
+
+        await unrelated()
+        ns = middleware._ns_application
+        assert not ns.dirty_rows and (ns.task is None or ns.task.done())
+
     async def test_a_slot_another_process_removed_leaves_the_store(self):
         middleware, mgr, backend = await self._middleware("stats")
         await _change_slot(middleware, "stats", {"kael": 3})
@@ -6915,8 +7023,8 @@ class TestSlotsAnotherProcessChanged:
         assert "stats" not in get_store().state["application"]
         assert "stats" not in mgr._slot_payloads
         assert heard == [{"slots": ["stats"]}]
-        _copying_reducer("TOUCH_UI_ONLY", _touch_ui)
-        await get_store().dispatch("TOUCH_UI_ONLY", {"n": 1})
+        _copying_reducer("READ_SLOTS_ONLY", _read_every_slot)
+        await get_store().dispatch("READ_SLOTS_ONLY", {"n": 1})
         await middleware._flush_all()
         assert await _stored_value(backend, "stats") is None
 

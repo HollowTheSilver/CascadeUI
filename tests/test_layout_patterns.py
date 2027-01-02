@@ -2707,7 +2707,7 @@ class TestAFormDrawsAfterAReload:
         reloading = asyncio.create_task(view.reload())
         await asyncio.sleep(0)
         edits = len(view.message.edits)
-        clicking = asyncio.create_task(click(view, "Off"))
+        clicking = asyncio.create_task(click(view, "Yes"))
         for _ in range(20):
             await asyncio.sleep(0)
 

@@ -115,3 +115,12 @@ class _SlotRecord:
     def rewritten(self) -> "_SlotRecord":
         """This record with its base row marked to be written again."""
         return _SlotRecord(None, None, self.entries)
+
+    def rewritten_once_changed(self) -> "_SlotRecord":
+        """This record with its base row written again at the slot's next change.
+
+        For a slot JSON refused: trying at every action would log the same
+        error each time. ``base`` then holds the empty text, which matches no
+        slot's JSON.
+        """
+        return _SlotRecord(None, "", self.entries)

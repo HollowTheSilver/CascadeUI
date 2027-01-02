@@ -112,9 +112,12 @@ of the 6000.
 | Options in a `CheckboxGroup` | 1 to 10 | When built |
 | Options in a `RadioGroup` | 2 to 10 | When built |
 | `min_values` and `max_values` on a `CheckboxGroup` or `FileUpload` | 0 to 10, and 1 to 10 | When built |
+| Options in a `SelectInput` | 1 to 25 | When built |
+| A `SelectInput`'s placeholder | 150 characters | When built |
+| `min_values` and `max_values` on a `SelectInput` | 0 to 25, and 1 to 25 | When built |
 
 "When built" here is CascadeUI's `Modal` and its inputs (`TextInput`, `Checkbox`, `CheckboxGroup`, `RadioGroup`,
-`FileUpload`), each refusing as it is made. See [Modals and Inputs](../guide/components/modals.md).
+`SelectInput`, `FileUpload`), each refusing as it is made. See [Modals and Inputs](../guide/components/modals.md).
 
 ## Interactions { #interactions }
 

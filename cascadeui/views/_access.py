@@ -103,6 +103,7 @@ class _AccessMixin:
             await self._answer_access_refusal(
                 "on_unauthorized", "unauthorized_message", self.on_unauthorized, (interaction,)
             )
+            self._refused_by_rule = interaction
             return False
         required = self.required_permissions
         if (
@@ -117,6 +118,7 @@ class _AccessMixin:
                 self.on_missing_permissions,
                 (interaction, missing),
             )
+            self._refused_by_rule = interaction
             return False
         return True
 

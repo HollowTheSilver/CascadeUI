@@ -56,9 +56,9 @@ class DirectWriteCheck:
     ``seed_initial_state()``, which is given the state to write to, and
     ``set_scoped()`` are not reported, and neither is what the library loads.
 
-    It writes all of that state out as JSON around every action, which about
-    doubles what an action costs (about 55 ms more at 30,000 users), so leave
-    it off a live bot.
+    It writes all of that state out as JSON around every action, which costs
+    far more than most actions do (about 80 ms at 30,000 users), so leave it
+    off a live bot.
 
     Usage:
         from cascadeui import DirectWriteCheck, setup_middleware

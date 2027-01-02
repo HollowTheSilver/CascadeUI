@@ -66,7 +66,7 @@ Device](../known-limitations.md#a-dialog-left-open-on-a-second-device).
 
 A modal holds up to five items, and its title is up to 45 characters.
 
-## The Five Inputs { #the-five-inputs }
+## The Inputs { #the-five-inputs }
 
 | Input | What the person gives | After submit |
 |---|---|---|
@@ -74,9 +74,10 @@ A modal holds up to five items, and its title is up to 45 characters.
 | [`Checkbox`](../../api/components.md#checkbox) | yes or no | `.value`, a `bool` |
 | [`CheckboxGroup`](../../api/components.md#checkboxgroup) | any of up to 10 options | `.values`, a `list[str]` |
 | [`RadioGroup`](../../api/components.md#radiogroup) | one of 2 to 10 options | `.value`, a `str`, or `None` when nothing was picked |
+| [`SelectInput`](../../api/components.md#selectinput) | one or more of up to 25 options, or of the server's roles, channels, or members | `.value`, the one picked or `None`, or a `list` when it takes several |
 | [`FileUpload`](../../api/components.md#fileupload) | up to 10 files | `.values`, a `list[discord.Attachment]` |
 
-![One modal holding each of the five inputs: TextInput (Name) gives back .value, a str. Checkbox (I agree to the rules) gives .value, a bool. CheckboxGroup (Roles) gives .values, a list of str. RadioGroup (Region) gives .value, a str. FileUpload (Portrait) gives .values, a list of discord.Attachment](../../assets/guide/components/modals/inputs.svg)
+![One modal holding five of the six inputs: TextInput (Name) gives back .value, a str. Checkbox (I agree to the rules) gives .value, a bool. CheckboxGroup (Roles) gives .values, a list of str. RadioGroup (Region) gives .value, a str. FileUpload (Portrait) gives .values, a list of discord.Attachment](../../assets/guide/components/modals/inputs.svg)
 
 Each takes a `label` of up to 45 characters, shown above it, and an optional `description` of up to 100,
 shown in smaller text beneath. Labels can be in any language. Each also takes `validators=`, covered under
@@ -130,30 +131,31 @@ has to be ticked before the modal can be submitted.
 
 ### A Dropdown { #dropdown }
 
-A modal takes discord.py's selects too, each inside a `discord.ui.Label`. Give the select a `custom_id`: its pick
-arrives with the other answers under that name, as a list. Without one, the answer is filed under a random id.
+Past the ten options a radio group holds, or for a pick among the server's own roles, channels, and members, use a
+[`SelectInput`](../../api/components.md#selectinput):
 
 ```python
-period = discord.ui.Select(
-    custom_id="period",
-    options=[discord.SelectOption(label=f"{n} days", value=str(n)) for n in (1, 3, 7, 14, 30)],
+from cascadeui import SelectInput
+
+period = SelectInput(
+    "How long?",
+    options=[{"label": f"{n} days", "value": str(n)} for n in (1, 3, 7, 14, 30)],
+    key="period",
 )
+moderator = SelectInput("Handled by", select=discord.ui.UserSelect(), required=False, key="by")
 
 
 async def save(interaction, values):
-    days = int(values["period"][0])
+    days = int(values["period"])
+    handled_by = values["by"]  # a member, or None when left empty
 
 
-modal = Modal(
-    title="Time Out",
-    inputs=[discord.ui.Label(text="How long?", component=period), TextInput("Reason")],
-    callback=save,
-)
+modal = Modal(title="Time Out", inputs=[period, moderator, TextInput("Reason")], callback=save)
 ```
 
-A `discord.ui.UserSelect`, `RoleSelect`, or `ChannelSelect` goes in the same way and gives the members, roles, or
-channels picked. For a fixed list of choices, [`Modal.from_fields()`](#from-fields) builds the control for you and
-gives back the one value.
+One that takes a single pick gives that pick, and one with `max_values` above 1 gives a list. `select=` takes any of
+discord.py's selects, whose own `placeholder`, `max_values`, and defaults apply. `required` goes on the `SelectInput`.
+A raw select inside a `discord.ui.Label` works too, and always gives a list.
 
 ### FileUpload { #fileupload }
 
@@ -294,6 +296,13 @@ that does not read as its type, such as "abc" for the age, is refused in a priva
 failing validator is, and the callback does not run. A field's `validators` see the value as read, and a date
 arrives as `YYYY-MM-DD` text, as a form stores it.
 
+A field's `description` shows under its label, and `invalid_message` is what the person reads in place of the
+library's words when a number or a date does not fit:
+
+```python
+{"id": "age", "label": "Age", "type": "integer", "min_value": 13, "invalid_message": "You must be 13 or older."}
+```
+
 One modal holds up to five fields. `group` and `secret` belong to a form's panel, so a field setting either is refused.
 
 ## Replying From a Modal { #replying-from-a-modal }
@@ -359,19 +368,23 @@ reference](../../api/components.md#await-modalsubmitinteraction-values-bool).
 An error in the callback runs `on_error()` and is then raised, so a broken callback fails the test. To test the
 reply the person gets, pass `raise_errors=False` and read `interaction.sends`.
 
-A field left out keeps the value it has. A choice that was never given a value holds the options marked as defaults,
-as the modal opens on them. A choice takes its options' values (`"yes"`, not `True`): a list of them for a select or a
-checkbox group, even one that takes a single pick, and one value for a radio group. Anything else raises at the
+A field left out keeps the value it has. A choice that was never given a value holds its defaults, as the modal opens on
+them.
+
+A choice takes its options' values (`"yes"`, not `True`): a list of them for a raw select or a checkbox group, even
+one that takes a single pick, one value for a radio group, and either for a `SelectInput` that takes one. A role, channel,
+or member select takes ids, and the callback gets the role, channel, or member each one names. Anything else raises at the
 call.
 
 <a id="less-common-cases"></a>
 
 ??? note "Less common cases"
     **discord.py inputs.** `inputs=` also takes a `discord.ui.TextInput`, a `discord.ui.Label` around any
-    modal input (which is how a select goes into a modal), and a `discord.ui.TextDisplay`, shown as text. A
+    modal input (a select can go in this way too), and a `discord.ui.TextDisplay`, shown as text. A
     button, or a select outside a `Label`, raises `TypeError` when the modal is built, since Discord would
     refuse the modal. `open_modal()` checks these items against Discord's limits before the modal opens (a
-    `Label`'s text up to 45 characters, a select with 1 to 25 options and not disabled, a `TextDisplay` with
+    `Label`'s text up to 45 characters, a select with 1 to 25 options and not disabled, a role, channel,
+    or member select whose defaults, when it has any, are as many as it takes, a `TextDisplay` with
     text, and 4000 characters of text in all) and raises `ValueError` naming what is past them.
 
     **A fixed `custom_id`.** discord.py files an open modal by its `custom_id` alone, so two people with a
@@ -389,7 +402,7 @@ call.
     failing when the modal opens:
 
     - a label or title over 45 characters
-    - a placeholder, description, or option text over 100
+    - a description, option text, or text box placeholder over 100, or a dropdown's placeholder over 150
     - a default over 4000 or outside its length bounds
     - a minimum above its maximum
     - two inputs with the same label

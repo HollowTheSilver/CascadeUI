@@ -7,6 +7,8 @@ import hashlib
 import inspect
 import io
 import logging
+import math
+import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from types import SimpleNamespace
@@ -23,14 +25,16 @@ from discord.ui.select import BaseSelect
 from discord.utils import MISSING
 
 from ..components.base import StatefulButton, _default_emoji
+from ..state.store import _Unsure
 from ..utils.deprecation import renamed_from
-from ..utils.guards import _ACTION_ROW_MAX_ITEMS, _CUSTOM_ID_MAX_CHARS
+from ..utils.guards import _ACTION_ROW_MAX_ITEMS, _CUSTOM_ID_MAX_CHARS, _UNSET
 from ..utils.hooks import await_maybe
 from ..utils.identity import _added, _drop, _holds
 from ..utils.responses import _rewound
 from ._common import (
     _UNRESOLVED_REFERENCE_OUTCOME,
     _is_auto_exit,
+    _landings_noted,
     _no_room,
     _no_room_item,
     _running_task,
@@ -200,13 +204,32 @@ def _with_own_files(kwargs: Dict[str, Any]) -> Dict[str, Any]:
 # // ========================================( Classes )======================================== // #
 
 
+# The least time between two tries of a redraw that failed, for actions that change nothing.
+_RETRY_SECONDS = 5.0
+
+# How often an edit about to be sent again looks whether another task's build is done.
+_BUILD_CHECK_SECONDS = 0.05
+
+
+def _same_selection(first: Any, second: Any) -> bool:
+    """Whether two selections are known and equal, as the store's change check compares them."""
+    if first is _UNSET or second is _UNSET:
+        return False
+    try:
+        return bool(first is second or first == second)
+    except Exception:
+        return False
+
+
 class _TreeBuild:
     """One build's record for :meth:`_TreeMixin._tree_kept_on_raise`."""
 
-    __slots__ = ("task", "before", "changed_elsewhere")
+    __slots__ = ("task", "before", "changed_elsewhere", "selection")
 
     def __init__(self):
         self.task: Optional[asyncio.Task] = None
+        # What state_selector() returned before the build read anything.
+        self.selection: Any = _UNSET
         # The top-level items just before this build first changed the tree.
         self.before: Optional[list] = None
         # Whether another task changed the tree after that.
@@ -476,6 +499,85 @@ class _TreeMixin:
         """A record that carries one build across two :meth:`_tree_kept_on_raise` blocks."""
         return _TreeBuild()
 
+    def _read_state_selection(self) -> Any:
+        """What ``state_selector()`` returns now; ``_UNSET`` without one, or when it raises."""
+        selector = None if self._hears_nothing() else self._build_selector()
+        if selector is None:
+            return _UNSET
+        try:
+            return selector(self.state_store.state)
+        except Exception:
+            # The dispatch that reads it next reports it.
+            return _UNSET
+
+    def _recheck_state_selection(self, read: Any) -> None:
+        """Forget the selection the store holds for this view unless it is ``read``.
+
+        The store skips an action whose selection is the one it holds: that of
+        the last action heard, or of the view as it was made. A draw or load
+        begun on another, or a tree sent beside another, may leave the message
+        on a value the store knows nothing of, so the next action the view
+        hears redraws it. Only an action heard records one to skip by, so a
+        check here can cost one redraw more and never skips one.
+        """
+        held = self.state_store._last_selected.get(self.id, _UNSET)
+        if isinstance(held, _Unsure):
+            held = held.selection
+        if held is not _UNSET and not _same_selection(held, read):
+            self.state_store._note_selected(self.id, _UNSET)
+
+    def _forget_state_selection(self, error: BaseException) -> None:
+        """Have a later action redraw the view, whose draw or edit ended in ``error``.
+
+        Not after a refusal below 500 (a 403, an expired token), which comes
+        back on every try: trying at each action would spend the bot's
+        allowance of invalid requests, so such a view waits for its next
+        change. A 429 is sent again by the library once its window ends.
+
+        An action that changed nothing asks again only after
+        ``_RETRY_SECONDS``, so a failing database is not asked by every open
+        panel at every action.
+        """
+        if not (isinstance(error, discord.HTTPException) and error.status in range(400, 500)):
+            self.state_store._doubt_selected(self.id, skip_for=_RETRY_SECONDS)
+
+    @contextlib.contextmanager
+    def _state_selection_watched(self):
+        """Check the selection the block began with at its end, or forget it when the block raises.
+
+        For a build that reads the state and awaits before the tree is touched, or
+        that makes the embed a V1 view shows: the value it drew can have changed, and
+        changed back, by the time it is sent. One that raised after an edit of it
+        landed has nothing to draw again.
+        """
+        read = self._read_state_selection()
+        with _landings_noted() as landed:
+            try:
+                yield
+            except GeneratorExit:
+                # A destroyed coroutine runs no cleanup (utils.tasks._destroyed).
+                raise
+            except BaseException as error:
+                if not any(view is self for view in landed):
+                    self._forget_state_selection(error)
+                raise
+            else:
+                self._recheck_state_selection(read)
+
+    async def _wait_out_builds(self) -> None:
+        """Wait while another task is part way through building the tree, at most ``edit_timeout`` when set.
+
+        For an edit about to be sent again: a build user code runs in a task of its
+        own is no turn or render of the library's, and nothing else tells of it.
+        """
+        task = _running_task()
+        bound = self.edit_timeout
+        until = math.inf if bound is None else time.monotonic() + bound
+        while time.monotonic() < until and any(
+            build.task is not task for build in self.__dict__.get("_tree_builds", ())
+        ):
+            await asyncio.sleep(_BUILD_CHECK_SECONDS)
+
     @contextlib.contextmanager
     def _tree_kept_on_raise(self, build: Optional[_TreeBuild] = None):
         """Undo the block's own changes to the tree when it raises.
@@ -489,9 +591,15 @@ class _TreeMixin:
         task's render. ``build`` (a :meth:`_tree_build`) carries one build
         across two blocks, the sync build_ui wrapper's call and the coroutine
         it returned.
+
+        The library's draws pass here, and the loads and page fetches whose
+        data a later draw shows, so the selection each began with is checked
+        here too (:meth:`_recheck_state_selection`).
         """
         if build is None:
             build = _TreeBuild()
+        if build.selection is _UNSET:
+            build.selection = self._read_state_selection()
         build.task = _running_task()
         builds = self.__dict__.setdefault("_tree_builds", [])
         builds.append(build)
@@ -500,10 +608,13 @@ class _TreeMixin:
         except GeneratorExit:
             # A destroyed coroutine runs no cleanup (utils.tasks._destroyed).
             raise
-        except BaseException:
+        except BaseException as error:
+            self._forget_state_selection(error)
             if build.before is not None and not build.changed_elsewhere:
                 self._put_children(build.before)
             raise
+        else:
+            self._recheck_state_selection(build.selection)
         finally:
             _drop(builds, build)
 
@@ -1096,9 +1207,11 @@ class _TreeMixin:
         off the tree is still on the screen the click came from
         (:meth:`_click_refusal`). ``items`` is the tree's walk when the
         caller has one (:meth:`_shipped_digests`); without it the tree is
-        walked here.
+        walked here. So is the selection, since an item changed by hand passes
+        no draw.
         """
         self._trees_sent += 1
+        self._recheck_state_selection(self._read_state_selection())
         self._note_own_render("_sent")
         for item in self.walk_children() if items is None else items:
             item._cascadeui_sent_in = self._trees_sent

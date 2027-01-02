@@ -11,10 +11,12 @@ mapping.
 
 
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Dict, FrozenSet, List, Optional
 
 import discord
+from discord.ui.select import BaseSelect
 
 from ..utils.guards import (
     _CUSTOM_ID_MAX_CHARS,
@@ -28,6 +30,7 @@ from ..utils.guards import (
 from ..validation import ValidationResult, _check_validators
 from .inputs import CheckboxGroup as CascadeCheckboxGroup
 from .inputs import RadioGroup as CascadeRadioGroup
+from .inputs import SelectInput
 from .inputs import TextInput as CascadeTextInput
 from .inputs import _validate_optional_text, _validate_text
 from .types import MAX_SELECT_OPTIONS
@@ -50,6 +53,8 @@ _FIELD_KEYS = (
     "style",
     "group",
     "secret",
+    "description",
+    "invalid_message",
 )
 
 # Discord's cap on the inputs one modal holds.
@@ -59,6 +64,9 @@ _DIALOG_MAX_INPUTS = 5
 # modal from_fields builds) rather than with a control. Integer, float, and
 # date share the text box; each answer is parsed by its type on submit.
 _MODAL_TYPES = frozenset({"text", "integer", "float", "date"})
+
+# The ones whose text can fail to read as its type.
+_PARSED_TYPES = frozenset({"integer", "float", "date"})
 
 # Discord's radio group holds 2 to 10 options and its checkbox group 1 to 10. A
 # select outside that range goes into the modal as a dropdown.
@@ -159,6 +167,25 @@ def _validate_field_options(label: str, field_id, field_type, options) -> None:
         seen[value] = option.get("label")
 
 
+def _validate_field_words(label: str, field_id, field_type, description, invalid_message) -> None:
+    """Check the words a field shows in a modal: its help line, and its refusal."""
+    where = f"{label} (field id={field_id!r})"
+    _validate_optional_text(where, "description", description, _INPUT_HINT_MAX_CHARS)
+    if invalid_message is None:
+        return
+    _require_nonempty_str(
+        # Spaces alone would show as an empty refusal.
+        "" if _is_blank(invalid_message) else invalid_message,
+        f"{where} invalid_message must be a non-empty string, got {invalid_message!r}",
+    )
+    if field_type not in _PARSED_TYPES:
+        raise ValueError(
+            f"{where} sets invalid_message on a {field_type} field, which refuses no answer of "
+            f"its own, so it would never show.\n"
+            f"  Fix: leave it out, or give a validator its own message."
+        )
+
+
 def _checked_field(label: str, item: Dict[str, Any]) -> Dict[str, Any]:
     """One field dict, checked, with a missing ``type`` filled to ``"text"``.
 
@@ -181,6 +208,13 @@ def _checked_field(label: str, item: Dict[str, Any]) -> Dict[str, Any]:
         resolved.get("id"),
         resolved.get("type"),
         resolved.get("options"),
+    )
+    _validate_field_words(
+        label,
+        resolved.get("id"),
+        resolved.get("type"),
+        resolved.get("description"),
+        resolved.get("invalid_message"),
     )
     if resolved.get("validators") is not None:
         checked = _check_validators(
@@ -228,24 +262,31 @@ def _cut_answer(text: str) -> str:
     return _fit_label(text, _ANSWER_SHOWN_MAX_CHARS)
 
 
-def _as_typed(text: str) -> str:
+def _as_typed(text: str, line_cost: int = 0) -> str:
     """``text`` a person typed, cut as an answer and showing its own ``*``, ``_``, and ``#``.
 
-    The cut counts the escapes, so an answer of Markdown characters takes no
-    more of the message than any other answer.
+    The cut counts the escapes, and ``line_cost`` more characters for each
+    line after the first, so an answer of Markdown characters or of many lines takes no more
+    of the message than any other answer.
     """
 
     def escaped(room: int) -> str:
-        return discord.utils.escape_markdown(_fit_label(text, room))
+        # A line at a time: over several, discord.py's escape of a list's dash
+        # lands on a blank line before it.
+        lines = _fit_label(text, room).split("\n")
+        return "\n".join(discord.utils.escape_markdown(line) for line in lines)
+
+    def fits(shown: str) -> bool:
+        return len(shown) + line_cost * shown.count("\n") <= _ANSWER_SHOWN_MAX_CHARS
 
     shown = escaped(_ANSWER_SHOWN_MAX_CHARS)
-    if len(shown) <= _ANSWER_SHOWN_MAX_CHARS:
+    if fits(shown):
         return shown
     # The longest cut whose escaped form fits.
     low, high = 1, _ANSWER_SHOWN_MAX_CHARS - 1
     while low < high:
         middle = (low + high + 1) // 2
-        if len(escaped(middle)) <= _ANSWER_SHOWN_MAX_CHARS:
+        if fits(escaped(middle)):
             low = middle
         else:
             high = middle - 1
@@ -291,11 +332,12 @@ def _dialog_input(
     radio group, which an optional field may leave blank (a checkbox has no
     blank, so it would answer No for a question left alone), a select a
     radio group, a multi-select a checkbox group, and a select whose options
-    those cannot hold a dropdown inside a label. ``key``, when given, is the
+    those cannot hold a dropdown. ``key``, when given, is the
     input's ``custom_id``; without one the input derives its id from its label.
     """
     ftype = field.get("type", "text")
     label = field.get("label", field.get("id"))
+    described = {"description": field.get("description"), "key": key}
     if ftype in _MODAL_TYPES:
         placeholder = field.get("placeholder")
         if placeholder is None:
@@ -311,7 +353,7 @@ def _dialog_input(
             min_length=field.get("min_length"),
             max_length=field.get("max_length"),
             style=field.get("style", discord.TextStyle.short),
-            key=key,
+            **described,
         )
     required = field.get("required", False)
     if ftype == "boolean":
@@ -322,7 +364,7 @@ def _dialog_input(
                 {"label": "No", "value": "no", "default": current is False},
             ],
             required=required,
-            key=key,
+            **described,
         )
     options = field.get("options") or []
     if ftype == "select":
@@ -332,7 +374,7 @@ def _dialog_input(
                 label,
                 [_dialog_option(o, _option_value(o) in picked) for o in options],
                 required=required,
-                key=key,
+                **described,
             )
         most = 1
     else:
@@ -346,26 +388,15 @@ def _dialog_input(
                 required=required,
                 min_values=None if required else 0,
                 max_values=most,
-                key=key,
+                **described,
             )
-    # discord.py generates a custom_id only when none is passed.
-    named = {} if key is None else {"custom_id": key}
-    select = discord.ui.Select(
-        options=[
-            discord.SelectOption(
-                label=o.get("label"),
-                value=_option_value(o),
-                description=o.get("description"),
-                default=_option_value(o) in picked,
-            )
-            for o in options
-        ],
-        min_values=1 if required else 0,
-        max_values=most,
+    return SelectInput(
+        label,
+        [_dialog_option(o, _option_value(o) in picked) for o in options],
         required=required,
-        **named,
+        max_values=most,
+        **described,
     )
-    return discord.ui.Label(text=label, component=select)
 
 
 def _dialog_answer(field: Dict[str, Any], item):
@@ -373,9 +404,7 @@ def _dialog_answer(field: Dict[str, Any], item):
     ftype = field.get("type")
     if ftype == "boolean":
         return {"yes": True, "no": False}.get(item.value)
-    if isinstance(item, discord.ui.Label):
-        picked = list(item.component.values or [])
-    elif ftype == "multi_select":
+    if ftype == "multi_select" or isinstance(item, (SelectInput, BaseSelect)):
         picked = list(item.values or [])
     else:
         picked = [] if item.value is None else [item.value]
@@ -414,7 +443,24 @@ def _answer_still_accepted(field: Dict[str, Any], value):
     return value
 
 
-def _parse_field_value(field: Dict[str, Any], raw: Optional[str], *, quote=_quoted):
+# YYYY-MM-DD, the one form a date field's hint and refusal name.
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _as_written(raw: str) -> str:
+    """``raw`` for ``int()`` or ``float()``, which read ``1_000`` as Python source does."""
+    if "_" in raw:
+        raise ValueError(raw)
+    return raw
+
+
+def _parse_field_value(field: Dict[str, Any], raw: Optional[str]):
+    """Parse what a person typed, as :func:`_read_typed`, refusing it in the field's own words."""
+    value, error = _read_typed(field, raw)
+    return value, error and (field.get("invalid_message") or error)
+
+
+def _read_typed(field: Dict[str, Any], raw: Optional[str], *, quote=_quoted):
     """Parse a modal input string per field type.
 
     Returns ``(parsed_value, error_message_or_None)``. The message quotes what
@@ -424,12 +470,13 @@ def _parse_field_value(field: Dict[str, Any], raw: Optional[str], *, quote=_quot
     ``_validate_form`` so the two concerns stay separated.
 
     For ``type="text"`` the raw string passes through unchanged. Integer
-    and float parse via ``int()`` / ``float()``; a parsed number outside
+    and float parse via ``int()`` / ``float()``, without the underscores
+    Python takes between digits; a parsed number outside
     the ``min_value`` and ``max_value`` field keys is refused with the
-    message the field shows. ``date`` uses
-    :meth:`datetime.date.fromisoformat` (YYYY-MM-DD) and stores the
-    canonical ISO string back so values round-trip through persistence
-    without a datetime serializer.
+    message the field shows. ``date`` takes YYYY-MM-DD alone, where
+    :meth:`datetime.date.fromisoformat` reads other forms too from Python
+    3.11 on, and stores it back as text so values round-trip through
+    persistence without a datetime serializer.
     """
     ftype = field.get("type", "text")
     if raw is None:
@@ -444,7 +491,7 @@ def _parse_field_value(field: Dict[str, Any], raw: Optional[str], *, quote=_quot
     got = "" if field.get("secret") else f", got {quote(raw)}"
     if ftype == "integer":
         try:
-            parsed = int(raw)
+            parsed = int(_as_written(raw))
         except ValueError:
             return None, f"Must be a whole number{got}"
         min_v = field.get("min_value")
@@ -457,7 +504,7 @@ def _parse_field_value(field: Dict[str, Any], raw: Optional[str], *, quote=_quot
 
     if ftype == "float":
         try:
-            parsed = float(raw)
+            parsed = float(_as_written(raw))
         except ValueError:
             return None, f"Must be a number{got}"
         # float() accepts "nan"/"inf", which slip past min/max (nan compares
@@ -476,6 +523,8 @@ def _parse_field_value(field: Dict[str, Any], raw: Optional[str], *, quote=_quot
         from datetime import date as _date
 
         try:
+            if not _ISO_DATE.fullmatch(raw):
+                raise ValueError(raw)
             parsed = _date.fromisoformat(raw)
         except ValueError:
             return None, f"Must be a date like 2026-01-31{got}"
@@ -620,7 +669,7 @@ def _checked_default(owner: str, field: Dict[str, Any]):
         return picked
     if ftype in _MODAL_TYPES:
         # The error reaches a traceback, not Discord, so its quote is plain.
-        parsed, error = _parse_field_value(field, str(default), quote=repr)
+        parsed, error = _read_typed(field, str(default), quote=repr)
         secret = field.get("secret")
         if error is not None:
             given = "a default" if secret else f"default {default!r},"

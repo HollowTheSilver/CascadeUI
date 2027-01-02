@@ -4,11 +4,12 @@
 import hashlib
 import logging
 import math
+import re
 from typing import Any, ClassVar, Dict, List, Optional
 
 import discord
 from discord import Interaction
-from discord.ui import ActionRow
+from discord.ui import ActionRow, TextDisplay
 
 from ...components._fields import (
     _DIALOG_MAX_INPUTS,
@@ -85,6 +86,12 @@ _ID_PART_MAX_CHARS = 40
 # The dense card's yes/no buttons, to a row: each label carries its field's
 # name and answer, which five to a row would squeeze.
 _DENSE_ROW_BUTTONS = 3
+
+# A mark that makes a heading, small text, a quote, or a bullet of the line it starts.
+_LINE_MARK = re.compile(r"^(?:#{1,3}|-#|>{1,3}|[-*]) ", re.MULTILINE)
+
+# Discord's cap on the texts of one Section.
+_SECTION_MAX_TEXTS = 3
 
 # The second fix a refusal names when the form and build_extra_items() do not fit.
 _FORM_SPLIT = "split the fields across a WizardLayoutView or two forms"
@@ -216,6 +223,13 @@ def _id_part(text: str) -> str:
 def _toggle_id(field_id: str) -> str:
     """The id of a V2 form's yes/no toggle for ``field_id``, in either card."""
     return f"form:toggle:{_id_part(field_id)}"
+
+
+def _answer_style(value: Optional[bool]) -> discord.ButtonStyle:
+    """The color of a yes/no field's one button: green on, red off, grey while unanswered."""
+    if value is None:
+        return discord.ButtonStyle.secondary
+    return discord.ButtonStyle.success if value is True else discord.ButtonStyle.danger
 
 
 def _shows_as_buttons(field: Dict[str, Any]) -> bool:
@@ -553,6 +567,8 @@ class _BaseFormMixin:
         # What update_field() changed, by field id, carried across a pop so
         # the rebuilt form offers what this one did.
         self._field_changes: Dict[str, Dict[str, Any]] = {}
+        # field id -> _clicks_received once the pick it holds was on screen.
+        self._answered_at: Dict[str, int] = {}
 
         # Inline validation error state. ``_field_errors`` maps field id
         # to list[str]; ``_form_error`` holds a form-level message used
@@ -846,19 +862,22 @@ class _BaseFormMixin:
     def _has_field_groups(self) -> bool:
         return any(field.get("group") is not None for field in self.fields)
 
-    def _format_field_value(self, field: Dict[str, Any], value: Any) -> str:
+    def _format_field_value(
+        self, field: Dict[str, Any], value: Any, *, quoted: bool = False
+    ) -> str:
         """Render a single field's value as display text.
 
         An answer past ``_ANSWER_SHOWN_MAX_CHARS`` shows cut, ending in an
         ellipsis; ``values`` and the Edit modal keep it whole. A typed one
         shows as typed, never as formatting; an option's label is the form's
-        own text and may hold some.
+        own text and may hold some. ``quoted`` leaves room in the cut for the
+        mark a quote puts on each line.
         """
         text = self._answer_text(field, value)
         picked = field.get("type") in ("boolean", "select", "multi_select")
         if value is None or picked or field.get("secret"):
             return _cut_answer(text)
-        return _as_typed(text)
+        return _as_typed(text, line_cost=len("> ") if quoted else 0)
 
     def _answer_text(self, field: Dict[str, Any], value: Any) -> str:
         # A secret field masks its value in the display (password, token).
@@ -889,25 +908,43 @@ class _BaseFormMixin:
         return "Not set" if value is None else shown(value)
 
     def _format_field_lines(self, field: Dict[str, Any], *, bold: bool = False) -> List[str]:
-        """Return a field's display line, label and value, then its error line if it has one.
+        """Return a field's display line, label and value, then its help and error lines if any.
 
         ``bold`` sets the label in bold, as the V2 card shows it.
         """
-        fid = field.get("id")
-        # A parse-failed field holds what the user typed in _raw_drafts rather
-        # than self.values, so read the draft first: a typed field with an
-        # unparseable value shows the entered text like a text field does,
-        # instead of reading as "Not set".
-        raw = self._raw_drafts.get(fid)
-        value = raw if raw is not None else self.values.get(fid)
-        fvalue = self._format_field_value(field, value)
+        fvalue = self._format_field_value(field, self._shown_value(field))
         label = self._field_label(field)
-        return [f"**{label}:** {fvalue}" if bold else f"{label}: {fvalue}", *self._error_lines(fid)]
+        return [
+            f"**{label}:** {fvalue}" if bold else f"{label}: {fvalue}",
+            *self._help_lines(field),
+            *self._error_lines(field.get("id")),
+        ]
+
+    def _shown_value(self, field: Dict[str, Any]) -> Any:
+        """What the form shows as a field's answer.
+
+        A typed field that did not parse holds what the person typed in
+        ``_raw_drafts``, not in ``values``, so it shows that, as a text field
+        shows its answer, instead of reading as "Not set".
+        """
+        raw = self._raw_drafts.get(field.get("id"))
+        return raw if raw is not None else self.values.get(field.get("id"))
 
     def _field_label(self, field: Dict[str, Any]) -> str:
         """A field's label, marked when the field is required."""
         required = _REQUIRED_MARKER if field.get("required", False) else ""
         return f"{field.get('label', field.get('id'))}{required}"
+
+    def _help_lines(self, field: Dict[str, Any]) -> List[str]:
+        """A field's ``description`` in small text, for a field answered on the form.
+
+        One answered in the Edit modal shows it there, under its label.
+        """
+        description = field.get("description") or ""
+        if self.fields_in_modal or field.get("type") in _MODAL_TYPES:
+            return []
+        # Each line needs the mark, which Discord reads one line at a time.
+        return [f"-# {line}" for line in description.splitlines() if not _is_blank(line)]
 
     def _error_lines(self, fid) -> List[str]:
         if fid not in self._field_errors:
@@ -1028,7 +1065,7 @@ class _BaseFormMixin:
             self._check_fits()
         self.fields = fields
         self._field_changes.setdefault(field_id, {}).update(changes)
-        if field_id in self.values:
+        if self.values.get(field_id) is not None:
             kept = _answer_still_accepted(field, self.values[field_id])
             if kept is None:
                 del self.values[field_id]
@@ -1036,7 +1073,7 @@ class _BaseFormMixin:
             else:
                 self.values[field_id] = kept
         if (
-            field_id not in self.values
+            self.values.get(field_id) is None
             and "default" in changes
             and field.get("default") is not None
         ):
@@ -1058,24 +1095,24 @@ class _BaseFormMixin:
         """
         raise NotImplementedError
 
-    def _create_form_controls(self, compact: bool = False):
+    def _create_form_controls(self, brief: int = 0):
         """Create the form's controls and hand them to :meth:`_add_control_rows`."""
-        self._add_control_rows(*self._form_controls(compact))
+        self._add_control_rows(*self._form_controls(brief))
         self._controls_built_for = self._control_inputs()
 
-    def _form_controls(self, compact: bool = False) -> tuple:
+    def _form_controls(self, brief: int = 0) -> tuple:
         """The form's controls as ``(field_rows, buttons)``, built and not added.
 
         Each select, multi-select, or boolean field's controls come from
         :meth:`_field_controls`, followed by the Edit, Submit, and Exit
         buttons. With ``fields_in_modal`` every field is answered in the
-        Edit modal, so only the buttons are built. ``compact`` asks for the
-        controls that take the fewest components.
+        Edit modal, so only the buttons are built. ``brief`` asks for controls
+        that take fewer components (see :meth:`FormLayoutView._form_card`).
         """
         field_rows: List[tuple] = []
         if not self.fields_in_modal:
             for field in self.fields:
-                items = self._field_controls(field, compact)
+                items = self._field_controls(field, brief)
                 if items:
                     field_rows.append((field.get("id"), items))
         return field_rows, self._form_buttons()
@@ -1091,7 +1128,7 @@ class _BaseFormMixin:
             buttons.append(("Exit", self._make_auto_exit_button("form_exit")))
         return buttons
 
-    def _field_controls(self, field: Dict[str, Any], compact: bool) -> list:
+    def _field_controls(self, field: Dict[str, Any], brief: int) -> list:
         """The controls a select, multi-select, or boolean field is answered with.
 
         A typed field has none: it is answered in the Edit modal.
@@ -1365,7 +1402,7 @@ class _BaseFormMixin:
 
         return StatefulButton(
             label="Submit",
-            style=discord.ButtonStyle.primary,
+            style=discord.ButtonStyle.success,
             custom_id="form_submit",
             callback=submit_callback,
         )
@@ -1647,10 +1684,8 @@ class FormView(_BaseFormMixin, StatefulView):
                 lines = self._format_field_lines(field)
                 required = _REQUIRED_MARKER if field.get("required", False) else ""
                 field_label = field.get("label", field.get("id"))
-                # First line already embeds label+value; use the bare value
-                # portion for the embed-field body so the label rendered by
-                # Discord's bold field name is not duplicated.
-                value_line = lines[0].split(":", 1)[-1].strip()
+                # The first line holds the label too, which the embed field's name shows.
+                value_line = self._format_field_value(field, self._shown_value(field))
                 for index, value in enumerate(_embed_field_values([value_line, *lines[1:]])):
                     name = f"{field_label}{required}" if index == 0 else "\u200b"
                     embed.add_field(name=name, value=value, inline=False)
@@ -1700,15 +1735,17 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
 
     The V2 equivalent of ``FormView``. The form is one card: its title, then
     each group of fields under a heading, then a Submit button. A group's
-    typed answers (text, integer, float, date) sit together beside an Edit
-    button that opens them in one :class:`cascadeui.Modal`. A select with
-    five short options or fewer, none with a description, is a row of
-    buttons with the pick highlighted; a longer one, or a multi-select, is a
-    dropdown; a boolean is an On/Off toggle. A form-level message (a refused
+    typed answers (text, integer, float, date) sit together, each quoted
+    under its label, beside an Edit button that opens them in one
+    :class:`cascadeui.Modal`. A select with five short options or fewer,
+    none with a description, is a row of buttons with the pick highlighted,
+    and a boolean is a Yes and a No button; a longer select, or a
+    multi-select, is a dropdown. A form-level message (a refused
     Submit, :meth:`set_form_error`) shows under the title.
 
-    A form whose card would pass Discord's 40 components draws every select
-    as a dropdown, and past that a denser card: each dropdown under its
+    A form whose card would pass Discord's 40 components draws every boolean
+    as one On/Off button and each typed answer beside its label, then every
+    select as a dropdown too, and past that a denser card: each dropdown under its
     label (named in its group's answers when the labels do not fit), each
     boolean as one button showing its answer, and the Edit buttons beside
     Submit. A form too big even for that raises
@@ -1759,53 +1796,91 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
             return None
         return super()._edit_button()
 
-    def _field_controls(self, field: Dict[str, Any], compact: bool) -> list:
+    def _field_controls(self, field: Dict[str, Any], brief: int) -> list:
         """A field's blocks in the card: its label over its control, or a toggle beside it.
 
-        ``compact`` draws a select as a dropdown, which takes fewer of the
-        message's components than a row of buttons.
+        ``brief`` is that of :meth:`_form_card`: a boolean is a toggle from 1
+        on, and a select a dropdown at 2, which take fewer of the message's
+        components than a row of buttons.
         """
         ftype = field.get("type")
         if ftype == "boolean":
-            return [self._boolean_toggle(field)]
-        if ftype == "select" and not compact and _shows_as_buttons(field):
+            if brief:
+                return [self._boolean_toggle(field)]
+            return [self._field_heading(field), self._yes_no_buttons(field)]
+        if ftype == "select" and brief < 2 and _shows_as_buttons(field):
             return [self._field_heading(field), self._select_buttons(field)]
-        controls = super()._field_controls(field, compact)
+        controls = super()._field_controls(field, brief)
         if not controls:
             return []
         return [self._field_heading(field), ActionRow(*controls)]
 
-    def _field_heading(self, field: Dict[str, Any], *, unset: bool = False) -> str:
-        """A field's label in bold, a "Not set" line when ``unset``, then its error line."""
-        lines = [f"**{self._field_label(field)}**"]
-        if unset:
-            lines.append("-# Not set")
+    def _field_heading(self, field: Dict[str, Any]) -> str:
+        """A field's label in bold, its help, then its error line."""
+        lines = [f"**{self._field_label(field)}**", *self._help_lines(field)]
         return "\n".join([*lines, *self._error_lines(field.get("id"))])
 
+    def _answer_block(self, field: Dict[str, Any]) -> str:
+        """A field's label in bold over its answer in a quote, then its error line."""
+        value = self._shown_value(field)
+        answer = self._format_field_value(field, value, quoted=True)
+        if field.get("type") not in _MODAL_TYPES:
+            # An option's label starts a line here, where a mark of its own would count.
+            answer = _LINE_MARK.sub(r"\\\g<0>", answer)
+        # An empty multi-select reads as unset too.
+        if value is None or value in ([], ()):
+            answer = f"-# {answer}"
+        # Each line of a paragraph needs the mark, which Discord reads one line at a time.
+        quoted = [f"> {line}" for line in answer.split("\n")]
+        label = f"**{self._field_label(field)}**"
+        return "\n".join([label, *quoted, *self._error_lines(field.get("id"))])
+
     def _select_buttons(self, field: Dict[str, Any]) -> ActionRow:
-        """A select field's options as a row of buttons, the picked one highlighted."""
-        field_id = field.get("id")
-        required = field.get("required", False)
+        """A select field's options as a row of buttons, the picked one highlighted.
 
-        async def on_pick(interaction, value):
-            # Picking the option already picked clears an optional select, as
-            # it does in Discord's own dropdown.
-            if value == self.values.get(field_id) and not required:
-                value = None
-            await self._change_field(field_id, value)
-
+        Picking the option already picked clears an optional select, as it
+        does in Discord's own dropdown.
+        """
         # Keyed by the option's value, not its place, so a posted panel's button
         # keeps its answer when the options are reordered between restarts.
-        part = _id_part(field_id)
-        return choice_row(
+        return self._answer_buttons(
+            field,
             [
-                Choice(
-                    option.get("label"),
-                    _option_value(option),
-                    key=f"{part}:{_id_part(_option_value(option))}",
-                )
+                (option.get("label"), _option_value(option), _id_part(_option_value(option)))
                 for option in field["options"]
             ],
+            clears=not field.get("required", False),
+        )
+
+    def _yes_no_buttons(self, field: Dict[str, Any]) -> ActionRow:
+        """A boolean field as a Yes and a No button, neither highlighted while it has no answer."""
+        return self._answer_buttons(field, [("Yes", True, "yes"), ("No", False, "no")])
+
+    def _answer_buttons(
+        self, field: Dict[str, Any], answers: List[tuple], *, clears: bool = False
+    ) -> ActionRow:
+        """A row of buttons for a field, one for each ``(label, value, key)`` of ``answers``.
+
+        ``clears`` takes the answer back when its own button is clicked again.
+        """
+        field_id = field.get("id")
+
+        async def on_pick(interaction, value):
+            if clears and value == self.values.get(field_id):
+                if not self._arrived_after(self._answered_at.get(field_id, 0)):
+                    # Clicked on the screen before this answer was highlighted: a
+                    # second person picking it too, not taking it back.
+                    self._log_dropped_click(
+                        (interaction.data or {}).get("custom_id"), "a second pick of one answer"
+                    )
+                    return
+                value = None
+            await self._change_field(field_id, value)
+            self._answered_at[field_id] = self._clicks_received
+
+        part = _id_part(field_id)
+        return choice_row(
+            [Choice(label, value, key=f"{part}:{key}") for label, value, key in answers],
             selected=self.values.get(field_id),
             on_select=on_pick,
             allow_reselect=True,
@@ -1813,20 +1888,24 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
         )
 
     def _boolean_toggle(self, field: Dict[str, Any]):
-        """A boolean field's label beside an On/Off toggle; an unanswered one reads "Not set"."""
+        """A boolean field's label beside one button: On, Off, or "Not set" while unanswered."""
         field_id = field.get("id")
         value = self.values.get(field_id)
 
         async def on_toggle(interaction, active):
             await self._change_field(field_id, active)
 
-        return toggle_section(
-            self._field_heading(field, unset=value is None),
+        toggle = toggle_section(
+            self._field_heading(field),
             active=value is True,
             labels=("On", "Off"),
             on_toggle=on_toggle,
             custom_id=_toggle_id(field_id),
         )
+        toggle.accessory.style = _answer_style(value)
+        if value is None:
+            toggle.accessory.label = "Not set"
+        return toggle
 
     def _edit_dialogs(self) -> List[tuple]:
         # Each group's typed answers open a modal of their own, so the
@@ -1857,19 +1936,30 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
 
         return open_dialog
 
-    def _typed_section(self, group_name, fields: List[Dict[str, Any]]):
-        """A group's typed answers beside the Edit button that opens them."""
+    def _typed_section(self, group_name, fields: List[Dict[str, Any]], brief: int) -> list:
+        """A group's typed answers, the first of them beside the Edit button that opens all.
+
+        Each answer is a text of its own, which Discord sets apart from the
+        next; a ``brief`` card puts them in one, each beside its label.
+        """
         label = self.text_edit_button_label
-        return action_section(
-            "\n".join(
-                line for field in fields for line in self._format_field_lines(field, bold=True)
-            ),
+        if brief:
+            lines = (line for f in fields for line in self._format_field_lines(f, bold=True))
+            answers = ["\n".join(lines)]
+        else:
+            answers = [self._answer_block(field) for field in fields]
+        beside, below = answers[:_SECTION_MAX_TEXTS], answers[_SECTION_MAX_TEXTS:]
+        section = action_section(
+            beside[0],
             label="Edit" if label is None else label,
             emoji=self.text_edit_button_emoji,
             style=self.text_edit_button_style,
             callback=self._open_group_dialog(group_name, fields),
             custom_id=self._edit_id(fields),
         )
+        for text in beside[1:]:
+            section.add_item(TextDisplay(text))
+        return [section, *below]
 
     def _edit_id(self, fields: List[Dict[str, Any]]) -> str:
         """The id of the Edit button that opens ``fields``, a group's typed fields.
@@ -1894,20 +1984,27 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
             head.append(f"{_ALERT_STYLES['error'][0]} {self._form_error}")
         return head
 
-    def _form_card(self, compact: bool):
-        """The form's card: the title, each group's answers and controls, then the buttons."""
-        self._create_form_controls(compact)
+    def _form_card(self, brief: int = 0):
+        """The form's card: the title, each group's answers and controls, then the buttons.
+
+        ``brief`` 1 puts each answer beside its label and draws each boolean
+        as one button, and 2 draws each select as a dropdown too.
+        """
+        self._create_form_controls(brief)
         controls, buttons = self._card_controls
         parts: List[Any] = ["\n".join(self._title_block())]
         if self.fields_in_modal:
-            lines = []
+            answers: List[str] = []
             for group_name, group_fields in self._iter_field_groups():
                 if group_name:
-                    lines.append(f"### {group_name}")
-                for field in group_fields:
-                    lines.extend(self._format_field_lines(field, bold=True))
-            if lines:
-                parts += [divider(), "\n".join(lines)]
+                    answers.append(f"### {group_name}")
+                if brief:
+                    for field in group_fields:
+                        answers.extend(self._format_field_lines(field, bold=True))
+                else:
+                    answers.extend(self._answer_block(field) for field in group_fields)
+            if answers:
+                parts += [divider(), *(["\n".join(answers)] if brief else answers)]
         else:
             for group_name, group_fields in self._iter_field_groups():
                 parts.append(divider())
@@ -1918,7 +2015,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
                     block for field in group_fields for block in controls.get(field.get("id"), ())
                 ]
                 if typed:
-                    parts.append(self._typed_section(group_name, typed))
+                    parts.extend(self._typed_section(group_name, typed, brief))
                     if picks:
                         parts.append(divider())
                 parts.extend(picks)
@@ -1958,9 +2055,10 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
             for field in group_fields:
                 ftype = field.get("type")
                 if ftype == "boolean":
-                    # The button shows the answer; the text names it only beside an error.
-                    if field.get("id") in self._field_errors:
-                        lines.extend(self._format_field_lines(field, bold=True))
+                    # The button shows the answer; the text names it only beside an error
+                    # or the field's help.
+                    if field.get("id") in self._field_errors or self._help_lines(field):
+                        lines.append(self._field_heading(field))
                     toggles.append(self._dense_toggle(field))
                     continue
                 if labelled and ftype in ("select", "multi_select"):
@@ -2013,7 +2111,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
         ]
 
     def _dense_toggle(self, field: Dict[str, Any]) -> StatefulButton:
-        """A yes/no field as one button: its label and answer, green when on."""
+        """A yes/no field as one button: its label and answer."""
         field_id = field.get("id")
         value = self.values.get(field_id)
         answer = "On" if value is True else "Off" if value is False else "Not set"
@@ -2027,7 +2125,7 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
 
         button = StatefulButton(
             label=f"{name}: {answer}",
-            style=discord.ButtonStyle.success if value is True else discord.ButtonStyle.secondary,
+            style=_answer_style(value),
             custom_id=_toggle_id(field_id),
             callback=flip,
         )
@@ -2060,10 +2158,8 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
         Construction is cheap and callbacks close over ``self.values``,
         so rebuilding controls each update is the canonical immediate-mode
         pattern. Interaction routing is stable across rebuilds via
-        deterministic ``custom_id`` values. A form whose select buttons would
-        pass the message's 40 components draws its selects as dropdowns, and
-        one that would pass them still draws its dense card
-        (:meth:`_dense_card`).
+        deterministic ``custom_id`` values. A form whose card would pass the
+        message's 40 components draws a briefer one (:meth:`_fitting_card`).
 
         The entire rebuild runs inside the view's theme context so the
         card takes the view's accent colour without an explicit ``color=``.
@@ -2081,10 +2177,10 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
     def _fitting_card(self):
         """The fullest card that leaves room in the message for the extras and the Back button.
 
-        The labelled card, then one with every select as a dropdown, then the
+        The full card, its two briefer ones (:meth:`_form_card`), then the
         dense card with each dropdown under its label, then without, keeping
         the Back button over a fuller card (see :func:`_fits_first`). While
-        ``build_extra_items()`` has yet to run, the smallest dense card, so
+        ``build_extra_items()`` has yet to run, the smallest of them, so
         the hook's items find room. What a card takes
         depends on the fields and settings, never on answers or errors, so
         the card chosen is built alone until a setting, the extras, or the
@@ -2092,11 +2188,14 @@ class FormLayoutView(_BaseFormMixin, StatefulLayoutView):
         """
         builders = [self._dense_card]
         if self.fields_in_modal:
-            builders = [lambda: self._form_card(compact=False)]
+            builders = [lambda: self._form_card(brief=1)]
+            if not self._extras_unknown:
+                builders.insert(0, lambda: self._form_card(brief=0))
         elif not self._extras_unknown:
             builders = [
-                lambda: self._form_card(compact=False),
-                lambda: self._form_card(compact=True),
+                lambda: self._form_card(brief=0),
+                lambda: self._form_card(brief=1),
+                lambda: self._form_card(brief=2),
                 lambda: self._dense_card(labelled=True),
                 self._dense_card,
             ]

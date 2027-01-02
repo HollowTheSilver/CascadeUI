@@ -787,7 +787,7 @@ class TestGotoModal:
 
         submit.response.defer.assert_awaited_once()
         submit.response.edit_message.assert_not_awaited()
-        view._message.edit.assert_awaited()
+        submit.edit_original_response.assert_awaited()
         assert "row 3" in [c.content for c in view.walk_children() if isinstance(c, TextDisplay)]
 
     async def test_goto_submit_that_is_not_a_number_answers_and_stays(self):

@@ -17,6 +17,7 @@ from ..utils.tasks import _destroyed, _in_teardown_scope, _is_own_task, _outside
 from ._common import (
     _CLOSE_RESUME_TASK_OWNER,
     _CONTENT_EDIT_FIELDS,
+    _LANDINGS,
     _MESSAGE_DELETE,
     _MESSAGE_FREEZE,
     _MESSAGE_LEAVE,
@@ -548,9 +549,14 @@ class _ClosingMixin:
                     f"expired for {type(self).__name__}."
                 )
             else:
-                logger.error(f"Error cleaning up message: {e}")
+                logger.error(f"Error cleaning up the message of {type(self).__name__}: {e}")
         except Exception as e:
-            logger.error(f"Error cleaning up message: {e}")
+            # No refusal of Discord's: a fault in code, which its traceback places.
+            logger.error(
+                f"Error cleaning up the message of {type(self).__name__}: "
+                f"{type(e).__name__}: {e}",
+                exc_info=True,
+            )
 
     # // ==================( Teardown Freeze )================== // #
 
@@ -1076,6 +1082,8 @@ class _ClosingMixin:
         discord.py stores the view, and ``stop()`` and a timeout cancel it.
         """
         self._last_landed = now = time.monotonic()
+        for landed in _LANDINGS.get():
+            landed.append(self)
         if not self.timeout or self.is_finished():
             return
         if self._view_store() is not None:

@@ -8946,7 +8946,7 @@ class TestNavigationTransaction:
     async def test_an_exit_whose_redraw_outlives_the_message_logs_no_error(self, caplog, layout):
         """The message was deleted while an exit's owed redraw awaited its
         nav_rebuild, and the exit then edited the message it no longer had:
-        'Error cleaning up message' at ERROR, for an expected end."""
+        'Error cleaning up the message' at ERROR, for an expected end."""
 
         async def nav_rebuild(view):
             await asyncio.sleep(0)

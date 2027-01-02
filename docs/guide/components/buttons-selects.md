@@ -186,10 +186,21 @@ it was before the pick: the old choice, or the placeholder.
 
 ![Kael picks Large on two panels. On the one whose callback marks the pick and calls refresh(), the answer draws Large. On the one whose callback only stores it, the answer shows Medium, the select as it was, while the view holds Large](../../assets/guide/components/buttons-selects/keep.svg)
 
-Refusing a pick therefore takes no code: a callback that returns without drawing the pick puts the select back.
-A refusal sent through `self.respond()` gets the same answer, and its words follow as a separate message. The log
-gets one `WARNING` for each view class, since a pick that vanishes is more often a forgotten redraw. A refusal you
-meant needs no change.
+To refuse a pick, say so:
+
+```python
+await self.respond(interaction, "That team is full.", ephemeral=True, refused=True)
+```
+
+The select goes back, and the words follow as a separate message. A callback that shows its refusal on the panel needs no
+reply: its own [`redraw()`](../../api/views.md#redraw) puts the pick back, and saying `refused=True` after one does no harm.
+
+Without `refused=True` a quick callback puts it back just the same, and the log gets one `WARNING` for each view class, since a pick that vanishes is more often a forgotten
+redraw. One that outlasts [`auto_defer_delay`](../../api/views.md#shared-class-attributes) leaves the pick on screen: the
+callback may have edited the message itself, which the view cannot see.
+
+An [`interaction_check()`](../views/access.md#your-own-rule) of yours needs it too: without it, a pick the check refused
+stays on screen. One refused while another person's click is running goes back when that click ends.
 
 ### Role, Channel, User, and Mentionable Selects { #role-channel-user-and-mentionable-selects }
 

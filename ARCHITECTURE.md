@@ -106,7 +106,7 @@ changes that one object:
 
 **Added by CascadeUI:**
 
-- `Modal` and the five input wrappers. Each input carries its own
+- `Modal` and the six input wrappers. Each input carries its own
   validators, and the modal collects them and has its own backstop that
   acknowledges a slow submission.
 - The `is_done()`-aware responder helpers (`respond()`, `respond_safe()`,
@@ -246,6 +246,14 @@ and one whose fast-path request failed. That edit goes through the channel
 endpoint, or, for a panel reached only through an interaction token (an
 ephemeral one, or a public one the send could not read back through its
 channel), through the newest interaction that updated it.
+
+The click being handled edits a channel message through its own token once
+it was answered with an update: Discord holds each channel edit of an old
+message back for seconds after the first few, and does not count a
+token's. The edit goes through the channel instead while another edit of
+the view is on its way there, which would otherwise land last, and when
+Discord refuses the token. A render made beside it waits, as it does for a
+click's answer.
 
 Three failures are handled apart. A 429 arms the view's backoff and sends
 nothing. A refused body (50035) raises, since the channel edit would
@@ -519,6 +527,30 @@ Two per channel keeps a busy channel at its own pace
 and the rest at theirs, and thirty-two in all keeps up with Discord's
 pace with up to about 600 ms per request. The cost falls on a slow
 `on_state_changed()`, which holds its channel's turn while it waits.
+
+### 20. A reducer's copy is made slot by slot
+
+**Decision:** A `@cascade_reducer` function gets a stand-in for `state`
+and one for `state["application"]` (`state/_working_copy.py`). Each slot,
+and each branch beside `application`, is copied whole when the function
+first reads it. `access_slot(state, name, key)` and `read_slot()` copy the
+entry they name. What was never read stays the same object, which saving
+and undo take as unchanged.
+
+**Alternatives considered:** Copying the whole state (the behavior
+before). Opening every dict and entry one at a time. Asking reducers to
+return a new state without changing the old one.
+
+**Reason:** A full copy grew with the bot, not with the action: 150 ms at
+30,000 users to change one number, with every click waiting. Opening each
+entry on its own is as fast by any route, but hands a reducer a stand-in
+for the bot's own data: `type(entry) is dict` turned false, and
+`dict.get(slot, key)` reached the live state. Returning a new state breaks
+every reducer written to change its copy.
+
+The cost falls on a reducer that reads a very large slot by hand, which
+still copies it whole. An object kept in two slots comes apart when an
+action changes it in one.
 
 ---
 

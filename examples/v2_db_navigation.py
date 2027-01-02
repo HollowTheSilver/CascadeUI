@@ -3,8 +3,8 @@ V2 Tasks -- Screens That Load From a Database
 =============================================
 
 A shared task list: a paged list with a filter, a screen for one task, and a
-modal that adds one. The rows live in the database, and a view holds them only
-until its next load.
+modal that adds one for somebody. The rows live in the database, and a view
+holds them only until its next load.
 
 Three things to notice:
     - Each screen reads its rows in ``on_load()`` and draws them in
@@ -37,8 +37,10 @@ from discord.ui import ActionRow
 from cascadeui import (
     Modal,
     PaginatedRegion,
+    SelectInput,
     StatefulButton,
     StatefulLayoutView,
+    TextInput,
     action_section,
     card,
     choice_row,
@@ -65,13 +67,13 @@ class _TaskRepo:
 
     def __init__(self) -> None:
         self._tasks = {
-            1: {"title": "Write the migration", "by": "Mira", "done": True},
-            2: {"title": "Review the open PR", "by": "Kael", "done": False},
-            3: {"title": "Ship the release", "by": "Mira", "done": False},
-            4: {"title": "Draft the changelog", "by": "Tomas", "done": True},
-            5: {"title": "Update the docs site", "by": "Kael", "done": False},
-            6: {"title": "Triage the bug queue", "by": "Tomas", "done": False},
-            7: {"title": "Plan the next sprint", "by": "Mira", "done": False},
+            1: {"title": "Write the migration", "by": "Mira", "owner": "Kael", "done": True},
+            2: {"title": "Review the open PR", "by": "Kael", "owner": "Mira", "done": False},
+            3: {"title": "Ship the release", "by": "Mira", "owner": None, "done": False},
+            4: {"title": "Draft the changelog", "by": "Tomas", "owner": "Tomas", "done": True},
+            5: {"title": "Update the docs site", "by": "Kael", "owner": None, "done": False},
+            6: {"title": "Triage the bug queue", "by": "Tomas", "owner": "Mira", "done": False},
+            7: {"title": "Plan the next sprint", "by": "Mira", "owner": None, "done": False},
         }
         self._next_id = 8
 
@@ -92,9 +94,9 @@ class _TaskRepo:
         await asyncio.sleep(0)
         return sum(not task["done"] for task in self._tasks.values())
 
-    async def add_task(self, title, by):
+    async def add_task(self, title, by, owner=None):
         await asyncio.sleep(0)
-        self._tasks[self._next_id] = {"title": title, "by": by, "done": False}
+        self._tasks[self._next_id] = {"title": title, "by": by, "owner": owner, "done": False}
         self._next_id += 1
 
     async def set_done(self, task_id, done):
@@ -161,7 +163,7 @@ class TaskListView(StatefulLayoutView):
         rows = [
             action_section(
                 f"{_DONE_BOX if task['done'] else _TODO_BOX} **{shown(task['title'])}**\n"
-                f"-# Added by {shown(task['by'])}",
+                f"-# For {shown(task['owner'] or 'anyone')}, added by {shown(task['by'])}",
                 label="Open",
                 style=discord.ButtonStyle.primary,
                 # The id goes with the button, so it opens this task on any page.
@@ -228,22 +230,28 @@ class TaskListView(StatefulLayoutView):
 
     async def new_task(self, interaction):
         async def add(modal_interaction, values):
-            await self.db.add_task(values["title"], by=modal_interaction.user.display_name)
+            # The member picked, or None for a dropdown left empty.
+            owner = values["owner"]
+            await self.db.add_task(
+                values["title"],
+                by=modal_interaction.user.display_name,
+                owner=owner.display_name if owner else None,
+            )
             # On the last page of All, where the new task is.
             await self.show_tasks("all", page=-1)
 
-        # The field list a FormView takes, as a modal of its own. A required
-        # field refuses an empty box, so add() always gets a title.
-        fields = [
-            {
-                "id": "title",
-                "label": "Task title",
-                "placeholder": "What needs doing?",
-                "required": True,
-                "max_length": 80,
-            }
+        # Each answer reaches add() under its key. A text box is required
+        # unless told otherwise, so add() always gets a title.
+        inputs = [
+            TextInput("Task title", placeholder="What needs doing?", max_length=80, key="title"),
+            SelectInput(
+                "Who is it for?",
+                select=discord.ui.UserSelect(placeholder="Anyone"),
+                required=False,
+                key="owner",
+            ),
         ]
-        await self.open_modal(interaction, Modal.from_fields("New Task", fields, callback=add))
+        await self.open_modal(interaction, Modal("New Task", inputs, callback=add))
 
 
 # // ========================================( Task Detail )======================================== // #
@@ -280,7 +288,11 @@ class TaskDetailView(StatefulLayoutView):
                 f"## {_DONE_BOX if done else _TODO_BOX} {shown(self.task['title'])}",
                 divider(),
                 key_value(
-                    {"Status": "Done" if done else "To do", "Added by": shown(self.task["by"])}
+                    {
+                        "Status": "Done" if done else "To do",
+                        "For": shown(self.task["owner"] or "Anyone"),
+                        "Added by": shown(self.task["by"]),
+                    }
                 ),
                 action_section(
                     "Not finished after all?" if done else "All finished?",
