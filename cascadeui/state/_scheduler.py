@@ -5,7 +5,9 @@ notifies in the background. Those background renders start here, a few at a
 time: at most ``per_lane`` for the messages of one channel and ``at_once`` in
 all, the channels taking turns. Discord paces edits per channel: renders
 started past that pace would wait on its rate limit until their edits timed
-out, and would all build their trees in one turn of the loop.
+out, and would all build their trees in one turn of the loop. A render of a
+view whose selection has not changed (its first action, or a redraw that
+failed) runs only to be sure, and gives way to the others.
 """
 
 # // ========================================( Modules )======================================== // #
@@ -31,6 +33,9 @@ logger = logging.getLogger(__name__)
 # edits a second while a request takes up to about 600 ms.
 _RENDERS_AT_ONCE = 32
 _RENDERS_PER_LANE = 2
+# One start in this many goes to a render made only to be sure while others wait,
+# or a few panels changing every second would keep it waiting for good.
+_SPARE_EVERY = 8
 # How long a render keeps its place: the 30 seconds a click waits before its warning.
 # One that never ends (a database call with no timeout) gives its place back then.
 _PLACE_SECONDS = 30.0
@@ -47,7 +52,8 @@ class _Request:
     ``(state, action)`` stands for the ones before it. ``clicks`` holds the
     open clicks of every request, each owed what the render raises.
     ``number`` is the view's render number as of the newest request: the
-    render is ordered by when it was asked for, not when it starts. ``view``
+    render is ordered by when it was asked for, not when it starts. ``spare``
+    is whether every request so far was made only to be sure. ``view``
     is the view the callback belongs to, ``None`` for a callback of no view
     (a test's).
     """
@@ -59,6 +65,7 @@ class _Request:
         "state",
         "clicks",
         "number",
+        "spare",
         "lane",
         "task",
         "place",
@@ -66,6 +73,7 @@ class _Request:
 
     def __init__(self, callback: Any, action: dict, state: dict):
         self.clicks: tuple = ()
+        self.spare = False
         self.lane: Optional[_Lane] = None
         self.task: Optional[asyncio.Task] = None
         # The timer that ends the place it holds; None while it holds none.
@@ -88,14 +96,21 @@ class _Request:
 class _Lane:
     """The renders whose edits go to one place: a channel, or a message only a token reaches."""
 
-    __slots__ = ("key", "waiting", "running", "listed")
+    __slots__ = ("key", "waiting", "spare", "running", "listed", "spare_listed")
 
     def __init__(self, key: Hashable):
         self.key = key
         # View ids in the order they asked; a dict, so a close takes one out at once.
         self.waiting: Dict[str, None] = {}
+        # The same, for renders made only to be sure.
+        self.spare: Dict[str, None] = {}
         self.running = 0
         self.listed = False
+        self.spare_listed = False
+
+    def line_of(self, entry: _Request) -> Dict[str, None]:
+        """The line ``entry`` waits in."""
+        return self.spare if entry.spare else self.waiting
 
 
 class _RenderScheduler:
@@ -117,7 +132,9 @@ class _RenderScheduler:
         "_pending",
         "_lanes",
         "_turns",
+        "_spare_turns",
         "_running",
+        "_starts",
         "_resume",
         "at_once",
         "per_lane",
@@ -135,7 +152,11 @@ class _RenderScheduler:
         self._lanes: Dict[Hashable, _Lane] = {}
         # Lanes with a request waiting and room to start it, served in turn.
         self._turns: Deque[_Lane] = deque()
+        # The same for renders made only to be sure, served when no other can start
+        # and once in _SPARE_EVERY starts.
+        self._spare_turns: Deque[_Lane] = deque()
         self._running = 0
+        self._starts = 0
         # The timer that ends a pause; set while one runs.
         self._resume: Optional[asyncio.TimerHandle] = None
 
@@ -146,20 +167,34 @@ class _RenderScheduler:
             self._loop = loop
             self._clear()
 
-    def request(self, view_id: str, callback: Any, action: dict, state: dict) -> None:
-        """Notify ``view_id`` about ``action``, with the state it produced."""
+    def request(
+        self, view_id: str, callback: Any, action: dict, state: dict, *, spare: bool = False
+    ) -> None:
+        """Notify ``view_id`` about ``action``, with the state it produced.
+
+        ``spare`` marks one made only to be sure, for a view whose selection
+        has not changed: it gives way to the others.
+        """
         self._on_loop()
         entry = self._pending.get(view_id)
         if entry is not None:
             entry.take(callback, action, state)
+            # One given its place already is in no line.
+            if entry.spare and not spare and entry.task is None:
+                del entry.lane.spare[view_id]
+                entry.spare = False
+                entry.lane.waiting[view_id] = None
+                self._settle(entry.lane)
+                self._start_what_fits()
             return
         entry = self._pending[view_id] = _Request(callback, action, state)
+        entry.spare = spare
         key = self._lane_key(view_id, entry)
         lane = self._lanes.get(key)
         if lane is None:
             lane = self._lanes[key] = _Lane(key)
         entry.lane = lane
-        lane.waiting[view_id] = None
+        lane.line_of(entry)[view_id] = None
         self._settle(lane)
         self._start_what_fits()
 
@@ -172,7 +207,7 @@ class _RenderScheduler:
         self._on_loop()
         entry = self._pending.get(view_id)
         if entry is not None and entry.task is None:
-            del entry.lane.waiting[view_id]
+            del entry.lane.line_of(entry)[view_id]
             self._launch(view_id, entry)
             self._settle(entry.lane)
         return entry
@@ -207,11 +242,14 @@ class _RenderScheduler:
 
     def _settle(self, lane: _Lane) -> None:
         """List a lane that can start a request; forget one with nothing left."""
-        if lane.waiting and lane.running < self.per_lane:
-            if not lane.listed:
+        if lane.running < self.per_lane:
+            if lane.waiting and not lane.listed:
                 lane.listed = True
                 self._turns.append(lane)
-        elif not lane.waiting and not lane.running and not lane.listed:
+            if lane.spare and not lane.spare_listed:
+                lane.spare_listed = True
+                self._spare_turns.append(lane)
+        if not (lane.waiting or lane.spare or lane.running or lane.listed or lane.spare_listed):
             if self._lanes.get(lane.key) is lane:
                 del self._lanes[lane.key]
 
@@ -244,12 +282,19 @@ class _RenderScheduler:
     def _start_what_fits(self) -> None:
         if self._resume is not None:
             return
-        while self._turns and self._running < self.at_once:
-            lane = self._turns.popleft()
-            lane.listed = False
-            if lane.waiting and lane.running < self.per_lane:
-                view_id = next(iter(lane.waiting))
-                del lane.waiting[view_id]
+        while (self._turns or self._spare_turns) and self._running < self.at_once:
+            sparing = self._starts % _SPARE_EVERY == _SPARE_EVERY - 1
+            if self._turns and not (sparing and self._spare_turns):
+                lane = self._turns.popleft()
+                lane.listed = False
+                line = lane.waiting
+            else:
+                lane = self._spare_turns.popleft()
+                lane.spare_listed = False
+                line = lane.spare
+            if line and lane.running < self.per_lane:
+                view_id = next(iter(line))
+                del line[view_id]
                 self._launch(view_id, self._pending[view_id])
             self._settle(lane)
 
@@ -257,6 +302,7 @@ class _RenderScheduler:
         lane = entry.lane
         lane.running += 1
         self._running += 1
+        self._starts += 1
         loop = asyncio.get_running_loop()
         entry.place = loop.call_later(_PLACE_SECONDS, self._outstayed, entry)
         # The task's body starts after this call returns, a task factory's
@@ -310,3 +356,7 @@ class _RenderScheduler:
         if entry.number is not None:
             render = entry.view._render_late(render, entry.number)
         await render
+        if entry.spare and any(at > entry.number for at in entry.view._superseded_at.values()):
+            # A click's render asked for after this one kept its content, which was
+            # drawn before this one read the state anew.
+            self._store._doubt_selected(view_id)

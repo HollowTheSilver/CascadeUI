@@ -725,6 +725,64 @@ def _check_text_total(where: str, items: Iterable, *, holder: str, fix: str) -> 
     )
 
 
+def _check_modal_item(where: str, item: Any) -> None:
+    """Refuse one modal item Discord would refuse; :func:`_check_modal_items` lists what is checked."""
+    from discord.ui.select import BaseSelect
+
+    from ..components.types import MAX_SELECT_OPTIONS
+
+    inner = item
+    if isinstance(item, discord.ui.Label):
+        _check_modal_text(where, "text", item.text, _MODAL_TEXT_MAX_CHARS, needed=True)
+        _check_modal_text(where, "description", item.description, _INPUT_HINT_MAX_CHARS)
+        inner = item.component
+        if isinstance(inner, BaseSelect) and inner.disabled is True:
+            raise ValueError(
+                f"{where}: the select is disabled, and Discord refuses a disabled "
+                f"select in a modal.\n"
+                f"  Fix: leave it enabled, or leave it out of the modal."
+            )
+    _check_modal_text(where, "custom_id", getattr(inner, "custom_id", None), _CUSTOM_ID_MAX_CHARS)
+    if isinstance(inner, discord.ui.TextInput):
+        # The payload, since a raw text input's label property warns as deprecated.
+        sent = inner.to_component_dict()
+        _check_modal_text(where, "label", sent.get("label"), _MODAL_TEXT_MAX_CHARS)
+        _check_modal_text(where, "placeholder", sent.get("placeholder"), _INPUT_HINT_MAX_CHARS)
+        _check_modal_text(where, "value", sent.get("value"), _TEXT_INPUT_MAX_CHARS)
+        _check_default_length(
+            where, sent.get("value"), sent.get("min_length"), sent.get("max_length")
+        )
+    elif isinstance(inner, BaseSelect):
+        _check_modal_text(where, "placeholder", inner.placeholder, _SELECT_PLACEHOLDER_MAX)
+        low, high = inner.min_values, inner.max_values
+        marked = len(getattr(inner, "default_values", ()))
+        if marked and type(low) is type(high) is int and not low <= marked <= high:
+            raise ValueError(
+                f"{where}: the select starts with {marked} default value(s), and Discord "
+                f"takes from min_values={low} to max_values={high}.\n"
+                f"  Fix: pass {low if low == high else f'{low} to {high}'} default value(s), or "
+                f"change the bounds."
+            )
+        if isinstance(inner, discord.ui.Select):
+            if not 1 <= len(inner.options) <= MAX_SELECT_OPTIONS:
+                raise ValueError(
+                    f"{where}: the select has {len(inner.options)} options, and "
+                    f"Discord takes 1 to {MAX_SELECT_OPTIONS}.\n"
+                    f"  Fix: give it between 1 and {MAX_SELECT_OPTIONS} options."
+                )
+            for number, option in enumerate(inner.options):
+                for name in ("label", "value", "description"):
+                    _check_modal_text(
+                        f"{where} option {number}",
+                        name,
+                        getattr(option, name, None),
+                        _OPTION_TEXT_MAX_CHARS,
+                    )
+                _check_emoji(f"{where} option {number}", getattr(option, "emoji", None))
+    elif isinstance(inner, discord.ui.TextDisplay):
+        _check_modal_text(where, "content", inner.content, _TEXTDISPLAY_MAX_CHARS, needed=True)
+
+
 def _check_modal_items(modal: discord.ui.Modal) -> None:
     """Refuse a modal that Discord would refuse when it opens, naming the item.
 
@@ -732,66 +790,21 @@ def _check_modal_items(modal: discord.ui.Modal) -> None:
     answers the open with a 400 in front of the person who clicked. The
     library's own inputs check the same caps when they are built. Checked:
     the title, a ``Label``'s text and description, a text input's label,
-    placeholder, and value, a select's placeholder, options, and option
-    text, a select disabled inside a ``Label``, a ``TextDisplay``'s content,
+    placeholder, and value, a select's placeholder, options, option text,
+    and how many defaults a role, channel, or member select starts with, a
+    select disabled inside a ``Label``, a ``TextDisplay``'s content,
     the text of them all together, and each ``custom_id``. A type not named
     here passes.
     """
-    from discord.ui.select import BaseSelect
-
-    from ..components.types import MAX_SELECT_OPTIONS
-
     title = f"Modal {modal.title!r}"
     _check_modal_text(title, "title", modal.title, _MODAL_TEXT_MAX_CHARS, needed=True)
     # A modal filed under a non-str id opens, and its submission never arrives.
     _require_custom_id(modal.custom_id, title)
     _check_modal_text(title, "custom_id", modal.custom_id, _CUSTOM_ID_MAX_CHARS)
     for index, item in enumerate(modal.children):
-        where = f"{title} item {index} ({type(item).__name__})"
-        inner = item
-        if isinstance(item, discord.ui.Label):
-            _check_modal_text(where, "text", item.text, _MODAL_TEXT_MAX_CHARS, needed=True)
-            _check_modal_text(where, "description", item.description, _INPUT_HINT_MAX_CHARS)
-            inner = item.component
-            where = f"{title} item {index} (Label > {type(inner).__name__})"
-            if isinstance(inner, BaseSelect) and inner.disabled is True:
-                raise ValueError(
-                    f"{where}: the select is disabled, and Discord refuses a disabled "
-                    f"select in a modal.\n"
-                    f"  Fix: leave it enabled, or leave it out of the modal."
-                )
-        _check_modal_text(
-            where, "custom_id", getattr(inner, "custom_id", None), _CUSTOM_ID_MAX_CHARS
-        )
-        if isinstance(inner, discord.ui.TextInput):
-            # The payload, since a raw text input's label property warns as deprecated.
-            sent = inner.to_component_dict()
-            _check_modal_text(where, "label", sent.get("label"), _MODAL_TEXT_MAX_CHARS)
-            _check_modal_text(where, "placeholder", sent.get("placeholder"), _INPUT_HINT_MAX_CHARS)
-            _check_modal_text(where, "value", sent.get("value"), _TEXT_INPUT_MAX_CHARS)
-            _check_default_length(
-                where, sent.get("value"), sent.get("min_length"), sent.get("max_length")
-            )
-        elif isinstance(inner, BaseSelect):
-            _check_modal_text(where, "placeholder", inner.placeholder, _SELECT_PLACEHOLDER_MAX)
-            if isinstance(inner, discord.ui.Select):
-                if not 1 <= len(inner.options) <= MAX_SELECT_OPTIONS:
-                    raise ValueError(
-                        f"{where}: the select has {len(inner.options)} options, and "
-                        f"Discord takes 1 to {MAX_SELECT_OPTIONS}.\n"
-                        f"  Fix: give it between 1 and {MAX_SELECT_OPTIONS} options."
-                    )
-                for number, option in enumerate(inner.options):
-                    for name in ("label", "value", "description"):
-                        _check_modal_text(
-                            f"{where} option {number}",
-                            name,
-                            getattr(option, name, None),
-                            _OPTION_TEXT_MAX_CHARS,
-                        )
-                    _check_emoji(f"{where} option {number}", getattr(option, "emoji", None))
-        elif isinstance(inner, discord.ui.TextDisplay):
-            _check_modal_text(where, "content", inner.content, _TEXTDISPLAY_MAX_CHARS, needed=True)
+        inner = item.component if isinstance(item, discord.ui.Label) else item
+        kind = "" if inner is item else "Label > "
+        _check_modal_item(f"{title} item {index} ({kind}{type(inner).__name__})", item)
     _check_text_total(
         title,
         modal.walk_children(),

@@ -64,7 +64,7 @@ Each module and what it owns. A name that starts with an underscore is private a
 | `base.py` | `StatefulButton`, `StatefulSelect`, `DynamicPersistentButton`, and the wrapper every stateful control's callback runs through |
 | `buttons.py` | the styled buttons and `ToggleButton` |
 | `selects.py` | `Dropdown` and the role, channel, user, and mentionable selects |
-| `inputs.py` | `Modal` and its five inputs |
+| `inputs.py` | `Modal` and its inputs |
 | `_fields.py` | how a form field becomes a modal input and how its answer is read and parsed, shared by the form's Edit modal and `Modal.from_fields()` |
 | `wrappers.py` | `with_loading_state`, `with_confirmation`, and `with_cooldown` |
 | `types.py` | `EmojiInput`, `MediaInput`, and Discord's limits as constants |
@@ -82,6 +82,7 @@ Each module and what it owns. A name that starts with an underscore is private a
 | `computed.py` | `@computed` |
 | `slots.py` | `access_slot()`, `read_slot()`, and `slot_property` |
 | `_batching.py` | which batch a dispatch joins, task by task |
+| `_working_copy.py` | the copy a reducer changes, made slot by slot as it reads |
 | `_scheduler.py` | when the background redraws of the other views a change reaches start: a few at a time, per channel |
 | `singleton.py` | `get_store()` |
 | `types.py` | the type aliases the state code uses |
@@ -209,11 +210,11 @@ checks that every name a subpackage makes public also imports from `cascadeui`.
 
 | Area | Test files |
 |---|---|
-| Views | `test_view_init.py`, `test_layout_view.py`, `test_auto_defer.py`, `test_owner_only.py`, `test_instance_limit.py`, `test_five_pillars.py`, `test_pillar_isolation.py`, `test_on_closed.py`, `test_update_coalescing.py`, `test_render_interleavings.py`, `test_screen.py`, `test_message_cleanup.py`, `test_ephemeral_refresh.py` |
+| Views | `test_view_init.py`, `test_layout_view.py`, `test_auto_defer.py`, `test_late_click_edits.py`, `test_owner_only.py`, `test_instance_limit.py`, `test_five_pillars.py`, `test_pillar_isolation.py`, `test_on_closed.py`, `test_update_coalescing.py`, `test_render_interleavings.py`, `test_screen.py`, `test_message_cleanup.py`, `test_ephemeral_refresh.py` |
 | Navigation | `test_navigation.py`, `test_navigation_matrix.py`, `test_navigation_interleavings.py`, `test_move_interleavings.py`, `test_navigation_artifact_restore.py`, `test_nav_version.py`, `test_rebuild_callback.py` |
 | Components | `test_components.py`, `test_selects.py`, `test_inputs.py`, `test_wrappers.py`, `test_v2_helpers.py`, `test_button_grid.py`, `test_emoji_grid.py`, `test_placement.py`, `test_dynamic_persistent_button.py` |
 | Patterns | `test_menu_patterns.py`, `test_form_patterns.py`, `test_wizard_patterns.py`, `test_tab_patterns.py`, `test_paginated_patterns.py`, `test_pagination.py`, `test_layout_pagination.py`, `test_layout_patterns.py`, `test_leaderboard_patterns.py`, `test_roles_patterns.py` |
-| State | `test_state_store.py`, `test_reducers.py`, `test_batching.py`, `test_computed.py`, `test_undo.py`, `test_middleware.py`, `test_logging_middleware.py`, `test_direct_writes.py`, `test_scoping.py`, `test_state_slots.py`, `test_hooks.py` |
+| State | `test_state_store.py`, `test_reducers.py`, `test_batching.py`, `test_computed.py`, `test_undo.py`, `test_middleware.py`, `test_logging_middleware.py`, `test_direct_writes.py`, `test_scoping.py`, `test_state_slots.py`, `test_working_copy.py`, `test_drawn_selection.py`, `test_hooks.py` |
 | Persistence | `test_persistence.py`, `test_persistence_middleware.py`, `test_persistent_views.py`, `test_layout_persistent.py`, `test_backends.py`, `test_backends_raw_sql.py`, `test_backends_postgres.py` |
 | Everything else | `test_devtools.py`, `test_theming.py`, `test_validation.py`, `test_input_coercion.py`, `test_task_manager.py`, `test_fetch.py`, `test_examples.py`, `test_invariants.py`, `test_public_api.py` |
 

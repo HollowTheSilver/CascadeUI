@@ -1344,7 +1344,64 @@ def _resolving_client(client) -> StubClient:
     return kept
 
 
-def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
+def _picks_as_resolved(owner: str, interaction, item, picks, in_server: bool) -> list:
+    """``picks`` for a modal's typed ``item``, each id or default as the object it names.
+
+    A ``discord.Object`` is read as an id of its kind, as :func:`pick` reads
+    it. Any other object passes as it is, unless its class names a kind the
+    select does not offer; a test's own double names none. What they name is
+    built into the submission's own client when it carries a
+    :class:`StubClient`.
+    """
+    kinds = next((k for cls, k in _RESOLVED_KINDS.items() if isinstance(item, cls)), None)
+    named = []
+    for value in picks:
+        if isinstance(value, discord.SelectDefaultValue):
+            kind = _CLASS_OF_DEFAULT.get(value.type)
+            value = value.id if kind is None else discord.Object(value.id, type=kind)
+            named.append(value)
+        elif isinstance(value, discord.Object) or not hasattr(value, "id"):
+            named.append(value)
+        elif kinds is not None and _named_kind(value) is not None:
+            _kind_of(item, value, kinds, in_server, owner)
+    if len({_picked_id(v) for v in picks}) != len(picks):
+        raise ValueError(
+            f"{owner} values name a value twice ({list(picks)!r}); Discord never does."
+        )
+    if not named or kinds is None:
+        return list(picks)
+    carrier = interaction if isinstance(interaction, StubInteraction) else stub_interaction()
+    for value in named:
+        _kind_of(item, value, kinds, in_server, owner)
+    held = carrier.data
+    carrier.data = {}
+    try:
+        _resolve_picks(carrier, item, named, kinds, in_server, owner)
+        found = Namespace._get_resolved_items(carrier, carrier.data["resolved"])
+    finally:
+        carrier.data = held
+    built = {key.id: value for key, value in found.items()}
+    return [
+        (
+            value
+            if hasattr(value, "id")
+            and not isinstance(value, (discord.SelectDefaultValue, discord.Object))
+            else built[str(getattr(value, "id", value))]
+        )
+        for value in picks
+    ]
+
+
+# What a default of a typed select names; a channel's id is enough on its own.
+_CLASS_OF_DEFAULT = {
+    discord.SelectDefaultValueType.user: discord.User,
+    discord.SelectDefaultValueType.role: discord.Role,
+}
+
+
+def _resolve_picks(
+    interaction, item, values, kinds, in_server: bool, owner: str = "pick()"
+) -> None:
     """Give ``interaction`` the resolved data Discord sends with a typed select's pick."""
     client = _resolving_client(interaction.client)
     state = client._connection
@@ -1356,7 +1413,7 @@ def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
         interaction.guild = guild
     resolved: dict = {}
     for value in values:
-        kind = _kind_of(item, value, kinds, in_server)
+        kind = _kind_of(item, value, kinds, in_server, owner)
         snowflake = str(value if isinstance(value, int) else value.id)
         name = getattr(value, "name", None)
         if kind == "users":
@@ -1398,7 +1455,7 @@ def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
                 fits = [t for t in possible if t in offered]
                 if not fits:
                     raise ValueError(
-                        f"pick() was given {value!r}, a "
+                        f"{owner} was given {value!r}, a "
                         f"{' or '.join(discord.ChannelType(t).name for t in possible)} channel, "
                         f"for a select offering only "
                         f"{', '.join(discord.ChannelType(t).name for t in offered)} channels; "
@@ -1441,7 +1498,7 @@ def _resolve_picks(interaction, item, values, kinds, in_server: bool) -> None:
         Namespace._get_resolved_items(interaction, resolved)
     except KeyError as error:
         raise RuntimeError(
-            f"pick() built resolved data this discord.py cannot read (missing {error}); "
+            f"{owner} built resolved data this discord.py cannot read (missing {error}); "
             f"the callback would get raw ids instead of objects."
         ) from error
 
@@ -1496,39 +1553,44 @@ _KINDS_BY_CLASS = (
 )
 
 
-def _kind_of(item, value, kinds, in_server: bool) -> str:
-    """Which resolved collection ``value`` belongs in for ``item``."""
-    if isinstance(value, bool) or not (isinstance(value, int) or hasattr(value, "id")):
-        raise TypeError(
-            f"pick() values of a {type(item).__name__} are the picked objects or their ids, got "
-            f"{type(value).__name__} {value!r}."
-        )
+def _named_kind(value) -> Optional[str]:
+    """The resolved collection ``value``'s class belongs in, or ``None`` for an id or a class of a test's own."""
     # discord.Object names its kind through type=, as discord.Object(id, type=discord.Role).
     named = value.type if isinstance(value, discord.Object) else type(value)
-    kind = next(
+    return next(
         (
-            k
-            for k, classes in _KINDS_BY_CLASS
+            kind
+            for kind, classes in _KINDS_BY_CLASS
             if isinstance(named, type) and issubclass(named, classes)
         ),
         None,
     )
+
+
+def _kind_of(item, value, kinds, in_server: bool, owner: str = "pick()") -> str:
+    """Which resolved collection ``value`` belongs in for ``item``."""
+    if isinstance(value, bool) or not (isinstance(value, int) or hasattr(value, "id")):
+        raise TypeError(
+            f"{owner} values of a {type(item).__name__} are the picked objects or their ids, got "
+            f"{type(value).__name__} {value!r}."
+        )
+    kind = _named_kind(value)
     if kind is None:
         if len(kinds) > 1:
             raise TypeError(
-                f"pick() values of a MentionableSelect are users, members, or roles, since an id "
+                f"{owner} values of a MentionableSelect are users, members, or roles, since an id "
                 f"alone names no kind; got {type(value).__name__} {value!r}. Pass "
                 f"discord.Object(id, type=discord.Role) for a role by id."
             )
         kind = kinds[0]
     elif kind not in kinds:
         raise TypeError(
-            f"pick() was given {value!r}, one of the {kind}, for a {type(item).__name__}, which "
+            f"{owner} was given {value!r}, one of the {kind}, for a {type(item).__name__}, which "
             f"offers only {' and '.join(kinds)}; Discord never sends it."
         )
     if kind == "roles" and not in_server:
         raise ValueError(
-            f"pick() was given the role {value!r} outside a server: roles belong to a server, "
+            f"{owner} was given the role {value!r} outside a server: roles belong to a server, "
             f"so Discord offers none there."
         )
     return kind
@@ -1684,9 +1746,11 @@ def _cache_channel(state, guild: discord.Guild, value, payload: dict) -> None:
 
 
 def visible_text(view) -> str:
-    """Return the text of a V2 screen: each ``TextDisplay``, joined by newlines.
+    """Return the text of a V2 screen or a modal: each ``TextDisplay``, joined by newlines.
 
     Reads the view as it is now, cards and sections included, top to bottom.
+    A modal's text is its title, its ``TextDisplay`` parts, and the label and
+    description over each input.
     The words on buttons, selects, and pictures are left out: :func:`click`
     finds a button by its label::
 
@@ -1695,23 +1759,38 @@ def visible_text(view) -> str:
         await click(view, "Save")
         assert "Saved" in visible_text(view)
 
-    ``view`` is a ``LayoutView``, or one component of it, such as a card a
-    helper of yours returns.
+    ``view`` is a ``LayoutView``, a modal, or one component of either, such
+    as a card a helper of yours returns.
 
     Raises:
-        TypeError: ``view`` is neither. A V1 view holds no text: it is in the
-            embeds sent beside it.
+        TypeError: ``view`` is none of them. A V1 view holds no text: it is in
+            the embeds sent beside it.
     """
-    if not isinstance(view, (discord.ui.LayoutView, discord.ui.Item)):
+    if not isinstance(view, (discord.ui.LayoutView, discord.ui.Modal, discord.ui.Item)):
         hint = (
             "a V1 view's text is in its message's content and embeds"
             if isinstance(view, BaseView)
-            else "pass a LayoutView, or a component of one"
+            else (
+                "put the input in a Modal and pass that"
+                if hasattr(view, "_create_discord_component")
+                else "pass a LayoutView, a modal, or a component of one"
+            )
         )
-        raise TypeError(f"visible_text() reads a V2 view, got {type(view).__name__}: {hint}.")
+        raise TypeError(
+            f"visible_text() reads a V2 view or a modal, got {type(view).__name__}: {hint}."
+        )
     walk = getattr(view, "walk_children", tuple)
     parts = [view, *walk()]
-    return "\n".join(part.content for part in parts if isinstance(part, discord.ui.TextDisplay))
+    lines = [view.title] if isinstance(view, discord.ui.Modal) else []
+    for part in parts:
+        if isinstance(part, discord.ui.TextDisplay):
+            lines.append(part.content)
+        elif isinstance(part, discord.ui.Label):
+            lines += [text for text in (part.text, part.description) if text]
+        elif isinstance(part, discord.ui.TextInput) and part._underlying.label:
+            # A raw one shows its own. Read under discord.py's property, which warns.
+            lines.append(part._underlying.label)
+    return "\n".join(lines)
 
 
 async def pushed(parent, view_or_class, *, rebuild=None, permissions=None, **kwargs):

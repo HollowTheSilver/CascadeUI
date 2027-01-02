@@ -1030,10 +1030,13 @@ class _BasePaginatedMixin:
             chunks = [items[i : i + self._per_page] for i in range(0, len(items), self._per_page)]
             theme = self.get_theme()
             pages = []
-            for index, chunk in enumerate(chunks):
-                pages.append(
-                    await _format_page(type(self).__name__, self._formatter, chunk, index, theme)
-                )
+            with self._tree_kept_on_raise():
+                for index, chunk in enumerate(chunks):
+                    pages.append(
+                        await _format_page(
+                            type(self).__name__, self._formatter, chunk, index, theme
+                        )
+                    )
             self._check_pages(pages)
             self._check_pages_fit(pages)
 

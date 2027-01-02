@@ -40,8 +40,8 @@ controls built for you.
 
 ### Modal Inputs { #tier-2-modal-inputs }
 
-[`TextInput`](../../api/components.md#textinput), [`Checkbox`](../../api/components.md#checkbox), [`CheckboxGroup`](../../api/components.md#checkboxgroup), [`RadioGroup`](../../api/components.md#radiogroup), and [`FileUpload`](../../api/components.md#fileupload) live in a [`Modal`](../../api/components.md#modal). Each builds
-discord.py's input of the same name under its label, and none sends anything on its own: when the person
+[`TextInput`](../../api/components.md#textinput), [`Checkbox`](../../api/components.md#checkbox), [`CheckboxGroup`](../../api/components.md#checkboxgroup), [`RadioGroup`](../../api/components.md#radiogroup), [`SelectInput`](../../api/components.md#selectinput), and [`FileUpload`](../../api/components.md#fileupload) live in a [`Modal`](../../api/components.md#modal). Each builds
+discord.py's input of the same name (`SelectInput`, a select) under its label, and none sends anything on its own: when the person
 submits, the modal hands every answer to your callback at once, and, given `view_id=`, records one
 [`MODAL_SUBMITTED`](../../api/actions.md#modal_submitted) action. Each takes its id from its label and can carry validators. What each answer
 holds is listed in [Modals and Inputs](modals.md#the-five-inputs).

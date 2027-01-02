@@ -9,7 +9,7 @@ with an async `__call__` and a `functools.partial` around one work too
 | Kind | Names |
 |---|---|
 | [Controls](#statefulbutton) | `StatefulButton`, `StatefulSelect`, `Dropdown`, the four typed selects, the convenience buttons, `DynamicPersistentButton` |
-| [Modal inputs](#modal) | `Modal`, `TextInput`, `Checkbox`, `CheckboxGroup`, `RadioGroup`, `FileUpload` |
+| [Modal inputs](#modal) | `Modal`, `TextInput`, `Checkbox`, `CheckboxGroup`, `RadioGroup`, `SelectInput`, `FileUpload` |
 | [Layout builders](#v2-helpers) | `card`, `key_value`, `stats_card`, `alert`, `divider`, `gap`, the four sections, `confirm_section`, `gallery`, `file_attachment`, `progress_bar`, `render_progress` |
 | [Choice controls](#choice-controls) | `choice_row`, `Choice`, `toggle_button`, `cycle_button`, `button_row`, `RowButton`, `tab_nav` |
 | [Grids](#grids) | `emoji_grid`, `EmojiGrid`, `button_grid` |
@@ -141,7 +141,7 @@ components they return.
 
 ### `StatefulComponent` { #statefulcomponent }
 
-The base every stateful component extends: `StatefulButton`, `StatefulSelect`, the five modal inputs, and `Modal`.
+The base every stateful component extends: `StatefulButton`, `StatefulSelect`, the six modal inputs, and `Modal`.
 Subclass it beside a `discord.ui` primitive the library does not ship, to give that component the same click
 handling.
 
@@ -406,13 +406,14 @@ what it raises itself is logged: by discord.py after `on_click()`, by the librar
 Handles the click on the instance `from_custom_id` built. The default does nothing. `self.view` there is a copy of
 the message's components, not the panel's view.
 
-#### `respond(interaction, content=None, *, ephemeral=None, **kwargs)` *(async)* { #dynamic-respond }
+#### `respond(interaction, content=None, *, ephemeral=None, refused=False, **kwargs)` *(async)* { #dynamic-respond }
 
 <a id="await-respondinteraction-contentnone-ephemeralfalse-kwargs"></a>
 
 Sends a reply, as a followup once the click is acknowledged, where a bare `interaction.response.send_message()`
 raises `InteractionResponded`. Takes what `send_message()` takes and returns the message it posted, or `None`.
-Without `ephemeral=`, the class's `ephemeral_replies` decides, public by default.
+Without `ephemeral=`, the class's `ephemeral_replies` decides, public by default. `refused` is there so a reply reads
+the same as on a view, and does nothing on a button.
 
 #### `edit_message(interaction, *, content=..., embed=..., embeds=..., attachments=..., view=..., allowed_mentions=..., delete_after=None)` *(async)* { #dynamic-edit_message }
 
@@ -456,8 +457,8 @@ A `discord.ui.Modal` that runs each input's validators on a submission and hands
 [Modals and Inputs](../guide/components/modals.md) teaches it.
 
 - `title` (str): the modal's title
-- `inputs` (list): the five inputs on this page, or discord.py's own: a `discord.ui.TextInput`, or a
-  `discord.ui.Label` around any modal input, which is how a select goes into a modal. A `discord.ui.TextDisplay`
+- `inputs` (list): the inputs on this page, or discord.py's own: a `discord.ui.TextInput`, or a
+  `discord.ui.Label` around any modal input. For a select, [`SelectInput`](#selectinput) does that for you. A `discord.ui.TextDisplay`
   among them is shown as text and submits nothing. Discord caps a modal at 5 top-level inputs
 - `callback`: takes `(interaction, values)`, a dict of submitted values keyed by each input's `custom_id`. Left
   out, the submission is acknowledged and nothing runs
@@ -533,9 +534,10 @@ inputs, the `MODAL_SUBMITTED` dispatch, and the acknowledgement timer. [Testing 
 teaches it.
 
 - `values` (dict): keyed by an input's `label` (`"Emoji"`) or its `custom_id` (`"input_emoji"`). An input left out
-  keeps the value it holds, and a choice never given one holds the options marked as defaults. A choice takes its
-  options' values (`"yes"`, not `True`): a list of them for a select or a checkbox group, even one that takes a
-  single pick, and one value for a radio group. A label comes from a `discord.ui.Label`'s text or an input's own label, never from a
+  keeps the value it holds, and a choice never given one holds its defaults. A choice takes its
+  options' values (`"yes"`, not `True`): a list of them for a raw select or a checkbox group, even one that takes a
+  single pick, one value for a radio group, and either for a `SelectInput` that takes one. A role, channel, or member
+  select takes ids, as [`pick()`](testing.md#pick) does, or the objects. A label comes from a `discord.ui.Label`'s text or an input's own label, never from a
   raw component's deprecated `label`, and when a raw input's `custom_id` equals another input's label, the
   `custom_id` wins
 - `raise_errors` (bool): `False` returns `False` when a validator, a check, or the callback raised, for a test of
@@ -558,7 +560,7 @@ Raises `ValueError` for:
 Discord's modal checks an input's `min_length` and `max_length`, and that a required one is filled, before it sends
 anything. `submit()` does not, so only a [validator](validation.md) can refuse text here.
 
-Raises `TypeError` for a choice value that is not text, or not a list of text for a select or a checkbox group, and
+Raises `TypeError` for a choice value that is not text, or not a list of text for a raw select or a checkbox group, and
 for a `raise_errors` that is not a bool. Raises `RuntimeError` when an input has no storage behind its value
 (discord.py moved the attribute), and when the pipeline never ran: an `on_submit()` override must `await
 super().on_submit(interaction)`. Calling the stored callback directly skips the validators, and a test written that
@@ -610,11 +612,12 @@ class DeleteMessages(Modal):
 Runs the validators and the callback for a submission. An override calls `await super().on_submit(interaction)`
 and replies with `respond()`.
 
-#### `respond(interaction, content=None, *, ephemeral=None, **kwargs)` *(async)* { #modal-respond }
+#### `respond(interaction, content=None, *, ephemeral=None, refused=False, **kwargs)` *(async)* { #modal-respond }
 
 Sends a reply, as a followup once the submission is acknowledged (by a slow validator's acknowledgement timer, for
 instance), where `interaction.response.send_message()` raises `InteractionResponded`. Returns the message it posted,
 or `None`. Without `ephemeral=`, the `ephemeral_replies` of the view or dynamic button that opened the modal decides.
+`refused=True` turns down the dropdown pick that opened the modal, so the dropdown goes back.
 
 #### `from_fields(title, fields, *, callback=None, values=None, timeout=None, view_id=None, custom_id=None)` *(classmethod)* { #from_fields }
 
@@ -666,7 +669,7 @@ input takes a code made from its label after it.
 
 With `key=` the `custom_id` is the key itself, and the
 callback's `values` holds the answer under it; a key that is not a str of 1 to 100 characters, not all spaces,
-raises, and so does one an earlier input on the modal already holds. All five inputs take `key=`. After a
+raises, and so does one an earlier input on the modal already holds. Every input takes `key=`. After a
 submission `.value` holds the answer, a str.
 
 ### `Checkbox(label, default=False, validators=None, description=None, key=None)` { #checkbox }
@@ -697,6 +700,33 @@ After a submission `.values` holds the picked values, a list of str.
 A group of options, one picked. `options` takes what `CheckboxGroup`'s takes, 2 to 10 of them, and raises
 `ValueError` as it does. After a submission `.value` holds the picked value, a str, or `None` when nothing was
 picked.
+
+### `SelectInput(label, options=None, *, select=None, placeholder=None, required=True, min_values=None, max_values=None, validators=None, description=None, key=None)` { #selectinput }
+
+A dropdown. [A Dropdown](../guide/components/modals.md#dropdown) shows both kinds.
+
+- `options` (list): 1 to 25 dicts or `discord.SelectOption` objects, as [`Dropdown`](#dropdown) takes
+- `select`: a `discord.ui.RoleSelect`, `ChannelSelect`, `UserSelect`, or another select, in place of `options`. Its own
+  `placeholder`, `min_values`, `max_values`, and defaults apply, and it keeps its `custom_id` when `key` is left out
+- `placeholder` (str): the grey text of an empty dropdown, up to 150 characters
+- `required` (bool): whether a pick is needed. Set it here, not on `select`
+- `min_values`, `max_values` (int): the fewest and most picks it takes. Left out, the most is one, and the fewest is one
+  when `required`, else none
+
+After a submission `.value` holds the pick, or `None` when it was left empty, and a list when `max_values` is above 1.
+`.values` is always the list, and `.options` the choices of a dropdown given `options`. The modal's callback and the validators receive what `.value` holds.
+
+`select` is copied into each modal, so read the pick from the `SelectInput`, not from it.
+
+Raises `TypeError` for neither or both of `options` and `select`, and `ValueError` for:
+
+- `placeholder`, `min_values`, or `max_values` beside `select`
+- a `select` whose own `required` was changed from discord.py's default and differs from this one. One equal to that
+  default cannot be told from one left alone, so this one applies
+- a `select` with a callback, which a modal never runs, or with no options
+- a count Discord refuses, or a `min_values` no answer can meet
+- anything else Discord would refuse when the modal opens: a disabled `select`, one with more or fewer `default_values`
+  than it takes, text over its cap
 
 ### `FileUpload(label, required=True, min_values=None, max_values=None, validators=None, description=None, key=None)` { #fileupload }
 

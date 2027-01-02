@@ -59,7 +59,7 @@ Actions dispatched inside a [`batch()`](state/batching.md#action-batching) recor
 
 Start with the largest field:
 
-- **`reducer_ms`.** A [`@cascade_reducer`](state/store.md#custom-reducers) gets a copy of the whole state, and the copy takes longer as the state grows, however little the reducer changes. Work out derived values in a selector or a [`@computed`](state/batching.md#computed-values) value instead.
+- **`reducer_ms`.** A [`@cascade_reducer`](state/store.md#custom-reducers) gets a copy of each slot it reads, and that copy takes longer as the slot grows. Reach one entry with [`access_slot(state, name, key)`](state/subscribers-slots.md#application-slots), which copies it alone (see [One Entry of Many](state/store.md#one-entry-of-many)). Work out derived values in a selector or a [`@computed`](state/batching.md#computed-values) value.
 - **`middleware_ms`.** Every middleware runs on every action, so one that waits on a database or a file adds that wait to each one.
 - **`notify_ms`.** For a click, mostly the clicked view's edit to Discord. Without a click, a large figure points at many views or slow selectors: see the Subscriber card and [At Scale](#fan-out-cost-at-scale).
 - **`hooks_ms`.** A slow `store.on()` hook. `dispatch()` waits for every hook, so start work that need not finish first as a task.
@@ -119,7 +119,7 @@ class MatchPanel(StatefulLayoutView):
 1. Every other action passes this panel by.
 2. The two numbers the panel shows. A tuple of them compares in one step.
 
-<a id="minimal-selector"></a><a id="selector-return-value-rules"></a><a id="composite-selectors"></a>The selector runs inside `dispatch()` for every view subscribed to the action, so keep it a lookup, and return the values the panel shows rather than the dict they sit in. A dict is compared entry by entry whenever it is a new object, and after a `@cascade_reducer` runs every dict in the state is one, since the reducer works on a copy.
+<a id="minimal-selector"></a><a id="selector-return-value-rules"></a><a id="composite-selectors"></a>The selector runs inside `dispatch()` for every view subscribed to the action, and again around each redraw, so keep it a lookup, and return the values the panel shows rather than the dict they sit in. A dict is compared entry by entry whenever it is a new object, and every dict in a slot a `@cascade_reducer` read is one, since the reducer works on a copy.
 
 <a id="when-a-selector-returns-none"></a>`None` is a value like any other: a selector that returns it after returning it runs nothing. <a id="undo-and-redo-bypass-the-action-filter-not-the-selector"></a>An undo reaches the views [Who Redraws After an Undo](state/undo.md#who-redraws) names, and their selectors are asked as for any other action.
 

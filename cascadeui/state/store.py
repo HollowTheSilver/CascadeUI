@@ -31,7 +31,7 @@ from typing import (
 
 from ..utils.coercion import _id_of
 from ..utils.errors import _note_click_error
-from ..utils.guards import _called_too_soon
+from ..utils.guards import _UNSET, _called_too_soon
 from ..utils.hooks import await_maybe, can_accept_positional
 from ..utils.identity import _drop, _holds, _WeakIdentitySet
 from ..utils.overrides import check_private_names
@@ -650,6 +650,31 @@ class _Registration:
 
     def __init__(self, callback: HookFn) -> None:
         self.callback = callback
+
+
+class _Unsure:
+    """A selection the view's message may not show, held by the store in the selection's place.
+
+    Equal to the selection for ``skip_for`` seconds, and then to nothing, so
+    the next action the view hears redraws it.
+    """
+
+    __slots__ = ("selection", "until")
+    __hash__ = None
+
+    def __init__(self, selection: Any, skip_for: float = 0.0):
+        self.selection = selection
+        self.until = time.monotonic() + skip_for if skip_for else 0.0
+
+    def __eq__(self, other: Any) -> bool:
+        return time.monotonic() < self.until and bool(self.selection == other)
+
+    def holds(self, value: Any) -> bool:
+        """Whether ``value`` is the selection, whatever the time."""
+        try:
+            return bool(self.selection is value or self.selection == value)
+        except Exception:
+            return False
 
 
 class StateStore:
@@ -1695,7 +1720,7 @@ class StateStore:
         Parallel to ``get_scoped`` but takes ``state`` as an argument instead
         of reading ``self.state``. Intended for ``@computed`` selectors
         (which receive ``state`` as their input) and custom reducers (which
-        mutate the deep-copied state they were passed).
+        mutate the copy of the state they were passed).
 
         Args:
             state: The state dict to read from.
@@ -1908,7 +1933,7 @@ class StateStore:
         emitted by ``view.dispatch_scoped_as(...)``.
 
         Args:
-            state: State dict to mutate (typically the deep-copied reducer state).
+            state: State dict to mutate (typically a reducer's copy of the state).
             scope: ``"user"``, ``"guild"``, ``"user_guild"``, or ``"global"``.
             data: Dict merged into the target via ``update()``, or a function
                 that takes a copy of the target's current value and returns
@@ -3090,6 +3115,7 @@ class StateStore:
                     continue
 
             # Skip if the subscriber has a selector and the selected value hasn't changed
+            spare = False
             if selector is not None:
                 try:
                     new_value = selector(self.state)
@@ -3129,6 +3155,8 @@ class StateStore:
                     skipped += 1
                     continue
                 self._last_selected[subscriber_id] = new_value
+                # A view whose value is the one it is unsure of redraws after those that changed.
+                spare = isinstance(old_value, _Unsure) and old_value.holds(new_value)
 
             logger.debug(f"Notifying subscriber {subscriber_id} about action {action['type']}")
             # Bind the state snapshot at scheduling time so subscriber tasks
@@ -3145,7 +3173,7 @@ class StateStore:
                 continue
 
             if subscriber_id in self._view_subscriptions:
-                self._renders.request(subscriber_id, callback, action, state_snapshot)
+                self._renders.request(subscriber_id, callback, action, state_snapshot, spare=spare)
             else:
                 self.task_manager.create_task(
                     "state_store_notify",
@@ -3379,6 +3407,27 @@ class StateStore:
             del self.subscribers[subscriber_id]
         self._view_subscriptions.discard(subscriber_id)
         self._forget_selected(subscriber_id)
+
+    def _note_selected(self, view_id: str, selection: Any) -> None:
+        """Record the selection a view was made with, for the change check.
+
+        ``_UNSET`` forgets it: what the message shows is not known, so the next
+        action the view hears redraws it.
+        """
+        if selection is _UNSET:
+            self._last_selected.pop(view_id, None)
+        else:
+            self._last_selected[view_id] = selection
+
+    def _doubt_selected(self, view_id: str, *, skip_for: float = 0.0) -> None:
+        """Have an action redraw the view even if its selection is still the one held.
+
+        ``skip_for`` is how many seconds such an action is skipped first. One
+        that changes the selection is never skipped.
+        """
+        held = self._last_selected.get(view_id, _UNSET)
+        if held is not _UNSET and not isinstance(held, _Unsure):
+            self._last_selected[view_id] = _Unsure(held, skip_for)
 
     def _forget_selected(self, subscriber_id: str) -> None:
         """Drop what the change check remembers about a subscriber's selector."""

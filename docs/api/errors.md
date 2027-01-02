@@ -308,7 +308,7 @@ Some failures happen where no caller is waiting to receive them, so the library 
 | `send()` meets a Discord error | The send rolls back, leaving no state and no live view, and the error is raised. A failure in the bookkeeping after the message is live is logged instead, and `send()` returns the message |
 | `push()` or `pop()` meets a Discord error | The navigation rolls back, and the current view stays live on the message. A body Discord refused (code 50035) is then raised. Any other failure is not: the call returns the view it discarded, and [Known Limitations](../guide/known-limitations.md#transport-failures-degrade-quietly) lists the routes it tries first |
 | A saved slot holds a value JSON cannot, such as a `set` | That entry is left out of the save and logged as an error naming it, and the rest of the slot is saved |
-| A persistence write fails | Logged, reported to an [`on_error` hook](persistence.md#register_hook), and retried with backoff while the rows stay queued. After five failures in a row the retries pause until the next change. Nothing is raised into `dispatch()` |
+| A persistence write fails | Logged, reported to an [`on_error` hook](persistence.md#register_hook), and retried with backoff while the rows stay queued. After five failures in a row the retries pause until the next action that can change a slot. Nothing is raised into `dispatch()` |
 
 Errors go to discord.py's log, which `bot.run()` shows, until [`setup_logging()`](utilities.md#setup_logging) or a
 handler of your own listens to the library's. Warnings and the rest are silent until then.

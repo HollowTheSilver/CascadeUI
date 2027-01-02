@@ -1724,7 +1724,8 @@ class _NavigationMixin:
         if nav_rebuild is not None and not (self._is_layout() and "tree" in newer):
             shown = list(self.children)
             try:
-                result = await await_maybe(nav_rebuild(self))
+                with self._state_selection_watched():
+                    result = await await_maybe(nav_rebuild(self))
             except Exception as e:
                 # The view's own tree as it was before the hook (which may have
                 # rebuilt part of it) still replaces the discarded view's.

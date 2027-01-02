@@ -1,9 +1,9 @@
 # Form
 
-A form collects answers. Choices show on the panel as buttons, dropdowns, and On/Off toggles, and text,
+A form collects answers. Choices show on the panel as buttons and dropdowns, and text,
 numbers, and dates go into a modal behind an Edit button. Submit checks every field and hands you the values.
 
-![Animation: the sign-up form beside its values. Kael clicks Coach, and values gains role: "coach". Kael turns Newsletter on, and news reads True. Edit opens one modal with Name and Age; Kael types Ada and 36 and submits it, and values holds name: "Ada" and age: 36, a number. Kael clicks Submit: on_submit() replies "Welcome, Ada!" and the form closes with its controls disabled.](../../assets/guide/patterns/form/fill.svg)
+![Animation: the sign-up form beside its values. Kael clicks Coach, and values gains role: "coach". Kael clicks Yes under Newsletter, and news reads True. Edit opens one modal with Name and Age; Kael types Ada and 36 and submits it, and values holds name: "Ada" and age: 36, a number. Kael clicks Submit: on_submit() replies "Welcome, Ada!" and the form closes with its controls disabled.](../../assets/guide/patterns/form/fill.svg)
 
 ```python
 from cascadeui import FormField, FormLayoutView, min_length
@@ -39,8 +39,8 @@ class SignUp(FormLayoutView):
 2. Runs once every field passes. `values` maps each field's `id` to its answer, such as
    `{"name": "Ada", "age": 36, "role": "coach", "news": False}`. When it returns, the form closes.
 
-The panel is one card: Name and Age beside an **Edit** button, Role as a row of buttons with the pick
-highlighted, an On/Off toggle for Newsletter, and **Submit**. Send it like any view:
+The panel is one card: Name and Age, each answer quoted under its label, beside an **Edit** button, Role as a row
+of buttons with the pick highlighted, **Yes** and **No** for Newsletter, and **Submit**. Send it like any view:
 `await SignUp(interaction=interaction).send()`.
 
 ## Fields { #field-definitions }
@@ -53,20 +53,21 @@ The `type` decides the control and what the field holds:
 | `"integer"` | the Edit button's modal | an `int` |
 | `"float"` | the Edit button's modal | a `float` |
 | `"date"` | the Edit button's modal, as `YYYY-MM-DD` | the date as `"YYYY-MM-DD"` text |
-| `"boolean"` | an On/Off toggle | `True` or `False` |
+| `"boolean"` | a **Yes** and a **No** button | `True` or `False` |
 | `"select"` | a row of buttons, or a dropdown (see below) | the picked option's `value` |
 | `"multi_select"` | a dropdown that takes several | a list of `value`s |
 
 A `select` with five options or fewer, none with a `description` and each label short enough for a button,
-is a row of buttons with the pick highlighted. Any other is a dropdown, and so is every `select` on a form
-whose buttons would take more than a message's
-[40 components](../components/layout-rules.md#counting-what-a-panel-holds). Clicking the picked option again
-clears an optional `select`, as Discord's own dropdown does. A `boolean` with no answer yet shows its toggle
-off with "Not set" under the label, and its first click turns it on.
+is a row of buttons with the pick highlighted. Any other is a dropdown. Clicking the picked option again
+clears an optional `select`, as Discord's own dropdown does. A `boolean` with no answer yet highlights neither button.
 
-A form that passes 40 components even with dropdowns draws a denser card: each dropdown under its label, each `boolean`
-as one button that shows its answer (**Mod log: On**) and flips it, three to a row, and each group's Edit button beside
-Submit. When even the labels do not fit, each dropdown is named in its group's answers above it instead. A form too big
+A form whose card would take more than a message's
+[40 components](../components/layout-rules.md#counting-what-a-panel-holds) puts each typed answer beside its label, and
+draws each `boolean` as one button that flips it: a green **On**, a red **Off**, or a grey **Not set** while it has no
+answer. If that is still too many, every `select` is a dropdown.
+
+A form still over 40 components draws a denser card: each dropdown under its label, each `boolean` as one button that shows
+its answer (**Mod log: On**) and flips it, three to a row, and each group's Edit button beside Submit. When even the labels do not fit, each dropdown is named in its group's answers above it instead. A form too big
 for that raises when it is built, naming the form, and a `set_class_attribute()` that would make it too big raises and
 changes nothing. The card's size depends on the fields, never on answers or errors, so a form that builds keeps its
 card.
@@ -84,12 +85,14 @@ A field takes these keys:
 | `type` | One of the types above. |
 | `required` | The field must have an answer before Submit passes. Marked with `*`. |
 | `default` | The answer the field starts with (see below). |
+| `description` | A line of help, up to 100 characters, shown where the field is answered: under its label, in the modal or on the form. |
 | `placeholder` | The hint in an empty dropdown or modal input. A number shows its range (`13 to 120`) and a date `YYYY-MM-DD` without one. |
 | `options` | For `select` and `multi_select`: a list of `{"label": ..., "value": ...}`. `value` defaults to the label, and `description` adds a second line. |
 | `max_values` | For `multi_select`: how many options can be picked. Defaults to all of them. |
 | `validators` | Checks run on the answer at Submit (see [Checking Answers](#inline-validation)). |
 | [`min_length`](../../api/validation.md#min_lengthn-msgnone) / [`max_length`](../../api/validation.md#max_lengthn-msgnone) | For the modal fields: how much the person may type. |
 | [`min_value`](../../api/validation.md#min_valuen-msgnone) / [`max_value`](../../api/validation.md#max_valuen-msgnone) | For `integer` and `float`: the range a typed number must fall in. |
+| `invalid_message` | For `integer`, `float`, and `date`: your own words when what was typed does not fit (see [Text, Numbers, and Dates](#text-field-handling)). |
 | `style` | For the modal fields: `discord.TextStyle.short` (one line, the default) or `discord.TextStyle.paragraph`. |
 | `group` | A heading the field is shown under (see [Groups](#field-groups)). |
 | `secret` | Shows the answer as dots in the form and in the default Submit reply, for an invite code or a token. An error under the field leaves out what was typed. |
@@ -149,7 +152,8 @@ since Discord refuses a modal whose prefilled text breaks them.
 When the person submits the modal, each answer is read as its type: `"36"` becomes `36` on an `integer`
 field. An answer that does not parse, such as `"abc"` for an age, or that is out of range, such as `200` past `max_value`,
 shows its error under the field, and the field keeps its last good answer in `values`. What the person typed stays on
-screen and in the modal, so they fix it rather than type it again.
+screen and in the modal, so they fix it rather than type it again. Set the field's `invalid_message` to word that error
+yourself.
 
 An answer that parses is stored even when a validator then refuses it, with the validator's message under the field.
 Every mistake in one submit shows at once, the ones a type check finds beside the ones a validator finds.
@@ -162,7 +166,7 @@ has ended." (see [When the View Closes First](../components/modals.md#when-the-v
 
 ## Answers in the Modal { #fields-in-modal }
 
-Set `fields_in_modal = True` and every field is answered in the modal. The card lists the answers with one
+Set `fields_in_modal = True` and every field is answered in the modal. The card quotes the answers, with one
 **Edit** and one **Submit** button, and the modal, titled with the form's `title`, holds an input per field:
 
 | `type` | The modal shows |

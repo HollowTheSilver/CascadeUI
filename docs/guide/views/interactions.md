@@ -66,12 +66,17 @@ the interaction has none yet, and a followup when it does.
 
 | Through | Works for | Used for |
 |---|---|---|
-| The interaction: `edit_message()`, `edit_original_response()` | 15 minutes from that interaction | Answering a click |
+| The interaction: `edit_message()`, `edit_original_response()` | 15 minutes from that interaction | A click's redraws of its own panel |
 | The channel: `message.edit()` | As long as the message exists | Every other edit of a public panel |
 
 CascadeUI uses both:
 
 - A [`refresh()`](../../api/views.md#refresh) that answers a click edits the message as the answer, one request for both.
+- A later redraw of that panel, such as a slow callback's or the second of two, edits through the same click. Discord holds each edit of an old message back for about six seconds once a few have
+  gone through the channel, and does not count these. After a reply, the click can no longer edit the panel, so the
+  redraw goes through the channel.
+- Both are for a click on one of the library's components, such as a `StatefulButton` or `StatefulSelect`. A redraw from
+  a plain `discord.ui.Button` goes through the channel.
 - Any other redraw of a public panel goes through the channel once the view has read its message back, so it works
   however long ago the panel was sent.
 - If Discord is slow to accept the one-request edit, the library stops waiting before the 3 seconds run out,

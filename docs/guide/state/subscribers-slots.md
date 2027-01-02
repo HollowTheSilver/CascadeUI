@@ -60,6 +60,12 @@ shows and nothing more: a change to anything else in the return value redraws th
   list naming [`VIEW_CREATED`](../../api/actions.md#view_created) or
   [`SESSION_CREATED`](../../api/actions.md#session_created)) gets them during the send, so after it only a changed
   selection redraws.
+- The next action also runs `on_state_changed()`, changed or not, when the panel may show an older value: after a redraw
+  that failed (at most once every 5 seconds), and after the value changed while the panel loaded or drew. A handler that
+  does more than draw can therefore do it again after it fails.
+- Panels whose value changed redraw first, ahead of those getting their first action or trying a failed redraw again.
+- An edit Discord refuses on every try, as in a channel the bot can no longer see, is tried again only when the value
+  changes.
 - The view's theme is compared along with the selection, so a view whose [`get_theme()` follows the
   state](../theming.md#dynamic-themes) redraws when its theme changes, at the next action it gets.
 

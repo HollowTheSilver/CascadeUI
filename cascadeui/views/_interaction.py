@@ -15,6 +15,7 @@ from discord import Interaction
 from discord.ui import Item
 from discord.ui.select import BaseSelect
 
+from ..components.base import _require_bool
 from ..components.inputs import _steps_of
 from ..state.store import _CURRENT_INTERACTION
 from ..utils.errors import _note_click_error
@@ -32,11 +33,13 @@ from ..utils.responses import (
     _failed_modal,
     _note_dropped,
     _note_loading_shown,
+    _owes_render,
     _owing_pick,
     _passed_over,
     _rebase_owed_pick,
     _send_error_reply,
     _token_expiry,
+    _turn_to_answer,
     ack_backstop,
     answer_with_skipped_render,
     describe_discord_error,
@@ -418,6 +421,9 @@ class _InteractionTurn:
             view._active_turn = None
         view._lock_held_for = None
         view._interaction_lock.release()
+        ended = view._turn_ended
+        if ended is not None and not ended.done():
+            ended.set_result(None)
 
     async def _enter(self) -> None:
         """Take the turn, or run beside the one holding it.
@@ -556,6 +562,17 @@ class _InteractionMixin:
     # an answer made while that click's code runs ships an unchanged tree only.
     _picked_by: Optional[Interaction] = None
     _pick_digest: Optional[int] = None
+    # The last clicks whose picks were turned down (see _note_refused).
+    _picks_refused: tuple = ()
+    # The click owner_only, allowed_users, or required_permissions turned away.
+    _refused_by_rule: Optional[Interaction] = None
+    # Set while a refused pick waits for other clicks: the newest render asked for
+    # when it was refused, the unanswered click it waits behind, whether one answered
+    # with an edit since, and a future the next click to end resolves.
+    _refused_at: Optional[int] = None
+    _refused_beside: Optional[Interaction] = None
+    _edited_since: bool = False
+    _turn_ended: Optional[asyncio.Future] = None
 
     # // ==================( Auto-Defer Safety Net )================== // #
 
@@ -673,17 +690,31 @@ class _InteractionMixin:
 
                 try:
                     # A refusal here answers with its words alone, as discord.py's
-                    # check does: an edit would restart the view's timeout and run
-                    # its state render for a user the view does not admit.
+                    # check does: an edit would restart the view's timeout for a
+                    # user the view does not admit. One that says refused=True asks
+                    # for a pick to go back, which sends the tree as the screen
+                    # shows it and runs nothing of the view's.
                     allow = await item._run_checks(interaction) and await await_maybe(
                         self.interaction_check(interaction)
                     )
                     if not allow:
+                        said = self._said_refused(interaction)
+                        shown = not said and _picked_message_id(interaction) is not None
+                        hint = ""
+                        # The view's own rules refuse through an override that calls super() too.
+                        own = self._refused_by_rule is not interaction
+                        if shown and own and not _from_library(self.interaction_check):
+                            hint = (
+                                ", and the person still sees the pick.\n  Fix: if this view's "
+                                "own check refused it, pass refused=True to respond()."
+                            )
                         self._log_dropped_click(
                             item,
-                            f"an interaction check refused user {interaction.user.id}",
+                            f"an interaction check refused user {interaction.user.id}{hint}",
                             interaction,
                         )
+                        if said:
+                            await self._put_back_checked_pick(interaction)
                         # A refusal that sent nothing is still acknowledged.
                         dropped = True
                         return
@@ -1153,7 +1184,8 @@ class _InteractionMixin:
         nav_rebuild = getattr(self, "nav_rebuild", None)
         if not self._is_layout() and nav_rebuild is not None:
             try:
-                result = await await_maybe(nav_rebuild(self))
+                with self._state_selection_watched():
+                    result = await await_maybe(nav_rebuild(self))
             except Exception as e:
                 logger.warning(
                     f"nav_rebuild for {type(self).__name__} raised while redrawing its "
@@ -1465,10 +1497,11 @@ class _InteractionMixin:
         the select, a select no longer in the tree, one that shows any of the
         values, and one rebuilt without the values picked (a drill-down to
         its next list) pass. A user, role, or channel select offers every
-        value, so only its marks decide.
+        value, so only its marks decide. One the callback turned down with
+        ``respond(refused=True)`` passes too.
         """
         data = getattr(interaction, "data", None)
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or self._said_refused(interaction):
             return
         values, custom_id = data.get("values"), data.get("custom_id")
         # The class itself: two classes of one name in two modules each warn once.
@@ -1510,7 +1543,8 @@ class _InteractionMixin:
                     f"{type(self).__name__} answered a pick on {control} with its current "
                     f"render, where the select still offers the value picked and does not mark "
                     f"it, so the pick does not stay on screen.\n  Fix: if the pick should "
-                    f"stay shown, {fix}. A pick refused on purpose needs no change."
+                    f"stay shown, {fix}. If the callback refused it, pass refused=True to "
+                    f"respond()."
                 )
             return
 
@@ -1525,9 +1559,13 @@ class _InteractionMixin:
         own, the one a callback calling ``refresh()`` would make: the click is
         bound, so a cooldown window does not hold it and a rate-limit window
         does. Only after a defer: a reply sent the render first, and a modal's
-        submission answers with it. Only while the tree differs from the
-        view's last render, so a click that changed nothing (one a control's
-        ``owner_only`` refused) spends none of the channel's edits; a tree
+        submission answers with it. A tree that matches the view's last render
+        is sent only for a select pick turned down with
+        ``respond(refused=True)``: the client shows the pick until the message
+        is edited, so it would read as taken. Left unsaid, the callback may
+        have edited the message itself, which the view cannot see and a
+        redraw would undo. The edit sent here goes out through the click
+        (:meth:`_message_edit`) and spends none of the channel's. A tree
         that cannot be read ships, as the next refresh after one does. Passed
         over as the answer is: a closed view, ``serialize_interactions`` off,
         and a later render that already carried the tree. After a callback
@@ -1540,9 +1578,20 @@ class _InteractionMixin:
         ):
             return
         current = self._digest_or_none()
-        if self._screen.shows(current):
+        unchanged = self._screen.shows(current)
+        picked_here = self._pick_owed is not None and _picked_message_id(interaction) is not None
+        if unchanged and not (picked_here and self._said_refused(interaction)):
+            if picked_here:
+                logger.debug(
+                    f"{type(self).__name__} sent nothing for a pick its callback left alone after "
+                    f"the click was acknowledged, so the person still sees it picked.\n  Fix: if "
+                    f"the callback refused it, pass refused=True to respond()."
+                )
             return
         try:
+            if unchanged:
+                await self._answer_with_unchanged_tree(interaction, current)
+                return
             if raised:
                 if self._pick_digest is not None:
                     await self._answer_with_unchanged_tree(interaction, self._pick_digest)
@@ -1558,6 +1607,198 @@ class _InteractionMixin:
             logger.warning(
                 f"Could not send the render a pick owed {type(self).__name__} after its "
                 f"click was acknowledged",
+                exc_info=True,
+            )
+
+    def _owing_refusal(self, interaction: Interaction):
+        """Owe ``interaction`` the screen as it stands, for a pick refused outside its own callback.
+
+        For a ``respond(refused=True)`` in this view's own check, or in a modal the
+        pick opened: the click is answered with the tree first and the words
+        follow, as for one in a callback. Nothing is owed where that could send
+        another screen than the one shown (a tree that changed since, a restored
+        view not drawn yet), or would wait for another click.
+        """
+        seq = picked_by = None
+        if _picked_message_id(interaction) == getattr(self._message, "id", None):
+            seq, picked_by = self._render_seq, interaction
+        elif self._pick_owed is not None and self._acts_on_message(interaction):
+            seq, picked_by = self._pick_owed, self._picked_by
+        if seq is None or _owes_render(interaction) or self._refusal_baseline(interaction) is None:
+            return contextlib.nullcontext()
+        return _owing_pick(
+            interaction,
+            self,
+            seq,
+            baseline=self._refusal_baseline(interaction),
+            picked_by=picked_by,
+        )
+
+    def _refusal_baseline(self, interaction: Interaction) -> Optional[int]:
+        """The digest of the tree when it is the one on screen and no other click may be changing it."""
+        if self._closed() or not self.serialize_interactions or self._restored_unrendered():
+            return None
+        baseline = self._pick_baseline(interaction)
+        return baseline if baseline is not None and self._screen.shows(baseline) else None
+
+    async def _put_back_checked_pick(self, interaction: Interaction) -> None:
+        """Put back a pick the view's own check refused after the click was acknowledged.
+
+        One refused sooner went back with the answer (:meth:`_owing_refusal`).
+        While another click runs, that one's own render puts the pick back, and
+        :meth:`_put_back_when_idle` sends one when it ended without any. One task
+        waits for every pick refused meanwhile, since one edit puts them all back:
+        a later one moves ``_refused_at``, the render that would have to be newer,
+        and only an edit made after it counts.
+        """
+        if (
+            self._refusing_click(interaction) is None
+            or interaction.response.type
+            is not discord.InteractionResponseType.deferred_message_update
+        ):
+            return
+        if not self._behind_another_click(interaction):
+            await self._put_back_now(interaction)
+            return
+        waiting, self._refused_at = self._refused_at, self._render_seq
+        self._refused_beside, self._edited_since = self._unanswered_holder(), False
+        if waiting is None:
+            self.task_manager.create_task(
+                _STALE_CLICK_TASK_OWNER, self._put_back_when_idle(interaction)
+            )
+
+    async def _put_back_when_idle(self, interaction: Interaction) -> None:
+        """Put back what was refused beside other clicks, once none holds the turn or waits for it.
+
+        It never joins the line, so a refused pick holds up nobody's click. A
+        click answered with an edit put every pick back with it, and the view's
+        tree would undo one the bot made itself.
+        """
+        try:
+            while not _acquires_at_once(self._interaction_lock):
+                self._turn_ended = asyncio.get_running_loop().create_future()
+                await self._turn_ended
+                ended, self._refused_beside = self._refused_beside, self._unanswered_holder()
+                if (
+                    ended is not None
+                    and ended.response.type is discord.InteractionResponseType.message_update
+                ):
+                    self._edited_since = True
+            shown = not self._edited_since and not _passed_over(self, self._refused_at)
+        finally:
+            if _destroyed():
+                raise
+            self._turn_ended = self._refused_at = self._refused_beside = None
+        if shown:
+            await self._put_back_now(interaction)
+
+    async def _put_back_now(self, interaction: Interaction) -> None:
+        """Edit the unchanged tree in through ``interaction``, when no click holds the turn.
+
+        The edit holds the turn, so it is bounded a second short of
+        ``auto_defer_delay``: past that, the timer would answer a click waiting
+        behind it, which could then open no modal. A pick it did not put back
+        stays owed, and the view's next render goes out for it.
+        """
+        turn = _turn_to_answer(self, interaction)
+        if turn is None or self._refusal_baseline(interaction) is None:
+            return
+        async with turn:
+            self._pick_owed = self._render_seq
+            # More picks than the record keeps can be refused while this one waits.
+            self._note_refused(interaction)
+            try:
+                await _bounded_wait(
+                    self._put_back_refused_pick(interaction, self._refusal_baseline(interaction)),
+                    max(0.5, self.auto_defer_delay - 1),
+                )
+            except asyncio.TimeoutError:
+                logger.debug(f"Putting back a refused pick on {type(self).__name__} took too long")
+
+    def _picked_here(self, interaction: Interaction) -> bool:
+        """Whether ``interaction`` is a select pick on the view's message."""
+        picked = _picked_message_id(interaction)
+        return picked is not None and picked == getattr(self._message, "id", None)
+
+    def _unanswered_holder(self) -> Optional[Interaction]:
+        """The click holding the turn, when nothing has answered it yet."""
+        holder = self._lock_held_for
+        return None if holder is None or holder.response.is_done() else holder
+
+    def _refusing_click(self, interaction: Interaction) -> Optional[Interaction]:
+        """The click whose pick refusing ``interaction`` turns down: its own, or the one that opened its modal."""
+        if self._picked_here(interaction):
+            return interaction
+        if (
+            interaction.type is discord.InteractionType.modal_submit
+            and self._pick_owed is not None
+            and self._acts_on_message(interaction)
+        ):
+            return self._picked_by
+        return None
+
+    def _behind_another_click(self, interaction: Interaction) -> bool:
+        """Whether another click holds the turn, or waits for it, as ``interaction`` is refused.
+
+        A click waiting on the modal it opened is not another one to that modal.
+        """
+        holder = self._lock_held_for
+        return (
+            self.serialize_interactions is True
+            and not self._closed()
+            and holder is not interaction
+            and (holder is None or holder is not self._refusing_click(interaction))
+            and not _acquires_at_once(self._interaction_lock)
+        )
+
+    def _refusal_waits(self, interaction: Interaction) -> bool:
+        """Whether a pick refused now goes back only by an edit sent after the words."""
+        click = self._refusing_click(interaction)
+        return click is not None and (
+            self._behind_another_click(interaction)
+            or (
+                self.serialize_interactions is True
+                and not self._closed()
+                and (self._turn_paused_besides(click) or self._another_task_renders())
+            )
+        )
+
+    def _note_refused(self, interaction: Interaction) -> None:
+        """Record that the pick ``interaction`` made was turned down.
+
+        By ``respond(refused=True)``, or by the control itself. The last sixteen
+        are kept, since others can be refused before this one's check returns.
+        """
+        self._picks_refused = (*self._picks_refused[-15:], interaction)
+
+    def _said_refused(self, interaction: Interaction) -> bool:
+        """Whether the pick ``interaction`` made was turned down (:meth:`_note_refused`)."""
+        return any(refused is interaction for refused in self._picks_refused)
+
+    async def _put_back_refused_pick(self, interaction: Interaction, baseline) -> None:
+        """Send the unchanged tree for a pick a modal's callback, or a check, refused late.
+
+        The acknowledgement was spent, so no answer carried the render that
+        puts the pick back. This edit does, as
+        :meth:`_redraw_after_bare_defer`'s does for the pick's own click.
+        ``baseline`` is the digest the tree must still have, None when another
+        click may be changing it. A closed view's freeze has put it back.
+        """
+        if (
+            self._pick_owed is None
+            or self._closed()
+            or not self._said_refused(interaction)
+            or baseline is None
+            or not self.serialize_interactions
+            or interaction.response.type
+            is not discord.InteractionResponseType.deferred_message_update
+        ):
+            return
+        try:
+            await self._answer_with_unchanged_tree(interaction, baseline)
+        except Exception:
+            logger.warning(
+                f"Could not put back a pick that was refused on {type(self).__name__}",
                 exc_info=True,
             )
 
@@ -1848,6 +2089,7 @@ class _InteractionMixin:
         content: Optional[str] = None,
         *,
         ephemeral: Optional[bool] = None,
+        refused: bool = False,
         **kwargs,
     ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already deferred.
@@ -1882,6 +2124,12 @@ class _InteractionMixin:
             Whether the response is ephemeral (only visible to the user).
             Left out, the view's ``ephemeral_replies`` decides, which is
             ``False`` unless the class sets it.
+        refused:
+            ``True`` says the reply turns a select pick down. The dropdown
+            then goes back even when the callback outlasted the click's
+            acknowledgement, and the log does not name the pick as one whose
+            redraw was forgotten. Call it on the view that holds the select, or
+            on a modal the pick opened.
         **kwargs:
             Additional keyword arguments forwarded to ``send_message``
             or ``followup.send`` (e.g. ``embed=``, ``view=``).
@@ -1899,9 +2147,18 @@ class _InteractionMixin:
                 f"Fix: await {name}(..., interaction=interaction).send(ephemeral=True)"
             )
 
+        _require_bool(f"{type(self).__name__}.respond()", "refused", refused)
+        owing = contextlib.nullcontext()
+        if refused:
+            self._note_refused(interaction)
+            if self._refusal_waits(interaction):
+                # Answered with the words, the click could not edit the panel afterwards.
+                await self.safe_defer(interaction)
+            owing = self._owing_refusal(interaction)
         if ephemeral is None:
             ephemeral = self.ephemeral_replies
-        return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
+        with owing:
+            return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)
 
     async def open_modal(
         self,

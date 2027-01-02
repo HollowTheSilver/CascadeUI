@@ -328,16 +328,24 @@ class _RefreshMixin:
             # embed or content live outside the tree the digest covers. Not
             # while a select pick waits for a redraw either (see _pick_owed):
             # a callback that refused it and redrew the same tree would
-            # leave it on screen. A skip that could have answered the click
+            # leave it on screen. Another person's button is not made to answer
+            # for that pick, since its callback may open a modal. A skip that could have answered the click
             # leaves the reply to the callback (a modal after a dispatch
             # needs it); the click and modal handlers that collect skips
             # answer with this render if nothing else did and the view
             # serializes its clicks. _redraw_for_click sends that answer.
-            slot_open = acting and not interaction.response.is_done()
+            # The answer would land before a freeze the channel holds back, and the
+            # older screen would stay.
+            slot_open = (
+                acting and not interaction.response.is_done() and not self._close_edit_in_flight()
+            )
             if (
                 not kwargs
                 and not (slot_open and library_answer)
-                and self._pick_owed is None
+                and (
+                    self._pick_owed is None
+                    or (slot_open and self._refusing_click(interaction) is None)
+                )
                 and self._screen.confirmed is not None
                 and not self._rules_owed(seq, resending)
             ):
@@ -474,6 +482,10 @@ class _RefreshMixin:
                     # any file it carried.
                     _rewind_files(kwargs)
 
+            if acting and not slot_open and not interaction.response.is_done():
+                # The edit leaves the answer's route to a close's freeze, and with
+                # auto_defer off nothing else acknowledges a user's own control.
+                await self.safe_defer(interaction)
             # A fast path that falls through has awaited: a push or pop can have
             # begun, or a concurrent refresh found the message deleted.
             if self._edit_held(asked, seq, resending):
@@ -488,14 +500,43 @@ class _RefreshMixin:
                 # A click acknowledged as an update (the timer's defer) can edit
                 # the message past the send's token.
                 self._adopt_handle(interaction)
-            sent = dict(kwargs)
-            stamp = []
+            click = self._click_reaching_message(rendering)
+            edit = self._message_edit(rendering) if click is None else click.edit_original_response
+            if click is not None and task is not None:
+                # By another endpoint than the channel's, so renders beside it wait.
+                self._answers_in_flight[rendering] = weakref.ref(task)
             try:
-                shipped_digest = await self._bounded(
-                    self._edit_and_digest(
-                        functools.partial(self._message_edit(), view=self), sent, message.id, stamp
-                    )
-                )
+                while True:
+                    sent = dict(kwargs)
+                    stamp = []
+                    try:
+                        shipped_digest = await self._bounded(
+                            self._edit_and_digest(
+                                functools.partial(edit, view=self), sent, message.id, stamp
+                            )
+                        )
+                        break
+                    except DISCORD_CALL_ERRORS as e:
+                        if click is None or not self._token_refused(e):
+                            raise
+                    # Sent again by the channel, digested anew: the tree may have
+                    # changed while Discord refused the token.
+                    _rewind_files(kwargs)
+                    own = None if late is None else late[3]
+                    # A render of the library's sends its own tree, so nothing waits for it.
+                    if not self._another_task_renders(own=own):
+                        await self._wait_out_builds()
+                    click, edit = None, message.edit
+                    if self._edit_held(asked, seq, resending):
+                        self._put_back_window_held(merged, again=False)
+                        return RenderOutcome.DEFERRED
+                    if self._left_message(message):
+                        return RenderOutcome.DROPPED
+                    if self._another_task_renders(own=own):
+                        # Its tree may be part built by now, and it ships when whole.
+                        self._leave_to_build_elsewhere(asked, seq, resending)
+                        self._put_back_window_held(merged, again=False)
+                        return RenderOutcome.DEFERRED
                 self._note_edit(
                     _ScreenStatus.LANDED,
                     seq,
@@ -644,7 +685,14 @@ class _RefreshMixin:
         if stamp is not None:
             # The tree's place in the order it was sent, kept when the edit raises.
             stamp.append(self._trees_sent)
-        await self._ship_with_files(edit, {} if kwargs is None else kwargs, message_id)
+        try:
+            await self._ship_with_files(edit, {} if kwargs is None else kwargs, message_id)
+        except GeneratorExit:
+            raise
+        except BaseException as error:
+            # The message may show the tree before this one.
+            self._forget_state_selection(error)
+            raise
         self._note_landed()
         return digest
 

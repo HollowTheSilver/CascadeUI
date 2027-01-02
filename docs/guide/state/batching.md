@@ -13,14 +13,14 @@ A settings panel whose Reset All button puts four settings back to their default
 ```python
 import discord
 
-from cascadeui import StatefulButton, StatefulLayoutView, card, cascade_reducer, read_slot
+from cascadeui import StatefulButton, StatefulLayoutView, access_slot, card, cascade_reducer, read_slot
 
 DEFAULTS = {"language": "English", "theme": "Dark", "pings": "On", "digest": "Daily"}
 
 
 @cascade_reducer("SETTING_SET")
 def set_setting(action, state):
-    guild = state["application"].setdefault("settings", {}).setdefault(action["payload"]["guild"], {})
+    guild = access_slot(state, "settings", action["payload"]["guild"])
     guild[action["payload"]["key"]] = action["payload"]["value"]
     return state
 

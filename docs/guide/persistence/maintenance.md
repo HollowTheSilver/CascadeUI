@@ -243,7 +243,7 @@ A write that fails keeps its rows queued and tries again:
 | Failures in a row | What happens |
 |---|---|
 | 1 to 4 | An ERROR line with the count, [`on_error`](../../api/persistence.md#register_hook), and another try after 1, 2, 4, then 8 seconds |
-| 5 | An ERROR line, `on_error`, and a CRITICAL line. No more tries until saved data next changes, which writes the waiting rows with its own |
+| 5 | An ERROR line, `on_error`, and a CRITICAL line. No more tries until the next action that can change a slot, which writes the waiting rows |
 | A success | `on_flush`, and the count starts again |
 
 A write still running after 30 seconds is cancelled and counts as a failure. A close tries one last write, and rows

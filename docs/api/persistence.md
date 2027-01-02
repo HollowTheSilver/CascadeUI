@@ -60,8 +60,8 @@ neither on the middleware, and both belong to the manager ([`flush_all()`](#flus
 
 ### `MAX_RETRIES` { #max_retries }
 
-`5`: a namespace whose write fails this many times in a row logs CRITICAL and stops trying until the next action,
-which writes the waiting rows. The waits between tries are 1, 2, 4, then 8 seconds.
+`5`: a namespace whose write fails this many times in a row logs CRITICAL and stops trying until the next action
+that can change a slot, which writes the waiting rows. The waits between tries are 1, 2, 4, then 8 seconds.
 [Observability](../guide/persistence/maintenance.md#observability) lists what each failure logs.
 
 ### `initialize(store)` *(async)* { #initialize }

@@ -17,6 +17,7 @@ from cascadeui import (
     StatefulButton,
     StatefulLayoutView,
     UndoMiddleware,
+    access_slot,
     card,
     cascade_reducer,
     read_slot,
@@ -28,7 +29,7 @@ DEFAULTS = {"Mentions": True, "Direct messages": False, "Weekly digest": True}
 
 @cascade_reducer("NOTIFY_TOGGLED")
 def toggle_notification(action, state):
-    prefs = state["application"].setdefault("notify", {}).setdefault(action["payload"]["user"], {})
+    prefs = access_slot(state, "notify", action["payload"]["user"])
     name = action["payload"]["name"]
     prefs[name] = not prefs.get(name, DEFAULTS[name])
     return state

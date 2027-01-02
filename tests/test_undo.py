@@ -2266,7 +2266,7 @@ class TestUndoPutsBackOnlyTheSessionKeysItChanged:
 class TestMissingSentinelDeepCopy:
     """``_MISSING`` must survive the reducer copy without losing identity.
 
-    ``@cascade_reducer`` deep-copies state before every reducer. State
+    ``@cascade_reducer`` copies what a reducer reads. ``state["views"]``
     contains undo-stack diffs that may carry ``_MISSING`` sentinels
     (marking "this slot did not exist pre-action"). If the copy creates
     fresh ``object()`` instances in place of ``_MISSING``, the identity
@@ -2329,7 +2329,8 @@ class TestMissingSentinelDeepCopy:
 
         @cascade_reducer("SENTINEL_PROBE_OTHER")
         async def _other(action, state):
-            state["application"]["counter"] = 1
+            # The undo stacks are copied only when a reducer reads the views.
+            state["application"]["counter"] = len(state["views"])
             return state
 
         await store.dispatch("SESSION_CREATED", {"session_id": "sent_s", "user_id": 7})
@@ -2516,6 +2517,8 @@ class TestUndoSkipsSnapshotsThatRestoreNothing:
 
         @cascade_reducer("EVICT_NOOP")
         def _noop(action, state):
+            # Read, the slot is committed as a new object holding the same.
+            assert state["application"]["real"]["n"] == 1
             return state
 
         await store.dispatch("EVICT_REAL_WRITE", {}, source_id="v1")

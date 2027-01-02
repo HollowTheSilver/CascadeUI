@@ -4,8 +4,31 @@
 
 What to check when you move to a newer CascadeUI. Coming from before 4.3 with a bot that saves data, back up its
 database before anything else: the first start on 4.3 or later changes how it is laid out. From 3.x, work through
-[From 3.x to 4.0](#from-3x) first, then [the 4.3 section](#to-4-3), then [the 4.4 section](#to-4-4). The
+[From 3.x to 4.0](#from-3x) first, then the sections for [4.3](#to-4-3), [4.4](#to-4-4), and [4.5](#to-4-5). The
 [Changelog](changelog.md) has every change in full.
+
+## From 4.4 to 4.5 { #to-4-5 }
+
+Most bots change nothing. Look for these in your code:
+
+| If your bot has | What is different | What to do |
+|---|---|---|
+| A [`FormLayoutView`](guide/patterns/form.md) | Each typed answer is quoted under its label, a yes/no field is a **Yes** and a **No** button, and Submit is green. A form already on a persistent panel keeps its old look until someone clicks it, and that first click on an old toggle only redraws it | Nothing, unless your code finds the toggle by its id: it is now `form:pick_<field id>:yes` and `:no` |
+| A `description` or `invalid_message` of your own in the field dicts of a [form](guide/patterns/form.md) or `Modal.from_fields()` | The library reads both. A `description` shows as a line of help, and an `invalid_message` as the error for a number or date that does not fit. One it cannot use, or a near miss such as `descriptions`, raises an error naming the field | Rename yours if it means something else |
+| A `default` such as `1_000` or `20260131` on a number or date field | It raises when the form is built, and a person who types it is asked again: a number takes no underscores, and a date is `YYYY-MM-DD` | Write it as the person would |
+| One dict or list kept in two slots, or in two entries of one slot, changed by a `@cascade_reducer` action | An action that changes it in one place leaves the other as it was. Before, both changed until the bot restarted. Two entries of one slot come apart only when the reducer uses `access_slot(state, name, key)` | Keep the entry in one place and its key in the other |
+| A `state_selector()` that counts, logs, or changes something | It also runs when the view is built and around each draw | Make it a plain lookup |
+| A reducer that tests `type(state) is dict` | `state` and `state["application"]` are subclasses of `dict` | Use `isinstance()` |
+
+The rest are about tests:
+
+| If a test | What is different | What to do |
+|---|---|---|
+| Clicks a `FormLayoutView`'s yes/no toggle | There are two buttons. A form too big for both keeps the one, which reads `Not set` while unanswered | Click `form:pick_<field id>:yes` or `:no`, or click by label (`Yes`, `No`) when the form has only one such field |
+| Reads `**Name:** Ada` from a form's card | The answer is on the line under its label | Look for the label and the answer separately |
+| Reads `message.edit` after a callback that was slow, called `defer()`, or redrew twice | The redraw edits through the click | Read `interaction.edit_original_response`, or the `edits` of a [`stub_interaction()`](api/testing.md) |
+| Answers a role, channel, or member select through `modal.submit()` with ids, or leaves a pre-filled one out | An id arrives as the role, channel, or member it names, not as the number, and an id given as text is refused. A pre-filled select left out gives its defaults, not nothing | Pass ids as numbers, and an empty list to clear one. A `MentionableSelect` takes an object, such as `discord.Object(id, type=discord.Role)`, since an id alone does not say which kind it is |
+| Reaches a `select` field of more than ten options through the `inputs` of a `Modal.from_fields()` | It is a [`SelectInput`](api/components.md#selectinput), where it was a `discord.ui.Label` | Answer it with [`modal.submit()`](api/components.md#submit), or find the label in `modal.children` |
 
 ## From 4.3 to 4.4 { #to-4-4 }
 
@@ -16,8 +39,8 @@ Look for these in your code. If none is there, you are done:
 | A [`DynamicPersistentButton`](guide/persistence/dynamic-buttons.md) whose `__init__` annotates a group `int`, other than the five id names (`user_id`, `guild_id`, `channel_id`, `role_id`, `message_id`) | It is a number on a click, as on the button you posted, where it was text | Use `str()` where the code treats it as text: a lookup in a dict loaded from JSON, a comparison with `"3"`, a text method. An `int()` of your own does no harm |
 | An [`on_error()`](guide/views/lifecycle.md#when-a-callback-raises) on a view or dynamic button that opens modals | It also runs when one of those modals fails. Before, the modal logged the error and replied itself. `item` is then the modal's first input. If it shows the person nothing, they still get the default reply | Nothing if it treats every error alike. Give a modal that should answer for itself its own `on_error()` |
 | Code or a test that finds the picked button of a [`choice_row()`](guide/components/choice-controls.md#picking-one-option) by `disabled` | The picked option is no longer disabled, which faded it. A click on it still does nothing | Read its `style` instead |
-| Cards, dividers, or gaps built outside a view in a bot that calls `set_default_theme()` | They take that theme's accent and spacing, where a card had no color and a separator was small | Nothing, or pass `color=` or `large=` |
-| An `ephemeral_replies` of your own on a view or dynamic button | The library reads it: `True` makes `respond()` private, and anything but a bool raises `TypeError` when the class is defined | Rename yours if it means something else |
+| Cards, dividers, or gaps built outside a view and sent in a plain `discord.ui.LayoutView`, in a bot that calls `set_default_theme()` | They take that theme's accent and spacing, where a card had no color and a separator was small | Nothing, or pass `color=` or `large=` |
+| An `ephemeral_replies` of your own on a view or dynamic button | The library reads it: `True` makes `respond()` private, and anything but a bool raises `TypeError` when the class is defined | Rename yours if it means something else. A test that replaces `respond()` no longer sees `ephemeral=` where a call left it out: read it as the class's `ephemeral_replies`, not as public |
 | A red Confirm, Cancel, or Exit button left with its default emoji | It shows its label alone | Nothing, or pass the emoji you want |
 
 ## From 4.0, 4.1 or 4.2 to 4.3 { #to-4-3 }

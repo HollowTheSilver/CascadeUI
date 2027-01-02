@@ -983,7 +983,9 @@ class TestExitPolicy:
         with caplog.at_level(logging.ERROR, logger="cascadeui.views._closing"):
             await view.exit()
 
-        assert not any("Error cleaning up message" in record.message for record in caplog.records)
+        assert not any(
+            "Error cleaning up the message" in record.message for record in caplog.records
+        )
 
     async def test_exit_debug_logs_ephemeral_token_expired(self, caplog):
         """401 on ephemeral cleanup is the webhook-token cliff -- expected
@@ -1033,7 +1035,7 @@ class TestExitPolicy:
             await view.exit()
 
         assert any(
-            "Error cleaning up message" in r.message
+            "Error cleaning up the message" in r.message
             for r in caplog.records
             if r.levelname == "ERROR"
         )
@@ -1949,6 +1951,22 @@ class TestTheNewestClickReachesTheMessage:
 
             assert older.response.is_done()
             assert view._handle is newer
+        finally:
+            view.task_manager.cancel_tasks(view.id)
+
+    async def test_a_click_right_after_its_command_is_taken(self):
+        """Two clocks measure a token's age, and one moves in 16 ms steps before
+        Python 3.13 on Windows, so the newer click read as the older one."""
+        from cascadeui.utils.responses import _token_expiry
+
+        view = await _sent()
+        click = _make_interaction(user_id=1, message=view._message)
+        click.created_at = discord.utils.utcnow()
+        view._token_expires = _token_expiry(click) + 0.016
+        try:
+            await view._scheduled_task(_go_button(view), click)
+
+            assert view._handle is click
         finally:
             view.task_manager.cancel_tasks(view.id)
 

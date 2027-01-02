@@ -540,7 +540,8 @@ class _SendingMixin:
                 if not self._is_layout():
                     # Before the view's own content fills the fields it leaves out.
                     self._sent_fields = _given_fields(send_kwargs)
-                await self._preload_send_content(send_kwargs)
+                with self._state_selection_watched():
+                    await self._preload_send_content(send_kwargs)
                 # Again on the tree the send posts: seed_initial_state() or the
                 # first draw may have built it after the check above.
                 self._validate_loaded_tree()

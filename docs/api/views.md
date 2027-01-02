@@ -418,7 +418,8 @@ async def on_load(self):
 
 Runs when an action the view subscribes to changes what its `state_selector()` returns. The default calls
 [`redraw()`](#redraw): `build_ui()` (sync or async) and then `refresh()`, passing on the dict a V1 `build_ui()`
-returns, and the patterns redraw their page, tab, step, or fields.
+returns, and the patterns redraw their page, tab, step, or fields. It also runs for the view's first action, and for the next one
+after a redraw that failed (see [Selectors](../guide/state/subscribers-slots.md#selectors)).
 
 A second change that arrives while one runs makes it run once more with the newest state. An override, sync or
 async, takes `(self, state)`, and one that cannot raises `TypeError` when its class is defined. It runs in the
@@ -439,8 +440,9 @@ Returns the part of the state the view shows, so `on_state_changed()` runs only 
 `get_theme()` joins the comparison, so a theme switch redraws. Must be synchronous and take `(state)`: an
 `async def`, or one that cannot be called so, raises `TypeError` when the class is defined.
 
-It runs only for the actions [`subscribed_actions`](#shared-class-attributes) lets through (every action when it is
-`None`). A view that defines one with `subscribed_actions` empty, the default, logs a warning when it is first shown,
+After an action, it runs only when [`subscribed_actions`](#shared-class-attributes) lets the action through (every
+action when it is `None`). It also runs when the view is built and around each draw, to tell whether the panel shows an
+older value, so keep it a lookup that changes nothing. A view that defines one with `subscribed_actions` empty, the default, logs a warning when it is first shown,
 unless `enable_undo` is on, since that view still gets its own undo.
 [Selectors](../guide/state/subscribers-slots.md#selectors) explains it.
 
@@ -554,7 +556,7 @@ cause. `clear_items()` keeps the old items answering a click that arrives before
 
 ## Answering a Click { #answering-a-click }
 
-#### `respond(interaction, content=None, *, ephemeral=None, **kwargs)` *(async)* { #respond }
+#### `respond(interaction, content=None, *, ephemeral=None, refused=False, **kwargs)` *(async)* { #respond }
 
 <a id="respondinteraction-contentnone-ephemeralfalse-kwargs"></a>
 
@@ -567,6 +569,8 @@ Replies to an interaction, as a followup when something already answered it, so 
   [`ephemeral_replies`](#shared-class-attributes) decides, public by default. After the library deferred a slash command
   publicly, it deletes that "thinking" message first, which the reply would otherwise replace in public (see
   [After the Answer](../guide/views/interactions.md#after-the-response))
+- `refused` (bool): the reply turns a select pick down. The dropdown goes back, even after a slow callback, and no
+  warning is logged (see [Keeping a Pick on Screen](../guide/components/buttons-selects.md#keeping-a-pick-on-screen))
 - `kwargs`: anything `send_message()` and `followup.send()` both take (`embed=`, `file=`, `view=`). A
   CascadeUI view passed as `view=` logs a warning, since it skips the view's own `send()` and its registration,
   so send it through `send()`
@@ -754,8 +758,8 @@ show is returned closed, and [`current_view`](#current_view) is then still the v
 
 - `view_or_class`: a view class, built with `kwargs`, or a view built already (with no `kwargs`, or
   `TypeError`), such as one from `from_data()`. A view goes on one message once
-- `interaction` (`discord.Interaction`): the click driving it. Without one, or with one from another message,
-  the edit goes through the channel
+- `interaction` (`discord.Interaction`): the click driving it. Without one, the click being handled is used.
+  With no click, or one from another message, the edit goes through the channel
 - `rebuild`: a callable, sync or async, run on the new view before the edit and before its own content
   ([`nav_rebuild`](#nav_rebuild), or a V1 view's `build_ui()` dict), so that content can read what it set up.
   What its returned dict names replaces that content in the edit's keywords

@@ -913,16 +913,24 @@ class PersistenceMiddleware:
         # Queued at the commit, from exactly what the reducer changed: not another
         # dispatch's commit during the chain, not skipped by a later raise, and
         # nothing for an action no reducer ran.
+        routed = False
+
         def route(prior: StateData, committed: StateData, reduced: Action) -> None:
+            nonlocal routed
+            routed = True
             self._route_commit(reduced, prior, committed)
 
         on_commit.append(route)
         try:
-            return await next_fn(action, state)
+            result = await next_fn(action, state)
         finally:
             if _destroyed():
                 raise
             on_commit.remove(route)
+        if not routed:
+            # Nothing changed, and a write owed from before still goes with it.
+            self._route_commit(action, self._store.state, self._store.state)
+        return result
 
     def _route_commit(
         self, action: Action, state_before: Optional[StateData], state_after: StateData
@@ -931,13 +939,12 @@ class PersistenceMiddleware:
         action_type = action["type"]
         if action_type in _BOOKKEEPING_ACTIONS:
             return
-        if state_after is state_before:
-            return
 
         # A closed middleware still routes: the rows are held, unscheduled,
         # until a reopen writes them.
         if action_type in ("PERSISTENT_VIEW_REGISTERED", "PERSISTENT_VIEW_UNREGISTERED"):
-            queued = self._route_registry(action, state_before, state_after)
+            changed = state_after is not state_before
+            queued = changed and self._route_registry(action, state_before, state_after)
             if queued and self._closed:
                 key = action["payload"].get("persistence_key")
                 self._held_while_closed(f"the {action_type} for {key!r}")
@@ -945,6 +952,19 @@ class PersistenceMiddleware:
             queued = self._route_application(state_before, state_after)
             if queued and self._closed:
                 self._held_while_closed(f"a change to {', '.join(repr(n) for n in sorted(queued))}")
+        self._schedule_left()
+
+    def _schedule_left(self) -> None:
+        """Schedule a flush for rows left waiting with none coming.
+
+        A failed write's last retry leaves its rows so, and so does a
+        ``flush_all()`` cancelled while it waits for another write. Rows with a
+        flush coming keep it: scheduling again would put it off.
+        """
+        for ns in (self._ns_registry, self._ns_application):
+            coming = any(flush and not flush.done() for flush in (ns.task, ns.queued))
+            if (ns.dirty_rows or ns.deleted_keys) and not coming:
+                self._schedule(ns)
 
     def _route_outside_dispatch(self, prior: Any, committed: StateData) -> None:
         """Queue the writes a change the store made outside a dispatch calls for.
@@ -1009,6 +1029,22 @@ class PersistenceMiddleware:
             slot_name
             for slot_name in _PERSISTENT_SLOTS
             if app_before.get(slot_name) is not app_after.get(slot_name)
+        }
+
+    @staticmethod
+    def _owed_slots(ns: _NamespaceState, state: StateData) -> set[str]:
+        """The saved slots marked to be written again though nothing changed them.
+
+        A row stored under another expiry rule is marked so
+        (:meth:`_SlotRecord.rewritten`).
+        """
+        from ..slots import _PERSISTENT_SLOTS
+
+        app = state.get("application") or {}
+        return {
+            slot_name
+            for slot_name, record in ns.saved.items()
+            if record.base is None and slot_name in _PERSISTENT_SLOTS and slot_name in app
         }
 
     def _held_while_closed(self, what: str) -> None:
@@ -1122,9 +1158,8 @@ class PersistenceMiddleware:
             app_before = {}
         else:
             changed = self._changed_persistent_slots(state_before, state_after)
+            changed |= self._owed_slots(ns, state_after)
             app_before = state_before.get("application") or {}
-        if not changed:
-            return []
 
         app_after = state_after.get("application") or {}
         now = int(time.time())
@@ -1144,13 +1179,16 @@ class PersistenceMiddleware:
                 # ``_build_registry_row``.
                 serialized = json.dumps(value)
             except (TypeError, ValueError, RecursionError) as exc:
-                value = self._without_unsavable(slot_name, value, ns.saved.get(slot_name), exc)
+                record = ns.saved.get(slot_name)
+                value = self._without_unsavable(slot_name, value, record, exc)
                 if value is None:
+                    if record is not None and record.base is None:
+                        ns.saved[slot_name] = record.rewritten_once_changed()
                     continue
                 serialized = json.dumps(value)
-            # A @cascade_reducer copies every slot, so most slots arrive here as
-            # new objects holding what is already stored. Writing one again
-            # would also push its ttl_days expiry back.
+            # A @cascade_reducer copies each slot it reads, so one it left as it
+            # was arrives as a new object holding what is already stored. Writing
+            # it again would also push its ttl_days expiry back.
             record = ns.saved.get(slot_name)
             if record is not None and record.whole == serialized:
                 continue
@@ -1159,9 +1197,7 @@ class PersistenceMiddleware:
             )
             queued.append(slot_name)
 
-        # Rows a failed write left behind go with this change's flush even when
-        # it queued nothing: a retry that ran out schedules no flush of its own.
-        if queued or ns.dirty_rows or ns.deleted_keys:
+        if queued:
             self._schedule(ns)
         return queued
 
@@ -1579,7 +1615,7 @@ class PersistenceMiddleware:
                     f"Persistence namespace {ns.name!r} failed "
                     f"{self.MAX_RETRIES} consecutive flushes; pausing "
                     "retries. Dirty rows remain in memory and will flush "
-                    "on the next change to a saved slot or row."
+                    "with the next action that can change a slot."
                 )
                 ns.retry_count = 0
                 return

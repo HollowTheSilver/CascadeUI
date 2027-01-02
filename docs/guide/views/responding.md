@@ -264,7 +264,8 @@ board, keeps the default. With the setting off, a dropped click is acknowledged 
     When the click was already acknowledged (`ack_first`, or a callback slower than `auto_defer_delay`), a
     toggle's new label, or a change the callback made for a pick, is drawn with one edit of the message: the
     edit the callback's own `redraw()` would make. That edit follows a raise too, unless the raise cut a
-    rebuild short. A click that changed nothing spends no edit.
+    rebuild short. A click that changed nothing sends no edit, except a pick refused with
+    [`respond(refused=True)`](../../api/views.md#respond), which puts the select back.
 
     A callback that keeps a pick for a later step draws it, marking the option `default` and calling `refresh()`. When
     the answer shows the select with nothing marked, though it still offers the value picked, the person sees the

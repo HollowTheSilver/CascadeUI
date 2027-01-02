@@ -265,7 +265,27 @@ async def _drop_refused_choice(component, view, interaction, reason: str) -> Non
         logger.debug(f"Dropped a pick on {owner}: {reason}")
         await trailing_ack(interaction, owner=owner, log=logger)
         return
+    # A pick goes back even when the click was acknowledged before this ran.
+    view._note_refused(interaction)
     await drop(component, interaction, reason)
+
+
+def _refuse_shared_values(owner: str, options) -> None:
+    """Refuse two options of one select sharing a value.
+
+    Discord answers HTTP 400 (50035, "the specified option value is already
+    used"), a rule its reference does not state.
+    """
+    labels = {}
+    for option in options:
+        if option.value in labels:
+            raise ValueError(
+                f"{owner} options {labels[option.value]!r} and {option.label!r} share "
+                f"the value {option.value!r}; Discord refuses a select whose options "
+                f"share a value.\n"
+                f"  Fix: give each option its own value."
+            )
+        labels[option.value] = option.label
 
 
 async def _refused_by_component(component, interaction) -> bool:
@@ -305,7 +325,8 @@ async def _refused_by_component(component, interaction) -> bool:
         )
         # The click's timer stays armed, and its trailing ack answers a refusal
         # that sent nothing, whatever auto_defer says (_scheduled_task treats
-        # this click as one the library answers).
+        # this click as one the library answers). A pick goes back, however late.
+        view._note_refused(interaction)
         await await_maybe(refuse(interaction))
         return True
 
@@ -828,19 +849,7 @@ class StatefulSelect(discord.ui.Select, StatefulComponent):
                     f"  Fix: trim the list, page it with a PaginatedRegion, or split the choices "
                     f"across selects."
                 )
-            # Discord 400s a select whose options share a value (50035, "the
-            # specified option value is already used"), a rule its reference
-            # does not state.
-            labels = {}
-            for opt in options:
-                if opt.value in labels:
-                    raise ValueError(
-                        f"{owner} options {labels[opt.value]!r} and {opt.label!r} share "
-                        f"the value {opt.value!r}; Discord refuses a select whose options "
-                        f"share a value.\n"
-                        f"  Fix: give each option its own value."
-                    )
-                labels[opt.value] = opt.label
+            _refuse_shared_values(owner, options)
 
         super().__init__(*args, **kwargs)
 
@@ -1598,6 +1607,7 @@ class DynamicPersistentButton(
         content: Optional[str] = None,
         *,
         ephemeral: Optional[bool] = None,
+        refused: bool = False,
         **kwargs,
     ) -> Optional[discord.Message]:
         """Send an interaction response, falling back to followup if already acked.
@@ -1611,7 +1621,10 @@ class DynamicPersistentButton(
         ``_StatefulMixin.respond`` on the button itself, returning the message
         the reply posted, or None when Discord returned none. With
         ``ephemeral`` left out, the class's ``ephemeral_replies`` decides.
+        ``refused`` is taken as a view's ``respond()`` takes it, and does nothing
+        here, since a button shows no pick.
         """
+        _require_bool(f"{type(self).__name__}.respond()", "refused", refused)
         if ephemeral is None:
             ephemeral = self.ephemeral_replies
         return await respond_safe(interaction, content, ephemeral=ephemeral, **kwargs)

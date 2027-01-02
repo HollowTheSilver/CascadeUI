@@ -5091,6 +5091,22 @@ class TestStatefulLayoutViewInteraction:
 class TestStatefulLayoutViewCleanup:
     """Exit and cleanup tests."""
 
+    async def test_a_fault_in_code_at_the_close_is_logged_as_one(self, caplog):
+        """It named no view and no type, so it read as Discord refusing the delete."""
+
+        class Poll(StatefulLayoutView):
+            exit_policy = "delete"
+
+        view = Poll(interaction=_make_interaction())
+        view._message = MagicMock(id=999)
+        view._message.delete = AsyncMock(side_effect=AttributeError("no delete here"))
+        with caplog.at_level("ERROR", logger="cascadeui"):
+            await view.exit()
+
+        (said,) = [r for r in caplog.records if "cleaning up the message" in r.getMessage()]
+        assert "of Poll: AttributeError: no delete here" in said.getMessage()
+        assert said.exc_info[0] is AttributeError
+
     async def test_exit_unregisters_view(self):
         interaction = _make_interaction()
         view = StatefulLayoutView(interaction=interaction)
@@ -8193,7 +8209,7 @@ class TestASelectPickRedraws:
         view, select = await self._board(pick)
         click = self._click(view, 3, ("b",))
         release = self._answers_held(click, log)
-        view._message.edit.side_effect = lambda **kw: log.append("render sent") or view._message
+        click.edit_original_response.side_effect = lambda **kw: log.append("render sent")
         picking = asyncio.create_task(view._scheduled_task(select, click))
         try:
             await until(lambda: "render asked" in log)
@@ -9325,10 +9341,10 @@ class TestAControlThatChangesItselfIsRedrawn:
         view._message.edit.assert_not_awaited()
 
     @staticmethod
-    def _labels_edited(view):
-        """The control's label as each edit of the message serialized it, read at call time."""
+    def _labels_edited(click):
+        """The control's label as each edit through the click serialized it, read at call time."""
         seen = []
-        edit = view._message.edit
+        edit = click.edit_original_response
 
         def rendered(*args, **kwargs):
             buttons = [
@@ -9353,7 +9369,7 @@ class TestAControlThatChangesItselfIsRedrawn:
         view, control = await self._board(kind, quiet, ack_first=True)
         before = control.label
         click = self._click(view, control)
-        seen = self._labels_edited(view)
+        seen = self._labels_edited(click)
 
         await view._scheduled_task(control, click)
 
@@ -9367,7 +9383,7 @@ class TestAControlThatChangesItselfIsRedrawn:
 
         view, control = await self._board("ToggleButton", slow, auto_defer_delay=0.05)
         click = self._click(view, control)
-        seen = self._labels_edited(view)
+        seen = self._labels_edited(click)
 
         await view._scheduled_task(control, click)
 
@@ -9383,7 +9399,8 @@ class TestAControlThatChangesItselfIsRedrawn:
 
         await view._scheduled_task(control, click)
 
-        view._message.edit.assert_awaited_once()
+        click.edit_original_response.assert_awaited_once()
+        view._message.edit.assert_not_awaited()
 
     async def test_a_refused_click_after_ack_first_spends_no_edit(self):
         """A click the control's own owner_only refuses changes nothing, so an
@@ -9407,6 +9424,7 @@ class TestAControlThatChangesItselfIsRedrawn:
 
         assert control.label == "Alerts"
         view._message.edit.assert_not_awaited()
+        click.edit_original_response.assert_not_awaited()
 
     async def test_a_click_ack_first_answered_shows_the_new_label_inside_a_cooldown(self):
         """The redraw acts for the click, as the callback's own refresh() would,
@@ -9422,7 +9440,7 @@ class TestAControlThatChangesItselfIsRedrawn:
         await view.refresh()
         assert view._cooldown_not_before > time.monotonic()
         click = self._click(view, control)
-        seen = self._labels_edited(view)
+        seen = self._labels_edited(click)
 
         await view._scheduled_task(control, click)
 
@@ -9471,7 +9489,7 @@ class TestAControlThatChangesItselfIsRedrawn:
 
         view._tree_digests = unreadable
         click = self._click(view, control)
-        seen = self._labels_edited(view)
+        seen = self._labels_edited(click)
 
         await view._scheduled_task(control, click)
 
@@ -10762,6 +10780,7 @@ class TestActingViewFastPath:
         shipped = snapshot_edits(view)
         click = _make_interaction(message=MagicMock(id=view._message.id))
         click.response.edit_message = AsyncMock(side_effect=stall)
+        click.edit_original_response.side_effect = view._message.edit
         button = next(c for c in view.walk_children() if getattr(c, "custom_id", None) == "go")
 
         await view._scheduled_task(button, click)
@@ -17564,7 +17583,7 @@ class TestRestoreOnDroppedRender:
         async def lost(*args, **kwargs):
             raise aiohttp.ClientOSError(104, "reset")
 
-        view._message_edit = lambda: lost
+        view._message_edit = lambda own=None: lost
         return lambda: view.__dict__.pop("_message_edit")
 
     class _Sorted(StatefulLayoutView):
@@ -17695,7 +17714,7 @@ class TestRestoreOnDroppedRender:
             await fail.wait()
             raise aiohttp.ClientOSError(104, "reset")
 
-        view._message_edit = lambda: held
+        view._message_edit = lambda own=None: held
         theirs = asyncio.create_task(view.show_page(3) if paged else view.set_sort("theirs"))
         try:
             await asyncio.wait_for(out.wait(), 5)

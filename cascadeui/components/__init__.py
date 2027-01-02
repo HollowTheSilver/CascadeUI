@@ -15,7 +15,7 @@ from .buttons import (
     SuccessButton,
     ToggleButton,
 )
-from .inputs import Checkbox, CheckboxGroup, FileUpload, Modal, RadioGroup, TextInput
+from .inputs import Checkbox, CheckboxGroup, FileUpload, Modal, RadioGroup, SelectInput, TextInput
 from .patterns import (
     Choice,
     Collapsible,
@@ -89,6 +89,7 @@ __all__ = [
     "Checkbox",
     "CheckboxGroup",
     "RadioGroup",
+    "SelectInput",
     "FileUpload",
     "Modal",
     # V1 composition & patterns

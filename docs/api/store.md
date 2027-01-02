@@ -228,7 +228,7 @@ says what each field times.
 <a id="cascade_reduceraction_type"></a>
 
 Registers the function as the reducer for `action_type`. It is called with `(action, state)`, where `state`
-is a deep copy of the store's state, and returns the state the store keeps: change the copy and return it.
+is a copy of the store's state, and returns the state the store keeps: change the copy and return it.
 [Custom Reducers](../guide/state/store.md#custom-reducers) explains them.
 
 ```python
@@ -244,6 +244,11 @@ def add_to_count(action, state):
 ```
 
 - The function may be a plain `def` or an `async def`.
+- Each slot, and each branch beside `state["application"]`, is copied when the function first reads it. With a key,
+  [`access_slot()`](#access_slot) and [`read_slot()`](#read_slot) copy that entry alone. What it never reads is not
+  copied.
+- `state` and `state["application"]` are `dict` subclasses, so check them with `isinstance()`. What they hold is as
+  you stored it.
 - One that returns anything but a dict, such as a function that ends without `return state`, is logged at
   ERROR naming the reducer and the action, and the store keeps the state it had.
 - A second reducer for the same type replaces the first and logs a WARNING. The same function defined again,
@@ -255,7 +260,7 @@ def add_to_count(action, state):
   reducer it waits for. `dispatch()` called from inside a reducer, or from a task the reducer starts while it
   runs, raises `RuntimeError`.
 - The decorator returns the decorated function unchanged, so a test can call it directly on a state of its own. The
-  store calls it through a wrapper that copies the state first and checks what it returns.
+  store calls it through a wrapper that makes the copy and checks what it returns.
 
 Raises `TypeError` at decoration when `action_type` is not a str or the function cannot be called with
 `(action, state)`, and `ValueError` when `action_type` is empty or is one of the library's own action types
@@ -563,7 +568,7 @@ For development: logs an error when `state["application"]` or a session's `share
 as `self.scoped_state["count"] = 99` does. The line names the slot and the first key that changed, or the slot
 added, replaced, or deleted whole, never the values, and comes at the next action. A write in `seed_initial_state()` and one through `set_scoped()` are not reported.
 
-It writes the state out around every action, which about doubles an action's cost.
+It writes the state out around every action, which costs far more than most actions do.
 [Finding Direct Writes](../guide/middleware.md#direct-write-check) shows it.
 
 ## `LoggingMiddleware(level="INFO")` { #loggingmiddleware }

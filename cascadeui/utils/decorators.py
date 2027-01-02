@@ -67,10 +67,13 @@ def _copy_state(value: Any, memo: Optional[Dict[int, Any]] = None) -> Any:
 def cascade_reducer(action_type: str):
     """Decorator to register a reducer function with the state store.
 
-    The decorated function receives ``(action, state)`` where ``state`` is
-    already a deep copy -- mutate it freely and return it.  Do not cache
-    ``state_store.state`` references across dispatches; the reducer's
-    snapshot is per-call and outside refs grow stale. The reducer may be a
+    The decorated function receives ``(action, state)`` where ``state`` is a
+    copy to change in place and return. Each slot, and each branch beside
+    ``state["application"]``, is copied when the function first reads it, so
+    an action costs what its reducer touches, not what the bot holds;
+    ``access_slot(state, name, key)`` copies the one entry. Do not keep a
+    reference to it, or to ``state_store.state``, across dispatches: each
+    action works on a copy of its own. The reducer may be a
     plain ``def`` or an ``async def``. One that returns anything but a dict
     (a forgotten ``return``) raises ``TypeError`` at dispatch, which the
     store logs while keeping the previous state. The decorator registers a
@@ -99,6 +102,7 @@ def cascade_reducer(action_type: str):
         )
 
     def decorator(func: Callable):
+        from ..state._working_copy import _WorkingCopy, committed_state
         from ..state.store import _check_store_callable
 
         # The wrapper takes (action, state) whatever func does, so func is the
@@ -107,7 +111,7 @@ def cascade_reducer(action_type: str):
 
         @wraps(func)
         async def wrapper(action: Dict[str, Any], state: Dict[str, Any]):
-            result = await await_maybe(func(action, _copy_state(state)))
+            result = await await_maybe(func(action, _WorkingCopy(state)))
             if not isinstance(result, dict):
                 # Assigned as the whole state otherwise, so every later read
                 # would fail somewhere else.
@@ -116,7 +120,7 @@ def cascade_reducer(action_type: str):
                     f"{type(result).__name__}, not a state dict."
                     f"\n  Fix: end {func.__name__!r} with `return state`."
                 )
-            return result
+            return committed_state(result)
 
         # Import lazily to avoid circular imports
         from ..state.singleton import get_store

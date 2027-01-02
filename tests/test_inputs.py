@@ -21,6 +21,7 @@ from discord.ui import ActionRow, TextDisplay
 from helpers import (
     RenderableLayoutView,
     make_interaction,
+    real_member,
     schedule_bounded_waits_as_before_312,
     until,
 )
@@ -34,9 +35,11 @@ from cascadeui.components.inputs import (
     FileUpload,
     Modal,
     RadioGroup,
+    SelectInput,
     TextInput,
     _assign_submitted_value,
 )
+from cascadeui.components.selects import Dropdown, RoleSelect
 from cascadeui.state.singleton import get_store
 from cascadeui.testing import StubMessage, click, pick, stub_interaction, stub_message
 from cascadeui.validation import ValidationResult, min_length, regex
@@ -959,6 +962,343 @@ class TestRadioGroup:
         )
         modal = Modal(title="T", inputs=[rg])
         assert "input_mode" in modal.validators
+
+
+# // ========================================( SelectInput )======================================== // #
+
+
+class TestSelectInput:
+    """A dropdown in a modal: one pick arrives as itself, several as a list."""
+
+    OPTIONS = [{"label": f"{n} days", "value": str(n)} for n in (1, 3, 7)]
+    LISTED = [discord.SelectOption(label="Red")]
+
+    @staticmethod
+    async def _submitted(item, answer):
+        """What the callback received, as Discord's submission fills the select."""
+        seen = []
+
+        async def save(interaction, values):
+            seen.append(values)
+
+        modal = Modal("Time Out", [item], callback=save)
+        assert await modal.submit(stub_interaction(), {item.label: answer}) is True
+        return seen[0][item.custom_id], modal.values_by_input[item]
+
+    @pytest.mark.parametrize("answer, got", [("7", "7"), (["7"], "7"), (None, None), ([], None)])
+    async def test_one_pick_is_one_value(self, answer, got):
+        period = SelectInput("Period", self.OPTIONS, required=False, key="period")
+
+        assert await self._submitted(period, answer) == (got, got)
+        assert period.value == got
+        assert period.values == ([] if got is None else ["7"])
+
+    async def test_several_picks_are_a_list(self):
+        days = SelectInput("Days", self.OPTIONS, max_values=3)
+
+        assert await self._submitted(days, ["1", "7"]) == (["1", "7"], ["1", "7"])
+        assert days.value == days.values == ["1", "7"]
+
+    async def test_discords_own_selects_give_what_was_picked(self):
+        (kael, _), (mira, _) = real_member(1, name="kael"), real_member(2, name="mira")
+        owner = SelectInput("Owner", select=discord.ui.UserSelect())
+        mods = SelectInput("Mods", select=discord.ui.UserSelect(max_values=3))
+
+        assert await self._submitted(owner, kael) == (kael, kael)
+        assert await self._submitted(mods, [kael, mira]) == ([kael, mira], [kael, mira])
+        with pytest.raises(TypeError, match="offers only"):
+            await self._submitted(SelectInput("Role", select=discord.ui.RoleSelect()), kael)
+
+    async def test_a_role_in_a_direct_message_is_refused(self):
+        modal = Modal("M", [SelectInput("Who", select=discord.ui.RoleSelect(), key="who")])
+        with pytest.raises(ValueError, match="outside a server"):
+            await modal.submit(stub_interaction(guild_id=None), {"who": 701})
+
+    PICKED = [
+        (discord.ui.RoleSelect, discord.Role),
+        (discord.ui.ChannelSelect, discord.app_commands.AppCommandChannel),
+        (discord.ui.UserSelect, discord.Member),
+    ]
+
+    @pytest.mark.parametrize("kind, cls", PICKED)
+    @pytest.mark.parametrize("wrapped", [True, False])
+    async def test_an_id_arrives_as_what_it_names(self, kind, cls, wrapped):
+        """The callback got the bare id, which Discord never sends."""
+        select = kind(custom_id="who")
+        item = (
+            SelectInput("Who", select=select)
+            if wrapped
+            else discord.ui.Label(text="Who", component=select)
+        )
+        seen = []
+        modal = Modal("M", [item], callback=lambda interaction, values: seen.append(values["who"]))
+
+        assert await modal.submit(stub_interaction(), {"who": 701 if wrapped else [701]})
+        got = seen[0] if wrapped else seen[0][0]
+        assert isinstance(got, cls) and got.id == 701
+
+        for answer in ("701", ["role"]):
+            with pytest.raises(TypeError, match="Modal.submit"):
+                await modal.submit(stub_interaction(), {"who": answer})
+
+    @pytest.mark.parametrize(
+        "select, picked",
+        [
+            (discord.ui.UserSelect, discord.Object(7, type=discord.Role)),
+            (discord.ui.RoleSelect, discord.Object(7, type=discord.User)),
+            (discord.ui.ChannelSelect, discord.Object(7, type=discord.Member)),
+            (discord.ui.MentionableSelect, discord.Object(7, type=discord.TextChannel)),
+        ],
+    )
+    async def test_an_object_the_select_does_not_offer_is_refused(self, select, picked):
+        """The callback got it, where pick() refuses the same one."""
+        modal = Modal("M", [SelectInput("Who", select=select(), key="who")])
+        with pytest.raises(TypeError, match=r"Modal.submit\(\) was given .* offers only"):
+            await modal.submit(stub_interaction(), {"who": picked})
+
+    @pytest.mark.parametrize("select", [discord.ui.RoleSelect, discord.ui.MentionableSelect])
+    async def test_an_id_with_its_kind_arrives_as_what_it_names(self, select):
+        """The refusal of a bare id on a mentionable select says to pass one, and it
+        reached the callback as it was, with no name."""
+        seen = []
+        modal = Modal(
+            "M",
+            [SelectInput("Who", select=select(), key="who")],
+            callback=lambda interaction, values: seen.append(values["who"]),
+        )
+        picked = discord.Object(7, type=discord.Role)
+        assert await modal.submit(stub_interaction(), {"who": picked})
+        assert isinstance(seen[0], discord.Role) and seen[0].name
+
+    @pytest.mark.parametrize(
+        "most, picks, words", [(2, [5, 5], "a value twice"), (1, [5, 6], "at most 1 pick")]
+    )
+    async def test_picks_discord_never_sends_are_refused_in_a_label_too(self, most, picks, words):
+        select = discord.ui.UserSelect(custom_id="who", max_values=most)
+        modal = Modal("M", [discord.ui.Label(text="Who", component=select)])
+        with pytest.raises(ValueError, match=words):
+            await modal.submit(stub_interaction(), {"who": picks})
+
+    async def test_a_pre_filled_pick_left_alone_arrives(self):
+        """It arrived as nothing, as if the person had cleared it."""
+        kinds = discord.SelectDefaultValueType
+        people = discord.ui.MentionableSelect(
+            max_values=2,
+            default_values=[
+                discord.SelectDefaultValue(id=8, type=kinds.role),
+                discord.SelectDefaultValue(id=9, type=kinds.user),
+            ],
+        )
+        room = discord.ui.ChannelSelect(
+            default_values=[discord.SelectDefaultValue(id=7, type=kinds.channel)]
+        )
+        seen = []
+        modal = Modal(
+            "M",
+            [
+                SelectInput("People", select=people, key="people"),
+                SelectInput("Room", select=room, key="room", required=False),
+            ],
+            callback=lambda interaction, values: seen.append(values),
+        )
+
+        assert await modal.submit(stub_interaction(), {})
+        role, member = seen[0]["people"]
+        assert isinstance(role, discord.Role) and isinstance(member, discord.Member)
+        assert seen[0]["room"].id == 7
+        # Cleared, it stays so.
+        assert await modal.submit(stub_interaction(), {"room": None})
+        assert seen[1]["room"] is None
+
+    def test_its_options_are_read_as_a_radio_groups_are(self):
+        assert [option.value for option in SelectInput("Days", self.OPTIONS).options] == [
+            "1",
+            "3",
+            "7",
+        ]
+        assert SelectInput("Role", select=discord.ui.RoleSelect()).options is None
+
+    async def test_a_validator_reads_it_as_the_callback_does(self):
+        read = []
+
+        def check(value, field, values):
+            read.append(value)
+            return ValidationResult(False, "Too long.")
+
+        period = SelectInput("Period", self.OPTIONS, validators=[check], key="period")
+        modal = Modal("Time Out", [period])
+        submission = stub_interaction()
+
+        assert await modal.submit(submission, {"period": "7"}) is False
+        assert read == ["7"]
+        assert submission.sends[0]["content"] == "**Period**: Too long."
+        assert period.values is None
+
+    def test_it_is_built_as_a_labelled_select(self):
+        period = SelectInput(
+            "Period", self.OPTIONS, placeholder="Pick one", description="From now", key="period"
+        )
+        (label,) = Modal("Time Out", [period]).children
+
+        assert (label.text, label.description) == ("Period", "From now")
+        select = label.component
+        assert (select.custom_id, select.placeholder, select.required) == (
+            "period",
+            "Pick one",
+            True,
+        )
+        assert (select.min_values, select.max_values) == (1, 1)
+
+    def test_an_optional_one_can_be_left_empty(self):
+        (label,) = Modal("Time Out", [SelectInput("Period", self.OPTIONS, required=False)]).children
+        assert (label.component.min_values, label.component.required) == (0, False)
+
+    @pytest.mark.parametrize(
+        "key, own, used", [(None, None, "input_role"), (None, "r", "r"), ("role", "r", "role")]
+    )
+    def test_its_id_is_the_key_then_the_selects_own(self, key, own, used):
+        select = discord.ui.RoleSelect(**({} if own is None else {"custom_id": own}))
+        item = SelectInput("Role", select=select, key=key)
+
+        (label,) = Modal("Roles", [item]).children
+        assert item.custom_id == label.component.custom_id == used
+
+    @pytest.mark.parametrize(
+        "kwargs, error, words",
+        [
+            ({}, TypeError, "takes options= or select=, got neither"),
+            ({"options": OPTIONS, "select": discord.ui.RoleSelect()}, TypeError, "not both"),
+            ({"select": "roles"}, TypeError, "must be a select component, got str"),
+            ({"options": []}, ValueError, "0 options, and Discord takes 1 to 25"),
+            ({"options": [{"label": str(n)} for n in range(26)]}, ValueError, "26"),
+            ({"options": OPTIONS, "min_values": 4, "max_values": 4}, ValueError, "no answer can"),
+            ({"options": OPTIONS, "min_values": 0}, ValueError, "required=False"),
+            ({"options": OPTIONS, "min_values": 3, "max_values": 2}, ValueError, "min_values"),
+            ({"select": discord.ui.RoleSelect(), "max_values": 2}, ValueError, "on the select"),
+            ({"select": discord.ui.RoleSelect(), "placeholder": "R"}, ValueError, "on the select"),
+            ({"options": [{"label": "a"}, {"label": "b", "value": "a"}]}, ValueError, "share the"),
+            (
+                {"options": [{"label": "a", "default": True}, {"label": "b", "default": True}]},
+                ValueError,
+                "marked default and takes 1",
+            ),
+            ({"options": [{"label": " ", "value": "a"}]}, ValueError, "needs a label and a value"),
+            ({"select": discord.ui.UserSelect(max_values=40)}, ValueError, "max_values"),
+            (
+                {"select": discord.ui.UserSelect(min_values=4, max_values=2)},
+                ValueError,
+                "min_values",
+            ),
+            ({"options": [{"lable": "a"}]}, TypeError, "SelectInput 'Role' options.*'lable'"),
+            ({"options": discord.ui.RoleSelect()}, TypeError, "select=RoleSelect"),
+            ({"select": discord.ui.Select(options=[])}, ValueError, "no options"),
+            # Shown disabled over a placeholder option, which was the reason given.
+            ({"select": Dropdown([])}, ValueError, "no options"),
+            ({"options": OPTIONS, "min_values": 2}, ValueError, "needs max_values= too"),
+            (
+                {"select": discord.ui.Select(options=LISTED, required=False)},
+                ValueError,
+                "pass required=False to SelectInput",
+            ),
+            (
+                {"select": discord.ui.RoleSelect(required=True), "required": False},
+                ValueError,
+                "pass required=True to SelectInput",
+            ),
+            ({"select": discord.ui.RoleSelect(custom_id=" ")}, ValueError, "usable custom_id"),
+            ({"select": discord.ui.RoleSelect(disabled=True)}, ValueError, "disabled"),
+            ({"options": [{"label": "a", "emoji": "star"}]}, ValueError, "is a word"),
+            (
+                {"select": discord.ui.RoleSelect(default_values=[discord.Object(1)] * 2)},
+                ValueError,
+                "2 default value",
+            ),
+            (
+                {
+                    "select": discord.ui.RoleSelect(
+                        min_values=2, max_values=3, default_values=[discord.Object(1)]
+                    )
+                },
+                ValueError,
+                "1 default value",
+            ),
+        ],
+    )
+    def test_what_discord_would_refuse_is_refused_here(self, kwargs, error, words):
+        with pytest.raises(error, match=words):
+            SelectInput("Role", **kwargs)
+
+    def test_a_selects_own_required_is_taken_when_it_agrees_or_was_left_out(self):
+        for select in (
+            discord.ui.RoleSelect(),
+            discord.ui.Select(options=self.LISTED),
+            discord.ui.Select(options=self.LISTED, required=False),
+        ):
+            required = select.required
+            (label,) = Modal("M", [SelectInput("Role", select=select, required=required)]).children
+            assert label.component.required is required
+        # discord.py starts this one at False, so nobody asked for it.
+        (label,) = Modal("M", [SelectInput("Role", select=discord.ui.RoleSelect())]).children
+        assert label.component.required is True
+
+    async def test_one_shown_in_two_modals_answers_both(self):
+        """A second modal giving it another id left the first one's answer unread."""
+        role = SelectInput("Role?", self.OPTIONS)
+        seen = []
+        first = Modal("First", [role], callback=lambda interaction, values: seen.append(values))
+        Modal("Second", [TextInput("Role"), role])
+
+        (label,) = first.children
+        assert label.component.custom_id == "input_role"
+        await first.submit(stub_interaction(), {"input_role": "7"})
+        assert seen == [{"input_role": "7"}]
+
+    def test_one_select_given_to_two_inputs_is_two(self):
+        shared = discord.ui.RoleSelect()
+        modal = Modal("Roles", [SelectInput(name, select=shared) for name in ("Give", "Take")])
+
+        ids = [label.component.custom_id for label in modal.children]
+        assert ids == ["input_give", "input_take"]
+
+    def test_two_selects_with_one_id_are_refused(self):
+        """The second took another id on its own, so its answer sat under a name nobody wrote."""
+        pair = [
+            SelectInput(name, select=discord.ui.RoleSelect(custom_id="role")) for name in ("A", "B")
+        ]
+        with pytest.raises(ValueError, match="'role'"):
+            Modal("Roles", pair)
+
+    @pytest.mark.parametrize(
+        "most, answer, error",
+        [
+            (3, MagicMock(id=1), TypeError),
+            (3, None, TypeError),
+            (1, [1, 2], ValueError),
+            (3, [1] * 5, ValueError),
+        ],
+    )
+    async def test_submit_takes_what_discord_could_send(self, most, answer, error):
+        mods = SelectInput("Mods", select=discord.ui.UserSelect(max_values=most))
+
+        with pytest.raises(error, match="Modal.submit: 'Mods' takes"):
+            await Modal("Staff", [mods]).submit(stub_interaction(), {"Mods": answer})
+
+    def test_a_select_with_a_callback_is_refused(self):
+        """It would never run: a modal's picks come with its submission."""
+
+        async def picked(interaction, values):
+            pass
+
+        class Own(discord.ui.RoleSelect):
+            async def callback(self, interaction):
+                pass
+
+        assigned = discord.ui.RoleSelect()
+        assigned.callback = picked
+        for select in (RoleSelect(callback=picked), Own(), assigned):
+            with pytest.raises(ValueError, match="has a callback, which never runs"):
+                SelectInput("Role", select=select)
+        assert SelectInput("Role", select=RoleSelect()).select is not None
 
 
 # // ========================================( FileUpload )======================================== // #
@@ -3987,7 +4327,7 @@ class TestModalFromFields:
             ({"type": "date"}, "TextInput", "2026-01-02", "2026-01-02"),
             ({"type": "boolean"}, "RadioGroup", "no", False),
             ({"type": "select", "options": _options(3)}, "RadioGroup", "v1", "v1"),
-            ({"type": "select", "options": _options(12)}, "Label", ["v7"], "v7"),
+            ({"type": "select", "options": _options(12)}, "SelectInput", ["v7"], "v7"),
             ({"type": "multi_select", "options": _options(3)}, "CheckboxGroup", ["v0", "v2"], None),
         ],
         ids=["text", "integer", "float", "date", "boolean", "radio", "dropdown", "multi"],
@@ -4237,9 +4577,81 @@ class TestModalFromFields:
             field = {"id": "f", "label": "F", "type": kind, "required": required}
             return Modal.from_fields("Prefs", [{**field, "options": options}]).inputs["f"]
 
-        dropdown = built("select", 12).component
+        dropdown = built("select", 12).select
         assert (dropdown.min_values, dropdown.required) == (int(required), required)
         assert built("multi_select", 3).min_values == (None if required else 0)
+
+
+class TestTheWordsOfAField:
+    """``description`` is a line of help, and ``invalid_message`` the refusal of a typed answer."""
+
+    AGE = {"id": "age", "label": "Age", "type": "integer", "min_value": 13}
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            {"type": "text"},
+            {"type": "integer"},
+            {"type": "boolean"},
+            {"type": "select", "options": [{"label": str(n)} for n in range(3)]},
+            {"type": "select", "options": [{"label": str(n)} for n in range(12)]},
+            {"type": "multi_select", "options": [{"label": str(n)} for n in range(3)]},
+        ],
+        ids=["text", "integer", "boolean", "radio", "dropdown", "boxes"],
+    )
+    def test_the_description_shows_under_every_kind_of_input(self, field):
+        entry = {"id": "f", "label": "F", "description": "Only the staff see this", **field}
+        (label,) = Modal.from_fields("Profile", [entry]).children
+
+        assert label.description == "Only the staff see this"
+
+    @pytest.mark.parametrize("typed", ["abc", "9"])
+    async def test_a_refusal_uses_the_fields_own_words(self, typed):
+        modal = Modal.from_fields("Profile", [{**self.AGE, "invalid_message": "13 or older."}])
+        submission = stub_interaction()
+
+        assert await modal.submit(submission, {"age": typed}) is False
+        assert submission.sends[0]["content"] == "**Age**: 13 or older."
+
+    async def test_a_validator_keeps_its_own(self):
+        def no_teens(value, field, values):
+            return ValidationResult(value > 19, "Adults only.")
+
+        field = {**self.AGE, "invalid_message": "13 or older.", "validators": [no_teens]}
+        submission = stub_interaction()
+
+        assert await Modal.from_fields("P", [field]).submit(submission, {"age": "15"}) is False
+        assert submission.sends[0]["content"] == "**Age**: Adults only."
+
+    def test_a_default_the_field_refuses_is_explained_to_the_developer(self):
+        with pytest.raises(ValueError, match="Must be at least 13"):
+            Modal.from_fields("P", [{**self.AGE, "default": 9, "invalid_message": "13 or older."}])
+
+    def test_a_form_field_takes_both(self):
+        field = FormField(
+            "age", "Age", "integer", description="In years", invalid_message="A number."
+        )
+
+        assert field.to_dict()["description"] == "In years"
+        assert field.to_dict()["invalid_message"] == "A number."
+
+    @pytest.mark.parametrize(
+        "declare", [lambda **f: FormField(**f), lambda **f: Modal.from_fields("P", [f])]
+    )
+    @pytest.mark.parametrize(
+        "words, error, match",
+        [
+            ({"description": "x" * 101}, ValueError, "description"),
+            ({"description": 5}, TypeError, "description"),
+            ({"invalid_message": ""}, ValueError, "invalid_message"),
+            ({"invalid_message": "  "}, ValueError, "invalid_message"),
+            ({"invalid_message": 5}, TypeError, "invalid_message"),
+            ({"type": "text", "invalid_message": "No."}, ValueError, "would never show"),
+        ],
+    )
+    def test_words_that_could_not_show_are_refused(self, declare, words, error, match):
+        with pytest.raises(error, match=match):
+            declare(**{"id": "age", "label": "Age", "type": "integer", **words})
 
 
 class TestModalSubmit:
@@ -8090,11 +8502,24 @@ class TestVisibleText:
         assert visible_text(TextDisplay("one line")) == "one line"
         assert visible_text(StatefulLayoutView(interaction=stub_interaction())) == ""
 
+    def test_reads_a_modals_words(self):
+        from cascadeui.testing import visible_text
+
+        name = TextInput("Name", description="As others see it")
+        modal = Modal("Profile", [TextDisplay("All of it is public."), name, TextInput("Bio")])
+
+        assert visible_text(modal) == ("Profile\nAll of it is public.\nName\nAs others see it\nBio")
+        # discord.py's own input shows its label without a Label around it.
+        raw = discord.ui.TextInput(label="Nickname")
+        assert visible_text(Modal("Profile", [raw])) == "Profile\nNickname"
+
     def test_what_holds_no_text_of_its_own_is_refused_with_a_reason(self):
         from cascadeui.testing import visible_text
         from cascadeui.views.view import StatefulView
 
         with pytest.raises(TypeError, match="a V1 view's text is in its message's content"):
             visible_text(StatefulView(interaction=stub_interaction()))
+        with pytest.raises(TypeError, match="got TextInput: put the input in a Modal"):
+            visible_text(TextInput("Name"))
         with pytest.raises(TypeError, match="got list: pass a LayoutView"):
             visible_text([TextDisplay("a")])

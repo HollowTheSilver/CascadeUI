@@ -22,8 +22,8 @@ class _MissingSentinel:
     In an undo diff it marks a slot, or a key inside one, absent before the
     action: UNDO removes it, and REDO removes it when re-applying a state
     that lacked it. The check is identity (``is _MISSING``), which a string
-    could not make safely, and ``@cascade_reducer`` deep-copies state: a
-    copy that made a new object would be stored as the slot's value.
+    could not make safely, and ``@cascade_reducer`` copies what a reducer
+    reads: a copy that made a new object would be stored as the slot's value.
     """
 
     _instance: Optional["_MissingSentinel"] = None
@@ -171,7 +171,7 @@ def _diff_value(pre_val: Any, post_val: Any) -> Any:
     post_dict = {} if post_val is _MISSING else post_val
     if isinstance(pre_dict, dict) and isinstance(post_dict, dict):
         if pre_val is not _MISSING and post_val is not _MISSING and pre_dict == post_dict:
-            # A reducer that deep-copies state hands back every dict equal but
+            # A slot a reducer read and left alone comes back equal but
             # not identical; walking each one in Python costs 40 times the
             # comparison at a thousand users.
             return _UNCHANGED

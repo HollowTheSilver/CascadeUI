@@ -101,7 +101,7 @@ A character creator on [`WizardLayoutView`](api/patterns.md#wizardlayoutview), w
 first four steps check their answers before moving on, and a preview card fills in on every step.
 
 Review's Edit buttons open one step with [`show_step()`](api/patterns.md#show_step) and come straight back. Its two modals hold
-the five input types between them, a portrait upload among them. Pairs with [Wizard](guide/patterns/wizard.md).
+five of the six input types between them, a portrait upload among them. Pairs with [Wizard](guide/patterns/wizard.md).
 
 **Command:** `/v2wizard`
 
@@ -185,7 +185,8 @@ that times out shows its result. Pairs with [Batching](guide/state/batching.md).
 
 A shared task list whose screens read their rows in [`on_load()`](api/views.md#on_load), so deleting a task goes back to a list
 without it, with no rebuild to write. The delete hands the task's title back with `pop(result=...)`, and the list's
-[`on_return()`](api/views.md#on_return) shows it in a "Deleted" notice.
+[`on_return()`](api/views.md#on_return) shows it in a "Deleted" notice. Its New Task modal asks who the task is for with a
+[`SelectInput`](api/components.md#selectinput) of the server's members.
 
 A filter picks which tasks show, and a [`PaginatedRegion`](api/components.md#paginatedregion) pages them inside the screen. When a load
 fails, [`restore_on_dropped_render()`](api/views.md#restore_on_dropped_render) puts the filter and its rows back to what the message still shows. Pairs with

@@ -8,8 +8,8 @@ which role counts as staff.
 Three things to notice:
     - Each pick is saved the moment it is made, under the server's own entry
       (``state_scope = "guild"``), so there is no Save button to forget.
-    - A pick the bot cannot use is refused with ``respond()``, and the menu
-      goes back to the last good answer by itself.
+    - A pick the bot cannot use is refused with ``respond(refused=True)``,
+      and the menu goes back to the last good answer.
     - ``server_setup()`` is how the rest of the bot reads the answers. The
       welcome message at the end of this file is one use of it.
 
@@ -130,6 +130,7 @@ class ServerSetupView(StatefulLayoutView):
                     interaction,
                     f"I can't post in {channel.mention}. Pick another.",
                     ephemeral=True,
+                    refused=True,
                 )
                 return
         # The id, not the channel: only plain values can be written to disk.

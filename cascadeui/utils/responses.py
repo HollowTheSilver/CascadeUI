@@ -386,6 +386,12 @@ def _owing_pick(
         _reset_var(_OWED_PICKS, token)
 
 
+def _owes_render(interaction) -> bool:
+    """Whether a block around this code already owes ``interaction`` a pick's render."""
+    entry = (_OWED_PICKS.get() or {}).get(id(interaction))
+    return entry is not None and entry[0] is interaction
+
+
 def _rebase_owed_pick(interaction, baseline: Optional[int]) -> None:
     """Give ``interaction``'s owed render a new ``baseline`` for the rest of its block.
 
@@ -561,7 +567,9 @@ async def answer_with_skipped_render(
 
 
 def _turn_to_answer(view, interaction: discord.Interaction):
-    """The turn an answer to a modal is sent in, or None while another click holds or waits for it.
+    """The turn an answer to a modal or a refused pick's edit is sent in.
+
+    None while another click holds it or waits for it.
 
     A submission runs in a turn of its own, so its answer goes in that one. An
     answer made outside any turn takes it only at once, with no click in line,
@@ -620,8 +628,16 @@ async def _answer_pick(
 
 
 def _passed_over(view, seq: int) -> bool:
-    """Whether ``view`` sends no render to answer a click made at render ``seq``."""
-    return view._closed() or not view.serialize_interactions or view._superseded_at["tree"] > seq
+    """Whether ``view`` sends no render to answer a click made at render ``seq``.
+
+    A later render answers for it only when it carried the tree the view holds
+    now: one that put back another person's refused pick carried the old tree.
+    """
+    if view._closed() or not view.serialize_interactions:
+        return True
+    if view._superseded_at["tree"] <= seq:
+        return False
+    return view._screen.confirmed is None or view._screen.shows(view._digest_or_none())
 
 
 async def _answer_with_render(view, seq: int, interaction: discord.Interaction) -> None:

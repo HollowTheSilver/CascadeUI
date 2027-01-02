@@ -12,7 +12,7 @@ with most of the wizard's features in one flow:
     - ``choice_row`` segmented controls that highlight the active option and
       auto-fold to a dropdown once the option set outgrows a button row
     - Cascading choices where later options depend on earlier ones
-    - Structured modal inputs across all five wrapper types: the name
+    - Structured modal inputs of five kinds: the name
       modal pairs a ``TextInput`` with an optional ``FileUpload`` portrait
       (the upload replaces the generated preview image), and the
       background modal combines a paragraph ``TextInput`` with a

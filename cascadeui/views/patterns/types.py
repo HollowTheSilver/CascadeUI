@@ -35,6 +35,7 @@ from ...components._fields import (
     _refuse_shared_ids,
     _validate_field_options,
     _validate_field_values,
+    _validate_field_words,
 )
 from ...components.base import _check_button_styles, _describe_callback
 from ...utils.guards import (
@@ -75,6 +76,12 @@ class FormField:
     Discord modals cannot mask the input itself, so this covers the display
     only.
 
+    ``description`` is a line of help, up to 100 characters, shown where the
+    field is answered: under its label, in a modal or on the form.
+    ``invalid_message`` replaces the library's words where what was typed
+    does not read as the field's number or date, or falls outside
+    ``min_value`` and ``max_value``.
+
     Subclassing note: ``FormField`` follows standard dataclass inheritance
     rules. Adding a new *required* field in a subclass triggers Python's
     "non-default argument follows default argument" ``TypeError`` because
@@ -100,10 +107,15 @@ class FormField:
     style: Optional[discord.TextStyle] = None
     group: Optional[str] = None
     secret: bool = False
+    description: Optional[str] = None
+    invalid_message: Optional[str] = None
 
     def __post_init__(self) -> None:
         _validate_field_values("FormField", self.id, self.label, self.type)
         _validate_field_options("FormField", self.id, self.type, self.options)
+        _validate_field_words(
+            "FormField", self.id, self.type, self.description, self.invalid_message
+        )
         if self.validators is not None:
             self.validators = _check_validators(
                 f"FormField (field id={self.id!r})", self.validators

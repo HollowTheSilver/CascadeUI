@@ -1572,6 +1572,11 @@ class LeaderboardLayoutView(_BaseLeaderboardMixin, PaginatedLayoutView):
         by ``build_header``). A pending ``reload(force=True)`` forces the
         next rebuild the same way.
         """
+        with self._state_selection_watched():
+            await self._read_and_build_pages(force)
+
+    async def _read_and_build_pages(self, force: bool) -> None:
+        """The body of :meth:`rebuild_pages`."""
         # Taken before the first await, so a rebuild already past this point
         # when the forced reload was requested leaves the request for the next.
         force = force or self._force_rebuild

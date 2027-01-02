@@ -12,7 +12,13 @@ from ..state.store import _CURRENT_INTERACTION
 from ..utils.errors import _CLICK_ERRORS, _note_click_error, _with_asking_clicks
 from ..utils.hooks import await_maybe
 from ..utils.tasks import _bounded_wait, _destroyed, _is_own_task, _reset_var
-from ._common import _LATE_RENDER, _MESSAGE_DELETE, _RENDER_ORIGIN, RenderOutcome
+from ._common import (
+    _LATE_RENDER,
+    _MESSAGE_DELETE,
+    _RENDER_ORIGIN,
+    RenderOutcome,
+    _landings_noted,
+)
 from ._navigation import _NAVIGATION_TURN
 
 logger = logging.getLogger(__name__)
@@ -135,7 +141,8 @@ class _LoadingMixin:
         start = time.monotonic()
         held = self._pages_held()
         try:
-            await await_maybe(self.on_load())
+            with self._state_selection_watched():
+                await await_maybe(self.on_load())
         except (Exception, asyncio.CancelledError):
             self._owe_moved_pages(held)
             raise
@@ -678,9 +685,20 @@ class _LoadingMixin:
                 while True:
                     self._update_pending = False
                     self._render_rounds += 1
+                    # The state can be newer than the action that asked for the render.
+                    self._recheck_state_selection(self._read_state_selection())
+                    landed: list = []
                     try:
-                        await self._run_state_changed(self.state_store.state)
+                        with _landings_noted() as landed:
+                            await self._run_state_changed(self.state_store.state)
+                    except asyncio.CancelledError as error:
+                        if not any(view is self for view in landed):
+                            self._forget_state_selection(error)
+                        raise
                     except Exception as error:
+                        # One raised after its edit landed has nothing to draw again.
+                        if not any(view is self for view in landed):
+                            self._forget_state_selection(error)
                         # A round reads the state when it runs, so the clicks
                         # whose notifications folded in meanwhile asked for it too.
                         _note_click_error(error, self._pending_click_errors)
@@ -1020,7 +1038,9 @@ class _LoadingMixin:
         not one it would cover. A render running inside another on this view
         in the same task (a V1 pattern's render inside ``reload()``) shares
         the outer one's; a render in a task that only copied it, which can
-        outlive the outer render, takes a number of its own.
+        outlive the outer render, takes a number of its own. What the render
+        reads of the state is checked as it ends
+        (:meth:`_state_selection_watched`).
         """
         current = _LATE_RENDER.get()
         task = asyncio.current_task()
@@ -1030,7 +1050,8 @@ class _LoadingMixin:
         began = [self, self._render_seq, task]
         token = _LATE_RENDER.set(began)
         try:
-            yield began
+            with self._state_selection_watched():
+                yield began
         finally:
             _reset_var(_LATE_RENDER, token)
 

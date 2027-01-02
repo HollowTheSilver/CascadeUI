@@ -1264,14 +1264,14 @@ class TestPrivateNamesAClassReplaces:
                 pass
 
     def test_a_method_the_library_calls_by_keyword_is_read_by_keyword(self):
-        # Every call writes _form_card(compact=...), which a keyword-only
+        # Every call writes _form_card(brief=...), which a keyword-only
         # replacement takes.
         from cascadeui import FormLayoutView
 
         def define():
             class _Form(FormLayoutView):
-                def _form_card(self, *, compact):
-                    return super()._form_card(compact=compact)
+                def _form_card(self, *, brief):
+                    return super()._form_card(brief=brief)
 
         [warning] = _definition_warnings(define)
         assert "_Form._form_card replaces FormLayoutView._form_card" in str(warning.message)
